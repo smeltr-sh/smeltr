@@ -556,7 +556,7 @@ impl<'s> Parser<'s> {
     /// Refuses when `levels` more would be past `MAX_DEPTH`, for a loop that builds levels of tree without recursing (a
     /// fold, a wrap, template pieces).
     fn fits(&self, levels: u32) -> Result<(), ParseError> {
-        match levels > MAX_DEPTH - self.depth {
+        match levels > MAX_DEPTH.saturating_sub(self.depth) {
             true => Err(self.error(format!("code nests more than {MAX_DEPTH} levels deep: flatten it"))),
             false => Ok(()),
         }
@@ -2940,6 +2940,12 @@ mod tests {
             "a label's depth does not grow with the runs before it"
         );
         let err = parse_block(&cases(126)).expect_err("a switch past the bound");
+        assert!(err.message.contains("nests more than"), "{:?}", err.message);
+    }
+
+    #[test]
+    fn a_parse_started_past_the_bound_is_refused() {
+        let err = parse_expr_within("-1", MAX_DEPTH + 1).expect_err("past the bound");
         assert!(err.message.contains("nests more than"), "{:?}", err.message);
     }
 
