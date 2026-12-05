@@ -432,6 +432,7 @@ fn field(tag: u32, len: usize, out: &mut Vec<u8>) {
 pub(crate) fn open(
     c: &OtlpDestinationConfig,
     d: &crate::io::settings::DestinationConfig,
+    account: &std::sync::Arc<crate::memory_bank::MemoryAccount>,
     metrics: crate::metrics::MetricsHandle,
     secrets: &crate::io::secrets::HeldSecrets,
 ) -> Result<Box<dyn crate::io::Destination>, IoError> {
@@ -441,7 +442,9 @@ pub(crate) fn open(
     let made = c.http.clone();
     let make = move || http_post::transport_as(&made, super::Encoding::Protobuf.content_type(), &credentials, &config);
     let protocol = Otlp::new(c).with_unwritten(Unwritten::new(metrics.clone(), d.id, &d.name));
-    Ok(Box::new(http_post::destination_of(protocol, &c.http, d, make, metrics)))
+    Ok(Box::new(http_post::destination_of(
+        protocol, &c.http, d, make, account, metrics,
+    )))
 }
 
 #[cfg(test)]

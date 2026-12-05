@@ -1228,9 +1228,15 @@ fn offline_seed(
 
     let parquet = c.format.writes_columns();
     let store = Arc::new(InMemory::new());
-    let mut d =
-        smeltr::io::objects::destination(c, &config, parquet.then_some(records), store.clone(), runtime.clone())
-            .map_err(|e| format!("no destination: {e}\n{json}"))?;
+    let mut d = smeltr::io::objects::destination(
+        c,
+        &config,
+        &crate::harness::queue_account(),
+        parquet.then_some(records),
+        store.clone(),
+        runtime.clone(),
+    )
+    .map_err(|e| format!("no destination: {e}\n{json}"))?;
     let sent = batches_for(&mut rng, reached, c, Some(plan));
     let batches: Vec<Vec<OwnedRecord>> = sent.iter().map(|b| b.iter().map(|s| s.row.clone()).collect()).collect();
     let start = SystemTime::now();
@@ -1278,7 +1284,7 @@ fn live_fuzz(
         let parquet = c.format.writes_columns();
         let mut d = smeltr::io::build_destination(
             &config,
-            crate::harness::tick::QUEUE_BYTES,
+            &crate::harness::queue_account(),
             metrics,
             &secrets,
             parquet.then_some(&records),

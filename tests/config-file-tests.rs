@@ -1558,7 +1558,7 @@ fn a_missing_credential_environment_variable_is_refused_at_construction() {
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "test");
     let Err(e) = smeltr::io::build_destination(
         &destination,
-        crate::harness::tick::QUEUE_BYTES,
+        &crate::harness::queue_account(),
         metrics,
         &Default::default(),
         None,
