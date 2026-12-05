@@ -279,7 +279,10 @@ fills its buffer only while the leader still wants the capture from it. A
 credential lent for a capture stays only while the capture is wanted from that
 worker or the worker's answer to it is still owed. What the leader holds for
 one capture has a fixed ceiling, however many workers answer. Records a block
-holds fill it before any other, and a capture does not end on its total
+holds fill it before any other, the rest fill it in the order they arrive,
+and once the byte ceiling has cut a record the capture takes no more, except
+records a block holds.
+A capture does not end on its total
 before every worker that held such records when it opened has reported. A worker
 holding them takes no other record for the capture, and reports nothing, until it
 has shown them. Once a capture

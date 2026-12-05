@@ -5,7 +5,7 @@
 //! other (`config_file::sample`), which is where capture and paste meet.
 
 use axum::Json;
-use axum::extract::{Extension, Path as AxPath, State};
+use axum::extract::{Extension, Path as AxPath, Query, State};
 use axum::response::{IntoResponse, Response};
 
 use smeltr::config_file;
@@ -448,18 +448,40 @@ fn status_of(captures: &Captures, access: &Access, session: &str) -> Envelope<Fo
     Followed::found(followed_status(captures, access, session))
 }
 
-/// What `session` holds so far, running or over. Worth reading again only once its status's `revision` moves.
+/// The rows a reader of a capture already has: its first `after`, in the order it was last answered.
+#[derive(serde::Deserialize, Default)]
+pub struct Had {
+    #[serde(default)]
+    after: usize,
+    order: Option<u64>,
+}
+
+/// A capture's rows after those a reader has, under every column the capture holds.
+#[derive(serde::Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct HeldRows {
+    #[serde(flatten)]
+    table: smeltr::heartbeat::CaptureBatch,
+    /// How many rows come before these: what the reader had, or 0 when these are all.
+    from: usize,
+    /// The order they are in, for the reader to send back.
+    order: u64,
+}
+
+/// What `session` holds so far, running or over, after the rows the reader has. Worth reading again only once its
+/// status's `revision` moves.
 pub async fn capture_records(
     State(state): State<AppState>,
     Extension(access): Extension<Access>,
     AxPath(session): AxPath<String>,
-) -> Envelope<smeltr::heartbeat::CaptureBatch> {
-    records_of(&state.captures, &access, &session)
+    Query(had): Query<Had>,
+) -> Envelope<HeldRows> {
+    records_of(&state.captures, &access, &session, &had)
 }
 
-fn records_of(captures: &Captures, access: &Access, session: &str) -> Envelope<smeltr::heartbeat::CaptureBatch> {
+fn records_of(captures: &Captures, access: &Access, session: &str, had: &Had) -> Envelope<HeldRows> {
     match followed_status(captures, access, session) {
-        Some(status) => Envelope::ok(held_table(captures, session, &status)),
+        Some(status) => Envelope::ok(held_rows(captures, session, &status, had)),
         None => Envelope::refused(Refusal::not_found(NO_CAPTURE)),
     }
 }
@@ -577,15 +599,21 @@ fn savable(captures: &Captures, access: &Access, session: &str) -> Result<Captur
 /// (`config_file::sample_table`), each naming the worker that sent it, with how the capture was taken in every row,
 /// as its `__source` fields are. Pasted records were not captured, so they say nothing of it.
 fn held_table(captures: &Captures, session: &str, status: &CaptureStatus) -> smeltr::heartbeat::CaptureBatch {
-    let mut table = config_file::sample_table(&captures.batches(session).unwrap_or_default());
-    if status.pasted {
-        return table;
+    held_rows(captures, session, status, &Had::default()).table
+}
+
+/// What `session` holds after the rows `had`, as one table, with how it was taken as its last columns.
+fn held_rows(captures: &Captures, session: &str, status: &CaptureStatus, had: &Had) -> HeldRows {
+    let after = captures.rows_after(session, had.after, had.order);
+    let (batches, from, order) = after.map_or((Vec::new(), 0, 0), |a| (a.batches, a.from, a.order));
+    let mut table = config_file::sample_table(&batches);
+    if !status.pasted {
+        for (column, value) in captures.capture_fields(session) {
+            table.columns.push(column);
+            table.rows.iter_mut().for_each(|row| row.values.push(value.clone()));
+        }
     }
-    for (column, value) in captures.capture_fields(session) {
-        table.columns.push(column);
-        table.rows.iter_mut().for_each(|row| row.values.push(value.clone()));
-    }
-    table
+    HeldRows { table, from, order }
 }
 
 /// Save a finished capture as a sample, and forget the session.
@@ -938,7 +966,7 @@ mod tests {
         assert_eq!(sample.table, pasted);
         assert_eq!(sample.source.as_deref(), Some("orders"));
         // The records the GUI reads are those a sample holds; a paste was sent by no worker.
-        assert_eq!(records_of(&captures, &own, "p1").body, pasted);
+        assert_eq!(records_of(&captures, &own, "p1", &Had::default()).body.table, pasted);
 
         let too_many = vec![record("x"); config_file::MAX_SAMPLE_RECORDS + 1];
         assert!(
@@ -991,10 +1019,10 @@ mod tests {
 
         assert_eq!(status_of(&captures, &other, "c1").to_json(), unknown);
         assert_eq!(
-            records_of(&captures, &other, "c1").to_json(),
-            records_of(&captures, &own, "no-such-id").to_json()
+            records_of(&captures, &other, "c1", &Had::default()).to_json(),
+            records_of(&captures, &own, "no-such-id", &Had::default()).to_json()
         );
-        assert!(records_of(&captures, &own, "c1").succeeded());
+        assert!(records_of(&captures, &own, "c1", &Had::default()).succeeded());
         assert_eq!(stop(&captures, &other, "c1").to_json(), unknown);
         assert!(
             !captures.status("c1").unwrap().stopped,

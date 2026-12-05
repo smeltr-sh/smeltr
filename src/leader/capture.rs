@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::heartbeat::{CaptureBatch, CaptureEnd, CaptureInvitation, CaptureReport, CapturedRow, rows_in};
+use crate::heartbeat::{CaptureBatch, CaptureEnd, CaptureInvitation, CaptureReport, CapturedRow};
 
 /// What bounds a capture, and what a caller may ask for. A request past a ceiling is clamped rather than refused.
 /// The total is at most what a sample holds ([`crate::config_file::MAX_SAMPLE_RECORDS`]), since a capture ends as
@@ -170,21 +170,24 @@ struct Session {
     /// total does not end it before each has reported, since what they hold is what the capture is opened to see.
     holding: HashSet<String>,
     /// Every worker handed this invitation, and every one that has sent a report saying why it stopped. A worker
-    /// still filling has reported -- [`Session::per_worker`] may already hold what it caught -- without being
+    /// still filling has reported -- [`Session::kept`] may already hold what it caught -- without being
     /// answered: that is what a progress report is.
     invited: HashSet<String>,
     answered: HashSet<String>,
-    /// What each worker's reports carried, as batches ([`Captures::record`]).
+    /// What the capture holds, in the order a reader is shown it: rows a block holds first, from every worker, then
+    /// the rest as they arrived ([`Session::take`]). Rows a block holds are what a capture of something blocked is
+    /// opened to see, and the total would otherwise go to whichever rows arrived first.
     ///
-    /// Trimmed by [`Session::recompute`] to what it actually folded in, so a worker's entry never outgrows its
-    /// own share of the session's ceilings -- unbounded here would let a capture's fleet, not its ceilings, set
-    /// how much the leader holds: a hundred workers each up to a byte ceiling meant for the whole session.
+    /// Rows are only ever added at the end, except rows a block holds arriving after others, which go before them and
+    /// move `order`: a reader that has the first rows reads only the rest ([`Captures::rows_after`]).
     ///
-    /// The only copy of a capture's records: [`Session::batches`] folds them for whoever reads them.
-    per_worker: HashMap<String, Vec<CaptureBatch>>,
+    /// The only copy of a capture's records: [`Session::batches`] gives them to whoever reads them.
+    kept: Vec<Kept>,
+    /// Moves when `kept` changes other than by rows added at its end.
+    order: u64,
     /// Where each worker's stream of reports stands at the leader ([`Heard`]).
     heard: HashMap<String, Heard>,
-    /// `rows` and `bytes`, counted from `per_worker` against the session's own ceilings.
+    /// `rows` and `bytes`, counted from `kept` against the session's own ceilings.
     rows: usize,
     bytes: usize,
     truncated: bool,
@@ -203,13 +206,27 @@ struct Session {
     memory: MemoryGrant,
 }
 
+/// What a capture holds after the rows a reader has ([`Captures::rows_after`]).
+pub struct RowsAfter {
+    /// Every batch, with only the rows from `from` on.
+    pub batches: Vec<CaptureBatch>,
+    /// How many rows come before these: the reader's own count, or 0 when it reads them all.
+    pub from: usize,
+    /// The order they are in, for the reader to send back.
+    pub order: u64,
+}
+
 /// Where one worker's stream of reports stands at the leader.
 struct Heard {
     stream: crate::heartbeat::Stream,
     /// The number of the last report taken from it.
     seq: u64,
-    /// How many rows the reports taken carried, whether the session's ceilings kept them or not.
-    rows: usize,
+}
+
+/// Rows of one worker that arrived together, under one column list.
+struct Kept {
+    worker: String,
+    batch: CaptureBatch,
 }
 
 /// Records a person pasted, held as a capture is so that every preview runs over them and they save as one does. They
@@ -235,7 +252,8 @@ impl Session {
             holding: HashSet::new(),
             invited: HashSet::new(),
             answered: HashSet::new(),
-            per_worker: HashMap::new(),
+            kept: Vec::new(),
+            order: 0,
             heard: HashMap::new(),
             rows: 0,
             bytes: 0,
@@ -250,86 +268,96 @@ impl Session {
         }
     }
 
-    /// Recount `rows`, `bytes` and `truncated` from `per_worker`, in worker-id order so the same inputs always count
-    /// the same way. Called every time `per_worker` changes -- sessions are small, bounded by their total and
-    /// [`SESSION_BYTES_CEILING`] however many workers or reports contribute to them, so recounting from scratch each
-    /// time costs nothing a capture would notice.
-    ///
-    /// Also trims `per_worker` itself to what it kept: what a worker's entry loses here is what no reader is shown,
-    /// so total memory stays bounded by the session's own ceilings rather than growing with the fleet. A worker's rows
-    /// after a row this trims are not taken ([`Captures::record`]), so what this trims stays trimmed.
-    ///
-    /// `truncated` only ever turns on, never off, because that trim is the reason a later count can no longer
-    /// see what an earlier one dropped: a worker sorted after the one that filled the ceiling is trimmed to
-    /// nothing, and a later report replacing some *other* worker's entry would otherwise recount from a `per_worker`
-    /// that no longer remembers the loss, and report the sample as whole when it is not.
-    fn recompute(&mut self) {
+    /// Takes `batches`, the rows a report of `worker` carried: rows a block holds go before the rest, after the rows a
+    /// block holds that came earlier; the rest go at the end. Once the byte ceiling has cut a row it takes no more
+    /// rows, except rows a block holds: what is cut stays cut. Then cuts what is past its ceilings ([`Session::fit`]).
+    fn take(&mut self, worker: &str, batches: Vec<CaptureBatch>) {
+        for batch in batches.into_iter().filter(|b| !b.rows.is_empty()) {
+            let held = is_held(&batch);
+            if self.truncated && !held {
+                continue;
+            }
+            let at = match held {
+                true => self.kept.iter().take_while(|k| is_held(&k.batch)).count(),
+                false => self.kept.len(),
+            };
+            if at < self.kept.len() {
+                self.order += 1;
+            }
+            match at.checked_sub(1).map(|before| &mut self.kept[before]) {
+                Some(before) if before.worker == worker && before.batch.columns == batch.columns => {
+                    before.batch.rows.extend(batch.rows);
+                }
+                _ => self.kept.insert(
+                    at,
+                    Kept {
+                        worker: worker.to_string(),
+                        batch,
+                    },
+                ),
+            }
+        }
+        self.fit();
+    }
+
+    /// Counts `rows` and `bytes` from `kept` in its order, and cuts it where the session's total or byte ceiling
+    /// is reached: what is cut here is what no reader is shown, so the leader holds no more than the session's own
+    /// ceilings however many workers send to it. `truncated` turns on when the byte ceiling cuts a row, and stays on.
+    fn fit(&mut self) {
         let mut rows = 0usize;
         let mut bytes = 0usize;
-        let mut truncated = false;
-        // How many rows of each worker's batch, by its place in that worker's entry, the session keeps.
-        let mut kept: HashMap<(&str, usize), usize> = HashMap::new();
-        for (worker, at, sent) in in_order(&self.per_worker) {
-            if truncated || rows >= self.invitation.max_matches {
-                break;
-            }
+        let mut end = None;
+        'kept: for (at, kept) in self.kept.iter_mut().enumerate() {
             let mut taken = 0;
-            for row in &sent.rows {
+            for row in &kept.batch.rows {
                 if rows >= self.invitation.max_matches {
                     break;
                 }
-                // Each worker's batch keeps its own header, so each is charged once, however many share it.
-                let cost = row.size() + if taken == 0 { sent.header_size() } else { 0 };
+                // Each batch keeps its own header, so each is charged once, however many share it.
+                let cost = row.size() + if taken == 0 { kept.batch.header_size() } else { 0 };
                 if bytes + cost > SESSION_BYTES_CEILING {
-                    truncated = true;
+                    self.truncated = true;
                     break;
                 }
                 bytes += cost;
                 taken += 1;
                 rows += 1;
             }
-            kept.insert((worker, at), taken);
-        }
-        let kept: HashMap<(String, usize), usize> = kept
-            .into_iter()
-            .map(|((worker, at), taken)| ((worker.to_string(), at), taken))
-            .collect();
-        for (worker, batches) in &mut self.per_worker {
-            for (at, batch) in batches.iter_mut().enumerate() {
-                batch
-                    .rows
-                    .truncate(kept.get(&(worker.clone(), at)).copied().unwrap_or(0));
+            if taken < kept.batch.rows.len() {
+                kept.batch.rows.truncate(taken);
+                end = Some(at + usize::from(taken > 0));
+                break 'kept;
             }
-            batches.retain(|batch| !batch.rows.is_empty());
+        }
+        if let Some(end) = end {
+            self.kept.truncate(end);
         }
         self.rows = rows;
         self.bytes = bytes;
-        // Sticky: this pass may no longer have the evidence an earlier one did, once that evidence is the very
-        // thing the trim above discarded.
-        self.truncated |= truncated;
     }
 
-    /// What the capture holds, folded: one batch per distinct column list, each row naming its worker. Built on each
-    /// read of the records rather than kept beside `per_worker`.
+    /// What the capture holds, in its order: each batch of rows that arrived together, each row naming its worker.
+    /// Built on each read of the records rather than kept beside `kept`.
     fn batches(&self) -> Vec<CaptureBatch> {
         if let Some(pasted) = &self.pasted {
             return vec![pasted.batch.clone()];
         }
-        let mut batches: Vec<CaptureBatch> = Vec::new();
-        for (worker, _, sent) in in_order(&self.per_worker) {
-            let i = match batches.iter().position(|b| b.columns == sent.columns) {
-                Some(i) => i,
-                None => {
-                    batches.push(CaptureBatch::new(sent.columns.clone()));
-                    batches.len() - 1
-                }
-            };
-            batches[i].rows.extend(sent.rows.iter().map(|row| CapturedRow {
-                worker: Some(worker.to_string()),
-                ..row.clone()
-            }));
-        }
-        batches
+        (self.kept.iter())
+            .map(|kept| CaptureBatch {
+                columns: kept.batch.columns.clone(),
+                rows: (kept.batch.rows.iter())
+                    .map(|row| CapturedRow {
+                        worker: Some(kept.worker.clone()),
+                        ..row.clone()
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// Whether a report of `worker` has been taken.
+    fn reported(&self, worker: &str) -> bool {
+        self.heard.get(worker).is_some_and(|h| h.seq > 0)
     }
 
     /// A capture is over when it holds what it asked for and has heard from every worker in `holding`, when its
@@ -348,8 +376,7 @@ impl Session {
     /// on every worker.
     fn done(&self) -> bool {
         self.stopped
-            || (self.rows >= self.invitation.max_matches
-                && self.holding.iter().all(|w| self.per_worker.contains_key(w)))
+            || (self.rows >= self.invitation.max_matches && self.holding.iter().all(|w| self.reported(w)))
             || self.elapsed() >= Duration::from_secs(self.invitation.deadline_secs)
             || (!self.expected.is_empty() && self.expected.is_subset(&self.answered))
     }
@@ -371,7 +398,7 @@ impl Session {
                 worker: worker.clone(),
                 state: if self.answered.contains(worker) {
                     WorkerState::Answered
-                } else if self.per_worker.contains_key(worker) {
+                } else if self.reported(worker) {
                     WorkerState::Filling
                 } else {
                     WorkerState::Waiting
@@ -423,25 +450,6 @@ impl Session {
     }
 }
 
-/// Every batch of `per_worker` with the worker that sent it and its place in that worker's entry, in the order a
-/// capture takes them: rows a block holds first, from every worker, then the rest, each in worker-id order. Rows a
-/// block holds are what a capture of something blocked is opened to see, and the total would otherwise go to
-/// whichever workers sort first.
-fn in_order<'a>(
-    per_worker: &'a HashMap<String, Vec<CaptureBatch>>,
-) -> impl Iterator<Item = (&'a str, usize, &'a CaptureBatch)> {
-    let mut workers: Vec<&'a String> = per_worker.keys().collect();
-    workers.sort();
-    [true, false].into_iter().flat_map(move |held| {
-        let workers = workers.clone();
-        workers.into_iter().flat_map(move |worker| {
-            (per_worker[worker].iter().enumerate())
-                .filter(move |(_, b)| is_held(b) == held)
-                .map(move |(at, b)| (worker.as_str(), at, b))
-        })
-    })
-}
-
 /// Whether a worker's batch holds rows a block keeps: [`crate::worker::capture::rows::EXCEPTION_MESSAGE`] leads them.
 fn is_held(batch: &CaptureBatch) -> bool {
     batch
@@ -450,7 +458,6 @@ fn is_held(batch: &CaptureBatch) -> bool {
         .is_some_and(|c| c.name == crate::worker::capture::rows::EXCEPTION_MESSAGE)
 }
 
-/// How many rows `batches` hold in all.
 /// How a pipeline's output was made, as the `__capture` fields a sample saved from it carries on every record in place of
 /// its input's: the instant it ran at, the pipeline by id, and the sample it ran over by id. A field with nothing to say
 /// is left out.
@@ -811,17 +818,11 @@ impl Captures {
             let heard = (session.heard.entry(worker.clone())).or_insert(Heard {
                 stream: report.stream,
                 seq: 0,
-                rows: 0,
             });
             if heard.stream == report.stream && report.seq == Some(heard.seq + 1) {
                 heard.seq += 1;
-                let carried = heard.rows;
-                heard.rows += rows_in(&report.batches);
-                let held = session.per_worker.entry(worker).or_default();
-                // Rows after a row the ceiling trimmed are trimmed too.
-                if rows_in(held) == carried && !report.batches.is_empty() {
-                    crate::heartbeat::append(held, report.batches);
-                    session.recompute();
+                if !report.batches.is_empty() {
+                    session.take(&worker, report.batches);
                     session.revision += 1;
                 }
             }
@@ -846,13 +847,32 @@ impl Captures {
         Some(s.status(session))
     }
 
-    /// What `session` holds, folded: one batch per distinct column list, each row naming its worker. Reading it keeps
-    /// the session from being dropped as idle.
+    /// What `session` holds, in its order, each row naming its worker. Reading it keeps the session from being
+    /// dropped as idle.
     pub fn batches(&self, session: &str) -> Option<Vec<CaptureBatch>> {
+        self.rows_after(session, 0, None).map(|after| after.batches)
+    }
+
+    /// What `session` holds after its first `after` rows, while its order is still `order`; otherwise all of it.
+    /// The batches before those rows come with their columns and no rows, so every column the session holds is named.
+    /// Reading it keeps the session from being dropped as idle.
+    pub fn rows_after(&self, session: &str, after: usize, order: Option<u64>) -> Option<RowsAfter> {
         let mut sessions = self.sessions.lock();
         let s = sessions.get_mut(session)?;
         s.used = Instant::now();
-        Some(s.batches())
+        let from = if order == Some(s.order) { after.min(s.rows) } else { 0 };
+        let mut batches = s.batches();
+        let mut skip = from;
+        for batch in &mut batches {
+            let cut = skip.min(batch.rows.len());
+            batch.rows.drain(..cut);
+            skip -= cut;
+        }
+        Some(RowsAfter {
+            batches,
+            from,
+            order: s.order,
+        })
     }
 
     /// Who opened `session`, by `Actor::id`.
@@ -1455,6 +1475,48 @@ mod tests {
         );
     }
 
+    /// A reader that has a capture's first rows reads only the rest, while their order stands; held rows that arrive
+    /// after others go before them, which moves the order, and a reader with the old one reads them all.
+    #[test]
+    fn a_reader_reads_only_the_rows_after_those_it_has() {
+        let captures = Captures::default();
+        captures.open(
+            "s1".to_string(),
+            request(Some(60)),
+            expect(&["w1", "w2"]),
+            expect(&["w2"]),
+            Vec::new(),
+            Opened {
+                owner: "s1".to_string(),
+                config: None,
+            },
+        );
+        for worker in ["w1", "w2"] {
+            captures.invitations_for(worker, "prod-west", |_| None);
+        }
+        captures.record(numbered("s1", "w1", 1, &["a"]));
+        let first = captures.rows_after("s1", 0, None).unwrap();
+        assert_eq!((first.from, held(&first.batches)), (0, vec![("w1", "a")]));
+
+        captures.record(numbered("s1", "w1", 2, &["b", "c"]));
+        let next = captures.rows_after("s1", 1, Some(first.order)).unwrap();
+        assert_eq!((next.from, next.order), (1, first.order));
+        assert_eq!(held(&next.batches), [("w1", "b"), ("w1", "c")]);
+        assert!(
+            next.batches.iter().all(|b| !b.columns.is_empty()),
+            "every batch still names its columns"
+        );
+
+        captures.record(held_report("s1", "w2", "refused"));
+        let after_held = captures.rows_after("s1", 3, Some(first.order)).unwrap();
+        assert_ne!(after_held.order, first.order, "the held row went before the others");
+        assert_eq!(after_held.from, 0, "so the reader reads them all");
+        assert_eq!(
+            held(&after_held.batches),
+            [("w2", "refused"), ("w1", "a"), ("w1", "b"), ("w1", "c")]
+        );
+    }
+
     /// A capture's total does not end it before every worker holding rows for it has reported: whichever worker's
     /// heartbeat lands first would otherwise fill it.
     #[test]
@@ -1493,8 +1555,8 @@ mod tests {
         );
     }
 
-    /// Once over, a capture stays over. A report that would push the fold past the byte ceiling and leave it short
-    /// of its total is not folded, so the capture never reads as running again and invites nobody.
+    /// Once over, a capture stays over. A report that would push it past the byte ceiling and leave it short
+    /// of its total is not taken, so the capture never reads as running again and invites nobody.
     #[test]
     fn a_finished_capture_stays_finished_when_a_later_report_would_cross_the_byte_ceiling() {
         let captures = Captures::default();
@@ -1563,15 +1625,15 @@ mod tests {
         );
     }
 
-    /// Every worker a capture expected or invited is named, with where it stands. A worker whose records the fold
-    /// pushed out is still filling, and a worker invited after the capture opened is named too.
+    /// Every worker a capture expected or invited is named, with where it stands. A worker whose rows went past the
+    /// total is still filling, and a worker invited after the capture opened is named too.
     #[test]
     fn every_worker_in_a_capture_is_named_with_where_it_stands() {
         let captures = Captures::default();
         captures.open(
             "s1".to_string(),
             CaptureRequest {
-                max_matches: Some(2),
+                max_matches: Some(3),
                 ..request(Some(60))
             },
             expect(&["w1", "w2"]),
@@ -1586,8 +1648,8 @@ mod tests {
             captures.invitations_for(worker, "prod-west", |_| None);
         }
 
-        captures.record(progress_report("s1", "w2", &["x"]));
         captures.record(progress_report("s1", "w1", &["a", "b"]));
+        captures.record(progress_report("s1", "w2", &["x", "y"]));
         let status = captures.status("s1").unwrap();
         assert!(status.done, "it holds its total");
         assert_eq!(
@@ -1598,9 +1660,10 @@ mod tests {
                 ("w3", WorkerState::Waiting),
             ]
         );
-        assert!(
-            held(&captures.batches("s1").unwrap()).iter().all(|(w, _)| *w == "w1"),
-            "w2 is filling with nothing held: the fold kept w1's"
+        assert_eq!(
+            held(&captures.batches("s1").unwrap()),
+            [("w1", "a"), ("w1", "b"), ("w2", "x")],
+            "w2 is filling, with only its row within the total held"
         );
 
         captures.record(report("s1", "w3", &[]));
@@ -1833,9 +1896,9 @@ mod tests {
         assert!(captures.status("s1").unwrap().done);
     }
 
-    /// A worker's rows after a row the session's byte ceiling trims are not taken: what the ceiling trims stays trimmed.
+    /// Once the byte ceiling cuts a row, no more rows are taken, from any worker, except rows a block holds.
     #[test]
-    fn rows_after_a_trimmed_one_are_not_taken() {
+    fn after_the_ceiling_cuts_a_row_no_more_are_taken() {
         let captures = Captures::default();
         captures.open(
             "s1".to_string(),
@@ -1853,13 +1916,11 @@ mod tests {
         let over_half = "x".repeat(SESSION_BYTES_CEILING / 2 + 1);
         captures.record(numbered("s1", "w1", 1, &[&over_half]));
         captures.record(numbered("s1", "w2", 1, &[&over_half]));
-        captures.record(numbered("s1", "w2", 2, &["y"]));
+        captures.record(numbered("s1", "w1", 2, &["y"]));
 
-        let sessions = captures.sessions.lock();
-        let session = &sessions["s1"];
-        assert!(session.truncated, "w2's first row was past the ceiling");
-        assert_eq!(session.heard["w2"].seq, 2, "report 2 was the next");
-        assert_eq!(rows_in(&session.per_worker["w2"]), 0, "`y` came after the trimmed row");
+        let status = captures.status("s1").unwrap();
+        assert!(status.truncated, "w2's row was past the ceiling");
+        assert_eq!(status.records, 1, "`y` came after the cut");
     }
 
     /// A capture of one worker, `w1`, invited.
@@ -1954,10 +2015,10 @@ mod tests {
         );
     }
 
-    /// `per_worker` holds only what `recompute` kept, so a fleet's reports cost the leader one session's bound
+    /// The leader keeps only the rows within the session's total, so a fleet's reports cost it one session's bound
     /// however many workers send them.
     #[test]
-    fn a_workers_stored_copy_is_trimmed_to_what_the_fold_kept() {
+    fn rows_past_the_total_are_not_kept() {
         let captures = Captures::default();
         captures.open(
             "s1".to_string(),
@@ -1981,11 +2042,12 @@ mod tests {
         assert!(captures.status("s1").unwrap().done, "it holds its total");
 
         let sessions = captures.sessions.lock();
-        let session = sessions.get("s1").unwrap();
-        assert_eq!(rows_in(&session.per_worker["w1"]), 2, "all of w1's report fit");
+        let kept: Vec<(&str, usize)> = (sessions["s1"].kept.iter())
+            .map(|k| (k.worker.as_str(), k.batch.rows.len()))
+            .collect();
         assert_eq!(
-            rows_in(&session.per_worker["w2"]),
-            1,
+            kept,
+            [("w1", 2), ("w2", 1)],
             "w2 keeps only the record that reached the total, and what was past it is gone from memory too"
         );
     }
@@ -2031,9 +2093,7 @@ mod tests {
         assert_eq!(captures.reading.held(), 0, "a refused report holds nothing");
     }
 
-    /// `truncated` must not clear once a later report's own recompute no longer has the evidence: the worker
-    /// that got cut was already trimmed to nothing, so a later fold over it alone finds nothing to trip the
-    /// ceiling and would otherwise conclude, wrongly, that nothing was ever dropped.
+    /// `truncated` stays on once the byte ceiling cut a row: the row is gone, so a later count would not find it.
     #[test]
     fn truncated_stays_true_after_a_later_report_from_an_unrelated_worker() {
         let captures = Captures::default();
@@ -2068,14 +2128,10 @@ mod tests {
         captures.record(report("s1", "w2", &["z"]));
         assert!(captures.status("s1").unwrap().truncated, "w2's record did not fit");
 
-        // Sixteen held of a hundred, and w1 still owed: the capture runs. w1 answers with what it already had --
-        // nothing new, and it fits whole. w2's own entry is already empty from the earlier trim, so this fold finds
-        // nothing past the ceiling.
-        captures.record(report("s1", "w1", &refs));
-        assert!(
-            captures.status("s1").unwrap().truncated,
-            "the earlier loss must stay reported even though this fold alone would not rediscover it"
-        );
+        // Sixteen held of a hundred, and w1 still owed: the capture runs. w1 answers, and the cut row is not held
+        // for any count to find again.
+        captures.record(numbered("s1", "w1", 2, &[]));
+        assert!(captures.status("s1").unwrap().truncated, "the loss stays reported");
     }
 
     /// Every worker's batch keeps its own copy of the columns, so a wide header two workers share counts twice

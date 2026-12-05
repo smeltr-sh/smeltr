@@ -1239,11 +1239,6 @@ pub struct Stream {
     pub admission: u64,
 }
 
-/// How many rows `batches` hold.
-pub(crate) fn rows_in(batches: &[CaptureBatch]) -> usize {
-    batches.iter().map(|b| b.rows.len()).sum()
-}
-
 /// Adds each batch of `more` to the batch of `held` that has its columns, or to the end of `held` when none does: a
 /// worker keeps one batch per distinct column list.
 pub(crate) fn append(held: &mut Vec<CaptureBatch>, more: Vec<CaptureBatch>) {
@@ -2690,7 +2685,6 @@ mod tests {
         ));
         assert_eq!(held.batches, [a(serde_json::json!([["x"], ["y"]])), b]);
         assert_eq!((held.seq, held.finished), (Some(1), Some(CaptureEnd::Matches)));
-        assert_eq!(rows_in(&held.batches), 3);
     }
 
     /// Workers and leaders one release apart still trade heartbeats, and a field the newer one adds is one the
