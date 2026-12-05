@@ -514,7 +514,7 @@ pub const CATALOG: &[Route] = &[
     Route {
         method: "GET",
         path: "/api/health",
-        what: "Each worker thread's last heartbeat, as `threads`, in the groups the caller views. No query.",
+        what: "Each worker thread's last heartbeat, as `threads`, in the groups the caller views, and `silentAfterMs`, how long a worker may go without a heartbeat before it is silent. No query.",
         body: "",
     },
     Route {

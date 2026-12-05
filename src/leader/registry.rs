@@ -135,15 +135,14 @@ pub enum WorkerStatus {
 }
 
 impl WorkerStatus {
-    /// Revoked beats everything; then `freshest`, the thread of the worker's most recent heartbeat, decides.
-    pub(crate) fn of(revoked: bool, freshest: Option<&ThreadHealth>, heartbeat_interval: Duration) -> WorkerStatus {
+    /// Revoked beats everything; then `freshest`, the thread of the worker's most recent heartbeat, decides, silent
+    /// once it is older than `silent_after`.
+    pub(crate) fn of(revoked: bool, freshest: Option<&ThreadHealth>, silent_after: Duration) -> WorkerStatus {
         match freshest {
             _ if revoked => WorkerStatus::Revoked,
             None => WorkerStatus::NeverHeartbeated,
             Some(t) if t.stopped_at_millis.is_some() => WorkerStatus::Stopped,
-            Some(t) if t.last_seen_millis_ago as i64 > warnings::stale_after_ms(heartbeat_interval) => {
-                WorkerStatus::Silent
-            }
+            Some(t) if Duration::from_millis(t.last_seen_millis_ago) > silent_after => WorkerStatus::Silent,
             Some(_) => WorkerStatus::Online,
         }
     }
