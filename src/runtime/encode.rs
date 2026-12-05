@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::core::batch::{Batch, SLOT_RAW};
+use crate::core::batch::{Batch, SLOT_LIVE, SLOT_RAW};
 use crate::core::bits;
 use crate::core::buffer::BufferPool;
 use crate::core::column::{Column, DataType};
@@ -384,7 +384,7 @@ pub(crate) fn run_and_encode(
     let entries = &errors.entries()[err_start..];
     // A row the pipeline itself dropped is not this setting's to answer for.
     let (answers, marked) = {
-        let live = batch.peek(plan.live_slot).bool().unwrap();
+        let live = batch.peek(SLOT_LIVE).bool().unwrap();
         answer_rows(entries, on_exception, &live, rows, &slot_names, &plan.step_ids)
     };
     let raised = err_start..errors.len();
@@ -436,7 +436,7 @@ pub(crate) fn run_and_encode(
             }
         }
     };
-    let live = batch.peek(plan.live_slot).bool().unwrap();
+    let live = batch.peek(SLOT_LIVE).bool().unwrap();
     let is_live = |row: usize| live.validity.is_valid(row) && bits::get_row(live.values, row);
     let origin = batch.peek(plan.origin_slot()).i64().unwrap().values;
     // A row no rule takes meets the route's `Unmatched` answer. Under block nothing of the run is sent, so that is

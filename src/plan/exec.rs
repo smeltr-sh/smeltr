@@ -20,7 +20,8 @@ use crate::ops::pieces::{Piece, build_from_pieces};
 use crate::plan::compile::{ArrayFold, Call, Instr, Loop, Op, Output, Plan, TryStep};
 use crate::plan::config::{ParserKind, TimeSource};
 
-/// Run every instruction, with `__live` primed all-true. `__source.offset` and `_raw` must already be in the batch.
+/// Run every instruction, with the pipeline's mask primed all-true. `__source.offset` and `_raw` must already be in
+/// the batch.
 pub fn run<'a>(plan: &'a Plan, batch: &mut Batch, ctx: &mut Ctx<'a>) {
     let rows = batch.rows();
     let live = all_true(ctx.pool, rows);
@@ -34,8 +35,8 @@ struct MetricsScope<'a> {
     metrics: Option<&'a MetricsHandle>,
 }
 
-/// `run` with `__live` primed to `initial_live` (a route's match mask): a row the route did not match starts already
-/// dropped.
+/// `run` with the pipeline's mask primed to `initial_live` (a route's match mask): a row the route did not match
+/// starts already dropped.
 ///
 /// With `metrics`, records `smeltr_function_calls_total` per instruction dispatched -- a loop body's included, so a step's
 /// count is how many waves its loop took -- `smeltr_function_seconds_total` per top-level instruction, `smeltr_rows_dropped_total`
@@ -49,7 +50,14 @@ pub fn run_scoped<'a>(
     metrics: Option<&MetricsHandle>,
 ) {
     ctx.patterns = &plan.compiled_patterns;
-    batch.put(SLOT_LIVE, initial_live, ctx.pool);
+    let live = clearable(initial_live, ctx.pool);
+    batch.put(SLOT_LIVE, live, ctx.pool);
+    let pipeline_region = OpenRegion {
+        region: Region::Pipeline,
+        mask: SLOT_LIVE,
+        mark: ctx.errors.len(),
+    };
+    ctx.regions.push(Some(pipeline_region));
 
     // Positional, resolved to the author's own id at the wire (`Plan::id`).
     let pipeline = plan.id_label.as_str();
@@ -59,12 +67,15 @@ pub fn run_scoped<'a>(
     let own_start = ctx.errors.len();
 
     for instr in &plan.instrs {
-        // A `Drop` step's instruction is the one whose output slot is named `__live`.
-        let redefines_live = metrics.is_some() && plan.provenance.get(instr.out).is_some_and(|o| o.name == "__live");
-        let live_before = match (redefines_live, instr.live) {
-            (true, Some(live)) => live_popcount(batch, live),
-            _ => 0,
-        };
+        let drops = metrics.is_some()
+            && matches!(
+                instr.op,
+                Op::Leave {
+                    to: Region::Pipeline,
+                    ..
+                }
+            );
+        let live_before = if drops { live_popcount(batch, SLOT_LIVE) } else { 0 };
         let started = metrics.map(|_| Instant::now());
         // One `Scratch` per top-level instruction: a loop's is charged for everything its trips hold.
         let scratch = Scratch::begin(ctx.pool.budget());
@@ -73,8 +84,8 @@ pub fn run_scoped<'a>(
         drop(scratch);
 
         if let Some(m) = metrics {
-            if redefines_live {
-                let dropped = live_before.saturating_sub(live_popcount(batch, instr.out));
+            if drops {
+                let dropped = live_before.saturating_sub(live_popcount(batch, SLOT_LIVE));
                 incr_per_function(m, pipeline, instr.function, "smeltr_rows_dropped_total", dropped);
             }
             // A loop is timed here, at its own dispatch, and not inside: its body runs once per wave over a
@@ -93,6 +104,7 @@ pub fn run_scoped<'a>(
         }
     }
 
+    ctx.regions.pop();
     if let Some(m) = metrics {
         record_error_metrics(m, pipeline, ctx.errors, own_start);
     }
@@ -166,7 +178,7 @@ fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &m
             let taken = spread::selected(batch, instr.guard, instr.live);
             run_array_fold(layout, l, batch, ctx, &taken, scope)
         }
-        Op::Unroll { array, live, clear } => run_unroll(*array, *live, clear, instr.out, batch, layout, ctx),
+        Op::Unroll { array, clear } => run_unroll(*array, clear, instr.out, batch, layout, ctx),
         Op::Begin { region, mask } => {
             let col = match mask {
                 Some(mask) => clearable(eval(mask, batch, ctx), ctx.pool),
@@ -188,6 +200,13 @@ fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &m
             let leaving: Vec<u32> = (0..batch.rows() as u32)
                 .filter(|&r| row_is_live(batch, Some(*rows), r as usize))
                 .collect();
+            if *to == Region::Pipeline
+                && let Some(dropped_by) = ctx.dropped_by.as_deref_mut()
+            {
+                for &row in &leaving {
+                    dropped_by[row as usize].get_or_insert(instr.function);
+                }
+            }
             leave(batch, ctx, &leaving, Some(*to));
         }
         Op::Try(TryStep::Throw { caught, rows, handled }) => {
@@ -829,7 +848,6 @@ fn explode_array(
 /// `_raw`) into each of its N output rows is quadratic in the fan-out of one record.
 fn run_unroll(
     array: SlotId,
-    live: SlotId,
     clear: &[SlotId],
     out: SlotId,
     batch: &mut Batch,
@@ -845,7 +863,7 @@ fn run_unroll(
     let offsets: Vec<u32> = list.as_ref().map_or(vec![0; rows + 1], |l| l.offsets.to_vec());
     let null_row = |row: usize| list.as_ref().is_some_and(|l| !l.validity.is_valid(row));
 
-    let live_col = batch.peek(live).bool().ok();
+    let live_col = batch.peek(SLOT_LIVE).bool().ok();
     let is_live_row = |row: usize| -> bool {
         match &live_col {
             Some(b) => b.validity.is_valid(row) && bits::get_row(b.values, row),

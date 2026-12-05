@@ -878,7 +878,10 @@ pub fn run_preview(
         // Each record's `__source` fields are its own columns, so no source names the batch.
         meta.ingest(&mut batch, &sourced, raw, None, None, &mut pool);
 
-        let mut ctx = Ctx::at(&mut pool, &mut errors, at).tallying(&mut tally);
+        let mut dropped_by = vec![None; table.rows.len()];
+        let mut ctx = Ctx::at(&mut pool, &mut errors, at)
+            .tallying(&mut tally)
+            .noting_drops(&mut dropped_by);
         let rows = run_to_json_marked(
             &plan,
             on_exception,
@@ -888,7 +891,7 @@ pub fn run_preview(
             filter.as_ref(),
         );
         // An unroll makes rows of its own, which no longer line up with the sample's.
-        let touched = (req.attribution && batch.rows() == table.rows.len()).then(|| touched(&plan, &batch));
+        let touched = (req.attribution && batch.rows() == table.rows.len()).then(|| touched(&plan, &batch, dropped_by));
         let sample = req.as_sample.as_ref().map(|cut| {
             let made = crate::leader::capture::output_fields(at, &pipeline_id, req.sample.as_deref());
             as_sample(&plan, &on_exception.tag_field, &batch, &rows, cut, &made)
@@ -1161,18 +1164,17 @@ fn keep_bindings(plan: &mut Plan) {
 }
 
 /// What each step did to each row, read from a run of a plan `keep_bindings` kept: a step that binds a name changed it
-/// on a row where the new value differs from the one bound before, and a step that binds `__live` dropped a row it
-/// turns false. A value is compared whole, so a step that changes one field of an object changed the object.
+/// on a row where the new value differs from the one bound before. A value is compared whole, so a step that changes
+/// one field of an object changed the object. Which step dropped each row, the run noted (`Ctx::noting_drops`).
 struct Touched<'p> {
     /// Per row, each name a step changed, with the step, in the order they ran.
     changed: Vec<Vec<(&'p str, FunctionId)>>,
     dropped_by: Vec<Option<FunctionId>>,
 }
 
-fn touched<'p>(plan: &'p Plan, batch: &Batch) -> Touched<'p> {
+fn touched<'p>(plan: &'p Plan, batch: &Batch, dropped_by: Vec<Option<FunctionId>>) -> Touched<'p> {
     let rows = batch.rows();
     let mut changed = vec![Vec::new(); rows];
-    let mut dropped_by = vec![None; rows];
     // Every binding of a name in the order the compiler made it: a copy, made when there were `at` slots, comes
     // before the slot numbered `at`.
     let mut bindings: Vec<(usize, &'p str, SlotId, Option<FunctionId>)> = plan
@@ -1199,22 +1201,6 @@ fn touched<'p>(plan: &'p Plan, batch: &Batch) -> Touched<'p> {
         let Some(step) = step else {
             continue;
         };
-        if name == "__live" {
-            let live = |slot: Option<SlotId>, row: usize| {
-                slot.is_none_or(|s| {
-                    batch
-                        .peek(s)
-                        .bool()
-                        .is_ok_and(|b| b.validity.is_valid(row) && bits::get_row(b.values, row))
-                })
-            };
-            for (row, dropped) in dropped_by.iter_mut().enumerate() {
-                if dropped.is_none() && live(before, row) && !live(Some(slot), row) {
-                    *dropped = Some(step);
-                }
-            }
-            continue;
-        }
         let now = batch.peek(slot);
         let differs = match before.map(|s| batch.peek(s)) {
             // A first binding changed the rows it gives a value. An object's every row is one.
@@ -1827,6 +1813,58 @@ mod tests {
 
         let meta = SourceMeta::of_columns(&sample.columns).unwrap();
         read_sample(&meta, &sample).expect("the sample reads back by its own columns");
+    }
+
+    /// Attribution names the step each row left the pipeline by, a `drop()` inside a `try` included. A pipeline's own
+    /// `__live` is a field like any other, and drops nothing.
+    #[test]
+    fn a_dropped_row_names_the_step_that_dropped_it() {
+        let steps = r#"{"id":"a","type":"code","body":"if (_raw == \"a\") drop();"},
+            {"id":"b","type":"code","body":"try { if (_raw == \"b\") { drop(); } x = 1; } catch { x = 2; }"},
+            {"id":"c","type":"code","body":"__live = false;"}"#;
+        let config = compiling().replace(
+            r#"{"id":"u","type":"code","body":"u = parseUrl(_raw); n = 1;"},
+            {"id":"s","type":"code","body":"x = 1;"}"#,
+            steps,
+        );
+        let raw = |text: &str| crate::heartbeat::CapturedRow {
+            values: vec![serde_json::json!(text)],
+            ..Default::default()
+        };
+        let batch = crate::heartbeat::CaptureBatch {
+            columns: vec![crate::heartbeat::CaptureColumn {
+                name: "_raw".into(),
+                ty: crate::core::column::DataType::Str.spell(),
+            }],
+            rows: vec![raw("a"), raw("b"), raw("c")],
+        };
+        let previewed = run_preview(
+            PreviewRequest {
+                config,
+                pipeline: Some("p".into()),
+                sample: None,
+                show_internal: false,
+                filter: None,
+                attribution: true,
+                as_sample: None,
+                dictionary: false,
+                after_dot: None,
+                capture_filter: None,
+                test: None,
+                locked: None,
+            },
+            Default::default(),
+            &batch,
+        );
+        assert!(
+            previewed.succeeded(),
+            "{:?}",
+            previewed.errors.iter().map(|e| &e.message).collect::<Vec<_>>()
+        );
+        let rows = &previewed.body.rows;
+        let dropped: Vec<Option<&str>> = rows.iter().map(|r| r.dropped_by.as_deref()).collect();
+        assert_eq!(dropped, [Some("a"), Some("b"), None]);
+        assert_eq!(rows[2].json, Some(serde_json::json!({ "_raw": "c", "x": 1 })));
     }
 
     /// A header shown saves as a sample, and a header not shown does not: `__source.headers` is one column whose

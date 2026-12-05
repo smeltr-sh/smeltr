@@ -11,11 +11,10 @@ use crate::core::column::{Column, DataType};
 /// liveness mask. The record follows it -- whatever fields the source declares (`plan::fields::SourceMeta`) -- and
 /// the source's `__source` fields follow the record.
 ///
-/// The first `RESERVED_SLOTS` of them are reserved: the runtime reads each back after the run at its layout's type,
-/// so no step removes one or changes its type. A record's fields are not: a step may drop or replace any of them.
+/// No name in a pipeline reaches the prefix: the runtime alone writes it. A record's fields are a pipeline's to drop
+/// or replace.
 pub const SLOT_LIVE: SlotId = SlotId::new(0); // Bool — row liveness, written by routing (`topology::route_masks`) and by `Drop`
 pub(crate) const PREFIX_SLOTS: usize = 1;
-pub(crate) const RESERVED_SLOTS: usize = 1;
 
 /// A byte source's record is one field, `_raw`, so it takes the first slot after the prefix.
 ///

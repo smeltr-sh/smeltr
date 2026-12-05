@@ -71,12 +71,6 @@ fn prefix_names() -> impl Iterator<Item = (&'static str, DataType)> {
     NAMES.into_iter().zip(crate::core::batch::prefix_layout())
 }
 
-/// The reserved names, each with its layout's type. The runtime reads each back after the run at that type, so each
-/// stays bound, and at that type, to the end of a pipeline.
-fn reserved_names() -> impl Iterator<Item = (&'static str, DataType)> {
-    prefix_names().take(crate::core::batch::RESERVED_SLOTS)
-}
-
 #[derive(Clone, Debug)]
 pub struct Instr {
     pub op: Op,
@@ -95,8 +89,8 @@ pub struct Instr {
     /// reader set `reuse` rests on; a slot liveness did not see read is already a slot it would hand away.
     pub constant_ok: bool,
     pub function: FunctionId,
-    /// The `__live` binding in force as the instruction runs. A row dropped before it takes no step, so a kernel
-    /// visits only the rows this keeps, and what the instruction raises on any other row is retracted
+    /// The pipeline's mask, `SLOT_LIVE`. A row dropped before the instruction takes no step, so a kernel visits only
+    /// the rows this keeps, and what the instruction raises on any other row is retracted
     /// (`plan::exec::retract_masked`). `None` in a loop's body, whose rows are its wave's.
     pub(crate) live: Option<SlotId>,
 }
@@ -130,10 +124,7 @@ impl Instr {
                 l.element_reads().into_iter().for_each(f);
             }
             // `clear` slots are released here, not read.
-            Op::Unroll { array, live, .. } => {
-                f(*array);
-                f(*live);
-            }
+            Op::Unroll { array, .. } => f(*array),
             Op::Try(TryStep::Throw { caught, rows, .. }) => {
                 f(*caught);
                 rows.iter().copied().for_each(f);
@@ -228,11 +219,10 @@ pub enum Op {
     Loop(Loop),
     /// A `for` whose trips do not depend on one another, vectorized.
     ArrayFold(ArrayFold),
-    /// Replace the batch with one row per element of `array`. `live` is the `__live` binding at this point; `clear`
-    /// names the user-visible slots released instead of duplicated (`keep_parent_fields: false`).
+    /// Replace the batch's live rows with one row per element of `array`. `clear` names the user-visible slots
+    /// released instead of duplicated (`keep_parent_fields: false`).
     Unroll {
         array: SlotId,
-        live: SlotId,
         clear: Vec<SlotId>,
     },
     /// Opens a region on the rows `mask` selects, every row without one, and writes its mask: the guard of what the
@@ -369,8 +359,6 @@ pub struct Plan {
     /// The name tree at the end of compilation (`plan::tree`): the record the serializer writes. Ingest names and
     /// `__`-prefixed control fields are in it; the serializer hides them.
     pub tree: Object,
-    /// `__live`'s final slot.
-    pub live_slot: SlotId,
     /// Each `Placement`'s final slot, in `Placement::ALL` order, if the pipeline binds it.
     pub placement_slots: [Option<SlotId>; Placement::ALL.len()],
     /// `__destination.id`'s final slot, if the pipeline binds it.
@@ -483,7 +471,8 @@ struct Compiler<'p> {
     ingest: Vec<String>,
     /// How many `try` bodies are being compiled: an `unroll` inside one would renumber the rows its exceptions are on.
     tries: usize,
-    /// The regions open where the compiler is, innermost last: what a `break`, a `continue` or a `return` can leave.
+    /// The regions open where the compiler is, innermost last: what a `drop()`, a `break`, a `continue` or a `return`
+    /// can leave.
     regions: Vec<Region>,
     /// The step's names first written `null` or `[]`, while `settle` compiles it.
     untyped: Option<Untyped>,
@@ -601,7 +590,7 @@ impl<'p> Compiler<'p> {
             produces: &p.produces,
             ingest: ingest.iter().map(|(n, _)| n.to_string()).collect(),
             tries: 0,
-            regions: Vec::new(),
+            regions: vec![Region::Pipeline],
             untyped: None,
             folding: Vec::new(),
             syms: SymbolTable::new(ingest),
@@ -664,19 +653,6 @@ pub fn compile(p: &PipelineConfig, meta: &SourceMeta) -> Result<Plan, Vec<Compil
 
     c.block(&p.body, None);
 
-    // Whatever removed or rebound one on the way -- a `delete`, a Rename, a `move` -- the runtime reads it here.
-    for (name, held) in reserved_names() {
-        let kept = c.syms.lookup(name).is_some_and(|slot| *c.syms.type_of(slot) == held);
-        if !kept {
-            c.errors.push(CompileError::new(
-                None,
-                format!(
-                    "`{name}` is smeltr's own and must stay {} to the end of the pipeline",
-                    held.spell()
-                ),
-            ));
-        }
-    }
     if !c.errors.is_empty() {
         tracing::trace!(name: "compile_failed", target: "pipelines", errors = c.errors.len(), "a pipeline did not compile");
         return Err(c.errors);
@@ -684,7 +660,6 @@ pub fn compile(p: &PipelineConfig, meta: &SourceMeta) -> Result<Plan, Vec<Compil
 
     let tree = c.syms.root().clone();
     let leaves: Vec<(String, SlotId)> = tree.leaves();
-    let live_slot = c.syms.lookup("__live").expect("a reserved name is bound to the end");
     let compiled_patterns = match compile_patterns(&c.res.patterns) {
         Ok(p) => p,
         Err(e) => return Err(vec![e]),
@@ -723,7 +698,6 @@ pub fn compile(p: &PipelineConfig, meta: &SourceMeta) -> Result<Plan, Vec<Compil
         warnings: c.syms.warnings,
         barriers,
         tree,
-        live_slot,
         reads_meta,
         ingest_slots: ingest.len(),
         compiled_patterns,
@@ -754,15 +728,10 @@ pub fn compile(p: &PipelineConfig, meta: &SourceMeta) -> Result<Plan, Vec<Compil
     Ok(plan)
 }
 
-/// Each top-level instruction's `Instr::live`: the `__live` binding before it. A `Drop` step's instruction is the
-/// one whose output is named `__live`.
+/// Each top-level instruction's `Instr::live`.
 fn stamp_live(plan: &mut Plan) {
-    let mut live = SLOT_LIVE;
     for instr in &mut plan.instrs {
-        instr.live = Some(live);
-        if plan.provenance.get(instr.out).is_some_and(|o| o.name == "__live") {
-            live = instr.out;
-        }
+        instr.live = Some(SLOT_LIVE);
     }
 }
 
@@ -2101,21 +2070,6 @@ impl Compiler<'_> {
                 ),
             );
         }
-        // A `let` binds a local, which leaves the reserved slot as it was.
-        if typed
-            && !declares
-            && let Some((_, held)) = reserved_names().find(|(n, _)| *n == target)
-            && let Some(to) = stated.as_ref().filter(|to| **to != held)
-        {
-            return self.err(
-                Some(id),
-                format!(
-                    "`{target}` is smeltr's own and stays {}; it cannot be declared {}",
-                    held.spell(),
-                    to.spell()
-                ),
-            );
-        }
         if let Some(call) = &parse {
             return self.parse_write(target, call, stated.as_ref(), here);
         }
@@ -2645,13 +2599,6 @@ impl Compiler<'_> {
     /// scope to put back when the block ends.
     fn bind_writes(&mut self, target: &str, writes: Vec<(Place, Resolved)>, declares: bool, here: Here) {
         let Here { guard, id } = here;
-        // A `let` of the name binds a local and leaves the field as it was.
-        if !declares && target == "__live" {
-            self.warn(
-                id,
-                "writing `__live` drops each row where it is false; to drop rows, use a Drop step",
-            );
-        }
         let blended = guard.is_some() || self.in_loop();
         let mut writes = self.split_objects(writes, here);
         // `null` over an object nulls its leaves and unclaimed fields, and the name stays the object it was, each leaf
@@ -3811,23 +3758,6 @@ impl Compiler<'_> {
         ir.map(flatten).map_err(|e| self.errors.push(e)).ok()
     }
 
-    /// `__live` false on the rows `dropped` is true on.
-    fn drop_where(&mut self, dropped: Ir, id: FunctionId) {
-        let span = dropped.span;
-        let live = self.syms.field_lookup("__live").unwrap();
-        let ir = Ir::new(
-            DataType::Bool,
-            span,
-            IrKind::Binary {
-                op: BinOp::And,
-                lhs: Box::new(Ir::new(DataType::Bool, span, IrKind::Field(live))),
-                rhs: Box::new(negate(dropped)),
-            },
-        );
-        let out = self.syms.field_bind("__live", DataType::Bool, Origin::Function(id));
-        self.emit(Op::Eval { ir: flatten(ir) }, out, DataType::Bool, id);
-    }
-
     /// `unroll(field, keep_parent_fields)`: one row per element of `field`, which is rebound to the element.
     fn unroll(&mut self, field: &str, keep_parent_fields: bool, here: Here) {
         let Here { guard, id } = here;
@@ -3864,7 +3794,6 @@ impl Compiler<'_> {
         let out_slot = self
             .syms
             .alloc(field.to_string(), element_ty.clone(), Origin::Function(id));
-        let live_slot = self.syms.field_lookup("__live").unwrap();
 
         // `__`-prefixed names are control state, and a local is the step's own: neither is a parent field. A field a
         // local hides is one, though the block's end puts the name back.
@@ -3896,18 +3825,18 @@ impl Compiler<'_> {
             }
         }
         // A slot no name holds, nor a local hides, is dead, so no row copies it: a staging slot a parse wrote, a
-        // temporary.
+        // temporary. The pipeline's mask is the one other slot every row keeps.
         let live: HashSet<SlotId> = places
             .iter()
             .map(|(_, s)| *s)
             .chain(self.syms.hidden_slots())
             .chain(clear.iter().copied())
+            .chain([SLOT_LIVE])
             .collect();
         clear.extend((0..out_slot.index()).map(SlotId::at).filter(|s| !live.contains(s)));
         self.emit(
             Op::Unroll {
                 array: array_slot,
-                live: live_slot,
                 clear,
             },
             out_slot,
@@ -4057,7 +3986,7 @@ impl Compiler<'_> {
                         self.delete(name, *clears, here);
                     }
                 }
-                Stmt::Drop(span) => {
+                Stmt::Drop(_) => {
                     if self.in_loop() {
                         return self.err(
                             Some(id),
@@ -4065,11 +3994,9 @@ impl Compiler<'_> {
                              in the loop and `if (flag) drop()` after it",
                         );
                     }
-                    let dropped = match guard {
-                        Some(g) => Ir::new(DataType::Bool, *span, IrKind::Field(g)),
-                        None => Ir::new(DataType::Bool, *span, IrKind::Literal(Value::Bool(true))),
-                    };
-                    self.drop_where(dropped, id);
+                    // Unguarded, every row still in the pipeline leaves it.
+                    let rows = guard.unwrap_or(SLOT_LIVE);
+                    self.leave(Region::Pipeline, Here { guard: Some(rows), id });
                 }
                 Stmt::Unroll { field, keep, .. } => self.unroll(field, *keep, here),
                 Stmt::Throw(e) => self.throw(e, here),
@@ -4818,18 +4745,13 @@ fn liveness(plan: &mut Plan) {
     }
 
     // A literal may stay one value only where the serializer is the last reader, because the serializer is the one
-    // reader that takes the value instead of the rows. Two things have to hold.
-    //
-    // No instruction reads the slot, a loop body included: `usize::MAX` still means that here, before the forced
-    // entries below. `reuse` never offers an unread slot, so it survives a reader it did not see. This does not: an
-    // unread slot is the permission. Every reader of the outer batch must mark here.
-    //
-    // And the slot is not `__live`, the one the runtime reads on its own, outside the instruction stream and outside
-    // `tree`: it becomes a bitmap walked a word at a time, through an accessor that refuses an unexpanded constant.
-    // The text slots it reads, each `Placement` and `__destination.id`, take a constant as the value in every row.
-    for i in 0..n {
-        let out = plan.instrs[i].out;
-        plan.instrs[i].constant_ok = last_read[out] == usize::MAX && out != plan.live_slot;
+    // reader that takes the value instead of the rows: no instruction reads the slot, a loop body included.
+    // `usize::MAX` still means that here, before the forced entries below. `reuse` never offers an unread slot, so it
+    // survives a reader it did not see. This does not: an unread slot is the permission. Every reader of the outer
+    // batch must mark here. The text slots the runtime reads, each `Placement` and `__destination.id`, take a
+    // constant as the value in every row.
+    for instr in &mut plan.instrs {
+        instr.constant_ok = last_read[instr.out] == usize::MAX;
     }
 
     // `__source.bytes` is the record as read, as large as the record. A destination reads it from the record a row
@@ -4852,10 +4774,9 @@ fn liveness(plan: &mut Plan) {
     // rest of the step leaves alone is not copied.
     for (i, instr) in plan.instrs.iter_mut().enumerate().take(n) {
         let out = instr.out;
-        if let Op::Unroll { clear, live, .. } = &mut instr.op {
-            let live = *live;
+        if let Op::Unroll { clear, .. } = &mut instr.op {
             for (s, &lr) in last_read.entries().take_while(|(s, _)| *s < out) {
-                if (lr <= i || lr == usize::MAX) && s != live && !clear.contains(&s) {
+                if (lr <= i || lr == usize::MAX) && !clear.contains(&s) {
                     clear.push(s);
                 }
             }
@@ -5077,19 +4998,6 @@ mod tests {
         plan.warnings.into_iter().map(|w| w.message).collect()
     }
 
-    /// A write of `__live`, by code or a parser, drops rows as a Drop step would, so it warns; a Drop does not.
-    #[test]
-    fn a_write_of_live_is_a_warning() {
-        let live = "writing `__live` drops each row where it is false; to drop rows, use a Drop step";
-        assert!(warnings("__live = false").iter().any(|w| w == live));
-        assert!(
-            warnings(r#"Object.assign($, grok(_raw, ["%{WORD:__live}"]))"#)
-                .iter()
-                .any(|w| w == live)
-        );
-        assert!(!warnings("if (_raw == \"x\") { drop(); }").iter().any(|w| w == live));
-    }
-
     /// What compiles but is likely a mistake is a warning; what is read, or what the record holds at the end, is not.
     #[test]
     fn an_unread_write_is_a_warning() {
@@ -5257,39 +5165,6 @@ mod tests {
         }
     }
 
-    /// The runtime reads each reserved slot back at its layout's type, so a pipeline that ends with one removed or
-    /// at another type is refused, however it got there, for every reserved slot there is.
-    #[test]
-    fn a_reserved_slot_stays_at_its_type() {
-        for (name, held) in reserved_names() {
-            let (other, value) = match held {
-                DataType::I64 => ("str", r#""x""#),
-                _ => ("i64", "1"),
-            };
-            for body in [
-                format!("{name}: {other} = {value}"),
-                format!("delete({name})"),
-                format!("delete({name}); {name} = {value}"),
-                format!("move({name}, x)"),
-                format!("x = {value}; move(x, {name})"),
-            ] {
-                let errors = compile(&code_pipeline(&body), &SourceMeta::KAFKA).unwrap_err();
-                assert!(
-                    errors
-                        .iter()
-                        .any(|e| e.message.contains(&format!("`{name}` is smeltr's own"))),
-                    "{body}: {errors:?}"
-                );
-            }
-            for body in [
-                format!("{name}: {} = {name}", held.spell()),
-                format!("let {name}: {other} = {value}"),
-            ] {
-                assert!(compile(&code_pipeline(&body), &SourceMeta::KAFKA).is_ok(), "{body}");
-            }
-        }
-    }
-
     /// An unroll copies what it keeps to every row it makes, so a local nothing reads after it is released, not
     /// copied; one read after it stays.
     #[test]
@@ -5343,23 +5218,34 @@ mod tests {
         }
     }
 
-    /// `__live` is read by the runtime itself as a bitmap, through an accessor that refuses an unexpanded constant. No
-    /// instruction reads it, so a literal assigned to it must still be rows. The serializer reads `__live` as a bitmap
-    /// too, so `run_rows` itself fails if `__live` kept its constant.
+    /// The pipeline's mask is the runtime's own: a pipeline's `__live` is an ordinary field, which leaves every row in
+    /// the pipeline and keeps a literal as its value.
     #[test]
-    fn the_live_slot_never_keeps_a_constant() {
-        let p = eval_pipeline(&[("__live", "true"), ("kept", r#""x""#)]);
-        let plan = compile(&p, &SourceMeta::KAFKA).unwrap();
+    fn a_pipelines_own_live_is_an_ordinary_field() {
+        for body in [
+            "__live = false",
+            "__live: i64 = 1",
+            "__live = false; delete(__live)",
+            "x = false; move(x, __live)",
+            "__live = false; move(__live, x)",
+            "let __live = false; x = __live",
+            r#"Object.assign($, grok(_raw, ["%{WORD:__live}"]))"#,
+        ] {
+            let plan = compile(&code_pipeline(body), &SourceMeta::KAFKA).unwrap_or_else(|e| panic!("{body}: {e:?}"));
+            assert!(!plan.warnings.iter().any(|w| w.message.contains("__live")), "{body}");
+            let mut pool = BufferPool::new();
+            let (_, batch) = run_rows(&plan, 2, &mut pool);
+            let live = batch.peek(SLOT_LIVE).bool().expect("the mask is a bitmap");
+            assert_eq!(crate::core::bits::popcount(live.values), 2, "{body}: every row stays");
+            batch.reclaim(&mut pool);
+        }
+        let plan = compile(&code_pipeline("__live = true"), &SourceMeta::KAFKA).unwrap();
         let mut pool = BufferPool::new();
         let (_, batch) = run_rows(&plan, 2, &mut pool);
+        let own = plan.tree.leaf("__live").unwrap();
         assert!(
-            batch.peek(plan.live_slot).bool().is_ok(),
-            "`__live` is read as a bitmap"
-        );
-        let kept = plan.tree.leaf("kept").unwrap();
-        assert!(
-            batch.peek(kept).constant_value().is_some(),
-            "an ordinary output field still keeps its value"
+            batch.peek(own).constant_value().is_some(),
+            "an ordinary field keeps its literal"
         );
         batch.reclaim(&mut pool);
     }

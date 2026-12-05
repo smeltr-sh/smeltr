@@ -816,18 +816,19 @@ fn a_csv_parse_into_a_local_of_a_function_compiles() {
     )]);
 }
 
-/// A step may not take the names code may not: `__live` stays bool, and the prefixes of the compiler's temporaries
-/// are reserved, for a parser's column and a Rename's target alike.
+/// A step may not take the names code may not: the prefixes of the compiler's temporaries are reserved, for a
+/// parser's column and a Rename's target alike. `__live` is a name like any other.
 #[test]
 fn a_step_cannot_take_a_name_code_cannot() {
-    for (name, why) in [
-        ("__live", "`__live` is already bool"),
-        ("__inl1", "reserves for its own temporaries"),
-        ("__loc_x", "reserves for its own temporaries"),
-    ] {
+    for name in ["__inl1", "__loc_x"] {
         let errs = err(vec![csv_step(&["id", name])]);
-        assert!(errs.iter().any(|e| e.message.contains(why)), "{name}: {errs:?}");
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("reserves for its own temporaries")),
+            "{name}: {errs:?}"
+        );
     }
+    ok(vec![csv_step(&["id", "__live"])]);
     let rename = func(
         0,
         FunctionKind::Rename {
