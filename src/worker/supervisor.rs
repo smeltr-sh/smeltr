@@ -3243,7 +3243,7 @@ mod tests {
             .lock()
             .waiting
             .iter()
-            .map(|o| o.report.session.clone())
+            .map(|o| o.session.clone())
             .collect();
         assert_eq!(waiting, vec!["from-runtime", "from-supervisor"], "oldest first");
     }
@@ -3381,7 +3381,7 @@ mod tests {
             .lock()
             .waiting
             .iter()
-            .map(|o| o.report.session.clone())
+            .map(|o| o.session.clone())
             .collect();
         assert_eq!(
             owed,
@@ -3415,9 +3415,7 @@ mod tests {
             .map(|i| i.session.clone())
             .collect();
         assert_eq!(queued, vec!["s1"]);
-        let owed: Vec<crate::heartbeat::CaptureReport> = (supervisor.outbox.lock().waiting.iter())
-            .map(|o| o.report.clone())
-            .collect();
+        let owed = supervisor.outbox.lock().waiting.clone();
         assert_eq!(
             owed.len(),
             1,
@@ -3711,7 +3709,7 @@ mod tests {
             "the outbox grew past what it may hold"
         );
         assert_eq!(
-            outbox.waiting[0].report.session, "s4",
+            outbox.waiting[0].session, "s4",
             "it dropped the newest rather than the oldest"
         );
     }

@@ -1213,23 +1213,6 @@ pub struct CaptureReport {
     pub avro: Vec<AvroField>,
 }
 
-impl CaptureReport {
-    /// Adds `later`, the next report of the same stream, to this one: its rows after these, its reason for stopping
-    /// when it has one, and its SQL and Avro fields when it has them.
-    pub(crate) fn join(&mut self, later: CaptureReport) {
-        append(&mut self.batches, later.batches);
-        if later.finished.is_some() {
-            self.finished = later.finished;
-        }
-        if later.sql.is_some() {
-            self.sql = later.sql;
-        }
-        if !later.avro.is_empty() {
-            self.avro = later.avro;
-        }
-    }
-}
-
 /// One run of a capture session on a worker: the process that ran it, by its `boot_id`, and the admission of the
 /// session it ran for. A runtime that restarts runs the session again as a new stream.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -2654,35 +2637,6 @@ mod tests {
             values: values.as_array().unwrap().clone(),
             ..CapturedRow::default()
         }
-    }
-
-    /// A later report's rows join the batch with their columns, or are a batch of their own; its reason, query and
-    /// Avro fields, when it has them, are the joined report's.
-    #[test]
-    fn a_report_joins_a_later_one() {
-        let report = |batches: Vec<CaptureBatch>, finished: Option<CaptureEnd>| CaptureReport {
-            session: "s1".to_string(),
-            worker_id: "w1".to_string(),
-            batches,
-            seq: Some(1),
-            finished,
-            ..Default::default()
-        };
-        let a = |rows: serde_json::Value| CaptureBatch {
-            columns: vec![column("a", "str")],
-            rows: rows.as_array().unwrap().iter().map(|r| row(r.clone())).collect(),
-        };
-        let b = CaptureBatch {
-            columns: vec![column("b", "i64")],
-            rows: vec![row(serde_json::json!([1]))],
-        };
-        let mut held = report(vec![a(serde_json::json!([["x"]]))], None);
-        held.join(report(
-            vec![a(serde_json::json!([["y"]])), b.clone()],
-            Some(CaptureEnd::Matches),
-        ));
-        assert_eq!(held.batches, [a(serde_json::json!([["x"], ["y"]])), b]);
-        assert_eq!((held.seq, held.finished), (Some(1), Some(CaptureEnd::Matches)));
     }
 
     /// Workers and leaders one release apart still trade heartbeats, and a field the newer one adds is one the
