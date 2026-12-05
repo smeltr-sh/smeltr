@@ -95,6 +95,11 @@ pub fn account(bytes: usize) -> std::sync::Arc<smeltr::memory_bank::MemoryAccoun
     smeltr::memory_bank::MemoryBank::new(bytes).open(bytes)
 }
 
+/// The account of a test's egress queue: [`tick::QUEUE_BYTES`] alone on its bank.
+pub fn queue_account() -> std::sync::Arc<smeltr::memory_bank::MemoryAccount> {
+    account(tick::QUEUE_BYTES)
+}
+
 /// Captures charged to a bank that always has room, for a test that is not about memory.
 pub fn captures() -> std::sync::Arc<smeltr::worker::capture::session::Captures> {
     let captures = smeltr::worker::capture::session::Captures::default();

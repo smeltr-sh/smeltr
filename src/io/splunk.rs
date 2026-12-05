@@ -115,6 +115,7 @@ pub fn transport(config: &SplunkHecDestinationConfig, token: &str, agent: &ureq:
 pub(crate) fn open(
     c: &SplunkHecDestinationConfig,
     d: &crate::io::settings::DestinationConfig,
+    account: &std::sync::Arc<crate::memory_bank::MemoryAccount>,
     metrics: crate::metrics::MetricsHandle,
     secrets: &crate::io::secrets::HeldSecrets,
 ) -> Result<Box<dyn super::Destination>, IoError> {
@@ -130,7 +131,7 @@ pub(crate) fn open(
             .with_metrics(metrics, d.id)
             .with_max_request_bytes(c.max_request_bytes)
             .with_stall_after(d.stall_after)
-            .with_senders_from(make, c.in_flight),
+            .with_senders_from(make, c.in_flight, account),
     ))
 }
 

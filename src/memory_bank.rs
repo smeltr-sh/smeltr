@@ -1,14 +1,14 @@
 //! The memory one stage's sources or egress queues share, and what each of them holds of it.
 //!
 //! A [`MemoryBank`] is one stage's memory: `fit` sizes it to what the worker may use. Each source or queue opens a
-//! [`MemoryAccount`] on it with a reserve, counted inside the bank's capacity and never lent to another. What one
+//! [`MemoryAccount`] on it with a reserve, counted inside the bank's capacity and never borrowed by another. What one
 //! payload, request, delivery unit or sender holds is a [`MemoryGrant`], which goes wherever that thing goes and gives
 //! its bytes back when it is dropped.
 //!
 //! ```text
 //! MemoryBank (capacity)
-//! ├─ reserves of its accounts        never lent
-//! └─ the rest                        lent to whichever grant asks while there is room
+//! ├─ reserves of its accounts        never borrowed
+//! └─ the rest                        borrowed by whichever grant asks while there is room
 //!
 //! MemoryAccount (reserve)
 //! └─ MemoryGrant per payload         its account's reserve first, then the bank
@@ -16,14 +16,14 @@
 //!
 //! The rules:
 //!
-//! 1. A reserve is its account's alone, and the bank lends the rest.
+//! 1. A reserve is its account's alone, and the rest may be borrowed.
 //! 2. A grant takes its account's reserve first, then borrows.
 //! 3. One grant at a time grows into its account's reserve: the reserve's turn. So a payload of up to the reserve
 //!    always finishes, whatever its account's other grants hold.
 //! 4. One grant at a time grows past its account's reserve: the bank's turn. Every other grant that grows waits
 //!    holding at most its account's reserve, so the grant with the turn can grow as far as its account may hold.
-//! 5. A grant of more than its account's reserve and all the bank lends could never fit, and is [`TooLarge`].
-//! 6. An account's share is its reserve and an equal part of what the bank lends, split among the accounts that borrow
+//! 5. A grant of more than its account's reserve and all it may borrow could never fit, and is [`TooLarge`].
+//! 6. An account's share is its reserve and an equal part of what may be borrowed, split among the accounts that borrow
 //!    and those the bank refused room since their grants last grew. So an account refused room still counts.
 //!
 //! A grant taken whole holds no turn. It holds what it took until it is dropped.
@@ -47,8 +47,8 @@ pub struct MemoryBank {
 struct BankState {
     /// The reserves of the accounts open on it.
     reserved: usize,
-    /// Bytes lent above the accounts' reserves.
-    lent: usize,
+    /// Bytes borrowed above the accounts' reserves.
+    borrowed: usize,
     next: u64,
     accounts: HashMap<u64, AccountState>,
     /// The grant that holds the bank's turn: the one growing past its account's reserve.
@@ -74,17 +74,17 @@ impl BankState {
         self.next
     }
 
-    /// What the bank lends: its capacity less its accounts' reserves.
-    fn lendable(&self, capacity: usize) -> usize {
+    /// What its accounts may borrow: its capacity less its accounts' reserves.
+    fn borrowable(&self, capacity: usize) -> usize {
         capacity.saturating_sub(self.reserved)
     }
 
-    /// What the bank lends, split equally among `account` and the others that borrow or were refused room (rule 6).
+    /// What may be borrowed, split equally among `account` and the others that borrow or were refused room (rule 6).
     fn equal_part(&self, account: u64, capacity: usize) -> usize {
         let borrowers = (self.accounts.iter())
             .filter(|&(&a, s)| a == account || s.borrowed > 0 || s.refused)
             .count();
-        self.lendable(capacity) / borrowers.max(1)
+        self.borrowable(capacity) / borrowers.max(1)
     }
 }
 
@@ -98,7 +98,7 @@ impl MemoryBank {
     }
 
     /// An account that keeps `reserve` bytes of the capacity for itself. It never fails: where the reserves exceed
-    /// the capacity, the bank lends nothing, and `fit` has warned that the deployment does not fit its worker.
+    /// the capacity, nothing may be borrowed, and `fit` has warned that the deployment does not fit its worker.
     pub fn open(self: &Arc<Self>, reserve: usize) -> Arc<MemoryAccount> {
         let mut state = self.state.lock();
         let id = state.id();
@@ -117,9 +117,9 @@ impl MemoryBank {
         })
     }
 
-    /// Bytes lent above the accounts' reserves now.
-    pub(crate) fn lent(&self) -> usize {
-        self.state.lock().lent
+    /// Bytes borrowed above the accounts' reserves now.
+    pub(crate) fn borrowed(&self) -> usize {
+        self.state.lock().borrowed
     }
 }
 
@@ -141,7 +141,7 @@ impl Drop for MemoryAccount {
     }
 }
 
-/// The bytes can never be held: more than the account's reserve and everything its bank lends.
+/// The bytes can never be held: more than the account's reserve and everything it may borrow from its bank.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TooLarge {
     pub(crate) bytes: usize,
@@ -199,10 +199,10 @@ impl MemoryAccount {
         self.reserve + state.equal_part(self.id, self.bank.capacity)
     }
 
-    /// The most one grant of it could ever hold: its reserve and all the bank lends. Growing past it is
+    /// The most one grant of it could ever hold: its reserve and all it may borrow. Growing past it is
     /// [`TooLarge`].
     pub(crate) fn largest(&self) -> usize {
-        self.reserve + self.bank.state.lock().lendable(self.bank.capacity)
+        self.reserve + self.bank.state.lock().borrowable(self.bank.capacity)
     }
 
     /// Completes when room is given back to its bank, for a taker that cannot hold its grant across the wait. Enable
@@ -274,14 +274,14 @@ impl MemoryGrant {
         }
     }
 
-    /// Takes `bytes` more if there is room now: of its account's reserve while the reserve's turn is free or its own,
-    /// then of what the bank lends, past the reserve only with the bank's turn. All or nothing: `false` takes nothing.
+    /// Takes `bytes` more if there is room now: from its account's reserve while the reserve's turn is free or its own,
+    /// then from the bank, past the reserve only with the bank's turn. All or nothing: `false` takes nothing.
     pub(crate) fn try_grow(&mut self, bytes: usize) -> Result<bool, TooLarge> {
         let bank = &self.account.bank;
         let reserve = self.account.reserve;
         let mut state = bank.state.lock();
         let total = self.bytes() + bytes;
-        let most = reserve + state.lendable(bank.capacity);
+        let most = reserve + state.borrowable(bank.capacity);
         if total > most {
             return Err(TooLarge { bytes: total, most });
         }
@@ -299,14 +299,14 @@ impl MemoryGrant {
         };
         let of_reserve = bytes.min(reserve_free);
         let borrowed = bytes - of_reserve;
-        let lendable_free = state.lendable(bank.capacity).saturating_sub(state.lent);
+        let borrowable_free = state.borrowable(bank.capacity).saturating_sub(state.borrowed);
         let account_id = self.account.id;
         let account = state.accounts.get_mut(&account_id).expect("checked above");
-        account.refused = borrowed > 0 && borrowed > lendable_free;
+        account.refused = borrowed > 0 && borrowed > borrowable_free;
         if account.refused {
             return Ok(false);
         }
-        state.lent += borrowed;
+        state.borrowed += borrowed;
         let account = state.accounts.get_mut(&account_id).expect("checked above");
         account.of_reserve += of_reserve;
         account.borrowed += borrowed;
@@ -415,7 +415,7 @@ impl Drop for MemoryGrant {
         }
         let bank = &self.account.bank;
         let mut state = bank.state.lock();
-        state.lent -= self.borrowed;
+        state.borrowed -= self.borrowed;
         if let Some(account) = state.accounts.get_mut(&self.account.id) {
             account.of_reserve -= self.of_reserve;
             account.borrowed -= self.borrowed;
@@ -430,14 +430,14 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    /// Rule 1: a reserve is its account's alone, and the bank lends the rest.
+    /// Rule 1: a reserve is its account's alone, and the rest may be borrowed.
     #[test]
-    fn a_reserve_is_its_accounts_alone_and_the_bank_lends_the_rest() {
+    fn a_reserve_is_its_accounts_alone_and_the_rest_may_be_borrowed() {
         let bank = MemoryBank::new(100);
         let (a, b) = (bank.open(30), bank.open(30));
-        let grant = a.try_take(70).unwrap().expect("its own 30 and the 40 the bank lends");
-        assert_eq!(bank.lent(), 40);
-        assert!(a.try_take(1).unwrap().is_none(), "b's reserve is not lent");
+        let grant = a.try_take(70).unwrap().expect("its own 30 and the 40 it may borrow");
+        assert_eq!(bank.borrowed(), 40);
+        assert!(a.try_take(1).unwrap().is_none(), "b's reserve is not borrowed");
         assert!(b.try_take(30).unwrap().is_some(), "b's reserve is b's");
         drop(grant);
         drop(b);
@@ -458,10 +458,10 @@ mod tests {
             assert!(a.try_add(10).unwrap(), "a has room");
             assert!(b.try_add(10).unwrap(), "b has room beside a");
         }
-        assert_eq!((a.bytes(), b.bytes(), bank.lent()), (30, 30, 60));
+        assert_eq!((a.bytes(), b.bytes(), bank.borrowed()), (30, 30, 60));
         assert!(!a.try_add(41).unwrap(), "nor more than the bank has left");
         drop(a);
-        assert_eq!(bank.lent(), 30, "a gives back all it added");
+        assert_eq!(bank.borrowed(), 30, "a gives back all it added");
 
         let mut growing = account.grant();
         assert!(growing.try_grow(10).unwrap());
@@ -479,16 +479,16 @@ mod tests {
         let bank = MemoryBank::new(100);
         let account = bank.open(10);
         let whole = account.try_take(8).unwrap().expect("room");
-        assert_eq!((bank.lent(), account.held()), (0, 8), "all of it of the reserve");
+        assert_eq!((bank.borrowed(), account.held()), (0, 8), "all of it of the reserve");
         let more = account.try_take(12).unwrap().expect("room");
         assert_eq!(
-            (bank.lent(), account.held()),
+            (bank.borrowed(), account.held()),
             (10, 20),
-            "the reserve's last 2, then 10 lent"
+            "the reserve's last 2, then 10 borrowed"
         );
         drop((whole, more));
         assert_eq!(
-            (bank.lent(), account.held()),
+            (bank.borrowed(), account.held()),
             (0, 0),
             "dropped, they give everything back"
         );
@@ -499,7 +499,7 @@ mod tests {
     fn one_grant_at_a_time_grows_into_its_accounts_reserve() {
         let bank = MemoryBank::new(20);
         let account = bank.open(10);
-        let lent = bank
+        let borrowing = bank
             .open(0)
             .try_take(10)
             .unwrap()
@@ -514,7 +514,7 @@ mod tests {
         );
         drop(first);
         assert!(second.try_grow(4).unwrap(), "the turn was let go");
-        drop(lent);
+        drop(borrowing);
     }
 
     /// Rule 4: one grant at a time grows past its account's reserve. Every other one waits holding at most its
@@ -528,7 +528,7 @@ mod tests {
         let mut second = b.grant();
         assert!(second.try_grow(10).unwrap(), "up to its reserve needs no turn");
         assert!(!second.try_grow(1).unwrap(), "past it waits for the bank's turn");
-        assert_eq!(bank.lent(), 50, "the waiting grant holds none of the bank");
+        assert_eq!(bank.borrowed(), 50, "the waiting grant holds none of the bank");
         assert!(first.try_grow(50).unwrap());
         assert_eq!(
             first.bytes(),
@@ -539,7 +539,7 @@ mod tests {
         assert!(second.try_grow(1).unwrap(), "the turn was let go");
     }
 
-    /// Rule 5: a grant of more than its account's reserve and all the bank lends could never fit, and is too large.
+    /// Rule 5: a grant of more than its account's reserve and all it may borrow could never fit, and is too large.
     #[test]
     fn a_grant_that_could_never_fit_is_too_large() {
         let bank = MemoryBank::new(100);
@@ -548,7 +548,7 @@ mod tests {
         assert_eq!(refused, TooLarge { bytes: 101, most: 100 });
         assert!(
             account.try_take(100).unwrap().is_some(),
-            "its reserve and all the bank lends fit"
+            "its reserve and all it may borrow fit"
         );
         let crowded = MemoryBank::new(10);
         let (c, _d) = (crowded.open(8), crowded.open(8));
@@ -556,7 +556,7 @@ mod tests {
             .try_take(8)
             .unwrap()
             .expect("reserves past the capacity: each is still its own");
-        assert!(c.try_take(9).is_err(), "and the bank lends nothing");
+        assert!(c.try_take(9).is_err(), "and nothing may be borrowed");
         assert!(c.try_take(1).unwrap().is_none(), "so what fits waits for the reserve");
     }
 
@@ -578,13 +578,13 @@ mod tests {
     }
 
     /// Two whole takes larger than an equal share each go once there is room: no share holds them back.
-    /// Rule 6: an account's share is an equal part of what the bank lends among those that borrow and those refused
+    /// Rule 6: an account's share is an equal part of what may be borrowed among those that borrow and those refused
     /// room, so an account refused room still counts.
     #[test]
     fn an_account_refused_room_counts_in_the_split() {
         let bank = MemoryBank::new(100);
         let (a, b) = (bank.open(10), bank.open(10));
-        let held = a.try_take(90).unwrap().expect("its reserve and all the bank lends");
+        let held = a.try_take(90).unwrap().expect("its reserve and all it may borrow");
         assert_eq!(a.most(), 10 + 80, "b borrows nothing and was refused nothing");
         assert!(b.try_take(20).unwrap().is_none(), "the bank is dry");
         assert_eq!(a.most(), 10 + 40, "b was refused room, so it counts");
@@ -604,7 +604,7 @@ mod tests {
         assert!(a.try_take(90).unwrap().is_none(), "no room");
         assert_eq!(b.most(), 10 + 40, "pacing's hint is an equal share");
         drop(held);
-        assert!(b.try_take(90).unwrap().is_some(), "all 80 the bank lends are free");
+        assert!(b.try_take(90).unwrap().is_some(), "all 80 it may borrow are free");
     }
 
     #[test]
@@ -628,14 +628,14 @@ mod tests {
         let bank = MemoryBank::new(30);
         let account = bank.open(10);
         let mut object = account.grant();
-        assert!(object.try_grow(30).unwrap(), "10 of the reserve, 20 lent");
+        assert!(object.try_grow(30).unwrap(), "10 of the reserve, 20 borrowed");
         let payload = object.split(12);
         assert_eq!((payload.bytes(), object.bytes()), (12, 18));
         drop(payload);
         assert_eq!(
-            bank.lent(),
+            bank.borrowed(),
             18,
-            "the split-off grant took the reserve's 10 first, and 2 lent"
+            "the split-off grant took the reserve's 10 first, and 2 borrowed"
         );
         assert_eq!(account.held(), 18);
     }

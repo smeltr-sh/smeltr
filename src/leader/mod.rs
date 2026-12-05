@@ -3492,15 +3492,20 @@ async fn forget_secret_version(
     }
 }
 
-/// A roster row. Never carries the token hash.
+/// A roster row: the worker, where it stands, and its threads. Never carries the token hash.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkerOut {
     pub worker_id: String,
     pub revoked: bool,
-    /// `permanent` or `ephemeral`: what its being gone means, from the enrollment code that brought it in.
-    pub kind: String,
-    /// What it can be asked now: empty unless it is heartbeating to this leader.
+    /// `permanent` or `ephemeral`: what its being gone means, from the enrollment code that brought it in. Absent for
+    /// a worker heartbeating with no roster entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    pub(crate) status: registry::WorkerStatus,
+    /// Its threads in the groups the caller views, by thread id.
+    pub(crate) threads: Vec<ThreadHealth>,
+    /// What it can be asked now: empty unless it is online.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     accepts: Vec<crate::heartbeat::DirectiveAction>,
     /// What it has been asked and has not yet taken.
@@ -3508,63 +3513,69 @@ pub struct WorkerOut {
     asked: Option<crate::heartbeat::DirectiveAction>,
 }
 
-impl From<store::WorkerCredentialRecord> for WorkerOut {
-    fn from(c: store::WorkerCredentialRecord) -> WorkerOut {
-        WorkerOut {
-            worker_id: c.worker_id,
-            revoked: c.revoked,
-            kind: c.kind.as_str().to_string(),
-            accepts: Vec::new(),
-            asked: None,
-        }
-    }
-}
-
 /// What `GET /api/workers` serves: every worker that has ever enrolled, heartbeating or not, less the ephemeral
-/// workers gone long enough to be forgotten. A store error is returned, not an empty list.
-async fn worker_credentials_snapshot(state: &AppState) -> Result<Vec<WorkerOut>, StoreError> {
+/// workers silent past `workers.ephemeral_forget_after_seconds` and so forgotten, and every worker heartbeating
+/// without a roster entry. A worker is the
+/// caller's when one of its threads heartbeats in a group they view; one that has never heartbeated has named no
+/// group, and only an administrator sees it. A store error is returned, not an empty list.
+async fn worker_list(state: &AppState, access: &access::Access) -> Result<WorkerList, StoreError> {
     let creds = run_store(state.store.clone(), |s| s.list_worker_credentials()).await?;
-    Ok(creds
+    let health = health_snapshot(state, access);
+    let mut roster: std::collections::BTreeMap<String, Option<store::WorkerCredentialRecord>> =
+        creds.into_iter().map(|c| (c.worker_id.clone(), Some(c))).collect();
+    let mut threads_of: std::collections::HashMap<String, Vec<ThreadHealth>> = std::collections::HashMap::new();
+    for t in health.threads {
+        roster.entry(t.worker_id.clone()).or_default();
+        threads_of.entry(t.worker_id.clone()).or_default().push(t);
+    }
+    let workers = roster
         .into_iter()
-        .map(|c| {
-            let id = c.worker_id.clone();
-            let heartbeating = state.registry.heartbeating(&id, heartbeat_window());
-            WorkerOut {
-                accepts: if heartbeating {
-                    state.directives.accepts(&id)
+        .filter_map(|(worker_id, credential)| {
+            let mut threads = threads_of.remove(&worker_id).unwrap_or_default();
+            if threads.is_empty() && !access.is_administrator() {
+                return None;
+            }
+            threads.sort_by(|a, b| a.report.thread_id.cmp(&b.report.thread_id));
+            let revoked = credential.as_ref().is_some_and(|c| c.revoked);
+            let freshest = threads.iter().min_by_key(|t| t.last_seen_millis_ago);
+            let status = registry::WorkerStatus::of(revoked, freshest, heartbeat_window());
+            Some(WorkerOut {
+                accepts: if status == registry::WorkerStatus::Online {
+                    state.directives.accepts(&worker_id)
                 } else {
                     Vec::new()
                 },
-                asked: state.directives.pending(&id),
-                ..WorkerOut::from(c)
-            }
+                asked: state.directives.pending(&worker_id),
+                kind: credential.map(|c| c.kind.as_str().to_string()),
+                revoked,
+                status,
+                threads,
+                worker_id,
+            })
         })
-        .collect())
+        .collect();
+    Ok(WorkerList {
+        workers,
+        silent_after_ms: heartbeat_window().as_millis() as u64,
+    })
 }
 
-/// The roster of the workers `access` may see. A worker is the caller's when one of its threads heartbeats in a
-/// group they view; one that has never heartbeated has named no group, and only an administrator sees it.
 async fn list_workers(
     State(state): State<AppState>,
     Extension(access): Extension<access::Access>,
 ) -> Result<Envelope<WorkerList>, Refusal> {
-    let mut workers = worker_credentials_snapshot(&state)
+    worker_list(&state, &access)
         .await
-        .map_err(|e| Refusal::internal(e.to_string()))?;
-    if !access.is_administrator() {
-        let theirs: std::collections::HashSet<String> = health_snapshot(&state, &access)
-            .threads
-            .into_iter()
-            .map(|t| t.worker_id)
-            .collect();
-        workers.retain(|w| theirs.contains(&w.worker_id));
-    }
-    Ok(Envelope::ok(WorkerList { workers }))
+        .map(Envelope::ok)
+        .map_err(|e| Refusal::internal(e.to_string()))
 }
 
 #[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 struct WorkerList {
     workers: Vec<WorkerOut>,
+    /// How long a worker may go without a heartbeat before it is silent: the window `workerSilent` is raised on.
+    silent_after_ms: u64,
 }
 
 /// The worker a presented token was issued to, put on the request by [`require_worker_auth`].
@@ -5054,6 +5065,45 @@ mod warnings_endpoint_tests {
         assert_eq!(ids(access::Access::Administrator).await, ["w-new", "w-pay", "w-search"]);
     }
 
+    /// Each worker comes with its own threads and where it stands, and a worker heartbeating with no roster entry is
+    /// listed too.
+    #[tokio::test]
+    async fn the_roster_says_where_each_worker_stands_with_its_threads() {
+        let state = state("roster-status");
+        for worker in ["w-on", "w-new", "w-gone"] {
+            run_store(state.store.clone(), move |s| {
+                s.store_worker_credential(worker, &format!("hash-{worker}"))
+            })
+            .await
+            .unwrap();
+        }
+        run_store(state.store.clone(), |s| s.revoke_worker_credential("w-gone", None))
+            .await
+            .unwrap();
+        heard_from(&state, "w-on", "g");
+        heard_from(&state, "w-gone", "g");
+        heard_from(&state, "w-unlisted", "g");
+
+        let workers = worker_list(&state, &access::Access::Administrator)
+            .await
+            .unwrap()
+            .workers;
+        let seen: Vec<_> = workers
+            .iter()
+            .map(|w| (w.worker_id.as_str(), w.status, w.kind.as_deref(), w.threads.len()))
+            .collect();
+        use registry::WorkerStatus::*;
+        assert_eq!(
+            seen,
+            [
+                ("w-gone", Revoked, Some("permanent"), 1),
+                ("w-new", NeverHeartbeated, Some("permanent"), 0),
+                ("w-on", Online, Some("permanent"), 1),
+                ("w-unlisted", Online, None, 1),
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn a_healthy_registry_and_roster_serve_no_warnings() {
         let state = state("healthy");
@@ -5121,7 +5171,10 @@ mod warnings_endpoint_tests {
         .unwrap();
 
         housekeeping::tick(&state, warnings::now_millis()).await;
-        let roster = worker_credentials_snapshot(&state).await.unwrap();
+        let roster = worker_list(&state, &access::Access::Administrator)
+            .await
+            .unwrap()
+            .workers;
         assert!(
             roster.is_empty(),
             "{:?}",
