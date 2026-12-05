@@ -38,7 +38,9 @@ pub(crate) mod tests {
 
     /// Captures charged to a bank that always has room, for a test that is not about memory.
     pub(crate) fn with_room() -> Captures {
-        Captures::new(&crate::memory_bank::MemoryBank::new(usize::MAX), 0)
+        let captures = Captures::default();
+        captures.charge_to(&crate::memory_bank::MemoryBank::new(usize::MAX), 0);
+        captures
     }
 
     /// Runs `read` over `records` decoded as those of a Kafka source named `orders`, each with its text of `text`.

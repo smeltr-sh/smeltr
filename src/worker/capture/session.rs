@@ -404,17 +404,7 @@ pub struct Captures {
     /// wherever both are, so a session admitted as a holder lets go is never left awaiting it.
     holders: Mutex<HashMap<HeldAt, usize>>,
     /// The memory a session admitted from now on charges its rows to ([`Captures::charge_to`]).
-    memory: Mutex<ChargedTo>,
-}
-
-/// The account captures charge their rows to. Until [`Captures::charge_to`] names one, it is an account on a bank with
-/// no room, so a session admitted before that call holds no row.
-struct ChargedTo(Arc<MemoryAccount>);
-
-impl Default for ChargedTo {
-    fn default() -> ChargedTo {
-        ChargedTo(MemoryBank::new(0).open(0))
-    }
+    memory: Mutex<Option<Arc<MemoryAccount>>>,
 }
 
 /// Where a worker holds rows a block keeps: a source whose block keeps records, or a destination that keeps rows it
@@ -474,7 +464,11 @@ impl Captures {
             if !sessions.contains_key(&invitation.session) {
                 let admission = self.admissions.fetch_add(1, Ordering::Relaxed);
                 let mut session = Session::new(invitation.clone(), admission);
-                session.memory = self.memory.lock().0.grant();
+                session.memory = self
+                    .memory
+                    .lock()
+                    .as_ref()
+                    .map_or_else(MemoryGrant::nothing, |a| a.grant());
                 session.awaiting_held = session
                     .held_at()
                     .is_some_and(|at| self.holders.lock().contains_key(&at));
@@ -489,18 +483,11 @@ impl Captures {
         started
     }
 
-    /// Captures whose rows are charged to `bank`, on an account that keeps `reserve`, as [`Captures::charge_to`] does.
-    pub fn new(bank: &Arc<MemoryBank>, reserve: usize) -> Captures {
-        let captures = Captures::default();
-        captures.charge_to(bank, reserve);
-        captures
-    }
-
     /// Charges the rows of every session admitted from now on to `bank`, on an account that keeps `reserve`: captures
     /// hold their reserve, then what the bank lends while it has room, and a capture ends when there is none. A
     /// session admitted before keeps the memory it was admitted with (none, if the captures were never charged).
-    pub(crate) fn charge_to(&self, bank: &Arc<MemoryBank>, reserve: usize) {
-        *self.memory.lock() = ChargedTo(bank.open(reserve));
+    pub fn charge_to(&self, bank: &Arc<MemoryBank>, reserve: usize) {
+        *self.memory.lock() = Some(bank.open(reserve));
     }
 
     /// Record what this worker's deployment reads, as `deploy` left it.
