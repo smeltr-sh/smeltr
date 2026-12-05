@@ -15,6 +15,7 @@
 //! so the events before it go again, and Splunk keeps what it had queued from each try: an event arrives once more for
 //! every refused event after it in its request. At-least-once.
 
+use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
 use super::IoError;
@@ -255,7 +256,11 @@ pub(crate) fn event(defaults: &HecDefaults, record: RowValue<'_>) -> Vec<u8> {
     out.extend_from_slice(br#""event":"#);
     // Splunk answers success to a blank event that carries fields but indexes nothing, so a missing or blank `_raw`
     // sends `{}`, an event Splunk does keep.
-    let blank = |raw: RowValue| matches!(raw.read(), Read::Str(text) if text.trim().is_empty());
+    let blank = |raw: RowValue| match raw.read() {
+        Read::Str(text) => text.trim().is_empty(),
+        Read::Bytes(bytes) => bytes.is_empty(),
+        _ => false,
+    };
     match raw.filter(|&raw| !blank(raw)) {
         Some(raw) if raw.write_json(&mut out) => {}
         _ => out.extend_from_slice(b"{}"),
@@ -291,14 +296,14 @@ fn push_filed(defaults: &HecDefaults, own: [Option<RowValue<'_>>; 3], out: &mut 
     }
 }
 
-/// What `value` files an event under, as its JSON spells it ([`text`]): a string or a number.
+/// What `value` files an event under: its text, or a number spelled as [`text`] spells it. None for any other
+/// value.
 fn named(value: RowValue<'_>) -> Option<String> {
-    if let Read::Str(text) = value.read() {
-        return Some(text.into_owned());
+    match value.read() {
+        Read::I64(n) | Read::Duration(n) => Some(n.to_string()),
+        Read::F64(f) => f.is_finite().then(|| format!("{f:?}")),
+        read => read.text().map(Cow::into_owned),
     }
-    let mut json = Vec::new();
-    value.write_json(&mut json);
-    read(std::str::from_utf8(&json).ok()?).and_then(text)
 }
 
 /// `value` and each value inside it as indexed fields, each `"name":value,`: an object's members named
@@ -334,11 +339,6 @@ fn push_indexed(value: RowValue<'_>, name: &mut String, fields: &mut Vec<u8>) {
     }
 }
 
-/// The value `raw` writes, as [`Next`] reads it.
-fn read(raw: &str) -> Option<Next<'_>> {
-    Reader::of_str(raw).value().ok()
-}
-
 /// A string or a number as its text; anything else names nothing. What HEC files an event under is either. A number
 /// is spelled as JSON's own reader spells it: a whole number as written, anything else as the f64 it reads as, and
 /// one no f64 holds names nothing.
@@ -366,11 +366,9 @@ fn write_time(time: RowValue<'_>, out: &mut Vec<u8>) {
     let micros = match time.read() {
         Read::DateTime(micros) => Some(micros),
         Read::Str(s) => crate::ops::timeparse::parse_auto(&s),
+        // A number is Unix seconds as it stands.
         Read::I64(_) | Read::F64(_) => {
-            let mut json = Vec::new();
-            time.write_json(&mut json);
-            // A number is Unix seconds as it stands, spelled as JSON's own reader spells it.
-            if let Some(seconds) = std::str::from_utf8(&json).ok().and_then(read).and_then(text) {
+            if let Some(seconds) = named(time) {
                 out.extend_from_slice(br#""time":"#);
                 out.extend_from_slice(seconds.as_bytes());
                 out.push(b',');
@@ -852,6 +850,22 @@ mod tests {
                 indexed,
                 "{json} under an index"
             );
+        }
+    }
+
+    /// A `_raw` of no bytes is blank, as a blank text is: the event is `{}`, which Splunk keeps.
+    #[test]
+    fn an_empty_bytes_raw_is_a_blank_event() {
+        use crate::core::variant::{EncodedBuf, begin_object, end, put_bytes, put_key};
+        for (raw, event_json) in [(&b""[..], r#"{"event":{}}"#), (b"\xff", r#"{"event":"/w=="}"#)] {
+            let mut record = Vec::new();
+            let open = begin_object(&mut record);
+            put_key(&mut record, "_raw");
+            put_bytes(&mut record, raw);
+            end(&mut record, open, 1);
+            let record = EncodedBuf::check(record);
+            let written = event(&HecDefaults::default(), RowValue::Variant(record.get()));
+            assert_eq!(String::from_utf8(written).unwrap(), event_json, "{raw:?}");
         }
     }
 

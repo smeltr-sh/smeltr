@@ -14,7 +14,7 @@ use crate::io::parquet::{Chunk, Columns};
 use crate::io::{BatchId, IoError, OwnedRecord, Rejection, RejectionKind, SalvageTarget, SourceRecord};
 use crate::memory_bank::{MemoryGrant, TooLarge};
 use crate::metrics::MetricsHandle;
-use crate::plan::config::{Answer, Payload, Wrap};
+use crate::plan::config::{Answer, Payload};
 use crate::runtime::handoff::{BlockCause, Ready, Report, Returned, Taken};
 use crate::topology::{CompiledTopology, route_masks};
 
@@ -31,8 +31,8 @@ use super::{
 use crate::io::{DecodedBatch, RecordOf};
 use crate::plan::fields::SOURCE_BYTES;
 
-/// By the row's record and the field read, the bytes it holds there, `None` where it holds none.
-type SourceBytes = HashMap<(usize, Arc<str>), Option<Arc<[u8]>>>;
+/// Each record's bytes payload, keyed by the record and the `Payload::Bytes`: the bytes, or why it has none.
+type SourceBytes = HashMap<(usize, Payload), Result<Arc<[u8]>, String>>;
 
 impl Transform {
     /// One thread of the transform pool, draining `lanes`, each a lane of `ready`.
@@ -1256,22 +1256,12 @@ impl Transform {
                         })
                         .collect()
                 });
-                let mut field_bytes = |field: &Arc<str>| {
-                    source_bytes_of
-                        .entry((origin, field.clone()))
-                        .or_insert_with(|| arrived.bytes(origin, field).map(Into::into))
-                        .clone()
-                };
-                // A payload of the source record's bytes, held as its wrap says, sharing the record's one copy where
-                // it is held as it is.
-                let mut bytes_form = |payload: &Payload| -> Option<Result<Arc<[u8]>, String>> {
-                    let Payload::Bytes { field, wrap } = payload else {
-                        return None;
-                    };
-                    Some(match (field_bytes(field), wrap) {
-                        (Some(bytes), Wrap::AsIs) => Ok(bytes),
-                        (Some(bytes), wrap) => crate::io::forms::wrap(wrap, bytes.to_vec()).map(Into::into),
-                        (None, _) => Err(crate::io::no_form(payload)),
+                // A payload of the source record's bytes, made once per record and shared by its rows.
+                let mut bytes_form = |payload: &Payload| {
+                    matches!(payload, Payload::Bytes { .. }).then(|| {
+                        (source_bytes_of.entry((origin, payload.clone())))
+                            .or_insert_with(|| arrived.form(None, payload, origin).map(Into::into))
+                            .clone()
                     })
                 };
                 let kept: Vec<(Payload, Arc<[u8]>)> = kept_at[slot]
