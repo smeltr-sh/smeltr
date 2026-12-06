@@ -206,9 +206,7 @@ impl SymbolTable {
     /// The record as `$` names it: the root, less the fields whose names start with `__`: the engine's own and the open
     /// locals (`tree::is_internal`).
     pub(crate) fn record(&self) -> Object {
-        let mut o = self.root.clone();
-        o.fields.retain(|k, _| !tree::is_internal(k));
-        o
+        self.root.without_internal()
     }
 
     /// The slot of the leaf `name`.
