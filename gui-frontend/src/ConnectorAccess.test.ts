@@ -113,6 +113,26 @@ describe('an AWS role', () => {
   });
 });
 
+describe('an AWS role left blank', () => {
+  it('is dropped when the access key it moves to holds it as optional', () => {
+    const d = sqs();
+    setCredential('s3', d, 'role');
+    setCredential('s3', d, 'accessKey');
+    expect(d).toEqual({ ...sqs(), accessKeyId: '', secretAccessKey: '' });
+  });
+
+  it('goes the same way on Iceberg storage, from the catalog and back', () => {
+    const d: Record<string, unknown> = {};
+    setCredential('iceberg', d, 'role');
+    expect(credentialOf('iceberg', d)).toBe('role');
+    setField('iceberg', d, 'roleArn', 'arn:aws:iam::1:role/w');
+    setCredential('iceberg', d, 'accessKey');
+    expect(d).toEqual({ accessKeyId: '', secretAccessKey: '', roleArn: 'arn:aws:iam::1:role/w' });
+    setCredential('iceberg', d, 'catalog');
+    expect(d).toEqual({});
+  });
+});
+
 describe('a field that needs another', () => {
   it('is shown only once that one is set, and unset with it', () => {
     const d = sqs();

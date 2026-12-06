@@ -68,7 +68,7 @@
   }
 </script>
 
-{#snippet trust()}
+{#snippet certificates()}
   <CertificatePicker
     bind:value={value.certificate}
     label={serves ? 'server certificate' : 'client certificate'}
@@ -125,7 +125,7 @@
   {/if}
 {/snippet}
 {#if serves}
-  {@render trust()}
+  {@render certificates()}
   <Field optional field="senderFingerprints" label="sender fingerprints">
     {#snippet help()}
       Senders admitted by their own certificate's fingerprint, whoever issued it, as
@@ -152,7 +152,7 @@
   </Field>
 {:else}
   <Advanced label="Advanced TLS" modified={tlsSet(value)}>
-    {@render trust()}
+    {@render certificates()}
     <Field field="trustPublic" label="trust public roots">
       {#snippet help()}
         Whether this worker also trusts the public roots: Mozilla's and its host's own. Off, only

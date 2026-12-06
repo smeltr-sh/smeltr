@@ -119,7 +119,7 @@
   };
 
   /** Where a client's credential comes from, per kind: the host's own, or what the config names. One choice
-   * per config, so two can never be named at once, and choosing one names all of its fields. The first entry
+   * per config, so two can never be named at once, and choosing one names its required fields. The first entry
    * is what a config naming none has: a cloud's is the host's, which names nothing. An SFTP server has no host's
    * credential, so its config always names one. */
   export const CREDENTIALS: Record<AccessKind, Record<string, Credential>> = {
@@ -218,7 +218,10 @@
         if (!kept.some((k) => k.key === f.key)) setField(store, d, f.key, undefined);
     }
     for (const f of kept) {
+      // A blank field this choice holds as optional is unset, since the load refuses an empty one. A choice that
+      // required it left it blank.
       if (!f.optional && fields(d)[f.key] === undefined) setField(store, d, f.key, '');
+      else if (f.optional && fields(d)[f.key] === '') setField(store, d, f.key, undefined);
     }
   }
 
