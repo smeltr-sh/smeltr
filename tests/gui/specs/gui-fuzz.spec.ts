@@ -21,7 +21,7 @@ import {
   type Api,
   type Leader,
 } from '../fleet';
-import { Rng, seeds } from '../fuzz';
+import { type Nothing, Rng, seeds } from '../fuzz';
 import {
   ACTIONS,
   DEFAULT_SEEDS,
@@ -174,15 +174,15 @@ async function check(walk: Walk) {
     walk.links.add(href.split('?')[0]);
 }
 
-/** One step, drawn from what is on screen. Returns what it did. */
-async function step(walk: Walk, action: Action): Promise<string> {
+/** One step, drawn from what is on screen. Returns what it did, or why there was nothing to do. */
+async function step(walk: Walk, action: Action): Promise<string | Nothing> {
   const { page, rng, leader } = walk;
   switch (action) {
     case 'click': {
       const all = page.locator(CLICKABLE);
       const usable = await controls(page, CLICKABLE);
       const i = rng.index(usable.length);
-      if (i === undefined) return 'click: nothing to click';
+      if (i === undefined) return { nothing: 'click: nothing to click' };
       const target = all.nth(usable[i]);
       const label = await describe(target);
       try {
@@ -202,7 +202,7 @@ async function step(walk: Walk, action: Action): Promise<string> {
       const usable = await controls(page, TYPEABLE);
       const i = rng.index(usable.length);
       const [number, word] = [rng.below(1000), rng.pick(TEXT)];
-      if (i === undefined) return 'type: nothing to type in';
+      if (i === undefined) return { nothing: 'type: nothing to type in' };
       const target = all.nth(usable[i]);
       const label = await describe(target);
       const numeric = (await target.getAttribute('type')) === 'number';
@@ -212,11 +212,11 @@ async function step(walk: Walk, action: Action): Promise<string> {
       } catch (e) {
         if (/intercepts pointer events/.test(String(e)))
           walk.problems.push(`click into ${label} was taken by another element`);
-        return `type: ${label} could not be clicked`;
+        return { nothing: `type: ${label} could not be clicked` };
       }
       // The click may have taken the field away -- a row it closed -- and one gone is not judged.
       const before = await target.inputValue({ timeout: 1_000 }).catch(() => null);
-      if (before === null) return `type: ${label} went when clicked`;
+      if (before === null) return { nothing: `type: ${label} went when clicked` };
       await page.keyboard.press('ControlOrMeta+a');
       await page.keyboard.type(text, { delay: 0 });
       const typed = await target
@@ -245,8 +245,8 @@ async function step(walk: Walk, action: Action): Promise<string> {
             )
         : [];
       const o = rng.index(options.length);
-      if (target === undefined) return 'choose: nothing to choose';
-      if (o === undefined) return 'choose: no option';
+      if (target === undefined) return { nothing: 'choose: nothing to choose' };
+      if (o === undefined) return { nothing: 'choose: no option' };
       const index = options[o];
       await target.selectOption({ index }, { timeout: 5_000 }).catch(async (e) => {
         // A choice can redraw the page and take the select with it; a select still there refused the choice.
@@ -367,9 +367,8 @@ async function walk(seed: number, browser: Browser, leader: Leader, api: Api | n
       for (let i = 0; i < STEPS && state.problems.length === 0; i++) {
         const action = await next(state);
         const did = await step(state, action);
-        // A step that found nothing to act on answers `<action>: why`, and has not reached the action.
-        if (!did.startsWith(`${action}:`)) reached.add(`action:${action}`);
-        state.steps.push(did);
+        if (typeof did === 'string') reached.add(`action:${action}`);
+        state.steps.push(typeof did === 'string' ? did : did.nothing);
         // Somewhere outside the leader -- the provider mid-redirect, or a link that left -- is waited out.
         await page.waitForURL((u) => u.href.startsWith(leader.url) || u.protocol === 'about:', {
           timeout: 10_000,

@@ -15,7 +15,7 @@ import {
   type Leader,
   withKey,
 } from '../fleet';
-import type { Rng } from '../fuzz';
+import type { Nothing, Rng } from '../fuzz';
 import { MODEL_CONTEXT, MODEL_KEY, request, say, type FakeModel } from '../model';
 import { CLIENT_ID, CLIENT_SECRET, type Provider } from '../oidc';
 import type { FakeElasticsearch } from '../sinks';
@@ -199,9 +199,6 @@ export type Move = {
   /** Does it through the GUI and checks it. Answers what it drew, or why there was nothing to do. */
   run: (j: Journey) => Promise<string | Nothing>;
 };
-
-/** A move that found nothing to do, so it is not counted as made. */
-export type Nothing = { nothing: string };
 
 /** A rate the GUI prints that is above zero. */
 const MOVING = /(0\.\d*[1-9]|[1-9][\d.]*) rows\/s/;
