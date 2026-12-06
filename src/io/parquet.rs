@@ -8,8 +8,9 @@
 //! What a type is written as, where the engine and Parquet differ:
 //! - `datetime` is `Timestamp(µs, UTC)`; `duration` is `Int64` microseconds.
 //! - `bytes` is `Binary`, the bytes as they are.
-//! - A variant is `Utf8` holding the value's JSON text, so a string variant keeps its quotes. A chunk keeps each
-//!   variant's own bytes beside it too, for a table that holds a variant as Parquet's variant (`parquet_variant`).
+//! - A variant is `Utf8` holding the value as a string (`json::as_string`): a string as itself, with no quotes, any
+//!   other value as its JSON. A chunk keeps each variant's own bytes beside its string too, for a table that holds a
+//!   variant as Parquet's variant (`parquet_variant`).
 //! - An open struct has one more `Utf8` child, `__other_keys`: a JSON object of the keys its fields do not name,
 //!   null when there are none. A destination writes it as its other keys setting says (`OtherKeys`, `written_type`):
 //!   under the name the setting gives, or not at all.
@@ -100,7 +101,8 @@ enum Others {
 /// What a field of a written schema takes in each row where the record does not write it.
 #[derive(Clone, Debug)]
 pub(crate) enum WriteDefault {
-    /// A field the record does not write: one row of the field's type, which every row takes.
+    /// A field the record does not write, or a key's column (`OtherKeys::Each`): one row of the field's type, which a
+    /// row takes when it does not write the field, or lacks the key or holds null for it.
     Value(ArrayRef),
     /// A struct the record writes: its fields', in the written schema's order.
     Struct(Vec<WriteDefault>),
@@ -168,7 +170,8 @@ impl Struct {
 #[derive(Debug, PartialEq)]
 pub struct Chunk {
     batch: RecordBatch,
-    /// The record's variants as their own bytes, beside `batch`'s JSON text, for a table that holds them as a variant.
+    /// The record's variants as their own bytes, beside the strings `batch` holds for them, for a table that holds
+    /// them as a variant.
     variants: Option<RecordBatch>,
     /// Why each row that does not fit the record is refused, by its place in the chunk, ascending.
     unfit: Vec<(u32, String)>,
@@ -315,7 +318,7 @@ impl Schema {
     }
 
     /// This schema, its files holding each of the record's variants as Parquet's variant, each value of its own type
-    /// (`parquet_variant`), rather than JSON text. For a file with no table to name its types: it has no written
+    /// (`parquet_variant`), rather than a string. For a file with no table to name its types: it has no written
     /// schema of its own.
     pub(crate) fn with_native_variants(self) -> Schema {
         let Arrow::Struct(fields) = native(&self.own) else {
@@ -441,7 +444,7 @@ impl Chunk {
         Chunk::new(concat(&schema.arrow, batches), variants, unfit)
     }
 
-    fn new(batch: RecordBatch, variants: Option<RecordBatch>, unfit: Vec<(u32, String)>) -> Chunk {
+    pub(crate) fn new(batch: RecordBatch, variants: Option<RecordBatch>, unfit: Vec<(u32, String)>) -> Chunk {
         let mut sizes = vec![0; batch.num_rows()];
         for column in batch.columns() {
             add_sizes(column, &mut sizes);
@@ -640,12 +643,14 @@ fn without_other_keys(batch: &RecordBatch) -> RecordBatch {
 
 /// `batch` as a destination that writes a column for each other key writes it (`OtherKeys::Each`): each field of `to`,
 /// at any depth, is the batch's own field of that name, or else the member of that name of its struct's `OTHER_KEYS`
-/// object: a variant, written as the file writes the record's variants, as JSON text or, from `variants`, as
-/// Parquet's variant. `variants` gains each such member's own bytes beside the record's variants'.
+/// object: a variant, written as the file writes the record's variants, as a string or, from `variants`, as
+/// Parquet's variant. A row that lacks a key, or holds null for it, takes the default `defaults` holds for the key's
+/// column. `variants` gains each such member's own bytes beside the record's variants'.
 fn expanded(
     batch: &RecordBatch,
     variants: Option<&RecordBatch>,
     to: &Arc<ArrowSchema>,
+    defaults: &[WriteDefault],
 ) -> (RecordBatch, Option<RecordBatch>) {
     let variants = variants.map(|v| StructArray::from(v.clone()));
     let (columns, bytes) = expanded_fields(
@@ -654,6 +659,7 @@ fn expanded(
         variants.as_ref(),
         to.fields(),
         batch.num_rows(),
+        defaults,
     );
     let options = arrow_array::RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
     let own = RecordBatch::try_new_with_options(to.clone(), columns, &options)
@@ -671,6 +677,7 @@ fn expanded_fields(
     variants: Option<&StructArray>,
     to: &Fields,
     rows: usize,
+    defaults: &[WriteDefault],
 ) -> (Vec<ArrayRef>, Vec<(Arc<Field>, ArrayRef)>) {
     use arrow_array::cast::AsArray;
     let own = |name: &str| names.iter().position(|f| f.name() == name).map(|i| &columns[i]);
@@ -678,11 +685,12 @@ fn expanded_fields(
     let mut members: Option<Vec<Option<RowKeys>>> = None;
     let mut out = Vec::with_capacity(to.len());
     let mut bytes = Vec::new();
-    for field in to.iter() {
+    for (i, field) in to.iter().enumerate() {
+        let default = defaults.get(i);
         let below = variants.and_then(|v| v.column_by_name(field.name()));
         match own(field.name()) {
             Some(column) => {
-                let (column, below) = expanded_array(column, below, field.data_type());
+                let (column, below) = expanded_array(column, below, field.data_type(), default);
                 out.push(column);
                 if let Some(below) = below {
                     bytes.push((
@@ -701,8 +709,15 @@ fn expanded_fields(
                 let values: Vec<Option<Encoded<'_>>> = (rows_members.iter())
                     .map(|m| m.as_ref().and_then(|m| variant::member(m.get(), field.name())))
                     .collect();
+                let lacked = match default {
+                    Some(WriteDefault::Value(v)) => {
+                        v.as_string_opt::<i32>().filter(|v| v.is_valid(0)).map(|v| v.value(0))
+                    }
+                    _ => None,
+                };
                 out.push(json_text(values.iter(), |v, doc| {
                     v.is_some_and(|v| json::write_variant(v, doc))
+                        || lacked.inspect(|d| doc.extend_from_slice(d.as_bytes())).is_some()
                 }));
                 let below: BinaryArray = values.iter().map(|v| v.map(|v| v.bytes())).collect();
                 bytes.push((Arc::new(Field::new(field.name(), Arrow::Binary, true)), Arc::new(below)));
@@ -714,7 +729,12 @@ fn expanded_fields(
 
 /// Takes `array`, a column of the batch, and `variants`, its variants' own bytes, and returns both as `to`, the type
 /// `expanded` makes of the column: each key's column added, and its bytes beside the column's own variants'.
-fn expanded_array(array: &ArrayRef, variants: Option<&ArrayRef>, to: &Arrow) -> (ArrayRef, Option<ArrayRef>) {
+fn expanded_array(
+    array: &ArrayRef,
+    variants: Option<&ArrayRef>,
+    to: &Arrow,
+    default: Option<&WriteDefault>,
+) -> (ArrayRef, Option<ArrayRef>) {
     use arrow_array::cast::AsArray;
     match to {
         // An open struct no key has reached yet.
@@ -722,7 +742,11 @@ fn expanded_array(array: &ArrayRef, variants: Option<&ArrayRef>, to: &Arrow) -> 
         Arrow::Struct(fields) if array.data_type() != &Arrow::Utf8 => {
             let s = array.as_struct();
             let variants = variants.map(|v| v.as_struct());
-            let (columns, bytes) = expanded_fields(s.columns(), s.fields(), variants, fields, s.len());
+            let defaults = match default {
+                Some(WriteDefault::Struct(defaults)) => &defaults[..],
+                _ => &[],
+            };
+            let (columns, bytes) = expanded_fields(s.columns(), s.fields(), variants, fields, s.len(), defaults);
             let own: ArrayRef = Arc::new(StructArray::new(fields.clone(), columns, s.nulls().cloned()));
             let (fields, columns): (Vec<Arc<Field>>, Vec<ArrayRef>) = bytes.into_iter().unzip();
             let below: Option<ArrayRef> =
@@ -732,7 +756,11 @@ fn expanded_array(array: &ArrayRef, variants: Option<&ArrayRef>, to: &Arrow) -> 
         Arrow::List(field) => {
             let list = array.as_list::<i32>();
             let below = variants.map(|v| v.as_list::<i32>().values().clone());
-            let (values, below) = expanded_array(list.values(), below.as_ref(), field.data_type());
+            let element = match default {
+                Some(WriteDefault::List(element)) => Some(&**element),
+                _ => None,
+            };
+            let (values, below) = expanded_array(list.values(), below.as_ref(), field.data_type(), element);
             let field = Arc::new(field.as_ref().clone().with_data_type(values.data_type().clone()));
             let own: ArrayRef = Arc::new(ListArray::new(
                 field,
@@ -766,6 +794,13 @@ impl RowKeys {
     fn get(&self) -> Encoded<'_> {
         self.0.get()
     }
+}
+
+/// The member `key` of `text`, a row's other keys as a JSON object: a one-row column of the string the key's own
+/// column holds (`expanded`). None when `text` holds no object, or the object holds no member `key`.
+pub(crate) fn other_key(text: &str, key: &str) -> Option<ArrayRef> {
+    let keys = RowKeys::parse(text)?;
+    Some(json_text([variant::member(keys.get(), key)?], json::write_variant))
 }
 
 /// Each other key of `columns`' row, by the path of the open struct that holds it (`other_keys::Seen`): the members of
@@ -838,7 +873,7 @@ fn relabelled(array: &ArrayRef, variants: Option<&ArrayRef>, to: &Arrow, default
         return array.clone();
     }
     match to {
-        // A variant, which the record writes as JSON text.
+        // A variant, which the record writes as a string.
         Arrow::Struct(fields) if *array.data_type() == Arrow::Utf8 => {
             let variants = variants.expect("a chunk of a record with a variant keeps its bytes");
             parquet_variant(variants.as_binary::<i32>(), fields)
@@ -1334,7 +1369,7 @@ impl FileWriter {
             let (own, variants) = match self.others {
                 Others::Kept => (batch, variants),
                 Others::Dropped => (without_other_keys(&batch), variants),
-                Others::Each => expanded(&batch, variants.as_ref(), &self.named),
+                Others::Each => expanded(&batch, variants.as_ref(), &self.named, &self.defaults),
             };
             batch = relabel(&own, variants.as_ref(), written, &self.defaults);
         }
@@ -1660,7 +1695,7 @@ impl Cut<'_> {
                         .collect();
                     Arc::new(values)
                 }
-                // An object where the record holds a variant: its JSON text.
+                // An object where the column is a variant is written as any variant is (`json::as_string`).
                 (Some(record::Field::Object(child)), _) => {
                     json_text(self.rows.iter().zip(below()), |(&row, below), doc| {
                         json::write_object(child, below, &view.leaves, row as usize, doc)
@@ -1927,14 +1962,15 @@ fn object_tag<'v>(o: &'v record::Object<'_>, inherited: Option<Encoded<'v>>, row
     Some(tag::Tag::Object(fields))
 }
 
-/// One string row per item: the JSON `write` writes for it, null where it writes nothing.
+/// One string row per item: the string (`json::as_string`) of the JSON `write` writes for it, null where it writes
+/// nothing.
 fn json_text<T>(items: impl IntoIterator<Item = T>, mut write: impl FnMut(T, &mut Vec<u8>) -> bool) -> ArrayRef {
     let mut text = StringBuilder::new();
     let mut doc = Vec::new();
     for item in items {
         doc.clear();
         match write(item, &mut doc) {
-            true => text.append_value(std::str::from_utf8(&doc).expect("JSON is UTF-8")),
+            true => text.append_value(json::as_string(&doc)),
             false => text.append_null(),
         }
     }
@@ -1975,6 +2011,64 @@ mod tests {
 
     fn st(fields: &[(&str, DataType)], open: bool) -> DataType {
         DataType::Struct(fields.iter().map(|(n, t)| (n.to_string(), t.clone())).collect(), open)
+    }
+
+    /// A variant in a text column is written as a string: a string as itself, and any other value as its JSON.
+    #[test]
+    fn a_variant_is_written_as_a_string() {
+        use crate::format::tag::{self, Tag};
+        use arrow_array::cast::AsArray;
+        let schema = Schema::new(&st(&[("v", DataType::Variant)], false)).unwrap();
+        let mut pool = BufferPool::default();
+        let values = [
+            Some(Tag::Str("us".into())),
+            Some(Tag::Str("".into())),
+            Some(Tag::I64(5)),
+            None,
+        ];
+        let v = tag::encode_column(&values, &mut pool);
+        let view = RecordView::from_named([("v", &v)]);
+        let chunk = Arc::new(Chunk::cut(&schema, &[(&view, &[0, 1, 2, 3])], 0, &mut pool));
+        drop(view);
+        v.reclaim(&mut pool);
+        let written: Vec<Option<String>> = (0..4)
+            .map(|row| {
+                let batch = written_file(
+                    &schema,
+                    &Columns {
+                        chunk: chunk.clone(),
+                        row,
+                    },
+                );
+                let column = batch.column(0).as_string::<i32>();
+                column.is_valid(0).then(|| column.value(0).to_string())
+            })
+            .collect();
+        assert_eq!(
+            written,
+            [Some("us".into()), Some(String::new()), Some("5".into()), None]
+        );
+        // A key's own column takes the same text.
+        let key = other_key(r#"{"k":"us"}"#, "k").unwrap();
+        assert_eq!(key.as_string::<i32>().value(0), "us");
+        // The same where the view has an object `o` whose fields are all null and the unclaimed fields hold a string
+        // for `o`: the file holds that string.
+        let schema = Schema::new(&st(&[("o", DataType::Variant)], false)).unwrap();
+        let k = tag::encode_column(&[None], &mut pool);
+        let unclaimed = tag::encode_column(
+            &[Some(Tag::Object(vec![("o".into(), Tag::Str("us".into()))]))],
+            &mut pool,
+        );
+        let view = RecordView::from_places([
+            (crate::plan::tree::Place::Leaf("o.k".into()), &k),
+            (crate::plan::tree::Place::Unclaimed(String::new()), &unclaimed),
+        ]);
+        let chunk = Arc::new(Chunk::cut(&schema, &[(&view, &[0])], 0, &mut pool));
+        drop(view);
+        k.reclaim(&mut pool);
+        unclaimed.reclaim(&mut pool);
+        let batch = written_file(&schema, &Columns { chunk, row: 0 });
+        assert_eq!(batch.column(0).as_string::<i32>().value(0), "us");
     }
 
     #[test]
@@ -2311,7 +2405,7 @@ mod tests {
 
     /// A row of `{a: 1, o: {k, j: 3}, x: 1}` cut to `record`, `{a: i64, o: {k: i64, ...}, ...}`, its other keys in
     /// each open struct's `OTHER_KEYS` column.
-    fn row_with_other_keys(schema: &Schema, k: i64) -> Columns {
+    fn row_with_other_keys(schema: &Schema, k: i64, o_keys: &str) -> Columns {
         let Arrow::Struct(o) = schema.arrow().field(1).data_type().clone() else {
             panic!("o is a struct")
         };
@@ -2319,7 +2413,7 @@ mod tests {
             o,
             vec![
                 Arc::new(Int64Array::from(vec![k])),
-                Arc::new(StringArray::from(vec![r#"{"j":3}"#])),
+                Arc::new(StringArray::from(vec![o_keys])),
             ],
             None,
         ));
@@ -2359,7 +2453,7 @@ mod tests {
         use arrow_array::cast::AsArray;
         let record = record_with_other_keys();
         let route = Schema::route(&record).unwrap();
-        let row = row_with_other_keys(&route, 2);
+        let row = row_with_other_keys(&route, 2, r#"{"j":3}"#);
         let names = |batch: &RecordBatch| -> Vec<String> {
             let mut names = Vec::new();
             for f in batch.schema().fields() {
@@ -2396,14 +2490,15 @@ mod tests {
         }
     }
 
-    /// Under `each`, a row's keys are found at their open structs, and each is written in the column of its own its
-    /// widened schema gives, a variant written as JSON text; a row without the key writes it null.
+    /// Under `each`, a row's keys are found at their open structs, and each is written in the column of its own that
+    /// the widened schema gives it, a variant written as a string; a row without the key writes null where the column
+    /// has no default.
     #[test]
     fn each_key_is_written_in_a_column_of_its_own() {
         use arrow_array::cast::AsArray;
         let record = record_with_other_keys();
         let route = Schema::route(&record).unwrap();
-        let row = row_with_other_keys(&route, 2);
+        let row = row_with_other_keys(&route, 2, r#"{"j":3}"#);
         assert_eq!(
             keys_of_row(&row),
             [("o".to_string(), "j".to_string()), (String::new(), "x".to_string())]
@@ -2433,6 +2528,115 @@ mod tests {
         assert_eq!(o.column(1).as_string::<i32>().value(0), "3");
         assert!(o.column(2).is_null(0), "a key the row does not hold");
         assert_eq!(batch.column(2).as_string::<i32>().value(0), "1");
+    }
+
+    /// Under `each`, a `__` key below the record is written in a column of its own, and a key named `__other_keys` is
+    /// not, so it cannot clash with the column that holds the other keys.
+    #[test]
+    fn under_each_a_nested_internal_looking_key_is_written_and_one_named_other_keys_is_not() {
+        use arrow_array::cast::AsArray;
+        let record = record_with_other_keys();
+        let route = Schema::route(&record).unwrap();
+        let row = row_with_other_keys(&route, 2, &format!(r#"{{"__trace":3,"{OTHER_KEYS}":4}}"#));
+        let mut seen = crate::io::other_keys::Seen::default();
+        let added: Vec<bool> = (keys_of_row(&row).iter())
+            .map(|(path, key)| seen.add(path, key))
+            .collect();
+        assert_eq!(
+            added,
+            [true, false, true],
+            "o's `__trace` is new, o's `__other_keys` is never written, the record's `x` is new"
+        );
+        let widened = crate::io::other_keys::widened(&record, &seen);
+        let schema = route.with_keys(&widened).unwrap();
+        let batch = written_file(&schema, &row);
+        let o = batch.column(1).as_struct();
+        let inner: Vec<&str> = o.fields().iter().map(|f| f.name().as_str()).collect();
+        assert_eq!(inner, ["k", "__trace"]);
+        assert_eq!(o.column(1).as_string::<i32>().value(0), "3");
+    }
+
+    /// Under `each`, a row that lacks a key, or whose key holds null, writes its column's default, at any depth.
+    #[test]
+    fn under_each_a_row_without_a_key_writes_its_columns_default() {
+        use arrow_array::cast::AsArray;
+        let record = record_with_other_keys();
+        let route = Schema::route(&record).unwrap();
+        let Arrow::Struct(o) = route.arrow().field(1).data_type().clone() else {
+            panic!("o is a struct")
+        };
+        let o: ArrayRef = Arc::new(StructArray::new(
+            o,
+            vec![
+                Arc::new(Int64Array::from(vec![2])),
+                Arc::new(StringArray::from(vec![None::<&str>])),
+            ],
+            None,
+        ));
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from(vec![1])),
+            o,
+            Arc::new(StringArray::from(vec![r#"{"y":null}"#])),
+        ];
+        let batch = RecordBatch::try_new(route.arrow().clone(), columns).unwrap();
+        let row = Columns {
+            chunk: Arc::new(Chunk::new(batch, None, Vec::new())),
+            row: 0,
+        };
+        let o = st(&[("k", DataType::I64), ("j", DataType::Variant)], true);
+        let widened = st(
+            &[
+                ("a", DataType::I64),
+                ("o", o),
+                ("x", DataType::Variant),
+                ("y", DataType::Variant),
+            ],
+            true,
+        );
+        let schema = route.with_keys(&widened).unwrap();
+        let default = |v: &str| WriteDefault::Value(Arc::new(StringArray::from(vec![v])));
+        let o = WriteDefault::Struct(vec![WriteDefault::Written, default("dj")]);
+        let defaults = vec![WriteDefault::Written, o, default("dx"), default("dy")];
+        let named = schema.named().clone();
+        let file = written_file(&schema.with_written(named).with_defaults(defaults), &row);
+        assert_eq!(file.column(1).as_struct().column(1).as_string::<i32>().value(0), "dj");
+        assert_eq!(file.column(2).as_string::<i32>().value(0), "dx");
+        assert_eq!(
+            file.column(3).as_string::<i32>().value(0),
+            "dy",
+            "a key that holds null"
+        );
+    }
+
+    /// Under `each`, a table's partition reads a key as the file writes the key's column: the key's member of the other
+    /// keys of its struct, as a string. A key the row does not hold reads as None.
+    #[test]
+    fn under_each_a_partition_reads_a_key_as_its_column_holds_it() {
+        use crate::io::table::{column_at, in_chunk};
+        use arrow_array::cast::AsArray;
+        let record = record_with_other_keys();
+        let route = Schema::route(&record).unwrap();
+        let row = row_with_other_keys(&route, 2, r#"{"j":3}"#);
+        let o = st(&[("k", DataType::I64), ("j", DataType::Variant)], true);
+        let widened = st(&[("a", DataType::I64), ("o", o), ("x", DataType::Variant)], true);
+        let file = written_file(&route.with_keys(&widened).unwrap(), &row);
+        let read = |path: &[&str]| {
+            let names = in_chunk(
+                &record,
+                &OtherKeys::Each,
+                &path.iter().map(|n| n.to_string()).collect::<Vec<_>>(),
+            );
+            let column = column_at(row.chunk.batch(), &names, 0).unwrap();
+            column.map(|(c, at)| c.as_string::<i32>().value(at).to_string())
+        };
+        assert_eq!(
+            read(&["x"]).as_deref(),
+            Some(file.column(2).as_string::<i32>().value(0))
+        );
+        let j = file.column(1).as_struct().column(1).as_string::<i32>().value(0);
+        assert_eq!(read(&["o", "j"]).as_deref(), Some(j));
+        assert_eq!(read(&["o", "q"]), None, "a key the row does not hold");
+        assert_eq!(read(&["o", "j", "sub"]), None, "a path below a key");
     }
 
     /// Under `each`, an open struct no key has reached writes nothing; a record of nothing else refuses its rows.
@@ -2501,10 +2705,10 @@ mod tests {
         let narrow = schema.with_written(written);
         let route = Schema::route(&record).unwrap();
         assert_eq!(
-            narrow.unfit(&row_with_other_keys(&route, 300)).as_deref(),
+            narrow.unfit(&row_with_other_keys(&route, 300, r#"{"j":3}"#)).as_deref(),
             Some("o.k is 300, which an 8-bit integer column cannot hold")
         );
-        let row = row_with_other_keys(&route, 2);
+        let row = row_with_other_keys(&route, 2, r#"{"j":3}"#);
         assert_eq!(narrow.unfit(&row), None);
         let batch = written_file(&narrow, &row);
         assert_eq!(

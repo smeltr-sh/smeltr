@@ -1477,6 +1477,15 @@ enum Landed {
     },
 }
 
+/// The newest of `newest` and the times of `name`'s points in `landing`. A series' points go in time order within a
+/// batch too: Prometheus refuses a point older than one it holds, from this batch or one before.
+fn landed(landing: &[(String, i64, Landed)], name: &str, newest: i64) -> i64 {
+    (landing.iter())
+        .filter(|(n, _, _)| n == name)
+        .map(|(_, t, _)| *t)
+        .fold(newest, i64::max)
+}
+
 /// One run against `base`: a destination of random settings, several batches of rows whose fate is known, and a
 /// check that Prometheus holds what it took, and that what it did not take was refused or counted unwritten.
 fn live_run(seed: u64, base: &str, out_of_order: bool, coverage: &mut Coverage) -> Result<(), String> {
@@ -1553,11 +1562,12 @@ fn live_run(seed: u64, base: &str, out_of_order: bool, coverage: &mut Coverage) 
                 0..=4 => {
                     let name = rng.pick(&floats).clone();
                     let newest = expected.get(&name).map_or(i64::MIN, |e| e.newest);
+                    let sent = landed(&landing, &name, newest);
                     // Older than what Prometheus already holds of the series: out of order.
                     let (t, late) = if batch > 0 && newest > now - 590_000 && rng.chance(8) {
                         (unique(&name, newest - 1000 - rng.below(5000) as i64), true)
                     } else {
-                        (unique(&name, t.max(newest.saturating_add(1))), false)
+                        (unique(&name, t.max(sent.saturating_add(1))), false)
                     };
                     // Prometheus does not take it.
                     let refused = late && !out_of_order;
@@ -1586,7 +1596,7 @@ fn live_run(seed: u64, base: &str, out_of_order: bool, coverage: &mut Coverage) 
                 5 | 6 => {
                     let name = rng.pick(&natives).clone();
                     let newest = expected.get(&name).map_or(i64::MIN, |e| e.newest);
-                    let t = unique(&name, t.max(newest.saturating_add(1)));
+                    let t = unique(&name, t.max(landed(&landing, &name, newest).saturating_add(1)));
                     let scale = rng.below(16) as i64 - 4;
                     let positive: Vec<u64> = (0..rng.below(6)).map(|_| rng.below(5) as u64).collect();
                     let negative: Vec<u64> = (0..rng.below(3)).map(|_| rng.below(5) as u64).collect();
@@ -1616,8 +1626,9 @@ fn live_run(seed: u64, base: &str, out_of_order: bool, coverage: &mut Coverage) 
                 }
                 7 => {
                     let name = rng.pick(&classics).clone();
-                    let newest = expected.get(&format!("{name}_count")).map_or(i64::MIN, |e| e.newest);
-                    let t = unique(&name, t.max(newest.saturating_add(1)));
+                    let count_name = format!("{name}_count");
+                    let newest = expected.get(&count_name).map_or(i64::MIN, |e| e.newest);
+                    let t = unique(&name, t.max(landed(&landing, &count_name, newest).saturating_add(1)));
                     let counts: Vec<u64> = (0..4).map(|_| rng.below(5) as u64).collect();
                     let count: u64 = counts.iter().sum();
                     let row = json!({"time": iso(t), "name": name, "type": "histogram",

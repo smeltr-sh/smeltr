@@ -257,8 +257,8 @@ pub(crate) struct Evolution {
     pub(crate) widened: bool,
 }
 
-/// How a new column of a variant is written: as a `string` of its JSON text, or as Delta's `variant`, which only a
-/// table with the `variantType` feature holds.
+/// How a new column of a variant is written: as a `string`, a string variant as itself and any other value as its
+/// JSON, or as Delta's `variant`, which only a table with the `variantType` feature holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Variants {
     Json,
@@ -347,7 +347,7 @@ fn mapped_type(arrow: &Arrow, table: &Type, nested: Option<&Map<String, Value>>,
                 id,
             )))
         }
-        // A variant, which the record writes as JSON text (`parquet::Schema::with_written`).
+        // A variant, which the record writes as a string (`parquet::Schema::with_written`).
         (Arrow::Utf8, Type::Primitive(p)) if p == VARIANT => variant_group(),
         (other, Type::Primitive(p)) => narrow(p).unwrap_or_else(|| other.clone()),
         (other, _) => other.clone(),
@@ -399,7 +399,7 @@ pub(crate) fn defaulted(arrow: &ArrowSchema, schema: &StructType) -> Vec<Default
 }
 
 /// `field`'s default, where it is a literal of its primitive type (`default::value`).
-fn default_of(field: &StructField) -> Option<(Kind, ArrayRef)> {
+pub(crate) fn default_of(field: &StructField) -> Option<(Kind, ArrayRef)> {
     let sql = field.metadata.get(CURRENT_DEFAULT)?.as_str()?;
     let Type::Primitive(p) = &field.data_type else {
         return None;

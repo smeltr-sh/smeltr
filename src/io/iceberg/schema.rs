@@ -43,7 +43,7 @@ pub(crate) struct Evolution {
 /// The schema a table of format `version` must have for `record` to be written to it, its other keys as `other_keys`
 /// says. With no `current` schema the table is new and ids start at 1; otherwise new columns take ids above
 /// `last_column_id`, the table's own. A variant is a new `variant` column where the version has the type, else a
-/// `string` holding its JSON text.
+/// `string` column holding the variant's string (`json::as_string`).
 ///
 /// Err names the field when the record is no struct, a column holds a type other than the record's, or a required
 /// column is one the record does not write.
@@ -122,7 +122,17 @@ pub(crate) fn with_field_ids(
 fn labelled(fields: &Fields, table: &[NestedField], path: &str) -> Result<(Fields, Vec<WriteDefault>), String> {
     let (mut labelled, mut defaults): (Vec<Field>, Vec<WriteDefault>) = (fields.iter())
         .map(|field| match table.iter().find(|t| t.name == *field.name()) {
-            Some(t) => with_id(field, t.id, &t.field_type, &at(path, &t.name)),
+            Some(t) => match (
+                with_id(field, t.id, &t.field_type, &at(path, &t.name))?,
+                at(path, &t.name),
+            ) {
+                // A key's column is a string (`OtherKeys::Each`), and a row that lacks the key writes its
+                // column's default.
+                ((f, _), path) if *f.data_type() == Arrow::Utf8 => {
+                    Ok((f, WriteDefault::Value(write_default(t, &Arrow::Utf8, &path)?)))
+                }
+                (written, _) => Ok(written),
+            },
             None => Ok((field.as_ref().clone(), WriteDefault::Written)),
         })
         .collect::<Result<Vec<_>, String>>()?
@@ -157,7 +167,7 @@ fn with_id(field: &Field, id: i32, ty: &Type, path: &str) -> Result<(Field, Writ
             let (element, default) = with_id(element, l.element_id, &l.element, &format!("{path}[]"))?;
             (Arrow::List(Arc::new(element)), WriteDefault::List(Box::new(default)))
         }
-        // A variant, which the record writes as JSON text (`parquet::Schema::with_written`).
+        // A variant, which the record writes as a string (`parquet::Schema::with_written`).
         (Arrow::Utf8, Type::Primitive(p @ Primitive::Other(name))) if name == "variant" => {
             (primitive_arrow(p).expect("a variant's group"), WriteDefault::Written)
         }

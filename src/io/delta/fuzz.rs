@@ -151,6 +151,8 @@ const COVERED: &[&str] = &[
     "widened",
     "type changes kept",
     "other widen",
+    "partition on a key",
+    "partition on a key the row lacks",
     "identity generated",
     "identity written",
     "identity written refused",
@@ -320,8 +322,9 @@ fn fields(rng: &mut Rng, most: usize, depth: usize) -> Vec<(String, DataType)> {
         .collect()
 }
 
-fn record(rng: &mut Rng) -> DataType {
-    let open = rng.chance(4);
+fn record(rng: &mut Rng, other_keys: &OtherKeys) -> DataType {
+    // Under `each` an open record is drawn more often: only an open record has keys.
+    let open = rng.chance(4) || (*other_keys == OtherKeys::Each && rng.chance(2));
     if open {
         reach("type open struct");
     }
@@ -351,7 +354,7 @@ fn other_keys(rng: &mut Rng) -> OtherKeys {
             reach("other keys named");
             OtherKeys::Column("extra".into())
         }
-        // Neither writes a column of the keys, so the seeds draw the same partitioning either way.
+        // Neither adds a column the partitioning draws from, so the seeds draw the same partitioning either way.
         _ if rng.chance(2) => {
             reach("other keys each");
             OtherKeys::Each
@@ -1023,6 +1026,7 @@ fn default_column(
     if top_level(record, other_keys).iter().any(|(n, _)| n == NAME) {
         return (None, false);
     }
+    let each = *other_keys == OtherKeys::Each;
     let delta = *rng.pick(&[
         "boolean",
         "byte",
@@ -1037,6 +1041,7 @@ fn default_column(
         "string",
         "binary",
     ]);
+    let delta = if each && rng.chance(2) { "string" } else { delta };
     let mut field = json!({"name": NAME, "type": delta, "nullable": true, "metadata": {}});
     let max = &metadata["configuration"]["delta.columnMapping.maxColumnId"];
     if let Some(max) = max.as_str().and_then(|m| m.parse::<i64>().ok()) {
@@ -1070,7 +1075,7 @@ fn default_column(
         }
     }
     // A binary column partitions no table this writer writes.
-    if rng.chance(4) && delta != "binary" {
+    if (rng.chance(4) || (each && rng.chance(2))) && delta != "binary" {
         metadata["partitionColumns"]
             .as_array_mut()
             .expect("partition columns")
@@ -1135,7 +1140,7 @@ fn identity_values(start: i64, step: i64, mark: Option<i64>, n: usize) -> Option
 
 /// Each column the table gives an id is written with it as its field id, at any depth.
 /// Err when a top-level column the record holds a variant in is not written as the table holds it: Parquet's variant
-/// group for a `variant`, JSON text for a `string`.
+/// group for a `variant`, the variant as a string for a `string` column.
 fn variants(record: &DataType, table: &[schema::StructField], written: &Fields) -> Result<(), String> {
     let DataType::Struct(fields, _) = record else {
         return Ok(());
@@ -1510,9 +1515,9 @@ struct Run {
 /// Runs seed `seed`. Err names the property it breaks.
 fn run(seed: u64) -> Result<(), String> {
     let mut rng = Rng::seeded(seed);
-    let record = record(&mut rng);
     // Drawn apart, so the seeds reach what they reached before the setting existed.
     let other_keys = other_keys(&mut Rng::seeded(!seed));
+    let record = record(&mut rng, &other_keys);
     let partition_by = partition_by(&mut rng, &record, &other_keys);
     let table = Table::new();
     let log = table.log();
@@ -1640,7 +1645,9 @@ impl Run {
         if self.rng.chance(8) {
             refused |= unhonoured(&mut self.rng, metadata);
         }
-        if self.rng.chance(4) {
+        // Under `each`, a column with a default may be one a row's key fills, and a partition on that column reads the
+        // key.
+        if self.rng.chance(4) || (self.other_keys == OtherKeys::Each && self.rng.chance(2)) {
             let (default, refuses) = default_column(&mut self.rng, metadata, &self.record, &self.other_keys);
             if default.is_some() && features.contains(&json!("allowColumnDefaults")) {
                 reach("writer allowColumnDefaults");
@@ -1887,6 +1894,35 @@ impl Run {
                 types.push((name.clone(), t.clone()));
             }
         }
+        // Under `each`, a partition on a string column the record lacks reads the row's key named like the column, as
+        // a string.
+        let keyed = (self.default.as_ref())
+            .filter(|d| d.delta == "string" && committer.partitions.iter().any(|p| p.name == d.name))
+            .filter(|_| self.other_keys == OtherKeys::Each && matches!(self.record, DataType::Struct(_, true)))
+            .map(|d| d.name.clone());
+        let mut keys: Vec<Option<&str>> = vec![None; rows];
+        if let Some(name) = &keyed {
+            let texts: Vec<Option<String>> = keys
+                .iter_mut()
+                .map(|key| match self.rng.below(5) {
+                    0 => None,
+                    1 => Some("{}".to_string()),
+                    2 => Some(json!({ name: null }).to_string()),
+                    _ => {
+                        // A key that is a string is written as itself, any other key as its JSON.
+                        let (json, text) =
+                            *self
+                                .rng
+                                .pick(&[(r#""us""#, "us"), (r#""x y""#, "x y"), ("5", "5"), ("true", "true")]);
+                        *key = Some(text);
+                        Some(format!("{{{}:{json}}}", json!(name)))
+                    }
+                })
+                .collect();
+            let texts: Vec<Option<&str>> = texts.iter().map(Option::as_deref).collect();
+            built.push((parquet::OTHER_KEYS.into(), str_col(&mut pool, &texts)));
+            types.push((parquet::OTHER_KEYS.into(), DataType::Str));
+        }
         if built.is_empty() {
             built.push(("zz".into(), Column::alloc(&mut pool, &DataType::I64, rows)));
             types.push(("zz".into(), DataType::I64));
@@ -1946,6 +1982,19 @@ impl Run {
                 }
             }
             for (column, (_, text)) in committer.partitions.iter().zip(&partition.values) {
+                if let Some(key) = keys[row as usize].filter(|_| keyed.as_ref() == Some(&column.name)) {
+                    if text != key {
+                        return Err(format!(
+                            "{}'s partition value is {text:?}, and the row's key is {key}",
+                            column.name
+                        ));
+                    }
+                    reach("partition on a key");
+                    continue;
+                }
+                if keyed.as_ref() == Some(&column.name) {
+                    reach("partition on a key the row lacks");
+                }
                 if let Some(default) = (self.default.as_ref()).filter(|d| d.name == column.name && d.current(committer))
                 {
                     let expected = default.partition_text();

@@ -13,6 +13,7 @@
   a fetch, a search box, the group filter and a click.
 -->
 <script lang="ts">
+  import Ticked from './Ticked.svelte';
   import Button, { BUSY } from './Button.svelte';
   import ChevronIcon from './ChevronIcon.svelte';
   import { unreported } from './errors.svelte';
@@ -885,9 +886,9 @@
             <li>
               {#if link}
                 <a class="link" href={link.hash}>{link.label}</a>
-                <span> &mdash; {message}</span>
+                <span> &mdash; <Ticked text={message} /></span>
               {:else}
-                {message}
+                <Ticked text={message} />
               {/if}
             </li>
           {/each}
@@ -987,7 +988,7 @@
                   {#snippet rest(left)}
                     <ul class="problems">
                       {#each left as message}
-                        <li>{message}</li>
+                        <li><Ticked text={message} /></li>
                       {/each}
                     </ul>
                   {/snippet}

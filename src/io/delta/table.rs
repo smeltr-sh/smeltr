@@ -11,7 +11,7 @@
 //!   W->>S: data files, under the table's root
 //!   W->>S: _delta_log/N+1.json, only where none is: this writer's transaction and the files' adds
 //!   S-->>W: written, taken: read the commits since and commit again, lost: look for it before the next commit
-//!   W->>S: at every delta.checkpointInterval, before the next commit: a checkpoint, on the newest in the log
+//!   W->>S: past each delta.checkpointInterval, after its commit: a checkpoint, on the newest in the log
 //! ```
 //!
 //! Each commit carries this writer's transaction, its application a random id per destination start and its version
@@ -280,9 +280,6 @@ struct DeltaCommitter {
     txn_version: i64,
     /// Lost commits, by their transactions' versions.
     lost: Lost<i64>,
-    /// A schema change at open or at widening made a checkpoint due; it is written right after this writer's next
-    /// commit.
-    checkpoint_due: bool,
     /// Why the files this destination writes do not fit the table as last read. Each commit reads the log again
     /// until they do.
     unfit: Option<String>,
@@ -369,8 +366,9 @@ impl Committer for DeltaCommitter {
                 }
                 self.lost.clear();
                 // After the commit is made, so the time a checkpoint takes counts against no retry of the commit. A
-                // checkpoint is upkeep: the log reads without it, so a checkpoint that fails fails no commit.
-                if std::mem::take(&mut self.checkpoint_due) | checkpoint::due(&self.snapshot.metadata, version)
+                // checkpoint is upkeep: the log reads without it, so a checkpoint that fails fails no commit. It stays
+                // due, so each commit after tries again until one lands.
+                if checkpoint::due(&self.snapshot)
                     && let Err(why) = self.checkpoint()
                 {
                     tracing::warn!(name: "checkpoint_failed", target: "destinations", subject = self.log.subject(), error = %why, version = self.snapshot.version,
@@ -421,7 +419,7 @@ impl DeltaCommitter {
     /// The partitioner of the record's rows, by the table's partition columns.
     fn partitioner(&self) -> Result<DeltaPartitioner, String> {
         let in_chunk = (self.partitions.iter())
-            .map(|p| in_chunk(&self.record, &self.other_keys, std::slice::from_ref(&p.name)).remove(0))
+            .map(|p| in_chunk(&self.record, &self.other_keys, std::slice::from_ref(&p.name)))
             .collect();
         Ok(DeltaPartitioner {
             columns: self.partitions.clone(),
@@ -433,7 +431,12 @@ impl DeltaCommitter {
 
     /// What each of the files' columns takes in a row: the record's value, or its column's default.
     fn defaults(&self) -> Vec<parquet::WriteDefault> {
-        let written = self.arrow.fields().iter().map(|_| parquet::WriteDefault::Written);
+        // A column may be a key's (`OtherKeys::Each`), and a row that lacks the key writes the column's default.
+        let written = self.arrow.fields().iter().map(|f| {
+            let column = self.schema.fields.iter().find(|c| c.name == *f.name());
+            (column.and_then(schema::default_of))
+                .map_or(parquet::WriteDefault::Written, |(_, v)| parquet::WriteDefault::Value(v))
+        });
         written
             .chain(
                 self.defaulted
@@ -488,7 +491,6 @@ impl DeltaCommitter {
             schema,
             identities,
             generated,
-            checkpoint_due,
         } = evolved(&log, &mut snapshot, record, other_keys, &arrow, failed)?;
         let partitions = partition_columns(&snapshot.metadata, &schema)?;
         let defaulted = schema::defaulted(&arrow, &schema);
@@ -511,7 +513,6 @@ impl DeltaCommitter {
             partitions,
             txn_version: 0,
             lost: Lost::none(),
-            checkpoint_due,
             unfit: None,
         })
     }
@@ -592,14 +593,13 @@ impl DeltaCommitter {
         self.arrow = arrow;
         self.schema = evolved.schema;
         self.widened = widened.clone();
-        self.checkpoint_due |= evolved.checkpoint_due;
         self.file_schema()
     }
 
     /// Checkpoints the table at this version, on the newest checkpoint before it, unless another writer has one at it
-    /// or after.
+    /// or after, or one since the version that was due.
     fn checkpoint(&mut self) -> Result<(), String> {
-        if !self.snapshot.rebase(&self.log)? {
+        if !self.snapshot.rebase(&self.log)? || !checkpoint::due(&self.snapshot) {
             return Ok(());
         }
         let written = checkpoint::write(&self.log, &self.snapshot)?;
@@ -660,7 +660,6 @@ fn evolved(
     arrow: &ArrowSchema,
     mut failed: Option<String>,
 ) -> Result<Evolved, String> {
-    let mut checkpoint_due = false;
     let mut tries = 0;
     let (schema, identities, generated) = loop {
         fits(snapshot)?;
@@ -719,7 +718,6 @@ fn evolved(
             Ok(true) => {
                 tracing::info!(name: "schema_evolved", target: "destinations", subject = log.subject(), operation, version, "a Delta table's schema gained the pipeline's new columns");
                 snapshot.committed(vec![committed, Action::Metadata(Box::new(metadata))]);
-                checkpoint_due = checkpoint::due(&snapshot.metadata, version);
             }
             taken_or_lost => {
                 failed = taken_or_lost.err();
@@ -731,7 +729,6 @@ fn evolved(
         schema,
         identities,
         generated,
-        checkpoint_due,
     })
 }
 
@@ -742,8 +739,6 @@ struct Evolved {
     /// The table's identity columns, and the ones of them the record's files generate.
     identities: Vec<Identity>,
     generated: Vec<Identity>,
-    /// Whether the commit that added the columns asks a checkpoint.
-    checkpoint_due: bool,
 }
 
 /// The schema that files of `record` are written with, before the table names their columns: under `each`,
@@ -988,8 +983,8 @@ fn uri_path(path: &str) -> String {
 /// it, an empty string for null.
 struct DeltaPartitioner {
     columns: Vec<PartitionColumn>,
-    /// The name each of `columns` has in a row's chunk (`table::in_chunk`).
-    in_chunk: Vec<String>,
+    /// The path each of `columns` has in a row's chunk (`table::in_chunk`).
+    in_chunk: Vec<Vec<String>>,
     /// The value each of `columns` takes in a row that does not write it.
     defaults: Vec<Option<Literal>>,
     /// The length of a data file's key with no partition directories.
@@ -1014,9 +1009,8 @@ impl Partitioner for DeltaPartitioner {
         let mut path = Vec::with_capacity(self.columns.len());
         let mut values = Vec::with_capacity(self.columns.len());
         for ((column, default), in_chunk) in self.columns.iter().zip(&self.defaults).zip(&self.in_chunk) {
-            let names = [in_chunk.clone()];
-            let value = match column_at(batch, &names, at)? {
-                Some(c) => read(&c, at, &column.kind, &names)?,
+            let value = match column_at(batch, in_chunk, at)? {
+                Some((c, at)) => read(&c, at, &column.kind, in_chunk)?,
                 None => default.clone(),
             };
             let text = value
@@ -1674,6 +1668,51 @@ mod tests {
         // Widened again by the same key, the table already holds its column and nothing is committed.
         committer.widen(&widened).unwrap();
         assert!(table.commit(2).is_none());
+    }
+
+    /// Under `each`, a partition column the record does not declare takes the row's key of its name as the key's own
+    /// column holds it; a row without the key takes the column's default, as its file does.
+    #[test]
+    fn under_each_a_partition_on_a_key_the_record_lacks_reads_the_key() {
+        let table = defaults_table(
+            &st(&[("a", DataType::Str)]),
+            &["region"],
+            &[defaulted("region", "string", true, "'eu'")],
+        );
+        let route = DataType::Struct(vec![("a".into(), DataType::Str)], true);
+        let mut committer = table.open_with(&route, &["region"], &OtherKeys::Each).unwrap();
+        let partitioner = committer.partitioner().unwrap();
+        let schema = parquet::Schema::route(&route).unwrap();
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(StringArray::from(vec!["x", "y"])),
+            Arc::new(StringArray::from(vec![Some(r#"{"region":"us"}"#), None])),
+        ];
+        let batch = RecordBatch::try_new(schema.arrow().clone(), columns).unwrap();
+        let chunk = Arc::new(Chunk::new(batch, None, Vec::new()));
+        let row = |row| OwnedRecord {
+            columns: Some(Columns {
+                chunk: chunk.clone(),
+                row,
+            }),
+            ..Default::default()
+        };
+        let region = physical(&committer.schema, "region");
+        let us = partitioner.partition(&row(0)).unwrap();
+        assert_eq!(us.values, [(region.clone(), "us".to_string())]);
+        assert_eq!(us.path, ["region=us"]);
+        let none = partitioner.partition(&row(1)).unwrap();
+        assert_eq!(none.values, [(region, "eu".to_string())]);
+        // Once the key's column is added, a row without the key still writes the default it partitions by.
+        let widened = DataType::Struct(
+            vec![("a".into(), DataType::Str), ("region".into(), DataType::Variant)],
+            true,
+        );
+        committer.widen(&widened).unwrap();
+        let defaults = committer.defaults();
+        let Some(parquet::WriteDefault::Value(eu)) = defaults.get(1) else {
+            panic!("the key's column takes its default: {defaults:?}")
+        };
+        assert_eq!(arrow_array::cast::AsArray::as_string::<i32>(eu).value(0), "eu");
     }
 
     #[test]
@@ -2591,6 +2630,26 @@ mod tests {
     }
 
     #[test]
+    fn a_due_version_another_commit_took_is_checkpointed_by_this_writers_next() {
+        let table = Table::new();
+        let record = st(&[("a", DataType::Str)]);
+        let first = table.open(&record, &[]).unwrap();
+        let mut meta = first.snapshot.metadata.clone();
+        meta.configuration.insert("delta.checkpointInterval".into(), "2".into());
+        table.put(1, &[json!({"metaData": meta})]);
+        // Version 2 writes no file, as a reservation of identity values does.
+        table.put(2, &[json!({"metaData": meta})]);
+        let mut committer = table.open(&record, &[]).unwrap();
+
+        committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
+        assert!(table.commit(3).is_some());
+        let written: Vec<String> = (table.names().into_iter())
+            .filter(|n| n.contains(".checkpoint."))
+            .collect();
+        assert_eq!(written, ["00000000000000000003.checkpoint.parquet"]);
+    }
+
+    #[test]
     fn a_checkpoint_that_fails_fails_no_commit() {
         let table = Table::new();
         let record = st(&[("a", DataType::Str)]);
@@ -2679,7 +2738,7 @@ mod tests {
         let columns = partition_columns(&metadata(&schema, &[], &by), &schema).unwrap();
         let partitioner = DeltaPartitioner {
             defaults: vec![None; columns.len()],
-            in_chunk: columns.iter().map(|c| c.name.clone()).collect(),
+            in_chunk: columns.iter().map(|c| vec![c.name.clone()]).collect(),
             columns: columns.clone(),
             unpartitioned_key_bytes: 0,
         };
@@ -2748,7 +2807,7 @@ mod tests {
 
         let near_full = DeltaPartitioner {
             defaults: vec![None; columns.len()],
-            in_chunk: columns.iter().map(|c| c.name.clone()).collect(),
+            in_chunk: columns.iter().map(|c| vec![c.name.clone()]).collect(),
             columns,
             unpartitioned_key_bytes: 1000,
         };
