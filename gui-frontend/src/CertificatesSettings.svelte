@@ -884,9 +884,8 @@
         <div class="setting">
           {#if acme.lastError && !formError && !ordering}
             <InlineError>
-              The order of {on(acme.lastAttemptMillis ?? Date.now())} failed: <Ticked
-                text={acme.lastError}
-              />
+              The order of {on(acme.lastAttemptMillis ?? Date.now())} failed:
+              <Ticked text={acme.lastError} />
               {#if inForce === 'acme'}Tried again every hour.{/if}
             </InlineError>
           {/if}
