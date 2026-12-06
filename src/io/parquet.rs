@@ -1700,10 +1700,17 @@ impl Cut<'_> {
                         .collect();
                     Arc::new(values)
                 }
-                // An object where the record holds a variant: its JSON text.
+                // A declared object where the record holds a variant: written as a variant is, a string as itself and
+                // any other value as its JSON.
                 (Some(record::Field::Object(child)), _) => {
-                    json_text(self.rows.iter().zip(below()), |(&row, below), doc| {
-                        json::write_object(child, below, &view.leaves, row as usize, doc)
+                    json_text(self.rows.iter().zip(below()), |(&row, inherited), doc| {
+                        RowValue::Object {
+                            object: child,
+                            inherited,
+                            leaves: &view.leaves,
+                            row: row as usize,
+                        }
+                        .write_string(doc)
                     })
                 }
                 // A field only this record names: what the row's unclaimed fields hold at its key, if anything.
@@ -2949,6 +2956,24 @@ mod tests {
         // A key's own column takes the same text.
         let key = other_key(r#"{"k":"us"}"#, "k").unwrap();
         assert_eq!(key.as_string::<i32>().value(0), "us");
+        // The same where the view has an object `o` whose fields are all null and the unclaimed fields hold a string
+        // for `o`: the file holds that string.
+        let schema = Schema::new(&st(&[("o", DataType::Variant)], false)).unwrap();
+        let k = tag::encode_column(&[None], &mut pool);
+        let unclaimed = tag::encode_column(
+            &[Some(Tag::Object(vec![("o".into(), Tag::Str("us".into()))]))],
+            &mut pool,
+        );
+        let view = RecordView::from_places([
+            (crate::plan::tree::Place::Leaf("o.k".into()), &k),
+            (crate::plan::tree::Place::Unclaimed(String::new()), &unclaimed),
+        ]);
+        let chunk = Arc::new(Chunk::cut(&schema, &[(&view, &[0])], 0, &mut pool));
+        drop(view);
+        k.reclaim(&mut pool);
+        unclaimed.reclaim(&mut pool);
+        let batch = written_file(&schema, &Columns { chunk, row: 0 });
+        assert_eq!(batch.column(0).as_string::<i32>().value(0), "us");
     }
 
     #[test]
