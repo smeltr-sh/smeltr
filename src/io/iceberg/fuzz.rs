@@ -1300,7 +1300,8 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     // The ids of the columns the earlier table has and the record lacks, and whether each has a write default.
     let mut lacked: Vec<(i32, Held)> = Vec::new();
     let mut version_3 = false;
-    // Under `each` an earlier table is drawn more often: it may hold a column the record lacks, which a row's key fills.
+    // Under `each` an earlier table is drawn more often: it may hold a column the record lacks, which a row's key
+    // fills.
     let each = matches!(config.other_keys, OtherKeys::Each);
     let existing = rng.chance(3) || (each && rng.chance(2));
     // Whether each batch gets a commit of its own, so the table has the manifests a merge takes.
