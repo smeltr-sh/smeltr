@@ -523,6 +523,54 @@ pub fn commit(source: &mut Box<dyn Source>, polled: &Batches) {
     source.commit(&polled.ids).unwrap();
 }
 
+/// When a receiver answers a request, as [`answer_of`] gives it: once its records are delivered, or once they are in
+/// its inbox, the default.
+pub const ANSWERS: &[&str] = &["answer after delivery", "answer on receipt"];
+
+/// Whether seed `seed`'s receiver answers after delivery, and which of [`ANSWERS`] that is. By the seed, not a draw,
+/// so the seeds' other draws stay as they were.
+pub fn answer_of(seed: u64) -> (bool, &'static str) {
+    let after_delivery = seed.is_multiple_of(2);
+    (after_delivery, ANSWERS[usize::from(!after_delivery)])
+}
+
+/// Polls `source` while `sender` runs and once after it ends, hands `take` each batch, and answers what `sender`
+/// returned. A receiver that answers after delivery has each batch committed once taken, since its sender waits on
+/// that. One that answers on receipt has nothing committed until its sender has ended, so a request that waited on a
+/// commit leaves the sender waiting past `within`.
+pub fn take_while_sending<T>(
+    source: &mut Box<dyn Source>,
+    sender: std::thread::JoinHandle<T>,
+    after_delivery: bool,
+    within: Duration,
+    mut take: impl FnMut(&Batches) -> Result<(), String>,
+) -> Result<T, String> {
+    let deadline = Instant::now() + within;
+    let mut held = Vec::new();
+    loop {
+        let ended = sender.is_finished();
+        if !ended && Instant::now() > deadline {
+            return Err("the sender is still waiting".into());
+        }
+        // Once more after the sender ends, longer, for what its last request left.
+        let wait = Duration::from_millis(if ended { 50 } else { 10 });
+        let batch = poll(source.as_mut(), 10_000, 1 << 26, wait).unwrap();
+        take(&batch)?;
+        if after_delivery {
+            commit(source, &batch);
+        } else {
+            held.push(batch);
+        }
+        if ended {
+            break;
+        }
+    }
+    for batch in &held {
+        commit(source, batch);
+    }
+    Ok(sender.join().unwrap())
+}
+
 /// Polls `source`, waiting up to `wait` each time, and commits each batch once `take` has read it. `take` answers
 /// whether all that must arrive has. Once that has held without a break for `settle`, so a record sent twice shows
 /// too, it answers `true`; when `deadline` passes first, `false`.
