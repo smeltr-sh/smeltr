@@ -7,6 +7,10 @@
         "title": "Before you upgrade",
         "items": [
           {
+            "text": "Lookup tables whose path was written by hand: if the path names a file outside the configuration's `lookups/` folder, or contains `./`, `//`, a trailing `/` or a `\\`, the table loses its file when the configuration loads, and each pipeline that uses the table reports that no file is uploaded for it. Before you upgrade, upload the table's file again.",
+            "prs": [1272]
+          },
+          {
             "text": "Object, SFTP, Delta and Iceberg destinations that do not set `maxObjectBytes`: they now write files of up to 512 MiB. Before, the default was 64 MiB. To keep the old limit, set `maxObjectBytes` to 64 MiB. A Delta or Iceberg table that sets its own target file size keeps it.",
             "prs": [1259]
           },
