@@ -145,6 +145,12 @@ impl Log {
             line.clear();
             Ok(())
         };
+        let too_long = |line: &[u8]| match line.len() as u64 > MAX_JSON_BYTES {
+            true => Err(format!(
+                "_delta_log/{name} has a line longer than {MAX_JSON_BYTES} bytes"
+            )),
+            false => Ok(()),
+        };
         loop {
             let chunk = wait(&self.objects.runtime, self.objects.stall_after, async {
                 stream.next().await.transpose()
@@ -154,15 +160,12 @@ impl Log {
             let mut rest = &chunk[..];
             while let Some(end) = rest.iter().position(|&b| b == b'\n') {
                 line.extend_from_slice(&rest[..end]);
+                too_long(&line)?;
                 take(&mut line)?;
                 rest = &rest[end + 1..];
             }
             line.extend_from_slice(rest);
-            if line.len() as u64 > MAX_JSON_BYTES {
-                return Err(format!(
-                    "_delta_log/{name} has a line longer than {MAX_JSON_BYTES} bytes"
-                ));
-            }
+            too_long(&line)?;
             // Counted after the chunk is read, not before: its size is known only once it has arrived, so a chunk is
             // held a moment before it is counted.
             held.resize(line.capacity() + chunk.len()).map_err(reading)?;
@@ -629,8 +632,12 @@ pub(crate) fn each_since(
         return snapshot.since.actions.iter().try_for_each(|a| each(&a.action, a.ours));
     }
     for version in snapshot.checkpoint.as_ref().map_or(0, |c| c.version + 1)..=snapshot.version {
-        let (mut state, mut actions) = (State::default(), Vec::new());
-        let apply = |line: &str| state.apply(Action::parse(line)?, &mut actions, &snapshot.app_id);
+        let (mut state, mut actions, mut held) = (State::default(), Vec::new(), log.grant());
+        // A commit's actions are held until it is read whole, since whether it is ours may come last.
+        let apply = |line: &str| {
+            held.add(line.len() + size_of::<FileAction>())?;
+            state.apply(Action::parse(line)?, &mut actions, &snapshot.app_id)
+        };
         if !log.lines(&commit_name(version), apply)? {
             return Err(format!(
                 "commit {version} is gone, and the checkpoint at {} needs it",
@@ -1135,11 +1142,17 @@ mod tests {
     #[test]
     fn a_line_longer_than_a_json_object_is_refused() {
         let log = new_log();
-        log.put("x.json", vec![b'x'; MAX_JSON_BYTES as usize + 1]).unwrap();
+        let long = vec![b'x'; MAX_JSON_BYTES as usize + 1];
+        for (name, body) in [
+            ("open.json", long.clone()),
+            ("ended.json", [long, b"\n".to_vec()].concat()),
+        ] {
+            log.put(name, body).unwrap();
 
-        let refused = log.lines("x.json", |_| Ok(())).unwrap_err();
+            let refused = log.lines(name, |_| panic!("a line too long was parsed")).unwrap_err();
 
-        assert!(refused.contains("a line longer than"), "{refused}");
+            assert!(refused.contains("a line longer than"), "{name}: {refused}");
+        }
     }
 
     fn write(log: &Log, name: &str, lines: &[String]) {
