@@ -4372,6 +4372,8 @@ impl Compiler<'_> {
             // A variant is compatible with any type, and a `null` meets any. A row that runs no trip keeps a variant
             // it held before, so the result is a variant.
             if *self.syms.type_of(*r) == DataType::Variant {
+                // Safe to retype: the loop made `write_slot` after any open snapshot, and a restore drops every slot
+                // made after its snapshot.
                 self.syms.layout[*write_slot] = DataType::Variant;
                 continue;
             }
