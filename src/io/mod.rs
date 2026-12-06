@@ -732,7 +732,7 @@ impl IoError {
     }
 
     /// The destination refused this record and always will.
-    pub(crate) fn rejected(message: impl Into<String>) -> IoError {
+    fn rejected(message: impl Into<String>) -> IoError {
         IoError {
             message: message.into(),
             kind: IoErrorKind::Rejected,

@@ -296,8 +296,7 @@ fn format(
             let routes: Vec<DataType> = types.iter().map(|&t| t.clone()).collect();
             let native = *native_variants;
             let widen = move |i: usize, widened: &DataType| {
-                let schema =
-                    (Schema::route(&routes[i]).and_then(|s| s.with_keys(widened))).map_err(IoError::rejected)?;
+                let schema = Schema::route(&routes[i])?.with_keys(widened)?;
                 Ok(if native { schema.with_native_variants() } else { schema })
             };
             let options = config.compression.into();

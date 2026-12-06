@@ -67,8 +67,6 @@ const COVERED: &[&str] = &[
     "open record, other keys Column(\"extra\")",
     "open record, other keys Drop",
     "open record, other keys Each",
-    "key refused for good",
-    "key refused for now",
     "type bool",
     "type i64",
     "type f64",
@@ -731,74 +729,6 @@ fn client(config: &IcebergDestinationConfig, d: &DestinationConfig, secrets: &He
     )
 }
 
-/// A committer of `record` to the table, as `destination` builds one, its files in `store`.
-fn committer(
-    config: &IcebergDestinationConfig,
-    d: &DestinationConfig,
-    secrets: &HeldSecrets,
-    record: &DataType,
-    store: &Arc<InMemory>,
-    runtime: &Arc<tokio::runtime::Runtime>,
-) -> Result<IcebergCommitter, IoError> {
-    let mut catalog = client(config, d, secrets);
-    let (loaded, schema) = open(&mut catalog, "d", config, record)?;
-    let transient = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
-    IcebergCommitter::new(
-        catalog,
-        d,
-        config,
-        loaded.metadata,
-        schema,
-        store.clone(),
-        runtime.clone(),
-    )
-    .map_err(transient)
-}
-
-/// Under `each`, adds to `committer` a key the table holds as a column of another type, refused for good, then a new key
-/// while the table is out of the catalog, refused for now. Neither commits.
-fn widen_by_key(
-    committer: &mut IcebergCommitter,
-    config: &IcebergDestinationConfig,
-    record: &DataType,
-    fake: &Mutex<Fake>,
-    reached: &mut Vec<String>,
-) -> Result<(), String> {
-    let DataType::Struct(fields, true) = record else {
-        return Ok(());
-    };
-    let widened = |key: &str| {
-        let mut fields = fields.clone();
-        fields.push((key.to_string(), DataType::Variant));
-        DataType::Struct(fields, true)
-    };
-    let commits = fake.lock().commits;
-    let clash = (committer.schema.fields.iter())
-        .map(|f| f.name.clone())
-        .find(|n| n.starts_with("lacked_") && !matches!(n.as_str(), "lacked_str" | "lacked_variant"));
-    if let Some(key) = clash {
-        match committer.widen(config, record, &widened(&key)) {
-            Err(why) if why.is_rejection() => reached.push("key refused for good".into()),
-            other => {
-                return Err(format!(
-                    "key {key}, which the table holds as another type, gave {other:?}"
-                ));
-            }
-        }
-    }
-    let dropped = fake.lock().table.take();
-    let refused = committer.widen(config, record, &widened("a new key"));
-    fake.lock().table = dropped;
-    match refused {
-        Err(why) if !why.is_rejection() => reached.push("key refused for now".into()),
-        other => return Err(format!("a new key, while the table is dropped, gave {other:?}")),
-    }
-    match fake.lock().commits == commits {
-        true => Ok(()),
-        false => Err("a refused key committed".into()),
-    }
-}
-
 /// A writer of `record` to the table, as `destination` builds one, its files in `store`.
 fn writer(
     config: &IcebergDestinationConfig,
@@ -808,20 +738,31 @@ fn writer(
     store: &Arc<InMemory>,
     runtime: &Arc<tokio::runtime::Runtime>,
 ) -> Result<FileDestination, IoError> {
-    let committer = committer(config, d, secrets, record, store, runtime)?;
-    let transient = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
+    let mut catalog = client(config, d, secrets);
+    let (loaded, schema) = open(&mut catalog, "d", config, record)?;
+    let refused = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
     // An open record's other keys are a column of the table under the setting's name, or none.
-    let names: Vec<&str> = committer.schema.fields.iter().map(|f| f.name.as_str()).collect();
+    let names: Vec<&str> = schema.fields.iter().map(|f| f.name.as_str()).collect();
     let column = match (record, &config.other_keys) {
         (DataType::Struct(_, true), OtherKeys::Column(c)) => Some(&**c),
         _ => None,
     };
     let held = (["rest", "extra"].into_iter()).find(|n| names.contains(n));
     if held != column {
-        return Err(transient(format!(
+        return Err(refused(format!(
             "the table holds {held:?} for the other keys, not {column:?}"
         )));
     }
+    let committer = IcebergCommitter::new(
+        catalog,
+        d,
+        config,
+        loaded.metadata,
+        schema,
+        store.clone(),
+        runtime.clone(),
+    )
+    .map_err(refused)?;
     let account = crate::memory_bank::MemoryBank::new(1 << 30).open(1 << 30);
     assemble(config, d, &account, record, committer, store.clone(), runtime.clone())
 }
@@ -1583,10 +1524,6 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     }
     if writers == 2 {
         reached.push("writers 2".into());
-    }
-    if matches!(config.other_keys, OtherKeys::Each) {
-        let mut committer = committer(&config, &d, &secrets, &record, &store, &runtime).map_err(|e| e.message)?;
-        widen_by_key(&mut committer, &config, &record, &fake, reached)?;
     }
 
     // Each writer's batches, ids unique across them. A row is None when it is unfit.

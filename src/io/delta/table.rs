@@ -489,7 +489,7 @@ impl DeltaCommitter {
             identities,
             generated,
             checkpoint_due,
-        } = evolved(&log, &mut snapshot, record, other_keys, &arrow, failed).map_err(|e| e.message)?;
+        } = evolved(&log, &mut snapshot, record, other_keys, &arrow, failed)?;
         let partitions = partition_columns(&snapshot.metadata, &schema)?;
         let defaulted = schema::defaulted(&arrow, &schema);
         let written = files(&arrow, &schema, &defaulted);
@@ -571,26 +571,21 @@ impl DeltaCommitter {
 
     /// The schema that files of the record widened by its keys (`OtherKeys::Each`) are written with, once the table
     /// holds a column for each key. Err when the table no longer fits the files, or cannot take a key's column.
-    fn widen(&mut self, widened: &DataType) -> Result<parquet::Schema, IoError> {
-        let arrow = (written(&self.record, widened, &self.other_keys).map_err(IoError::rejected)?)
-            .named()
-            .clone();
-        self.advance().map_err(IoError::transient)?;
+    fn widen(&mut self, widened: &DataType) -> Result<parquet::Schema, String> {
+        let arrow = written(&self.record, widened, &self.other_keys)?.named().clone();
+        self.advance()?;
         if let Some(why) = &self.unfit {
-            return Err(IoError::transient(why));
+            return Err(why.clone());
         }
         let evolved = evolved(&self.log, &mut self.snapshot, widened, &self.other_keys, &arrow, None)?;
         if evolved.identities != self.identities {
-            return Err(IoError::transient(
-                "another writer changed the table's identity columns",
-            ));
+            return Err("another writer changed the table's identity columns".to_string());
         }
-        let generating = generated(&self.identities, &self.arrow, &self.snapshot.metadata.partition_columns)
-            .map_err(IoError::rejected)?;
+        let generating = generated(&self.identities, &self.arrow, &self.snapshot.metadata.partition_columns)?;
         if evolved.generated != generating {
-            return Err(IoError::rejected(
-                "a key has the name of an identity column, which the table generates: rename the key",
-            ));
+            return Err(
+                "a key has the name of an identity column, which the table generates: rename the key".to_string(),
+            );
         }
         self.defaulted = schema::defaulted(&arrow, &evolved.schema);
         self.written = files(&arrow, &evolved.schema, &self.defaulted);
@@ -598,7 +593,7 @@ impl DeltaCommitter {
         self.schema = evolved.schema;
         self.widened = widened.clone();
         self.checkpoint_due |= evolved.checkpoint_due;
-        self.file_schema().map_err(IoError::rejected)
+        self.file_schema()
     }
 
     /// Checkpoints the table at this version, on the newest checkpoint before it, unless another writer has one at it
@@ -664,17 +659,16 @@ fn evolved(
     other_keys: &OtherKeys,
     arrow: &ArrowSchema,
     mut failed: Option<String>,
-) -> Result<Evolved, IoError> {
-    let rejected = |why: String| IoError::rejected(why);
+) -> Result<Evolved, String> {
     let mut checkpoint_due = false;
     let mut tries = 0;
     let (schema, identities, generated) = loop {
-        fits(snapshot).map_err(IoError::transient)?;
-        let current = StructType::parse(&snapshot.metadata.schema_string).map_err(rejected)?;
+        fits(snapshot)?;
+        let current = StructType::parse(&snapshot.metadata.schema_string)?;
         // Before the record's columns are committed: a table this writer refuses keeps its log as it was.
-        let identities = identity::columns(&current).map_err(rejected)?;
-        let generated = generated(&identities, arrow, &snapshot.metadata.partition_columns).map_err(rejected)?;
-        let mapping = mapping(&snapshot.metadata).map_err(rejected)?;
+        let identities = identity::columns(&current)?;
+        let generated = generated(&identities, arrow, &snapshot.metadata.partition_columns)?;
+        let mapping = mapping(&snapshot.metadata)?;
         let evolution = schema::table_schema(
             record,
             other_keys,
@@ -682,26 +676,26 @@ fn evolved(
             mapping,
             widens(snapshot),
             variants(snapshot),
-        )
-        .map_err(rejected)?;
+        )?;
         if evolution.mapping != mapping && snapshot.metadata.property("delta.columnMapping.maxColumnId").is_none() {
             // An id above the schema's may still be in the files of a column another writer dropped.
-            return Err(IoError::transient(
+            return Err(
                 "the table maps columns and has no delta.columnMapping.maxColumnId, so the record's new columns \
-                 can take no id",
-            ));
+                 can take no id"
+                    .to_string(),
+            );
         }
         if let Some(why) = schema::refused_column(&evolution.schema) {
-            return Err(rejected(why));
+            return Err(why);
         }
         if !evolution.changed {
             break (current, identities, generated);
         }
         if tries > MAX_CONFLICT_RETRIES {
-            return Err(IoError::transient(format!(
+            return Err(format!(
                 "the record's new or wider columns could not be committed: {}",
                 failed.unwrap_or_default()
-            )));
+            ));
         }
         tries += 1;
         let mut metadata = snapshot.metadata.clone();
@@ -717,7 +711,7 @@ fn evolved(
             "ADD COLUMNS"
         };
         let info = line("commitInfo", &snapshot.commit_info(now_ms(), operation));
-        let committed = Action::parse(&info).map_err(rejected)?;
+        let committed = Action::parse(&info)?;
         let body = [info, line("metaData", &metadata)].join("\n");
         // Whether another writer took this version or the answer was lost, the log is read again, and the columns are
         // added or widened if they still need it.
@@ -729,7 +723,7 @@ fn evolved(
             }
             taken_or_lost => {
                 failed = taken_or_lost.err();
-                snapshot.advance(log).map_err(IoError::transient)?;
+                snapshot.advance(log)?;
             }
         }
     };
@@ -1692,7 +1686,7 @@ mod tests {
         let mut committer = table.open_with(&route, &[], &OtherKeys::Each).unwrap();
         let widened = DataType::Struct(vec![("a".into(), DataType::Str), ("k".into(), DataType::Variant)], true);
         let why = committer.widen(&widened).unwrap_err();
-        assert!(why.message.contains('k') && why.is_rejection(), "{why}");
+        assert!(why.contains('k'), "{why}");
         assert!(table.commit(1).is_none());
     }
 
@@ -2107,31 +2101,6 @@ mod tests {
         let why = table.refused(&writes, &[]);
         assert!(why.contains("the record writes id"), "{why}");
         assert!(table.commit(1).is_none());
-    }
-
-    /// A key refused because another writer changed the table is refused for now, not for good: the table may change
-    /// back, so the next row that brings the key tries again.
-    #[test]
-    fn a_key_refused_while_another_writer_changes_the_table_is_refused_for_now() {
-        let record = st(&[("host", DataType::Str)]);
-        let identity = json!({"delta.identity.start": 1, "delta.identity.step": 1});
-        let table = identity_table(&record, &[], true, identity);
-        let route = DataType::Struct(vec![("host".into(), DataType::Str)], true);
-        let mut committer = table.open_with(&route, &[], &OtherKeys::Each).unwrap();
-        let mut meta = action(&table.commit(0).unwrap(), "metaData").clone();
-        let schema = meta["schemaString"]
-            .as_str()
-            .unwrap()
-            .replace("\"delta.identity.step\":1", "\"delta.identity.step\":3");
-        meta["schemaString"] = json!(schema);
-        table.put(1, &[json!({"metaData": meta})]);
-        let widened = DataType::Struct(
-            vec![("host".into(), DataType::Str), ("k".into(), DataType::Variant)],
-            true,
-        );
-        let why = committer.widen(&widened).unwrap_err();
-        assert!(why.message.contains("identity columns"), "{why}");
-        assert!(!why.is_rejection(), "{why}");
     }
 
     #[test]

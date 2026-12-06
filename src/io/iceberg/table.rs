@@ -65,8 +65,8 @@ const EXPIRES_AT_MS: &str = "s3.session-token-expires-at-ms";
 const UNDATED_LIFE: Duration = Duration::from_secs(15 * 60);
 
 /// The destination `config` names. Its table is loaded, or created from the record when missing, and the record's
-/// new columns are added to it before any file is written. Err is for good when the table cannot take the record's
-/// new columns, which only a change to the table or the record fixes, and for now otherwise.
+/// new columns are added to it before any file is written. Err is transient: the catalog cannot be reached, or the
+/// table cannot take the record, which a restart asks again.
 pub(crate) fn destination(
     config: &IcebergDestinationConfig,
     d: &DestinationConfig,
@@ -74,13 +74,13 @@ pub(crate) fn destination(
     records: Option<&Records>,
     secrets: &HeldSecrets,
 ) -> Result<FileDestination, IoError> {
-    let transient = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
-    let record = one_record(records).map_err(transient)?;
+    let refused = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
+    let record = one_record(records).map_err(refused)?;
     let runtime = objects::runtime()?;
     let mut catalog = catalog(config, d, secrets, &runtime)?;
     let (loaded, schema) = open(&mut catalog, &d.name, config, record)?;
-    let location = Location::parse(&loaded.metadata.location).map_err(transient)?;
-    let (data, meta) = location.places(&loaded.metadata).map_err(transient)?;
+    let location = Location::parse(&loaded.metadata.location).map_err(refused)?;
+    let (data, meta) = location.places(&loaded.metadata).map_err(refused)?;
     let (access, credentials) = storage(
         config,
         &loaded.config,
@@ -110,7 +110,7 @@ pub(crate) fn destination(
         store.clone(),
         runtime.clone(),
     )
-    .map_err(transient)?;
+    .map_err(refused)?;
     assemble(config, d, account, record, committer, store, runtime)
 }
 
@@ -124,8 +124,8 @@ fn assemble(
     store: Arc<dyn ObjectStore>,
     runtime: Arc<tokio::runtime::Runtime>,
 ) -> Result<FileDestination, IoError> {
-    let transient = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
-    let partitioner = (TablePartitioner::new(&committer.spec, &committer.schema).map_err(transient)?)
+    let refused = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
+    let partitioner = (TablePartitioner::new(&committer.spec, &committer.schema).map_err(refused)?)
         .reading(record, &config.other_keys);
     let settings = WriteSettings::of(&committer.metadata.properties, config);
     let committer = Arc::new(Mutex::new(committer));
@@ -137,9 +137,7 @@ fn assemble(
         }
         _ => {
             let schema = parquet::Schema::route(record).and_then(|s| s.with_other_keys(&config.other_keys));
-            let file_schema = schema
-                .and_then(|s| committer.lock().file_schema(s))
-                .map_err(transient)?;
+            let file_schema = schema.and_then(|s| committer.lock().file_schema(s)).map_err(refused)?;
             ParquetFormat::new(vec![file_schema], settings.options)
         }
     };
@@ -264,10 +262,10 @@ fn open(
         None => create(catalog, subject, config, record)?,
     };
     let table = &loaded.metadata;
-    let transient = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
+    let refused = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
     // A version 1 table upgrades in place, no file rewritten.
     if table.format_version == 1 {
-        return Err(transient(format!(
+        return Err(refused(format!(
             "it is of format version 1, and versions {FORMAT_VERSION} and {ROW_LINEAGE_VERSION} are written; upgrade \
              it in place in Spark with ALTER TABLE {}.{} SET TBLPROPERTIES ('format-version'='{FORMAT_VERSION}')",
             config.namespace.join("."),
@@ -275,7 +273,7 @@ fn open(
         )));
     }
     if !(FORMAT_VERSION..=ROW_LINEAGE_VERSION).contains(&table.format_version) {
-        return Err(transient(format!(
+        return Err(refused(format!(
             "it is of format version {}, and versions {FORMAT_VERSION} and {ROW_LINEAGE_VERSION} are written",
             table.format_version
         )));
@@ -283,9 +281,7 @@ fn open(
     // An encrypted table's manifests carry key metadata, which this writer neither makes nor keeps.
     let keys = table.other.get("encryption-keys").and_then(|k| k.as_array());
     if table.properties.contains_key("encryption.key-id") || keys.is_some_and(|k| !k.is_empty()) {
-        return Err(transient(
-            "it is encrypted, and an encrypted table is not written".into(),
-        ));
+        return Err(refused("it is encrypted, and an encrypted table is not written".into()));
     }
     // A version 3 transform of several columns has no source column of its own to partition by.
     let spec = table.spec().into_iter().flat_map(|s| &s.fields);
@@ -293,7 +289,7 @@ fn open(
         .into_iter()
         .find(|f| f.source_ids.as_ref().is_some_and(|ids| ids.len() > 1))
     {
-        return Err(transient(format!(
+        return Err(refused(format!(
             "its partition field {} is a transform of several columns, and only a transform of one column is written",
             field.name
         )));
@@ -375,9 +371,9 @@ fn create(
     config: &IcebergDestinationConfig,
     record: &DataType,
 ) -> Result<Loaded, IoError> {
-    let transient = |why: String| IoError::transient(format!("creating the iceberg table {}: {why}", config.table));
-    let fresh = table_schema(record, &config.other_keys, None, 0, FORMAT_VERSION).map_err(transient)?;
-    let spec = spec_of(&config.partition_by, &fresh.schema).map_err(transient)?;
+    let refused = |why: String| IoError::transient(format!("creating the iceberg table {}: {why}", config.table));
+    let fresh = table_schema(record, &config.other_keys, None, 0, FORMAT_VERSION).map_err(refused)?;
+    let spec = spec_of(&config.partition_by, &fresh.schema).map_err(refused)?;
     let properties = BTreeMap::from([
         ("format-version".to_string(), "2".to_string()),
         ("write.format.default".to_string(), "parquet".to_string()),
@@ -438,7 +434,7 @@ fn evolve(
     record: &DataType,
     mut loaded: Loaded,
 ) -> Result<(Loaded, Schema), IoError> {
-    let transient = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
+    let refused = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
     for _ in 0..=MAX_CONFLICT_RETRIES {
         let table = &loaded.metadata;
         let current = table.schema();
@@ -449,7 +445,7 @@ fn evolve(
             table.last_column_id,
             table.format_version,
         )
-        .map_err(|why| IoError::rejected(format!("iceberg table {}: {why}", config.table)))?;
+        .map_err(refused)?;
         if !evolution.changed {
             return Ok((loaded, evolution.schema));
         }
@@ -478,18 +474,12 @@ fn evolve(
             Err(CommitFailure::Conflict | CommitFailure::Unknown(_)) => {
                 loaded = catalog
                     .load_table(&config.namespace, &config.table)?
-                    .ok_or_else(|| transient("the table was dropped while its columns were added".into()))?;
+                    .ok_or_else(|| refused("the table was dropped while its columns were added".into()))?;
             }
-            Err(CommitFailure::Refused(why)) => {
-                return Err(IoError::rejected(format!(
-                    "iceberg table {}: adding the record's columns: {why}",
-                    config.table
-                )));
-            }
-            Err(CommitFailure::Failed(why)) => return Err(transient(format!("adding the record's columns: {why}"))),
+            Err(CommitFailure::Failed(why)) => return Err(refused(format!("adding the record's columns: {why}"))),
         }
     }
-    Err(transient(format!(
+    Err(refused(format!(
         "its schema changed under {} attempts to add the record's columns",
         MAX_CONFLICT_RETRIES + 1
     )))
@@ -829,7 +819,7 @@ impl Committer for IcebergCommitter {
                     "the commit's answer was lost, and the table is looked at before committing again: {why}"
                 )))
             }
-            Err(CommitFailure::Refused(why) | CommitFailure::Failed(why)) => Err(CommitError::Transient(why)),
+            Err(CommitFailure::Failed(why)) => Err(CommitError::Transient(why)),
         }
     }
 }
@@ -900,21 +890,20 @@ impl IcebergCommitter {
         config: &IcebergDestinationConfig,
         record: &DataType,
         widened: &DataType,
-    ) -> Result<parquet::Schema, IoError> {
-        let schema = (parquet::Schema::route(record).and_then(|s| s.with_keys(widened))).map_err(IoError::rejected)?;
-        let loaded = (self.catalog.load_table(&self.namespace, &self.table))?
-            .ok_or_else(|| IoError::transient("the table was dropped"))?;
+    ) -> Result<parquet::Schema, String> {
+        let schema = parquet::Schema::route(record)?.with_keys(widened)?;
+        let loaded = (self.catalog.load_table(&self.namespace, &self.table))
+            .map_err(|e| e.to_string())?
+            .ok_or("the table was dropped")?;
         if loaded.metadata.table_uuid != self.uuid {
-            return Err(IoError::transient(
-                "the table was replaced by another of its name; the destination restarts on it",
-            ));
+            return Err("the table was replaced by another of its name; the destination restarts on it".into());
         }
-        let (loaded, table) = evolve(&mut self.catalog, &self.subject, config, widened, loaded)?;
-        self.partition_types =
-            partition_types(&self.spec, &table, &loaded.metadata.schemas).map_err(IoError::rejected)?;
+        let (loaded, table) =
+            evolve(&mut self.catalog, &self.subject, config, widened, loaded).map_err(|e| e.to_string())?;
+        self.partition_types = partition_types(&self.spec, &table, &loaded.metadata.schemas)?;
         self.metadata = loaded.metadata;
         self.schema = table;
-        self.file_schema(schema).map_err(IoError::rejected)
+        self.file_schema(schema)
     }
 
     /// Whether a lost commit is in the table as last read.
@@ -1191,8 +1180,6 @@ mod tests {
         Dropped,
         /// The answer is a 409, as when another writer's commit came first, and the commit never lands.
         Refused,
-        /// The answer is a 400, as when the catalog refuses the change itself, and no commit is made.
-        BadRequest,
     }
 
     #[derive(Default)]
@@ -1343,7 +1330,6 @@ mod tests {
                 match fault {
                     Some(Fault::Dropped) => return (503, json!({})),
                     Some(Fault::Refused) => return (409, json!({"error": {"message": "another commit came first"}})),
-                    Some(Fault::BadRequest) => return (400, json!({"error": {"message": "the change is refused"}})),
                     _ => {}
                 }
                 for requirement in body["requirements"].as_array().unwrap() {
@@ -1693,27 +1679,6 @@ mod tests {
         assert_eq!(fake.lock().table.as_ref().unwrap().schemas.len(), 2);
     }
 
-    /// A key whose column the catalog refuses to add is refused for good: the same change would be refused again.
-    #[test]
-    fn a_key_whose_column_the_catalog_refuses_is_refused_for_good() {
-        let fake = Arc::new(Mutex::new(Fake::default()));
-        let url = serve(fake.clone());
-        let store = Arc::new(InMemory::new());
-        let config = IcebergDestinationConfig {
-            other_keys: OtherKeys::Each,
-            ..config(&url, &[])
-        };
-        let route = DataType::Struct(vec![("a".into(), DataType::Str)], true);
-        let mut committer = committer(&url, &config, &route, &store);
-        fake.lock().faults = vec![Fault::BadRequest];
-        let widened = DataType::Struct(vec![("a".into(), DataType::Str), ("k".into(), DataType::Variant)], true);
-        let why = committer.widen(&config, &route, &widened).unwrap_err();
-        assert!(
-            why.message.contains("the change is refused") && why.is_rejection(),
-            "{why}"
-        );
-    }
-
     #[test]
     fn a_key_whose_column_the_table_holds_as_another_type_is_refused() {
         let fake = Arc::new(Mutex::new(Fake::default()));
@@ -1733,7 +1698,7 @@ mod tests {
         let mut committer = committer(&url, &config, &route, &store);
         let widened = DataType::Struct(vec![("a".into(), DataType::Str), ("k".into(), DataType::Variant)], true);
         let why = committer.widen(&config, &route, &widened).unwrap_err();
-        assert!(why.message.contains('k') && why.is_rejection(), "{why}");
+        assert!(why.contains('k'), "{why}");
     }
 
     #[test]

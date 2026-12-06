@@ -195,7 +195,7 @@ impl Serialize for Update {
     }
 }
 
-/// Why a commit was not made, as far as the caller can know.
+/// Why a commit did not land, as far as the caller can know.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum CommitFailure {
     /// A requirement did not hold (409): another writer committed first. Load the table and commit again.
@@ -203,9 +203,7 @@ pub(crate) enum CommitFailure {
     /// The commit may have landed (500, 502, 503, 504, or no answer after the request was sent): the spec's
     /// CommitStateUnknown. Load the table to learn whether it did before committing again.
     Unknown(String),
-    /// The catalog refused the change itself (400, 422): the same change is refused again.
-    Refused(String),
-    /// The commit failed for any other answer, or never reached the catalog.
+    /// The commit did not land and was refused, or never reached the catalog.
     Failed(String),
 }
 
@@ -455,7 +453,6 @@ impl Catalog {
                 CommitFailure::Unknown(e.to_string())
             }),
             409 => Err(CommitFailure::Conflict),
-            400 | 422 => Err(CommitFailure::Refused(refused(&what, &reply).to_string())),
             500 | 502 | 503 | 504 => Err(CommitFailure::Unknown(refused(&what, &reply).to_string())),
             _ => Err(CommitFailure::Failed(refused(&what, &reply).to_string())),
         }
@@ -1186,17 +1183,10 @@ mod tests {
                 other => panic!("{status}: {other:?}"),
             }
         }
-        for status in [400, 422] {
-            let refused = commit((status, error("BadRequestException"))).0;
-            assert!(
-                matches!(refused, Err(CommitFailure::Refused(_))),
-                "{status}: {refused:?}"
-            );
-        }
-        for status in [401, 403, 404, 429] {
-            let failed = commit((status, error("NotAuthorizedException"))).0;
-            assert!(matches!(failed, Err(CommitFailure::Failed(_))), "{status}: {failed:?}");
-        }
+        assert!(matches!(
+            commit((400, error("BadRequestException"))).0,
+            Err(CommitFailure::Failed(_))
+        ));
     }
 
     #[test]
