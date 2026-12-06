@@ -3031,8 +3031,10 @@ fn an_s3_roles_anywhere_sign_in_is_whole_and_alone() {
     assert!(refused_at(
         &s3_config(&profile),
         "trustAnchorArn",
-        "not a trust anchor's ARN"
+        "which is not a trust anchor's ARN"
     ));
+    let e = refusal(&s3_config(&profile));
+    assert!(!e.contains("arn:aws:rolesanywhere:region"), "{e}");
     let blank = whole.replace(r#""worker-1""#, r#"" ""#);
     assert!(refused_at(&s3_config(&blank), "rolesAnywhereCertificate", "empty"));
 }

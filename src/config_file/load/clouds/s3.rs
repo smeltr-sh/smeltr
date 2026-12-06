@@ -155,8 +155,7 @@ impl S3AccessDto {
             && crate::io::roles_anywhere::trust_anchor_region(arn).is_none()
         {
             errors.at("trustAnchorArn").push(format!(
-                "{what} has the trustAnchorArn {arn:?}, which is not a trust anchor's ARN \
-                 (arn:aws:rolesanywhere:region:account:trust-anchor/id)"
+                "{what} has the trustAnchorArn {arn:?}, which is not a trust anchor's ARN"
             ));
         }
     }
