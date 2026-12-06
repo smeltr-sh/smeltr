@@ -1562,7 +1562,7 @@ mod tests {
         assert_eq!(
             request.to_lowercase().matches("\r\nhost: ").count(),
             1,
-            "one host, the one signed: {request}"
+            "expected one Host header, the one signed, in {request}"
         );
         assert!(
             request.contains("AWS4-X509-ECDSA-SHA256 Credential=") && request.contains("/eu-west-2/rolesanywhere/"),

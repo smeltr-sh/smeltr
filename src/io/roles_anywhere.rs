@@ -138,7 +138,8 @@ impl Certificate {
             String::from_utf8(hex).expect("hex is ASCII")
         );
         let mut request = http::Request::builder().method(http::Method::POST).uri(uri);
-        // `host` too, so what is sent is what was signed, an explicit default port included.
+        // Every signed header goes out as signed, `host` included: left to the HTTP client, a `host` that names the
+        // default port could be sent without it, and the signature would not match.
         for (name, value) in &headers {
             request = request.header(*name, value);
         }
