@@ -147,8 +147,7 @@ impl Attempt {
         Ok(())
     }
 
-    /// Records for the source that the grant could never hold `rows` rows, and returns the message a driver gives for
-    /// it.
+    /// Stores `refused` in the grant, for the source to read back, and returns the message a driver gives for it.
     fn refuse(&mut self, refused: TooLarge) -> String {
         self.from.0.borrow_mut().refused = Some(refused);
         too_large(&refused)
