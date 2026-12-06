@@ -765,8 +765,15 @@ fn mutated(rng: &mut Rng, signal: Signal, value: &[u8]) -> Vec<u8> {
 /// another length than OTLP's.
 const REFUSALS: &[&str] = &["a span needs a traceId and a spanId", "hex digits"];
 
-/// What the service said, as a refusal of the destination names it.
-const SERVICE_REFUSALS: &[&str] = &["refused it: HTTP 400", "refused it: HTTP 413", "refused it: HTTP 422"];
+/// What the service said, as a refusal of the destination names it: of a row a split left alone, or of every row of a
+/// request any other 4xx answered.
+const SERVICE_REFUSALS: &[&str] = &[
+    "refused it: HTTP 400",
+    "refused it: HTTP 413",
+    "refused it: HTTP 422",
+    "the service answered HTTP 4",
+    "the service refused this destination's credentials: HTTP 4",
+];
 
 /// The two receivers of a signal: the first takes the exports, the second what the destination sends.
 struct Ends {
@@ -955,7 +962,7 @@ fn fuzz_one(seed: u64, receivers: &mut [Ends], coverage: &mut Coverage) -> Resul
             // A service asking for less: the rows go back to egress, with the wait it asked for.
             Err(e) if e.throttled_wait().is_some() => coverage.reach("a batch throttled"),
             // The service's own answer, or the stall threshold passed: an error the destination names.
-            Err(e) if e.message.starts_with("the service ") => coverage.reach("a batch failed by the service"),
+            Err(e) if e.message.starts_with("otlp: the service ") => coverage.reach("a batch failed by the service"),
             Err(e) if e.message.contains("still undelivered after") => coverage.reach("a batch stalled"),
             Err(e) => return Err(format!("failed a batch for another reason: {e:?}")),
         }
@@ -1231,7 +1238,7 @@ fn live_a_collector_passes_on_what_the_fuzzed_destination_sends() {
         let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "otlp-live");
         let mut d = smeltr::io::build_destination(
             &system.topology.destinations[0],
-            crate::harness::tick::QUEUE_BYTES,
+            &crate::harness::queue_account(),
             metrics,
             &secrets,
             None,

@@ -293,7 +293,7 @@
   import Nested from './Nested.svelte';
   import UrlField from './UrlField.svelte';
   import SecretRefInput from './SecretRefInput.svelte';
-  import { numberOrUnset } from './page';
+  import LimitedInput from './LimitedInput.svelte';
   import type { SecretDto, SecretRef } from './api';
 
   let {
@@ -317,12 +317,6 @@
   } = $props();
 
   const optional = (v: string) => (v.trim() === '' ? undefined : v);
-
-  /** Absent is the default port, so choosing it writes nothing. */
-  function setPort(input: HTMLInputElement) {
-    const port = numberOrUnset(input);
-    setField(store, value, 'port', port === SFTP_PORT ? undefined : port);
-  }
 </script>
 
 <!-- One required text field of an SFTP server's. -->
@@ -346,12 +340,11 @@
       {@render serverField('host', 'host', "The server's host name or address.")}
       <Field optional field="port" label="port">
         {#snippet help()}The server's SSH port.{/snippet}
-        <input
-          type="number"
-          min="1"
-          max="65535"
-          value={(fields(value).port as number | undefined) ?? SFTP_PORT}
-          oninput={(e) => setPort(e.currentTarget)}
+        <!-- Absent is the default port, so choosing it writes nothing. -->
+        <LimitedInput
+          value={fields(value).port as number | undefined}
+          limit={{ min: 1, max: 65535, default: SFTP_PORT }}
+          onchange={(n) => setField(store, value, 'port', n === SFTP_PORT ? undefined : n)}
         />
       </Field>
     </div>

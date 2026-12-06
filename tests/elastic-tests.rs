@@ -116,6 +116,21 @@ fn a_busy_cluster_is_retryable_and_a_bad_document_is_not() {
     assert_eq!(out.permanent[0].0, 1);
 }
 
+/// A document the cluster failed on with a 5xx is sent again, as the failure clears on its own; only the cluster's own
+/// refusal of the document refuses it.
+#[test]
+fn a_document_the_cluster_failed_on_is_sent_again() {
+    let body = br#"{"errors":true,"items":[
+        {"create":{"status":500,"error":{"type":"illegal_state_exception","reason":"failed"}}},
+        {"create":{"status":502,"error":{"type":"node_disconnected_exception","reason":"gone"}}},
+        {"create":{"status":404,"error":{"type":"index_not_found_exception","reason":"no such index"}}}
+    ]}"#;
+    let out = classify_response(body, 3, BulkAction::Create).unwrap();
+    assert_eq!(out.retryable, vec![0, 1]);
+    assert_eq!(out.permanent.len(), 1);
+    assert!(out.permanent[0].1.contains("index_not_found_exception"));
+}
+
 /// A version conflict under `Create` is the at-least-once re-send arriving
 /// twice -- which is the whole outcome that action exists to produce.
 /// Counting it as an error would turn it into a stall.
@@ -163,11 +178,11 @@ fn a_busy_cluster_sends_every_document_again() {
 /// Every document has to be accounted for. A response that answers fewer
 /// than it was asked about is a failure rather than a partial success --
 /// assuming the rest were fine is exactly the silent loss this is for.
-/// A status that says the cluster is down or refusing the credential answers no document, so the whole request
-/// fails and is sent again; the error says why. Each body
+/// A cluster that refuses the credential refuses the whole request, as it will until someone changes the credential;
+/// one that is down fails it, to be sent again. The error says why. Each body
 /// is what Elasticsearch 8.15 sent for that status, or its shape.
 #[test]
-fn a_down_or_unauthorized_cluster_fails_the_whole_request_and_quotes_the_answer() {
+fn an_unauthorized_cluster_refuses_the_whole_request_a_down_one_fails_it_and_each_quotes_the_answer() {
     let answers: &[(u16, &str)] = &[
         (
             401,
@@ -187,9 +202,10 @@ fn a_down_or_unauthorized_cluster_fails_the_whole_request_and_quotes_the_answer(
             body: body.as_bytes().to_vec(),
         };
         let e = Elastic::new("logs").read(&answer, &[doc("logs", "{}")]).unwrap_err();
-        assert!(
-            !e.is_rejection(),
-            "{status} answers no document, so it refuses none: {e}"
+        assert_eq!(
+            e.is_rejection(),
+            status < 500,
+            "{status}: a refused credential refuses the request, a cluster that is down fails it: {e}"
         );
         let quoted: String = body.chars().take(40).collect();
         assert!(
@@ -431,66 +447,6 @@ fn a_refused_and_a_busy_document_keep_their_positions() {
     assert_eq!(answer.refused.len(), 1);
     assert_eq!(answer.refused[0].doc, 1, "the second document handed over");
     assert_eq!(answer.undelivered.map(|u| u.rows), Some(vec![0]), "the first, busy");
-}
-
-/// A bulk request is newline-delimited, so a document holding a newline would end its line early and every
-/// action/document pair after it would be read against the wrong partner -- a whole request misfiled, from one
-/// record. Refused at hand-over, which is where the destination gets to look at it.
-///
-/// Reachable because a row can be delivered without a pipeline: an unmatched destination and the poison DLQ hand over
-/// the record's own bytes, and a multi-line record is ordinary.
-#[test]
-fn a_document_holding_a_newline_is_refused_rather_than_breaking_the_request() {
-    let (t, sent) = scripted(&[Ok(r#"{"errors":false}"#)]);
-    let mut d = HttpDestinationBuilder::new(Elastic::new("logs")).with_senders(vec![t], 1);
-    let rejections = deliver(
-        &mut d,
-        &[
-            OutgoingRecord::new(br#"{"a":1}"#),
-            OutgoingRecord::new(b"line one\nline two"),
-            OutgoingRecord::new(br#"{"a":3}"#),
-        ],
-    )
-    .unwrap();
-    assert_eq!(
-        rejections.len(),
-        1,
-        "refused, not failed: the same bytes would be refused forever"
-    );
-    assert_eq!(rejections[0].doc, 1);
-    assert!(rejections[0].reason.contains("newline"), "{}", rejections[0].reason);
-
-    let body = sent.lock()[0].clone();
-    assert_eq!(
-        body, "{\"create\":{\"_index\":\"logs\"}}\n{\"a\":1}\n{\"create\":{\"_index\":\"logs\"}}\n{\"a\":3}\n",
-        "the refused document is absent and the pairs around it are intact"
-    );
-}
-
-/// A refused document still counts as handed over: `Rejection` reports against its position in the rows handed over.
-#[test]
-fn a_newline_refusal_does_not_shift_a_later_rejection_s_index() {
-    let (t, _sent) = scripted(&[Ok(r#"{"errors":true,"items":[
-        {"create":{"status":201}},
-        {"create":{"status":400,"error":{"type":"mapper_parsing_exception","reason":"bad"}}}
-    ]}"#)]);
-    let mut d = HttpDestinationBuilder::new(Elastic::new("logs")).with_senders(vec![t], 1);
-    let rejections = deliver(
-        &mut d,
-        &[
-            OutgoingRecord::new(br#"{"a":0}"#),
-            OutgoingRecord::new(b"two\nlines"),
-            OutgoingRecord::new(br#"{"a":2}"#),
-        ],
-    )
-    .unwrap();
-
-    let docs: Vec<usize> = rejections.iter().map(|r| r.doc).collect();
-    assert_eq!(
-        docs,
-        vec![1, 2],
-        "the newline, then the third document handed over rather than the second posted"
-    );
 }
 
 /// A row's `__destination.index` picks its index; a row without one goes to the

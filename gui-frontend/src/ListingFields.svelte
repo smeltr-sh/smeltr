@@ -16,6 +16,12 @@
     return (d.afterCommit ?? 'keep') === 'keep';
   }
 
+  /** `move` only beside a prefix: every key is under an empty one, so a moved key would be listed again. The load
+   * drops a leading `/`, so `/` is empty too. */
+  export function canMove(d: ListingSettings): boolean {
+    return (d.prefix ?? '').replace(/^\/+/, '') !== '';
+  }
+
   /** Absent is `everything`, so choosing it writes nothing. */
   export function setStart(d: ListingSettings, start: ListStart) {
     if (start === 'everything') delete d.start;
@@ -42,7 +48,7 @@
 <script lang="ts">
   import Field from './Field.svelte';
   import Nested from './Nested.svelte';
-  import { numberOrUnset } from './page';
+  import LimitedInput from './LimitedInput.svelte';
 
   let {
     value,
@@ -65,8 +71,7 @@
 {#if show === 'main'}
   <Field optional field="prefix" label="prefix">
     {#snippet help()}
-      Only {noun}s whose name in the {within} starts with it. It does not start with <code>/</code>.
-      Empty is the whole {within}.
+      Only {noun}s whose name in the {within} starts with it. Empty is the whole {within}.
     {/snippet}
     <input
       type="text"
@@ -89,16 +94,20 @@
     >
       <option value="keep">keep</option>
       <option value="delete">delete</option>
-      <option value="move">move</option>
+      <option value="move" disabled={!canMove(value)}>move</option>
     </select>
   </Field>
   {#if value.afterCommit === 'move'}
     <Nested>
       <Field required field="movePrefix" label="move prefix">
         {#snippet help()}
-          Where <code>move</code> puts {noun === 'object' ? 'an' : 'a'}
-          {noun}, in place of the prefix, and outside it. It does not start with <code>/</code>, and
-          ends in <code>/</code> when the prefix does or is empty, and only then.
+          Where {noun === 'object' ? 'an' : 'a'}
+          {noun} goes once it is read: its name with the prefix replaced by this. It does not start with
+          the prefix, or the {noun} would be listed again. For example, with the prefix
+          <code>incoming/</code>
+          and the move prefix
+          <code>done/</code>,
+          <code>incoming/a.log</code> moves to <code>done/a.log</code>.
         {/snippet}
         <input
           type="text"
@@ -128,11 +137,10 @@
       Seconds from the start of one listing to the start of the next. At least {LIMITS
         .pollIntervalSecs.min}.
     {/snippet}
-    <input
-      type="number"
-      min={LIMITS.pollIntervalSecs.min}
-      value={value.pollIntervalSecs ?? LIMITS.pollIntervalSecs.default}
-      oninput={(e) => (value.pollIntervalSecs = numberOrUnset(e.currentTarget))}
+    <LimitedInput
+      value={value.pollIntervalSecs}
+      limit={LIMITS.pollIntervalSecs}
+      onchange={(n) => (value.pollIntervalSecs = n)}
     />
   </Field>
 {/if}

@@ -8,6 +8,7 @@
 
 use serde_json::{Map, Value, json};
 
+use super::Fields;
 use crate::config_file::{Requirement, SchemaFieldDto};
 
 /// How much of a class becomes the schema.
@@ -49,12 +50,8 @@ const LISTED: [&str; 2] = ["metadata", "metadata.profiles"];
 /// The deepest `Cut::depth`. OCSF's objects name each other, so a cut has to stop somewhere.
 pub(crate) const DEEPEST: usize = 8;
 
-/// The most fields a cut may make. OCSF's objects hold each other, so a deep cut that takes optional attributes makes
-/// tens of thousands, more than a schema anyone reads.
-const MOST: usize = 10_000;
-
-/// The fields of the class `class` in `doc`, cut as `cut` says.
-pub(crate) fn read(doc: &Value, class: &str, cut: &Cut) -> Result<Vec<SchemaFieldDto>, String> {
+/// The fields of the class `class` in `doc`, cut as `cut` says, holding at most `most` bytes.
+pub(crate) fn read(doc: &Value, class: &str, cut: &Cut, most: usize) -> Result<Vec<SchemaFieldDto>, String> {
     if !(1..=DEEPEST).contains(&cut.depth) {
         return Err(format!("a depth is 1 to {DEEPEST}"));
     }
@@ -86,12 +83,18 @@ pub(crate) fn read(doc: &Value, class: &str, cut: &Cut) -> Result<Vec<SchemaFiel
         objects: doc.get("objects").and_then(Value::as_object),
         cut,
     };
-    let mut out = Vec::new();
+    let mut out = Fields::new(
+        most,
+        format!(
+            "the cut's fields would hold more than {}: take less depth or fewer requirements",
+            crate::config_file::bytes::exact(most)
+        ),
+    );
     reader.attributes(attributes, "", 1, &mut out)?;
-    if out.is_empty() {
+    if out.fields.is_empty() {
         return Err(format!("`{class}` has no attribute of the levels taken"));
     }
-    Ok(out)
+    Ok(out.fields)
 }
 
 /// How a schema read from `class` of `doc` with `cut` was read, for its description, so it can be read again the same
@@ -130,7 +133,7 @@ impl Reader<'_> {
         attributes: &Map<String, Value>,
         prefix: &str,
         depth: usize,
-        out: &mut Vec<SchemaFieldDto>,
+        out: &mut Fields,
     ) -> Result<(), String> {
         for (key, a) in attributes {
             let from = profiles(a);
@@ -177,12 +180,7 @@ impl Reader<'_> {
                     "json_t" => json!({ "type": "flattened" }).as_object().cloned(),
                     _ => None,
                 },
-            });
-            if out.len() > MOST {
-                return Err(format!(
-                    "the cut makes more than {MOST} fields: take less depth or fewer requirements"
-                ));
-            }
+            })?;
             if ty == "object_t" && (depth < self.cut.depth || listed) {
                 let name = a.get("object_type").and_then(Value::as_str).unwrap_or_default();
                 let inner = (self.objects.and_then(|o| o.get(name)))
@@ -210,6 +208,10 @@ impl Reader<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn read(doc: &Value, class: &str, cut: &Cut) -> Result<Vec<SchemaFieldDto>, String> {
+        super::read(doc, class, cut, crate::schema::MOST_SCHEMA_BYTES)
+    }
 
     fn doc() -> Value {
         serde_json::from_str(include_str!("../../tests/fixtures/ocsf-authentication.json")).unwrap()
@@ -408,8 +410,13 @@ mod tests {
     }
 
     #[test]
-    fn a_cut_that_makes_too_many_fields_is_refused() {
-        let held = json!({ "type": "object_t", "object_type": "o", "requirement": "required" });
+    fn a_cut_whose_fields_hold_more_than_the_most_they_may_is_refused() {
+        let held = json!({
+            "type": "object_t",
+            "object_type": "o",
+            "requirement": "required",
+            "description": "d".repeat(1 << 10),
+        });
         let attributes = json!({ "a": held, "b": held, "c": held, "d": held });
         let doc = json!({
             "classes": { "c": { "attributes": attributes } },
@@ -420,9 +427,9 @@ mod tests {
             ..Cut::default()
         };
         assert_eq!(
-            read(&doc, "c", &deep).unwrap_err(),
-            "the cut makes more than 10000 fields: take less depth or fewer requirements"
+            super::read(&doc, "c", &deep, 1 << 20).unwrap_err(),
+            "the cut's fields would hold more than 1 MiB: take less depth or fewer requirements"
         );
-        assert!(read(&doc, "c", &Cut::default()).is_ok());
+        assert!(super::read(&doc, "c", &Cut::default(), 1 << 20).is_ok());
     }
 }

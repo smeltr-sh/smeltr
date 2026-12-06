@@ -7,8 +7,8 @@
 use super::io::kafka::Offsets;
 use super::io::parquet::Columns;
 use super::io::{
-    BatchCompletion, BatchId, CommitMap, Destination, IoError, OwnedRecord, Rejection, RejectionKind, Source,
-    SourceRecord, TopicPartition, Undelivered, Unsent,
+    BatchCompletion, BatchId, CommitMap, Destination, IoError, OwnedRecord, Rejection, Source, SourceRecord,
+    TopicPartition, Undelivered, Unsent,
 };
 use super::plan::config::Payload;
 use super::sync::Mutex;
@@ -536,12 +536,7 @@ impl FakeDestination {
     pub fn reject_when_acknowledged(&self, docs: &[usize]) {
         self.0.lock().late_rejections = docs
             .iter()
-            .map(|&doc| Rejection {
-                doc,
-                reason: "fake refusal".into(),
-                kind: RejectionKind::Refused,
-                record: None,
-            })
+            .map(|&doc| Rejection::of(&[], doc, "fake refusal"))
             .collect();
     }
 
