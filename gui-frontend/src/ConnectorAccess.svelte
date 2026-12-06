@@ -105,6 +105,15 @@
       ...awsRole('A role to assume with the key, for resources in another account.', true),
     ],
   };
+  /** An AWS store's credentials: `unnamed`, what a config naming none signs in with, then the ones it can name. */
+  const awsCredentials = (
+    unnamed: Record<string, Credential>,
+    roleHelp: string,
+  ): Record<string, Credential> => ({
+    ...unnamed,
+    role: { label: 'an IAM role', fields: awsRole(roleHelp) },
+    accessKey: AWS_ACCESS_KEY,
+  });
   const AWS_AUTH_ENDPOINT = {
     key: 'authEndpoint',
     name: 'auth endpoint',
@@ -123,14 +132,10 @@
    * is what a config naming none has: a cloud's is the host's, which names nothing. An SFTP server has no host's
    * credential, so its config always names one. */
   export const CREDENTIALS: Record<AccessKind, Record<string, Credential>> = {
-    s3: {
-      host: { label: "each worker's credentials", fields: [] },
-      role: {
-        label: 'an IAM role',
-        fields: awsRole("The role to assume, with each worker's credentials."),
-      },
-      accessKey: AWS_ACCESS_KEY,
-    },
+    s3: awsCredentials(
+      { host: { label: "each worker's credentials", fields: [] } },
+      "The role to assume, with each worker's credentials.",
+    ),
     gcs: {
       host: { label: "each worker's Application Default Credentials", fields: [] },
       serviceAccountKey: {
@@ -189,16 +194,10 @@
       managedIdentity: AZURE_MANAGED_IDENTITY,
       servicePrincipal: AZURE_SERVICE_PRINCIPAL,
     },
-    iceberg: {
-      catalog: { label: "what the catalog vends, else each worker's credentials", fields: [] },
-      role: {
-        label: 'an IAM role',
-        fields: awsRole(
-          "The role to assume, with each worker's credentials, in place of what the catalog vends.",
-        ),
-      },
-      accessKey: AWS_ACCESS_KEY,
-    },
+    iceberg: awsCredentials(
+      { catalog: { label: "what the catalog vends, else each worker's credentials", fields: [] } },
+      "The role to assume, with each worker's credentials, in place of what the catalog vends.",
+    ),
   };
 
   /** The credential `d` names: the one whose required fields it carries the most of, the first on a tie, so a
