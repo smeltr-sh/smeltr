@@ -917,6 +917,12 @@ fn adds(transport: Transport, rows: u64, holds: u64, grows: f64) -> f64 {
     seeded + if transport.to == Out::Kafka { grows } else { 0.0 }
 }
 
+/// The records a run's output is checked for: its `rows`, or, for an input pushed at no more than `ceiling` records a
+/// second, which never runs out, what [`seeded`] gives for that speed and the longest warm-up, if that is more.
+fn grows_to(rows: u64, ceiling: Option<f64>) -> u64 {
+    ceiling.map_or(rows, |c| rows.max(seeded(c, MOST_WARM)))
+}
+
 /// Each engine warms for at least this long, and for a tenth of its records if that takes longer: the JVM engines compile
 /// their hot paths as they run.
 const WARM: Duration = Duration::from_secs(20);
@@ -2848,7 +2854,8 @@ fn speed() {
                             if let (Some(broker), true) = (&services.broker, t.kafka()) {
                                 let grown = grows.iter().find(|g| same(g.0, (w, t))).map_or(1.0, |g| g.1);
                                 let holds = broker.holds(&Corpus::Input(rows).topic(w.records));
-                                broker.fits(&run, w.records, rows, adds(t, rows, holds, grown));
+                                let ceiling = ceiling_of(w, t).filter(|_| t.from.push(e).is_some());
+                                broker.fits(&run, w.records, grows_to(rows, ceiling), adds(t, rows, holds, grown));
                             }
                             time(e, (w, t), &run, &on(n), &rest, &services, rows)
                         }))
@@ -3901,6 +3908,15 @@ mod tests {
             seeded(fast, Duration::from_secs(60))
         );
         assert_eq!(rows_for(&speeds, (one.0, s3), Engine::Smeltr, 2), rows());
+    }
+
+    /// A run from a pushed input is checked for what its sender's ceiling gives for the longest warm-up; any other, for
+    /// its own records.
+    #[test]
+    fn a_pushed_runs_output_is_checked_for_what_its_sender_can_push() {
+        assert_eq!(grows_to(FIRST_ROWS, None), FIRST_ROWS);
+        assert_eq!(grows_to(FIRST_ROWS, Some(10_000.0)), 1_937_500);
+        assert_eq!(grows_to(10_000_000, Some(10_000.0)), 10_000_000);
     }
 
     /// A timed run swung when one slice is past `SLICE_WITHIN` of the median slice, whether it stalled, climbed or
