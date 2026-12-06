@@ -753,12 +753,21 @@ pub(crate) fn write_json_string(s: &[u8], out: &mut Vec<u8>) {
 
 /// The length of what [`write_json_string`] writes for `s`, quotes included.
 pub(crate) fn json_string_len(s: &str) -> usize {
-    let escaped = |b: &u8| match b {
-        b'"' | b'\\' | 0x08 | 0x0C | b'\n' | b'\r' | b'\t' => 2,
-        0x00..=0x1F => 6,
-        _ => 1,
-    };
-    2 + s.as_bytes().iter().map(escaped).sum::<usize>()
+    let escaped = |b: u8| short_escape(b).map_or(if b < 0x20 { 6 } else { 1 }, |_| 2);
+    2 + s.bytes().map(escaped).sum::<usize>()
+}
+
+/// The byte JSON writes after a backslash to escape `b` in two bytes, as `n` for `\n`; `None` for any other byte.
+fn short_escape(b: u8) -> Option<u8> {
+    Some(match b {
+        b'"' | b'\\' => b,
+        0x08 => b'b',
+        0x0C => b'f',
+        b'\n' => b'n',
+        b'\r' => b'r',
+        b'\t' => b't',
+        _ => return None,
+    })
 }
 
 /// `s`'s characters as a JSON string holds them, escaped, without the quotes.
@@ -776,28 +785,22 @@ fn write_json_chars(s: &[u8], out: &mut Vec<u8>) {
             }
         }
         let b = s[i];
-        let escaped: &[u8] = match b {
-            b'"' => b"\\\"",
-            b'\\' => b"\\\\",
-            0x08 => b"\\b",
-            0x0C => b"\\f",
-            b'\n' => b"\\n",
-            b'\r' => b"\\r",
-            b'\t' => b"\\t",
-            0x00..=0x1F => {
+        let escaped = match short_escape(b) {
+            Some(byte) => [b'\\', byte],
+            None if b < 0x20 => {
                 out.extend_from_slice(&s[clean..i]);
                 write!(out, "\\u{b:04x}").unwrap();
                 i += 1;
                 clean = i;
                 continue;
             }
-            _ => {
+            None => {
                 i += 1;
                 continue;
             }
         };
         out.extend_from_slice(&s[clean..i]);
-        out.extend_from_slice(escaped);
+        out.extend_from_slice(&escaped);
         i += 1;
         clean = i;
     }
