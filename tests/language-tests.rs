@@ -379,7 +379,7 @@ cases! {
         [r#"{"a": "x", "v": NaN}"#], Rows(&[(r#"{"k": "NaN"}"#, Some(r#"_raw.a is "x", which could not parse as i64 in a"#))]);
     a_typed_catch_binds_the_first_kind_it_names: r#"k: str = null; b: bool = false; try { Object.assign($, json(_raw)) } catch (e: KeyContradiction) { k = e.kind; b = test(e.message, /^_raw\.a contradicts/); }"#,
         [r#"{"a": 1, "a": 2, "v": NaN}"#], Rows(&[(r#"{"k": "KeyContradiction", "b": true}"#, Some("_raw held a number no f64 holds"))]);
-    // A pin: with no prior, the write was already guarded.
+    // With no prior value, `a` was already written under the guard; this keeps it so.
     a_failed_parse_writes_no_declared_field: r#"a: i64; try { Object.assign($, json(_raw)) } catch (e) { c = 1; }"#,
         [r#"{"a": 5,"#], Rows(&[(r#"{"c": 1}"#, None)]);
     a_failed_parse_merges_no_undeclared_key: r#"try { Object.assign($, json(_raw)) } catch (e) { c = 1; }"#,

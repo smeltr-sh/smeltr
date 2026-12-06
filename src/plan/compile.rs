@@ -2978,8 +2978,9 @@ impl Compiler<'_> {
         let named: Vec<(String, &ParseObject)> = objects.iter().map(|o| (tree::join(target, &o.name), o)).collect();
         for (name, o) in named.iter().filter(|(n, _)| !new.contains(&n)) {
             match guard.filter(|_| self.tries > 0) {
-                // A row the parse fails on leaves the `try`'s guard only once the parse has run, so the keys it laid
-                // there go back to the prior after it: a write whose value fails does not happen.
+                // The parse runs before a row it fails on leaves the `try`'s guard, so that row has laid its keys in
+                // the object by then: they go back to what the object held before, as a write whose value fails does
+                // not happen.
                 Some(guard) => {
                     let field = |ty, slot| Ir::new(ty, Span::default(), IrKind::Field(slot));
                     let null = Ir::new(DataType::Variant, Span::default(), IrKind::Literal(Value::Null));
