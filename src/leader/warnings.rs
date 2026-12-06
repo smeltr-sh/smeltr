@@ -988,11 +988,7 @@ fn sender_of(subject: &str) -> Option<(String, String, Sender)> {
 /// cause on each, and each cause is its own fact, since each is cleared its own way. When more than one worker
 /// gives the same cause, the lexicographically first `(worker, thread)` gives the reason: an arbitrary but
 /// deterministic tie-break, since the registry gives no other order to prefer.
-fn blocked_sources(
-    snapshot: &[ThreadHealth],
-    heartbeat_interval: Duration,
-) -> HashMap<(String, String, BlockCause), String> {
-    let stale_after = stale_after_ms(heartbeat_interval);
+fn blocked_sources(snapshot: &[ThreadHealth], stale_after: i64) -> HashMap<(String, String, BlockCause), String> {
     let mut threads: Vec<&ThreadHealth> = snapshot.iter().filter(|t| is_current(t, stale_after)).collect();
     threads.sort_by(|a, b| (&a.worker_id, &a.report.thread_id).cmp(&(&b.worker_id, &b.report.thread_id)));
 
@@ -1059,8 +1055,7 @@ pub fn holding_for_capture(
 /// with the error text as the source kind worded it. Same shape as [`blocked_sources`], including the group-scoped key
 /// and the tie-break: this is a present-or-absent fact, not a history, so a source that has recovered since simply
 /// stops reporting it.
-fn unreachable_sources(snapshot: &[ThreadHealth], heartbeat_interval: Duration) -> HashMap<(String, String), String> {
-    let stale_after = stale_after_ms(heartbeat_interval);
+fn unreachable_sources(snapshot: &[ThreadHealth], stale_after: i64) -> HashMap<(String, String), String> {
     let mut threads: Vec<&ThreadHealth> = snapshot.iter().filter(|t| is_current(t, stale_after)).collect();
     threads.sort_by(|a, b| (&a.worker_id, &a.report.thread_id).cmp(&(&b.worker_id, &b.report.thread_id)));
 
@@ -1192,7 +1187,8 @@ fn workers_reporting(
 /// here too, since the fact's own metric carries the same label; this is the denominator [`spread_clause`] reads
 /// against. Approximate in one direction only: a reader or egress thread reports many metrics under ordinary
 /// operation (E4's own connectivity check among them), so a worker genuinely running the object and reporting
-/// nothing about it at all in one heartbeat window is not expected.
+/// nothing about it at all in one heartbeat window is not expected. A row with no thread kind runs nothing: it holds
+/// registry samples under a thread id that no thread runs (see `unreachable_destinations`).
 fn workers_running(
     snapshot: &[ThreadHealth],
     group: &str,
@@ -1202,7 +1198,7 @@ fn workers_running(
 ) -> HashSet<String> {
     snapshot
         .iter()
-        .filter(|t| t.report.group_id == group && is_current(t, stale_after))
+        .filter(|t| t.report.group_id == group && is_current(t, stale_after) && t.report.kind.is_some())
         .filter(|t| {
             t.report
                 .metrics
@@ -1281,14 +1277,15 @@ pub(crate) fn currently_active_facts(
     heartbeat_interval: Duration,
     deployed_groups: &HashSet<String>,
 ) -> HashSet<FactKey> {
+    let stale_after = stale_after_ms(heartbeat_interval);
     let mut active = HashSet::new();
     active.extend(
-        blocked_sources(snapshot, heartbeat_interval)
+        blocked_sources(snapshot, stale_after)
             .into_keys()
             .map(|(group, id, cause)| FactKey::new(block_condition(cause).0, scoped_subject(&group, &id))),
     );
     active.extend(
-        unreachable_sources(snapshot, heartbeat_interval)
+        unreachable_sources(snapshot, stale_after)
             .into_keys()
             .map(|(group, id)| FactKey::new(Condition::SourceUnreachable, scoped_subject(&group, &id))),
     );
@@ -1578,12 +1575,8 @@ None, Severity::Warning, None, format!(
 /// refused, or a destination it waits on. The message is the reader's own reason, unchanged: it already names the fix
 /// (`Reader::blocked_fact`). It says nothing of how many workers show it: records or a destination block a source,
 /// never a host, and only a worker holding the records can block on them.
-fn source_blocked(
-    snapshot: &[ThreadHealth],
-    starts: &HashMap<FactKey, i64>,
-    heartbeat_interval: Duration,
-) -> Vec<Warning> {
-    let mut out: Vec<Warning> = blocked_sources(snapshot, heartbeat_interval)
+fn source_blocked(snapshot: &[ThreadHealth], starts: &HashMap<FactKey, i64>, stale_after: i64) -> Vec<Warning> {
+    let mut out: Vec<Warning> = blocked_sources(snapshot, stale_after)
         .into_iter()
         .map(|((group, source_id, cause), reason)| {
             let (condition, severity) = block_condition(cause);
@@ -1621,13 +1614,8 @@ fn source_blocked(
 /// read is not delivering data at all, the same standing `SourceBlocked` gets. The fix suggestion is generic (the
 /// source kind's own reason is quoted first) because the underlying causes share one remedy: check what the source
 /// is configured to reach, and whether the network between here and it agrees.
-fn source_unreachable(
-    snapshot: &[ThreadHealth],
-    starts: &HashMap<FactKey, i64>,
-    heartbeat_interval: Duration,
-) -> Vec<Warning> {
-    let stale_after = stale_after_ms(heartbeat_interval);
-    let mut out: Vec<Warning> = unreachable_sources(snapshot, heartbeat_interval)
+fn source_unreachable(snapshot: &[ThreadHealth], starts: &HashMap<FactKey, i64>, stale_after: i64) -> Vec<Warning> {
+    let mut out: Vec<Warning> = unreachable_sources(snapshot, stale_after)
         .into_iter()
         .map(|((group, source_id), reason)| {
             let since_millis = starts
@@ -1765,31 +1753,6 @@ fn workers_destination_unhealthy(
         .collect()
 }
 
-/// The workers in `group` that currently run an egress thread for `dest_id`: the denominator of
-/// [`destination_unreachable`]'s spread clause, so "1 of 2" means two workers run this destination now, not two that
-/// once did. Unlike the shared `workers_running`, it counts only `Egress` threads: the registry gauge the clause is
-/// read against comes in a current heartbeat under a thread id that no thread runs (see `unreachable_destinations`).
-fn workers_running_destination(
-    snapshot: &[ThreadHealth],
-    group: &str,
-    dest_id: &str,
-    stale_after: i64,
-) -> HashSet<String> {
-    snapshot
-        .iter()
-        .filter(|t| {
-            t.report.group_id == group && is_current(t, stale_after) && t.report.kind == Some(ThreadKind::Egress)
-        })
-        .filter(|t| {
-            t.report
-                .metrics
-                .iter()
-                .any(|m| label(&m.labels, "destination") == Some(dest_id))
-        })
-        .map(|t| t.worker_id.clone())
-        .collect()
-}
-
 /// A destination no worker running it can currently reach at all: distinct from [`destination_refusing`], which is
 /// the destination examining a record and rejecting it -- this is failing the connection before any record is sent,
 /// `egress`'s own mirror of `SourceUnreachable`. `Failed`, the same standing `DestinationRefusing` gets: a
@@ -1814,7 +1777,7 @@ fn destination_unreachable(
                 ))
                 .copied();
             let reporting = workers_destination_unhealthy(snapshot, &group, &dest_id, stale_after).len();
-            let running = workers_running_destination(snapshot, &group, &dest_id, stale_after).len();
+            let running = workers_running(snapshot, &group, "destination", &dest_id, stale_after).len();
             Warning::new(
                 Condition::DestinationUnreachable,
                 SubjectKind::Destination,
@@ -1977,12 +1940,12 @@ fn outside_normal<'a>(
     snapshot: &[ThreadHealth],
     heartbeat_interval: Duration,
 ) -> Vec<(&'a throughput::Reading, throughput::Outside)> {
-    let blocked: HashSet<(String, String)> = blocked_sources(snapshot, heartbeat_interval)
+    let stale_after = stale_after_ms(heartbeat_interval);
+    let blocked: HashSet<(String, String)> = blocked_sources(snapshot, stale_after)
         .into_keys()
         .map(|(group, id, _)| (group, id))
-        .chain(unreachable_sources(snapshot, heartbeat_interval).into_keys())
+        .chain(unreachable_sources(snapshot, stale_after).into_keys())
         .collect();
-    let stale_after = stale_after_ms(heartbeat_interval);
     readings
         .iter()
         .filter(|r| !blocked.contains(&(r.group.clone(), r.source.clone())))
@@ -2779,8 +2742,8 @@ pub(crate) fn derive(
     let deployed_groups: HashSet<String> = deployed.keys().cloned().collect();
     let mut out = worker_silent(snapshot, credentials, now_ms, heartbeat_interval);
     out.extend(enrolled_never_heartbeating(snapshot, credentials));
-    out.extend(source_blocked(snapshot, starts, heartbeat_interval));
-    out.extend(source_unreachable(snapshot, starts, heartbeat_interval));
+    out.extend(source_blocked(snapshot, starts, stale_after_ms(heartbeat_interval)));
+    out.extend(source_unreachable(snapshot, starts, stale_after_ms(heartbeat_interval)));
     out.extend(destination_refusing(snapshot, starts, now_ms, heartbeat_interval));
     out.extend(destination_unreachable(snapshot, starts, heartbeat_interval));
     out.extend(lag_climbing(series_store, now_ms));
@@ -3737,7 +3700,7 @@ mod tests {
     }
 
     /// Like [`thread_health`], but tagged as the egress thread it needs to be to count toward `DESTINATION_HEALTHY`
-    /// ([`unreachable_destinations`], [`workers_destination_unhealthy`], [`workers_running_destination`] all require it).
+    /// ([`unreachable_destinations`], [`workers_destination_unhealthy`] both require it).
     fn egress_thread_health(
         worker_id: &str,
         thread_id: &str,
@@ -6260,12 +6223,25 @@ mod tests {
         );
     }
 
-    /// The registry keeps the row of a source's thread after the worker stops it; the spread clause counts only the
-    /// workers that run the source now.
+    /// The registry keeps the row of a source's thread after the worker stops it, and a heartbeat carries registry
+    /// samples under a thread id that no thread runs; the spread clause counts neither, only the workers that run the
+    /// source now.
     #[test]
     fn a_source_unreachables_spread_counts_only_workers_running_it_now() {
         let stale_ago = stale_after_ms(INTERVAL) as u64 + 1;
+        let mut leftover = thread_health(
+            "w3",
+            "reader-orders",
+            0,
+            vec![MetricSampleDto {
+                metric: "smeltr_source_records_total".to_string(),
+                labels: vec![("source".to_string(), "orders".to_string())],
+                value: MetricValueDto::Gauge(1.0),
+            }],
+        );
+        leftover.report.kind = None;
         let snapshot = vec![
+            leftover,
             thread_health("w1", "reader-orders", 0, vec![unreachable_metric("orders", "refused")]),
             thread_health(
                 "w2",
