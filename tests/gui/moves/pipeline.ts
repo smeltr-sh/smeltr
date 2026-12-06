@@ -839,7 +839,7 @@ function ranBy(steps: StepModel[], id: string, including: boolean): Set<string> 
 function brokenSteps(model: Model): string[] {
   const all = flat(model.editing);
   const top = new Set(model.editing.map((s) => s.id));
-  const yes: string[] = [];
+  const broken: string[] = [];
   for (const s of all) {
     if (!(s.type === 'remove' || s.type === 'unroll' || s.type === 'rename') || s.disabled)
       continue;
@@ -849,7 +849,7 @@ function brokenSteps(model: Model): string[] {
       const last = before.findLast(
         (c) => (c.type === 'call' && c.pipeline === ARRAY_CALLEE) || c.type === 'unroll',
       );
-      if (!top.has(s.id) || last?.type !== 'call' || !top.has(last.id)) yes.push(s.id);
+      if (!top.has(s.id) || last?.type !== 'call' || !top.has(last.id)) broken.push(s.id);
       continue;
     }
     const made = (f: string) => {
@@ -860,9 +860,9 @@ function brokenSteps(model: Model): string[] {
       );
       return f === '_raw' || last?.type === 'call';
     };
-    if (!(s.type === 'rename' ? made(s.from) : s.fields.every(made))) yes.push(s.id);
+    if (!(s.type === 'rename' ? made(s.from) : s.fields.every(made))) broken.push(s.id);
   }
-  return yes;
+  return broken;
 }
 
 const brokenStep = (model: Model): string | null => brokenSteps(model)[0] ?? null;
