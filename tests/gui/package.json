@@ -6,7 +6,7 @@
     "test": "playwright test",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "check": "tsc -p . && prettier --check ."
+    "check": "tsc -p . && npm run format:check"
   },
   "devDependencies": {
     "@playwright/test": "1.63.0",

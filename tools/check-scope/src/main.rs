@@ -8,8 +8,8 @@
 //!   its name (`src/io/kafka.rs` picks `kafka_tests`), and the tests whose source names its path. One under
 //!   `src/bin/` picks the binaries' tests and the tests that launch the binary.
 //! - A `tests/` file picks its integration module or its own test target. One the targets share picks all of them.
-//! - The GUI and its Playwright tests under `tests/gui/` pick the GUI's checks. The site picks its own and the tests that hold it to the engine; a site path the GUI
-//!   or `tools/frontends.json` names runs everything.
+//! - The GUI and its Playwright tests under `tests/gui/` pick the GUI's checks. The site picks its own and the tests
+//!   that hold it to the engine; a site path the GUI or `tools/frontends.json` names runs everything.
 //! - A crate under `tools/` picks its own tests.
 //! - `Cargo.toml`, `Cargo.lock`, `deny.toml`, `build.rs` and `tools/frontends.json` pick every Rust test; the first
 //!   three add `cargo deny`.
