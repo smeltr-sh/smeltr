@@ -203,12 +203,13 @@ export type Move = {
 /** A rate the GUI prints that is above zero. */
 const MOVING = /(0\.\d*[1-9]|[1-9][\d.]*) rows\/s/;
 
-/** The metrics sources the fleet runs with no route, which no edit has routed since. */
+/** The metrics sources the fleet runs with no route, which the branch still holds and no edit has routed since. */
 const streamless = (w: World) => {
   const running = w.deploys[w.running].config;
   return running.sources.filter(
     (s) =>
       s.startsWith('src-') &&
+      w.editing.sources.includes(s) &&
       !running.routes.some((r) => r.source === s) &&
       !w.editing.routes.some((r) => r.source === s),
   );
@@ -867,7 +868,7 @@ const duplicateDestination: Move = {
     const original = rng.pick(world.editing.destinations);
     const id = `${original.split('-')[0]}-${world.made++}`;
     await goto(page, leader, '#/build/destinations');
-    await page.getByRole('button', { name: `More actions for ${original}` }).click();
+    await page.getByRole('button', { name: `More actions for ${original}`, exact: true }).click();
     await page.getByRole('button', { name: 'Duplicate', exact: true }).click();
     const form = page.getByRole('dialog', { name: /^new .* destination$/ });
     const idField = form.getByRole('textbox', { name: 'id', exact: true });
@@ -912,7 +913,9 @@ async function thereAndBack(
     await saveBy(j, go, () => expect(dialog).toBeHidden());
     // A group's page lists what `shared` declares too, so only `shared`'s own page loses the row.
     if (to !== 'shared')
-      await expect(page.getByRole('button', { name: `More actions for ${name}` })).toHaveCount(0);
+      await expect(
+        page.getByRole('button', { name: `More actions for ${name}`, exact: true }),
+      ).toHaveCount(0);
     expect(await holds(to), `${name} moved to ${to}`).toEqual(held);
     expect(await holds(from), `${from} keeps none of it`).toEqual(none);
     await editingIsSaved(j);
@@ -2536,6 +2539,117 @@ const editSample: Move = {
   },
 };
 
+/** A kind of object a remove move takes out of the branch: where its page is, which of it the world holds, the
+ * routes that still name one, and what goes from the world with it. */
+type Removable = {
+  kind: 'source' | 'destination' | 'pipeline' | 'lookup table' | 'route';
+  at: string;
+  ids: (w: World) => string[];
+  routes: (w: World, id: string) => Config['routes'];
+  take: (c: Config, id: string) => void;
+};
+
+const REMOVABLES: readonly Removable[] = [
+  {
+    kind: 'source',
+    at: '#/build/sources',
+    ids: (w) => w.editing.sources,
+    routes: (w, id) => w.editing.routes.filter((r) => r.source === id),
+    take: (c, id) => (c.sources = c.sources.filter((s) => s !== id)),
+  },
+  {
+    kind: 'destination',
+    at: '#/build/destinations',
+    ids: (w) => w.editing.destinations,
+    routes: (w, id) => w.editing.routes.filter((r) => r.to === id),
+    take: (c, id) => (c.destinations = c.destinations.filter((d) => d !== id)),
+  },
+  {
+    kind: 'pipeline',
+    at: '#/build/pipelines',
+    ids: (w) => w.editing.pipelines,
+    routes: (w, id) => w.editing.routes.filter((r) => r.pipeline === id),
+    take: (c, id) => {
+      const of = (ps: string) => ps.startsWith(`${id}:`);
+      c.pipelines = c.pipelines.filter((p) => p !== id);
+      c.steps = c.steps.filter((s) => !of(s));
+      c.produces = c.produces.filter((p) => !of(p));
+      c.parses = c.parses.filter((p) => p !== id);
+    },
+  },
+  {
+    kind: 'lookup table',
+    at: '#/build/lookups',
+    ids: (w) => w.editing.lookups,
+    // No move's step looks a table up.
+    routes: () => [],
+    take: (c, id) => (c.lookups = c.lookups.filter((l) => l !== id)),
+  },
+  {
+    // The routes page holds a source's routes on one card, and removes them together.
+    kind: 'route',
+    at: '#/build/routes',
+    ids: (w) => [...new Set(w.editing.routes.map((r) => r.source))],
+    routes: () => [],
+    take: (c, id) => (c.routes = c.routes.filter((r) => r.source !== id)),
+  },
+];
+
+/** Removes an object of `r`'s kind from its page. One a route still names, the leader refuses to save, and the edit is
+ * discarded; this is drawn only on a branch already saved, so the refused save names none. */
+function removeMove(r: Removable): Move {
+  const named = (w: World) => r.ids(w).filter((id) => r.routes(w, id).length);
+  const free = (w: World) => r.ids(w).filter((id) => !r.routes(w, id).length);
+  return {
+    name: `remove-${r.kind.replace(' ', '-')}`,
+    weight: (w) =>
+      w.password && (free(w).length || (w.branch !== null && w.branchSaved && named(w).length))
+        ? 1
+        : 0,
+    run: async (j) => {
+      const { page, leader, rng, world } = j;
+      const refused = world.branch !== null && world.branchSaved && named(world).length > 0;
+      const id = rng.pick(
+        refused && (!free(world).length || rng.chance(2)) ? named(world) : free(world),
+      );
+      const routes = r.routes(world, id);
+      const before = routes.length ? await configOn(await j.truth(), world.branch!) : null;
+      await goto(page, leader, r.at);
+      if (r.kind === 'lookup table')
+        await page.getByRole('button', { name: new RegExp(`^${id}\\b`) }).click();
+      await openRowMenu(page, `More actions for ${id}`);
+      if (r.kind === 'pipeline') {
+        // Deleting saves at once.
+        await page.getByRole('button', { name: 'Delete', exact: true }).click();
+        const ask = page.getByRole('dialog', { name: 'delete pipeline' });
+        const go = ask.getByRole('button', { name: 'Delete' });
+        if (routes.length) await go.click();
+        else await saveBy(j, go, () => expect(ask).toBeHidden());
+      } else {
+        await page.getByRole('button', { name: 'Remove', exact: true }).click();
+        if (!routes.length) await save(j, unsaved(page));
+      }
+      if (before) {
+        // The leader says which route names it, and holds what it held.
+        if (r.kind !== 'pipeline')
+          await page.getByRole('button', { name: 'Save', exact: true }).click();
+        await expect(
+          page.getByRole('alert').filter({ hasText: `references unknown ${r.kind}` }),
+        ).toBeVisible();
+        if (r.kind !== 'pipeline') {
+          await page.getByRole('button', { name: 'Discard' }).click();
+          await unsaved(page)();
+        }
+        expect(await configOn(await j.truth(), world.branch!)).toEqual(before);
+        return `remove ${r.kind} ${id}, refused while ${routes.length} route(s) name it`;
+      }
+      r.take(world.editing, id);
+      await editingIsSaved(j);
+      return `remove ${r.kind} ${id}`;
+    },
+  };
+}
+
 const deleteSample: Move = {
   name: 'delete-sample',
   weight: (w) => (pasted(w).length ? 1 : 0),
@@ -3924,6 +4038,7 @@ export const MOVES: readonly Move[] = [
   pasteSample,
   editSample,
   deleteSample,
+  ...REMOVABLES.map(removeMove),
   saveOutputSample,
   capture,
   saveInputSample,
