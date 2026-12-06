@@ -25,6 +25,7 @@
 </script>
 
 <script lang="ts">
+  import Ticked from './Ticked.svelte';
   import type { Component, Snippet } from 'svelte';
   import Help from './Help.svelte';
   import Locked from './Locked.svelte';
@@ -137,7 +138,7 @@
     <Locked><label>{@render name()}{@render children()}</label></Locked>
   {/if}
   {#if message}
-    <span class="error" role="alert"><StateMark state="error" /> {message}</span>
+    <span class="error" role="alert"><StateMark state="error" /> <Ticked text={message} /></span>
   {:else if warning}
     <span class="warning" role="status"><StateMark state="warning" /> {warning}</span>
   {:else if note}

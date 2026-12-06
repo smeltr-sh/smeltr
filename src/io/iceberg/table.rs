@@ -399,14 +399,14 @@ fn spec_of(terms: &[String], schema: &Schema) -> Result<PartitionSpec, String> {
         .map(|(term, field_id)| {
             let (transform, path) = partition_term(term)?;
             let source = column_id(&schema.fields, &path)
-                .ok_or_else(|| format!("partitionBy names {}, which the record lacks", path.join(".")))?;
+                .ok_or_else(|| format!("`partition by` names {}, which the record lacks", path.join(".")))?;
             let Some(Type::Primitive(source_type)) = schema.field(source).map(|f| &f.field_type) else {
                 return Err(format!(
-                    "partitionBy term {term:?}: {} is no primitive column",
+                    "`partition by` term {term:?}: {} is no primitive column",
                     path.join(".")
                 ));
             };
-            result_type(&transform, source_type).map_err(|e| format!("partitionBy term {term:?}: {e}"))?;
+            result_type(&transform, source_type).map_err(|e| format!("`partition by` term {term:?}: {e}"))?;
             Ok(PartitionField {
                 name: partition_name(&transform, &path),
                 transform,

@@ -209,7 +209,11 @@ each in a variant column of its own, named by its key; or not at all. A key's
 own column is added the first time the key arrives, and stays: a file closes
 and the next opens with it, a table adds it to its schema, and a Kafka
 destination registers the wider schema. Each new key costs a file closed early
-or a schema change, and a column kept from then on. A config is refused at load if a declared field has that column's
+or a schema change, and a column kept from then on. A table can hold a string
+column named for a key before the key arrives, and partition on it: a row's
+partition is then the key's value as a string, or the column's write default
+where the row lacks the key or holds null for it.
+A config is refused at load if a declared field has that column's
 name, or if an open object with no fields drops its unclaimed fields and so
 writes nothing.
 

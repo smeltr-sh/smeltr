@@ -26,6 +26,7 @@
 </script>
 
 <script lang="ts">
+  import Ticked from './Ticked.svelte';
   import Button, { FIRST_PAGE, LAST_PAGE } from './Button.svelte';
   import { chartRange, type SourceGap } from './map';
   import {
@@ -482,7 +483,7 @@
   {#each failures as w (w.condition)}
     <p class="banner alarm">
       {conditionLabel(w.condition)}
-      <Help label={conditionLabel(w.condition)}>{w.message}</Help>
+      <Help label={conditionLabel(w.condition)}><Ticked text={w.message} /></Help>
     </p>
   {/each}
   {#if queue && queue.nearCapacity > 0}
@@ -494,7 +495,7 @@
   {#each lesser as w (w.condition)}
     <p class="banner warn">
       {conditionLabel(w.condition)}
-      <Help label={conditionLabel(w.condition)}>{w.message}</Help>
+      <Help label={conditionLabel(w.condition)}><Ticked text={w.message} /></Help>
     </p>
   {/each}
   {#if stale && failures.length + lesser.length === 0 && !queue?.nearCapacity}
@@ -547,7 +548,7 @@
   {:else if answer && !answer.ok}
     <ul class="problems">
       {#each answer.errors as e}
-        <li>{e.message}</li>
+        <li><Ticked text={e.message} /></li>
       {/each}
     </ul>
   {:else if shown === 'overview'}

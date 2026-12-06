@@ -1,7 +1,7 @@
 //! Classic checkpoints: the table's state at one version, in one Parquet file.
 //!
-//! The writer whose commit reaches `delta.checkpointInterval` checkpoints that version, from the newest checkpoint in
-//! the log before it:
+//! Once a multiple of `delta.checkpointInterval` has passed since the newest checkpoint, whichever writer commits next
+//! checkpoints its version, from the newest checkpoint in the log before it:
 //!
 //! ```mermaid
 //! flowchart LR
@@ -61,14 +61,17 @@ const FOOTER_GUESS: u64 = 64 * 1024;
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
-/// Whether `version` of a table with `metadata` is one to checkpoint.
-pub(crate) fn due(metadata: &Metadata, version: i64) -> bool {
-    let interval = metadata
+/// Whether `snapshot` is one to checkpoint: a multiple of the table's interval has passed since its newest
+/// checkpoint. Every commit counts, so a due version taken by another writer, or by a commit that writes no file, is
+/// checkpointed by this writer's next.
+pub(crate) fn due(snapshot: &Snapshot) -> bool {
+    let interval = (snapshot.metadata)
         .property("delta.checkpointInterval")
         .and_then(|v| v.trim().parse::<i64>().ok())
         .filter(|&v| v > 0)
         .unwrap_or(10);
-    version > 0 && version % interval == 0
+    let since = snapshot.checkpoint.as_ref().map_or(0, |c| c.version);
+    snapshot.version / interval > since / interval
 }
 
 /// Writes the checkpoint of `snapshot`'s version, then deletes what the table's log retention lets go. Gives the
@@ -1128,23 +1131,36 @@ mod tests {
     }
 
     #[test]
-    fn every_tenth_version_is_checkpointed_unless_the_table_sets_its_interval_and_version_0_never_is() {
-        let default = metadata(&[]);
-        assert!(!due(&default, 0));
-        assert!(!due(&default, 9));
-        assert!(due(&default, 10));
-        assert!(due(&default, 20));
-        let three = metadata(&[("delta.checkpointInterval", "3")]);
-        assert!(!due(&three, 0));
-        assert!(!due(&three, 2));
-        assert!(due(&three, 3));
-        assert!(!due(&three, 10));
-        let every = metadata(&[("delta.checkpointInterval", "1")]);
-        assert!(!due(&every, 0));
-        assert!(due(&every, 1));
-        let nonsense = metadata(&[("delta.checkpointInterval", "0")]);
-        assert!(due(&nonsense, 10));
-        assert!(!due(&nonsense, 3));
+    fn a_checkpoint_is_due_once_a_multiple_of_the_interval_passes_since_the_newest_and_never_at_version_0() {
+        let (_, log) = table();
+        create(&log, &[], &[]);
+        let base = load(&log);
+        let due_at = |config: &[(&str, &str)], checkpointed: Option<i64>, version: i64| {
+            let mut snapshot = base.clone();
+            snapshot.metadata = metadata(config);
+            snapshot.checkpoint = checkpointed.map(|version| Checkpoint {
+                version,
+                files: Vec::new(),
+                sidecars: Vec::new(),
+            });
+            snapshot.version = version;
+            due(&snapshot)
+        };
+        assert!(!due_at(&[], None, 0));
+        assert!(!due_at(&[], None, 9));
+        assert!(due_at(&[], None, 10));
+        assert!(!due_at(&[], Some(10), 19));
+        assert!(due_at(&[], Some(10), 20));
+        let three = [("delta.checkpointInterval", "3")];
+        assert!(!due_at(&three, None, 2));
+        assert!(due_at(&three, None, 3));
+        assert!(!due_at(&three, Some(3), 5));
+        // Version 3 went to a commit that wrote no file, such as a reservation of identity values.
+        assert!(due_at(&three, None, 4));
+        assert!(due_at(&[("delta.checkpointInterval", "1")], None, 1));
+        let nonsense = [("delta.checkpointInterval", "0")];
+        assert!(due_at(&nonsense, None, 10));
+        assert!(!due_at(&nonsense, None, 3));
     }
 
     #[test]

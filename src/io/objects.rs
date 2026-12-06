@@ -1478,7 +1478,7 @@ mod tests {
                     held.push(stream);
                     let _ = waiting.send(());
                 } else {
-                    let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+                    let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
                     std::io::Write::write_all(&mut stream, answer).unwrap();
                 }
             }
