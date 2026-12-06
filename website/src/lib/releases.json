@@ -221,12 +221,28 @@
             "prs": [1213]
           },
           {
+            "text": "S3, SQS/S3 and Iceberg sources and destinations can sign in to AWS as an IAM role. Each worker assumes the role with its own AWS credentials. An access key can also name a role to assume.",
+            "prs": [1296]
+          },
+          {
+            "text": "A source's or destination's client certificate and trusted authorities are now under Advanced TLS. The framing of an S3 listing, GCS listing, Azure Blob listing, SFTP, S3 via SQS, GCS via Pub/Sub or Azure Blob via Storage queue source is now under Advanced.",
+            "prs": [1296]
+          },
+          {
             "text": "A slow delete no longer holds up an object source's reading. The source deletes the queue messages it finished, and deletes or moves the objects it read when `afterCommit` is `delete` or `move`, while it goes on reading.",
             "prs": [1297]
           },
           {
             "text": "An object source with `afterCommit` set to `delete` or `move` deletes or moves up to 16 objects at once. Before, it did one at a time.",
             "prs": [1300]
+          },
+          {
+            "text": "An Amazon S3, Google Cloud Storage, Azure Blob Storage or SFTP source that reads by listing starts reading as soon as its listing finds something new. It holds at most one page of its listing in memory, and on SFTP one directory. Before, it listed everything first and held every new object it found.",
+            "prs": [1312]
+          },
+          {
+            "text": "Amazon S3, Google Cloud Storage, Azure Blob Storage and SFTP sources that read by listing can set `start` to `new` whatever `afterCommit` is. `new` reads only what arrives or changes after the source first starts. A source that already started from `new` keeps reading from where it is.",
+            "prs": [1326]
           }
         ]
       },
@@ -285,6 +301,10 @@
           {
             "text": "A running capture's workers now send the leader only the records the leader does not hold yet, and the capture window downloads only new records. Capturing 1,000 records averaging 338 bytes over 30 seconds, with a report every 500 ms, a worker sends 338,198 bytes. Before, it resent the whole capture in each report: 10,315,039 bytes.",
             "prs": [1252]
+          },
+          {
+            "text": "A Code step with 4,000 `if`s compiles in 0.06 s. Before, it took 8 s.",
+            "prs": [1238, 1349]
           }
         ]
       }

@@ -428,7 +428,7 @@ impl DeltaCommitter {
     /// The partitioner of the record's rows, by the table's partition columns.
     fn partitioner(&self) -> Result<DeltaPartitioner, String> {
         let in_chunk = (self.partitions.iter())
-            .map(|p| in_chunk(&self.record, &self.other_keys, std::slice::from_ref(&p.name)).remove(0))
+            .map(|p| in_chunk(&self.record, &self.other_keys, std::slice::from_ref(&p.name)))
             .collect();
         Ok(DeltaPartitioner {
             columns: self.partitions.clone(),
@@ -440,7 +440,12 @@ impl DeltaCommitter {
 
     /// What each of the files' columns takes in a row: the record's value, or its column's default.
     fn defaults(&self) -> Vec<parquet::WriteDefault> {
-        let written = self.arrow.fields().iter().map(|_| parquet::WriteDefault::Written);
+        // A column may be a key's (`OtherKeys::Each`), and a row that lacks the key writes the column's default.
+        let written = self.arrow.fields().iter().map(|f| {
+            let column = self.schema.fields.iter().find(|c| c.name == *f.name());
+            (column.and_then(schema::default_of))
+                .map_or(parquet::WriteDefault::Written, |(_, v)| parquet::WriteDefault::Value(v))
+        });
         written
             .chain(
                 self.defaulted
@@ -995,8 +1000,8 @@ fn uri_path(path: &str) -> String {
 /// it, an empty string for null.
 struct DeltaPartitioner {
     columns: Vec<PartitionColumn>,
-    /// The name each of `columns` has in a row's chunk (`table::in_chunk`).
-    in_chunk: Vec<String>,
+    /// The path each of `columns` has in a row's chunk (`table::in_chunk`).
+    in_chunk: Vec<Vec<String>>,
     /// The value each of `columns` takes in a row that does not write it.
     defaults: Vec<Option<Literal>>,
     /// The length of a data file's key with no partition directories.
@@ -1021,9 +1026,8 @@ impl Partitioner for DeltaPartitioner {
         let mut path = Vec::with_capacity(self.columns.len());
         let mut values = Vec::with_capacity(self.columns.len());
         for ((column, default), in_chunk) in self.columns.iter().zip(&self.defaults).zip(&self.in_chunk) {
-            let names = [in_chunk.clone()];
-            let value = match column_at(batch, &names, at)? {
-                Some(c) => read(&c, at, &column.kind, &names)?,
+            let value = match column_at(batch, in_chunk, at)? {
+                Some((c, at)) => read(&c, at, &column.kind, in_chunk)?,
                 None => default.clone(),
             };
             let text = value
@@ -1687,6 +1691,51 @@ mod tests {
         // Widened again by the same key, the table already holds its column and nothing is committed.
         committer.widen(&widened).unwrap();
         assert!(table.commit(2).is_none());
+    }
+
+    /// Under `each`, a partition column the record does not declare takes the row's key of its name as the key's own
+    /// column holds it; a row without the key takes the column's default, as its file does.
+    #[test]
+    fn under_each_a_partition_on_a_key_the_record_lacks_reads_the_key() {
+        let table = defaults_table(
+            &st(&[("a", DataType::Str)]),
+            &["region"],
+            &[defaulted("region", "string", true, "'eu'")],
+        );
+        let route = DataType::Struct(vec![("a".into(), DataType::Str)], true);
+        let mut committer = table.open_with(&route, &["region"], &OtherKeys::Each).unwrap();
+        let partitioner = committer.partitioner().unwrap();
+        let schema = parquet::Schema::route(&route).unwrap();
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(StringArray::from(vec!["x", "y"])),
+            Arc::new(StringArray::from(vec![Some(r#"{"region":"us"}"#), None])),
+        ];
+        let batch = RecordBatch::try_new(schema.arrow().clone(), columns).unwrap();
+        let chunk = Arc::new(Chunk::new(batch, None, Vec::new()));
+        let row = |row| OwnedRecord {
+            columns: Some(Columns {
+                chunk: chunk.clone(),
+                row,
+            }),
+            ..Default::default()
+        };
+        let region = physical(&committer.schema, "region");
+        let us = partitioner.partition(&row(0)).unwrap();
+        assert_eq!(us.values, [(region.clone(), r#""us""#.to_string())]);
+        assert_eq!(us.path, ["region=%22us%22"]);
+        let none = partitioner.partition(&row(1)).unwrap();
+        assert_eq!(none.values, [(region, "eu".to_string())]);
+        // Once the key's column is added, a row without the key still writes the default it partitions by.
+        let widened = DataType::Struct(
+            vec![("a".into(), DataType::Str), ("region".into(), DataType::Variant)],
+            true,
+        );
+        committer.widen(&widened).unwrap();
+        let defaults = committer.defaults();
+        let Some(parquet::WriteDefault::Value(eu)) = defaults.get(1) else {
+            panic!("the key's column takes its default: {defaults:?}")
+        };
+        assert_eq!(arrow_array::cast::AsArray::as_string::<i32>(eu).value(0), "eu");
     }
 
     #[test]
@@ -2718,7 +2767,7 @@ mod tests {
         let columns = partition_columns(&metadata(&schema, &[], &by), &schema).unwrap();
         let partitioner = DeltaPartitioner {
             defaults: vec![None; columns.len()],
-            in_chunk: columns.iter().map(|c| c.name.clone()).collect(),
+            in_chunk: columns.iter().map(|c| vec![c.name.clone()]).collect(),
             columns: columns.clone(),
             unpartitioned_key_bytes: 0,
         };
@@ -2787,7 +2836,7 @@ mod tests {
 
         let near_full = DeltaPartitioner {
             defaults: vec![None; columns.len()],
-            in_chunk: columns.iter().map(|c| c.name.clone()).collect(),
+            in_chunk: columns.iter().map(|c| vec![c.name.clone()]).collect(),
             columns,
             unpartitioned_key_bytes: 1000,
         };

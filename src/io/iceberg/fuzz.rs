@@ -67,6 +67,8 @@ const COVERED: &[&str] = &[
     "open record, other keys Column(\"extra\")",
     "open record, other keys Drop",
     "open record, other keys Each",
+    "partition on a key",
+    "partition on a key the row lacks",
     "type bool",
     "type i64",
     "type f64",
@@ -729,6 +731,67 @@ fn client(config: &IcebergDestinationConfig, d: &DestinationConfig, secrets: &He
     )
 }
 
+/// Under `each`, partitions rows of `record` by `lacked_str`, a string column of `table` that `record` lacks. A row's
+/// partition is its key named `lacked_str`, as JSON text, or the column's write default where the row has no such key
+/// or holds null for it. Its rows are the same on every seed, one for each case; the seed draws only whether `table`
+/// holds `lacked_str` and whether that column has a write default.
+fn partition_by_key(table: &Schema, record: &DataType, reached: &mut Vec<String>) -> Result<(), String> {
+    use crate::io::files::Partitioner as _;
+    use arrow_array::{ArrayRef, RecordBatch, StringArray, new_null_array};
+    let Some(column) = table.fields.iter().find(|f| f.name == "lacked_str") else {
+        return Ok(());
+    };
+    let spec = PartitionSpec {
+        spec_id: 0,
+        fields: vec![PartitionField {
+            name: column.name.clone(),
+            transform: Transform::Identity,
+            source_id: column.id,
+            source_ids: None,
+            field_id: 1000,
+        }],
+    };
+    let partitioner = TablePartitioner::new(&spec, table)?.reading(record, &OtherKeys::Each);
+    let lacked = match column.other.get("write-default").and_then(|d| d.as_str()) {
+        Some(d) => format!("lacked_str={d}"),
+        None => "lacked_str=null".to_string(),
+    };
+    let rows: [(Option<&str>, &str); 5] = [
+        (None, &lacked),
+        (Some("{}"), &lacked),
+        (Some(r#"{"lacked_str":null}"#), &lacked),
+        (Some(r#"{"lacked_str":"us"}"#), "lacked_str=%22us%22"),
+        (Some(r#"{"lacked_str":5}"#), "lacked_str=5"),
+    ];
+    let schema = parquet::Schema::route(record)?;
+    let columns: Vec<ArrayRef> = (schema.arrow().fields().iter())
+        .map(|f| match f.name() == parquet::OTHER_KEYS {
+            true => Arc::new(StringArray::from(rows.iter().map(|(k, _)| *k).collect::<Vec<_>>())) as ArrayRef,
+            false => new_null_array(f.data_type(), rows.len()),
+        })
+        .collect();
+    let batch = RecordBatch::try_new(schema.arrow().clone(), columns).map_err(|e| e.to_string())?;
+    let chunk = Arc::new(Chunk::new(batch, None, Vec::new()));
+    for (row, (key, want)) in rows.iter().enumerate() {
+        let record = OwnedRecord {
+            columns: Some(Columns {
+                chunk: chunk.clone(),
+                row: row as u32,
+            }),
+            ..Default::default()
+        };
+        let path = partitioner.partition(&record)?.path;
+        if path != [*want] {
+            return Err(format!(
+                "a row whose other keys are {key:?} is partitioned as {path:?}, not {want}"
+            ));
+        }
+    }
+    reached.push("partition on a key".into());
+    reached.push("partition on a key the row lacks".into());
+    Ok(())
+}
+
 /// A writer of `record` to the table, as `destination` builds one, its files in `store`.
 fn writer(
     config: &IcebergDestinationConfig,
@@ -1241,7 +1304,10 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     // The ids of the columns the earlier table has and the record lacks, and whether each has a write default.
     let mut lacked: Vec<(i32, Held)> = Vec::new();
     let mut version_3 = false;
-    let existing = rng.chance(3);
+    // Under `each` an earlier table is drawn more often: it may hold a column the record lacks, which a row's key
+    // fills.
+    let each = matches!(config.other_keys, OtherKeys::Each);
+    let existing = rng.chance(3) || (each && rng.chance(2));
     // Whether each batch gets a commit of its own, so the table has the manifests a merge takes.
     let mut commit_each = false;
     if existing {
@@ -1370,6 +1436,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
                 true => *rng.pick(LACKED_3),
                 false => *rng.pick(LACKED),
             };
+            let kind = if each && rng.chance(2) { "str" } else { kind };
             let id = next();
             let mut field_type = lacked_type(kind, &mut next);
             // A version 3 table's column may have a write default, which a struct's fields have too.
@@ -1528,6 +1595,10 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     }
     if writers == 2 {
         reached.push("writers 2".into());
+    }
+    if matches!(config.other_keys, OtherKeys::Each) {
+        let table = (fake.lock().table.as_ref()).and_then(|t| t.schema().cloned());
+        partition_by_key(&table.ok_or("the table has no schema")?, &record, reached)?;
     }
 
     // Each writer's batches, ids unique across them. A row is None when it is unfit.

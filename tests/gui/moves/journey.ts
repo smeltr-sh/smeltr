@@ -105,6 +105,8 @@ export type World = {
   certificates: Map<string, Pki>;
   /** For names nothing has used yet. */
   made: number;
+  /** Each Elasticsearch destination's index, which it keeps after it is removed, for a rollback that runs it again. */
+  indexes: Map<string, string>;
   /** The schemas added with fields, whose fields the Elasticsearch view can map. */
   fielded: string[];
   /** When the administrator signed in, the API's own sign-in among them: the leader allows five a minute. */
@@ -148,6 +150,7 @@ export function newWorld(): World {
     held: false,
     change: null,
     closed: false,
+    indexes: new Map(),
     workers: new Map(),
     secrets: new Map(),
     certificates: new Map(),
@@ -203,12 +206,13 @@ export type Move = {
 /** A rate the GUI prints that is above zero. */
 const MOVING = /(0\.\d*[1-9]|[1-9][\d.]*) rows\/s/;
 
-/** The metrics sources the fleet runs with no route, which no edit has routed since. */
+/** The metrics sources the fleet runs with no route, which the branch still holds and no edit has routed since. */
 const streamless = (w: World) => {
   const running = w.deploys[w.running].config;
   return running.sources.filter(
     (s) =>
       s.startsWith('src-') &&
+      w.editing.sources.includes(s) &&
       !running.routes.some((r) => r.source === s) &&
       !w.editing.routes.some((r) => r.source === s),
   );
@@ -774,6 +778,7 @@ const fillAvro: Move = {
 /** Fills the add-destination dialog, opened at its type catalog, as an Elasticsearch destination at the sink,
  * and presses Add. */
 async function addElasticsearch(j: Journey, id: string, index: string) {
+  j.world.indexes.set(id, index);
   const { page, sink } = j;
   await page.getByRole('button', { name: 'Elasticsearch', exact: true }).click();
   const form = page.getByRole('dialog', { name: /new Elasticsearch destination/ });
@@ -867,7 +872,7 @@ const duplicateDestination: Move = {
     const original = rng.pick(world.editing.destinations);
     const id = `${original.split('-')[0]}-${world.made++}`;
     await goto(page, leader, '#/build/destinations');
-    await page.getByRole('button', { name: `More actions for ${original}` }).click();
+    await page.getByRole('button', { name: `More actions for ${original}`, exact: true }).click();
     await page.getByRole('button', { name: 'Duplicate', exact: true }).click();
     const form = page.getByRole('dialog', { name: /^new .* destination$/ });
     const idField = form.getByRole('textbox', { name: 'id', exact: true });
@@ -876,6 +881,8 @@ const duplicateDestination: Move = {
     await form.getByRole('button', { name: 'Add', exact: true }).click();
     await save(j, unsaved(page));
     world.editing.destinations.push(id);
+    const index = world.indexes.get(original);
+    if (index !== undefined) world.indexes.set(id, index);
     await editingIsSaved(j);
     const on = encodeURIComponent(world.branch!);
     const res = await (await j.truth()).get(`/api/areas/shared?branch=${on}`);
@@ -912,7 +919,9 @@ async function thereAndBack(
     await saveBy(j, go, () => expect(dialog).toBeHidden());
     // A group's page lists what `shared` declares too, so only `shared`'s own page loses the row.
     if (to !== 'shared')
-      await expect(page.getByRole('button', { name: `More actions for ${name}` })).toHaveCount(0);
+      await expect(
+        page.getByRole('button', { name: `More actions for ${name}`, exact: true }),
+      ).toHaveCount(0);
     expect(await holds(to), `${name} moved to ${to}`).toEqual(held);
     expect(await holds(from), `${from} keeps none of it`).toEqual(none);
     await editingIsSaved(j);
@@ -1289,14 +1298,9 @@ const rowsArrive: Move = {
   run: async (j) => {
     const { page, leader, sink, world } = j;
     const route = flowing(world)[0];
-    // The destination's own index takes the rows, since no move's pipeline names another. A destination keeps the
-    // index it was added with, so main's copy of it, wherever it is now, has it.
-    let index: string | undefined;
-    for (const area of ['shared', 'default', ...world.editing.groups])
-      index ??= (await areaConfig(j, area, 'main')).destinations.find(
-        (d: { id: string }) => d.id === route.to,
-      )?.defaultIndex;
-    if (index === undefined) throw new Error(`main holds no Elasticsearch destination ${route.to}`);
+    // The destination's own index takes the rows, since no move's pipeline names another.
+    const index = route.to === null ? undefined : world.indexes.get(route.to);
+    if (index === undefined) throw new Error(`no Elasticsearch destination ${route.to} was added`);
     const before = sink.byIndex.get(index) ?? 0;
     await goto(page, leader, '#/map');
     const band = page.getByRole('region', { name: 'default', exact: true });
@@ -2536,6 +2540,117 @@ const editSample: Move = {
   },
 };
 
+/** A kind of object a remove move takes out of the branch: where its page is, which of it the world holds, the
+ * routes that still name one, and what goes from the world with it. */
+type Removable = {
+  kind: 'source' | 'destination' | 'pipeline' | 'lookup table' | 'route';
+  at: string;
+  ids: (w: World) => string[];
+  routes: (w: World, id: string) => Config['routes'];
+  take: (c: Config, id: string) => void;
+};
+
+const REMOVABLES: readonly Removable[] = [
+  {
+    kind: 'source',
+    at: '#/build/sources',
+    ids: (w) => w.editing.sources,
+    routes: (w, id) => w.editing.routes.filter((r) => r.source === id),
+    take: (c, id) => (c.sources = c.sources.filter((s) => s !== id)),
+  },
+  {
+    kind: 'destination',
+    at: '#/build/destinations',
+    ids: (w) => w.editing.destinations,
+    routes: (w, id) => w.editing.routes.filter((r) => r.to === id),
+    take: (c, id) => (c.destinations = c.destinations.filter((d) => d !== id)),
+  },
+  {
+    kind: 'pipeline',
+    at: '#/build/pipelines',
+    ids: (w) => w.editing.pipelines,
+    routes: (w, id) => w.editing.routes.filter((r) => r.pipeline === id),
+    take: (c, id) => {
+      const of = (ps: string) => ps.startsWith(`${id}:`);
+      c.pipelines = c.pipelines.filter((p) => p !== id);
+      c.steps = c.steps.filter((s) => !of(s));
+      c.produces = c.produces.filter((p) => !of(p));
+      c.parses = c.parses.filter((p) => p !== id);
+    },
+  },
+  {
+    kind: 'lookup table',
+    at: '#/build/lookups',
+    ids: (w) => w.editing.lookups,
+    // No move's step looks a table up.
+    routes: () => [],
+    take: (c, id) => (c.lookups = c.lookups.filter((l) => l !== id)),
+  },
+  {
+    // The routes page holds a source's routes on one card, and removes them together.
+    kind: 'route',
+    at: '#/build/routes',
+    ids: (w) => [...new Set(w.editing.routes.map((r) => r.source))],
+    routes: () => [],
+    take: (c, id) => (c.routes = c.routes.filter((r) => r.source !== id)),
+  },
+];
+
+/** Removes an object of `r`'s kind from its page. One a route still names, the leader refuses to save, and the edit is
+ * discarded; this is drawn only on a branch already saved, so the refused save names none. */
+function removeMove(r: Removable): Move {
+  const named = (w: World) => r.ids(w).filter((id) => r.routes(w, id).length);
+  const free = (w: World) => r.ids(w).filter((id) => !r.routes(w, id).length);
+  return {
+    name: `remove-${r.kind.replace(' ', '-')}`,
+    weight: (w) =>
+      w.password && (free(w).length || (w.branch !== null && w.branchSaved && named(w).length))
+        ? 1
+        : 0,
+    run: async (j) => {
+      const { page, leader, rng, world } = j;
+      const refused = world.branch !== null && world.branchSaved && named(world).length > 0;
+      const id = rng.pick(
+        refused && (!free(world).length || rng.chance(2)) ? named(world) : free(world),
+      );
+      const routes = r.routes(world, id);
+      const before = routes.length ? await configOn(await j.truth(), world.branch!) : null;
+      await goto(page, leader, r.at);
+      if (r.kind === 'lookup table')
+        await page.getByRole('button', { name: new RegExp(`^${id}\\b`) }).click();
+      await openRowMenu(page, `More actions for ${id}`);
+      if (r.kind === 'pipeline') {
+        // Deleting saves at once.
+        await page.getByRole('button', { name: 'Delete', exact: true }).click();
+        const ask = page.getByRole('dialog', { name: 'delete pipeline' });
+        const go = ask.getByRole('button', { name: 'Delete' });
+        if (routes.length) await go.click();
+        else await saveBy(j, go, () => expect(ask).toBeHidden());
+      } else {
+        await page.getByRole('button', { name: 'Remove', exact: true }).click();
+        if (!routes.length) await save(j, unsaved(page));
+      }
+      if (before) {
+        // The leader says which route names it, and holds what it held.
+        if (r.kind !== 'pipeline')
+          await page.getByRole('button', { name: 'Save', exact: true }).click();
+        await expect(
+          page.getByRole('alert').filter({ hasText: `references unknown ${r.kind}` }),
+        ).toBeVisible();
+        if (r.kind !== 'pipeline') {
+          await page.getByRole('button', { name: 'Discard' }).click();
+          await unsaved(page)();
+        }
+        expect(await configOn(await j.truth(), world.branch!)).toEqual(before);
+        return `remove ${r.kind} ${id}, refused while ${routes.length} route(s) name it`;
+      }
+      r.take(world.editing, id);
+      await editingIsSaved(j);
+      return `remove ${r.kind} ${id}`;
+    },
+  };
+}
+
 const deleteSample: Move = {
   name: 'delete-sample',
   weight: (w) => (pasted(w).length ? 1 : 0),
@@ -2748,11 +2863,14 @@ const capture: Move = {
   },
 };
 
-/** The running routes from a metrics source whose pipeline the branch still holds: a capture from its editor's sample
- * menu reads the source on the workers running it. */
+/** The running routes from a metrics source whose source and pipeline the branch still holds: a capture from its
+ * editor's sample menu reads the source on the workers running it. */
 const capturable = (w: World) =>
   w.deploys[w.running].config.routes.filter(
-    (r) => r.source.startsWith('src-') && w.editing.pipelines.includes(r.pipeline),
+    (r) =>
+      r.source.startsWith('src-') &&
+      w.editing.sources.includes(r.source) &&
+      w.editing.pipelines.includes(r.pipeline),
   );
 
 /** Runs a pipeline over a capture of its source without saving it, then saves that input as a sample from the menu
@@ -3924,6 +4042,7 @@ export const MOVES: readonly Move[] = [
   pasteSample,
   editSample,
   deleteSample,
+  ...REMOVABLES.map(removeMove),
   saveOutputSample,
   capture,
   saveInputSample,
