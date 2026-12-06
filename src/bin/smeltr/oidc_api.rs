@@ -372,16 +372,29 @@ fn append_cookie(response: &mut Response, cookie: &str) {
     }
 }
 
+/// The settings a sign-in or a refresh uses: OIDC turned on, with an issuer, a client id and a client secret.
+struct Usable {
+    issuer: String,
+    client_id: String,
+    client_secret: String,
+    groups_claim: String,
+}
+
 /// The settings, read where a sign-in may start: enabled and complete. `None` otherwise.
-async fn usable(auth: &Auth) -> Result<Option<Settings>, StoreError> {
+async fn usable(auth: &Auth) -> Result<Option<Usable>, StoreError> {
     let store = auth.store.clone();
     blocking(move || {
         let settings = Settings::read(store.as_ref())?;
-        let complete = settings.enabled
-            && !settings.issuer.is_empty()
-            && !settings.client_id.is_empty()
-            && settings.client_secret.is_some();
-        Ok(complete.then_some(settings))
+        let Some(client_secret) = settings.client_secret else {
+            return Ok(None);
+        };
+        let complete = settings.enabled && !settings.issuer.is_empty() && !settings.client_id.is_empty();
+        Ok(complete.then_some(Usable {
+            issuer: settings.issuer,
+            client_id: settings.client_id,
+            client_secret,
+            groups_claim: settings.groups_claim,
+        }))
     })
     .await
 }
@@ -509,9 +522,6 @@ pub async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query)
             return back_to_gui(&auth, Ended::Unavailable, Some(state));
         }
     };
-    let Some(secret) = settings.client_secret.as_deref() else {
-        return back_to_gui(&auth, Ended::Unavailable, Some(state));
-    };
     let known = match auth.oidc.provider(&settings.issuer).await {
         Ok(known) => known,
         Err(e) => {
@@ -523,7 +533,7 @@ pub async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query)
         &known.client,
         &known.provider,
         &settings.client_id,
-        secret,
+        &settings.client_secret,
         &redirect_uri(&auth),
         &code,
         &flow.verifier,
@@ -675,9 +685,6 @@ pub async fn refresh_due(auth: &Auth, every: Duration) {
     if due.is_empty() {
         return;
     }
-    let Some(secret) = settings.client_secret.clone() else {
-        return retry_all(due);
-    };
     let known = match auth.oidc.provider(&settings.issuer).await {
         Ok(known) => known,
         Err(e) => {
@@ -699,7 +706,7 @@ pub async fn refresh_due(auth: &Auth, every: Duration) {
             &known.client,
             &known.provider,
             &settings.client_id,
-            &secret,
+            &settings.client_secret,
             &d.grant.refresh_token,
         )
         .await;
@@ -719,7 +726,7 @@ pub async fn refresh_due(auth: &Auth, every: Duration) {
 /// Believe what a refresh answered for `d`'s session, or end it.
 async fn refreshed_one(
     auth: &Auth,
-    settings: &Settings,
+    settings: &Usable,
     roles: &[Role],
     known: &Known,
     d: Due,
