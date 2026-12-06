@@ -2779,7 +2779,7 @@ test('A9: a lookup table typed in by hand enriches the records of a pipeline tha
   await name.fill('region');
   await expect(admin.getByRole('combobox', { name: 'region type' })).toHaveValue('str');
   await name.fill('value');
-  // A rename that passes through another column's name leaves that column's type alone.
+  // Renaming `key` through `value` and `valuex` neither changes `value`'s type nor gives `key` its type.
   const key = admin.getByLabel('column name').nth(0);
   await key.fill('');
   await key.pressSequentially('valuex');

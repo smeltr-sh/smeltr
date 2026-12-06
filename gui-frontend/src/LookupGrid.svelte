@@ -32,7 +32,7 @@
 
   const readOnly = !editable();
 
-  /** Each column's type by its position while the grid edits, so a rename or a removal moves no other column's. */
+  /** Each column's type, kept by the column's position while the grid edits, so renaming or removing a column changes no other column's type. */
   let types = $state(headers.map((h) => fields?.find((f) => f.name === h)?.type));
   function save() {
     fields = headers.flatMap((name, c) =>
