@@ -142,7 +142,10 @@
   <p>
     <code>start</code> says what the source reads first. <code>everything</code> reads every file
     its first listing finds. <code>new</code> reads only files that arrive or change after the source
-    first starts. After a restart, it also reads those that arrived while it was stopped.
+    first starts. After a restart, it also reads those that arrived while it was stopped. It goes by each
+    file's modification time on the server. It skips a file whose time is before the source first started,
+    even one that arrives later. Such a file is, for example, one copied in with its original time kept,
+    or one written soon after the start while the worker's clock was ahead of the server's.
   </p>
   <p>
     The source's progress belongs to its name and to its user, host, port, directory and prefix.

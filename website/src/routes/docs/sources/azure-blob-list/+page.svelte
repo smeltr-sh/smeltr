@@ -152,7 +152,10 @@
   <p>
     <code>start</code> says what the source reads first. <code>everything</code> reads every blob
     its first listing finds. <code>new</code> reads only blobs that arrive or change after the source
-    first starts. After a restart, it also reads those that arrived while it was stopped.
+    first starts. After a restart, it also reads those that arrived while it was stopped. It goes by each
+    blob's last-modified time in the container. It skips a blob whose time is before the source first
+    started, even one that arrives later. Such a blob is, for example, one copied in with its original
+    time kept, or one written soon after the start while the worker's clock was ahead of the container's.
   </p>
   <p>
     The source's progress belongs to its name and to its storage account, container and prefix.
