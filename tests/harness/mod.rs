@@ -24,7 +24,7 @@ pub mod tick;
 
 use std::time::{Duration, Instant};
 
-use smeltr::core::batch::{Batch, SLOT_RAW};
+use smeltr::core::batch::{Batch, SLOT_LIVE, SLOT_RAW};
 use smeltr::core::buffer::BufferPool;
 use smeltr::core::column::{StrBuilder, VarType};
 use smeltr::core::ctx::Ctx;
@@ -332,7 +332,7 @@ pub fn cut(plan: &Plan, texts: &[&str]) -> std::sync::Arc<smeltr::io::parquet::C
     let mut env = Env::new();
     let mut batch = raw_batch(plan, texts, &mut env.pool);
     env.exec(plan, &mut batch);
-    let live = batch.peek(plan.live_slot).bool().unwrap();
+    let live = batch.peek(SLOT_LIVE).bool().unwrap();
     let rows: Vec<u32> = (0..batch.rows() as u32)
         .filter(|&r| live.validity.is_valid(r as usize) && smeltr::core::bits::get_row(live.values, r as usize))
         .collect();
