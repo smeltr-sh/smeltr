@@ -669,19 +669,19 @@ fn forwarded(
     })
 }
 
-/// Every record `source` gives, each batch committed and decoded as `signal`, until `answered` and a poll gives none.
+/// Every record `source` gives, each batch committed and decoded as `signal`, until `answered` and a poll gives none,
+/// failing after ten seconds.
 fn taken(source: &mut Box<dyn Source>, signal: Signal, answered: impl Fn() -> bool) -> Vec<SourceRecord> {
     let mut records = Vec::new();
-    loop {
+    crate::harness::wait_until("the receiver's records and answer", Duration::from_secs(10), || {
         let answered = answered();
         let batch = fake::poll(source.as_mut(), 10_000, 1 << 26, Duration::from_millis(5)).unwrap();
         commit(source, &batch);
         let none = batch.is_empty();
         records.extend(crate::harness::receiver::decoded(&SourceMeta::otlp(signal), &batch));
-        if answered && none {
-            return records;
-        }
-    }
+        answered && none
+    });
+    records
 }
 
 /// Junk for a field of a row: every JSON type, and ones each field reads wrongly.
