@@ -723,6 +723,45 @@ mod tests {
         );
     }
 
+    /// Through the import API, a grok pattern renamed to a name no pattern can have is refused with the bundle check's
+    /// message, and nothing is saved: no commit, and the work branch is unchanged.
+    #[test]
+    fn a_pattern_renamed_to_a_name_no_pattern_can_have_is_refused() {
+        let data = leader("pattern-name");
+        let repo = git::repo_path(&data);
+        let edit = git::FileEdit {
+            path: "groups/west/grok-patterns.json".into(),
+            content: Some(br#"[{"id": "IP4", "pattern": "[0-9.]+"}]"#.to_vec()),
+        };
+        let parent = git::branch_tip(&repo, "work").unwrap();
+        git::commit_edits(&repo, "work", &parent, None, &[edit], "seed", &Actor::system()).unwrap();
+        let head = git::branch_tip(&repo, "work").unwrap();
+        let file: FileConfig = serde_json::from_value(json!({"version": 1,
+            "pipelines": [{"id": "fw", "name": "fw", "steps": [
+                {"id": "line", "type": "parser", "input": "_raw",
+                 "kind": {"type": "grok", "patterns": ["%{IP4:src}"]}}]}],
+            "grokPatterns": [{"id": "IP4", "pattern": "[0-9]+([.][0-9]+){3}"}]}))
+        .unwrap();
+        let zip = zip_of(config_file::bundle_files(&file).unwrap());
+        let answers: Answers = serde_json::from_value(json!({
+            "taken": [{"part": "grokPattern", "id": "IP4", "keep": "renamed", "as": "IP\"4"}]}))
+        .unwrap();
+        let answer = import_into(&data, &zip, Some(answers));
+        assert!(
+            answer.status.is_client_error(),
+            "{:?} {:?}",
+            answer.status,
+            answer.errors
+        );
+        let messages: Vec<&str> = answer.errors.iter().map(|e| e.message.as_str()).collect();
+        assert!(
+            messages.iter().any(|m| m.contains("`IP\"4` is not a pattern name")),
+            "{messages:?}"
+        );
+        assert!(answer.body.commit.is_none());
+        assert_eq!(git::branch_tip(&repo, "work").unwrap(), head);
+    }
+
     #[test]
     fn a_taken_id_without_an_answer_is_asked_again() {
         let data = leader("unanswered");

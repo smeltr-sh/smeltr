@@ -312,6 +312,9 @@ impl Objects {
                 for g in &mut f.grok_patterns {
                     g.pattern = renamed_pattern(&g.pattern, from, to);
                 }
+                // Every string in the steps is rewritten, because an expression's `grok()` can name a shared pattern
+                // as a `%{name}`. A `%{name}` in a string that is no pattern, such as a `set` value, is renamed as
+                // well: telling the two apart would mean parsing every expression.
                 for p in &mut f.pipelines {
                     p.steps = strings_rewritten(&p.steps, |_, text| *text = renamed_pattern(text, from, to));
                 }

@@ -482,6 +482,14 @@
           {
             "text": "Opening a CSV lookup table on the Lookup tables page sends it from its file, without copying it into the leader's memory. Before, the leader held two copies of the whole file while it was sent, 4 GiB for a 2 GiB table.",
             "prs": [1263]
+          },
+          {
+            "text": "When an import keeps “Both, rename imported” for a destination, the imported tests expect the destination's new id. Before, they still expected the old id and failed on their first run.",
+            "prs": [1321]
+          },
+          {
+            "text": "When an import keeps “Both, rename imported” for a grok pattern and its new id is not a pattern name, Import refuses it. A pattern name uses only letters, digits and underscores. Before, the leader answered with an internal error.",
+            "prs": [1321]
           }
         ]
       },
