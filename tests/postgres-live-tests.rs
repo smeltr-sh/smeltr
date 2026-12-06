@@ -7,11 +7,14 @@
 //!
 //! Point it at `POSTGRES_TEST_HOST`. Under `SMELTR_LIVE_TESTS=required` a missing one fails rather than skips.
 
-use crate::harness::fake::{self, Batches};
+use crate::harness::{
+    self,
+    fake::{self, Batches},
+};
 use crate::live;
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use smeltr::core::column::DataType;
 use smeltr::io::postgres::{PostgresConnection, PostgresDriver};
@@ -146,18 +149,25 @@ fn source(host: &str, port: u16, config: SqlSourceConfig) -> SqlSource<PostgresD
 }
 
 /// Polls until records come, failing on a poll that errs or on none within the deadline.
-fn records(source: &mut SqlSource<PostgresDriver>) -> Batches {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
+fn records(source: &mut dyn Source) -> Batches {
+    harness::wait_for("records", Duration::from_secs(30), || {
         let got = fake::poll(source, 10_000, usize::MAX, Duration::from_millis(50)).expect("a poll");
         if let Some(e) = source.connection_error() {
             panic!("the poll failed: {e}");
         }
-        if !got.is_empty() {
-            return got;
-        }
-        assert!(Instant::now() < deadline, "no records within 30s");
-    }
+        (!got.is_empty()).then_some(got)
+    })
+    .unwrap()
+}
+
+/// Polls, each poll sending nothing, as `quiet` says, until one fails, and answers its error.
+fn failure(source: &mut dyn Source, quiet: &str) -> String {
+    harness::wait_for("a poll to fail", Duration::from_secs(30), || {
+        let got = fake::poll(source, 10_000, usize::MAX, Duration::from_millis(50)).expect("a poll");
+        assert!(got.is_empty(), "{quiet}");
+        source.connection_error()
+    })
+    .unwrap()
 }
 
 /// Marks every batch of `read` done.
@@ -396,15 +406,12 @@ fn comparing_values_sends_what_changed_and_records_what_went() {
     assert!(progress.removed.is_empty());
 
     owner.run(&format!("DELETE FROM {table} WHERE id = 3;"));
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let removed = loop {
+    let removed = harness::wait_for("the deletion in progress", Duration::from_secs(30), || {
         let got = fake::poll(&mut s, 10_000, usize::MAX, Duration::from_millis(50)).expect("a poll");
         assert!(got.is_empty(), "a deletion sends no record");
-        if let Some(Progress { removed, .. }) = s.take_progress() {
-            break removed;
-        }
-        assert!(Instant::now() < deadline, "the deletion never showed in progress");
-    };
+        s.take_progress().map(|Progress { removed, .. }| removed)
+    })
+    .unwrap();
     assert_eq!(removed.len(), 1, "{removed:?}");
     assert!(removed[0].contains('3'), "the gone row's key: {removed:?}");
 }
@@ -467,12 +474,7 @@ fn a_write_inside_the_query_is_refused_and_writes_nothing() {
     // Through the source, whose statement holds the query inside its own.
     let fields = [("id", DataType::I64)];
     let mut s = source(&host, port, config(&query, Mode::EveryPoll, &fields));
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while s.connection_error().is_none() {
-        let got = fake::poll(&mut s, 10_000, usize::MAX, Duration::from_millis(50)).expect("a poll");
-        assert!(got.is_empty(), "a write sends no record");
-        assert!(Instant::now() < deadline, "the poll never failed");
-    }
+    failure(&mut s, "a write sends no record");
     assert_eq!(
         owner.one(&format!("SELECT count(*) FROM {table}")),
         "2",
@@ -646,13 +648,7 @@ fn a_column_smeltr_cannot_read_arrives_as_its_text() {
         start: Start::Beginning,
     });
     let mut s = source(&host, port, config(&query, mode, &fields));
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while s.connection_error().is_none() {
-        let got = fake::poll(&mut s, 10_000, usize::MAX, Duration::from_millis(50)).expect("a poll");
-        assert!(got.is_empty(), "a position read only as text sends nothing");
-        assert!(Instant::now() < deadline, "the poll never failed");
-    }
-    let e = s.connection_error().unwrap();
+    let e = failure(&mut s, "a position read only as text sends nothing");
     assert!(e.contains("`price` is of a type smeltr reads only as text"), "{e}");
 }
 
@@ -686,13 +682,7 @@ fn an_array_of_two_dimensions_arrives_nested_and_a_far_date_fails_the_poll() {
     let fields = [("id", DataType::I64), ("day", DataType::DateTime)];
     let query = format!("SELECT id, day FROM {table}");
     let mut s = source(&host, port, config(&query, Mode::EveryPoll, &fields));
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while s.connection_error().is_none() {
-        let got = fake::poll(&mut s, 10_000, usize::MAX, Duration::from_millis(50)).expect("a poll");
-        assert!(got.is_empty(), "a date smeltr cannot hold sends nothing");
-        assert!(Instant::now() < deadline, "the poll never failed");
-    }
-    let e = s.connection_error().unwrap();
+    let e = failure(&mut s, "a date smeltr cannot hold sends nothing");
     assert!(e.contains("a date past the range smeltr holds"), "{e}");
 }
 
@@ -756,22 +746,9 @@ fn a_postgres_source_from_a_bundle_reads_its_record_and_resumes() {
         )
         .expect("opens")
     };
-    let read = |source: &mut Box<dyn Source>| {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            let got = fake::poll(source.as_mut(), 10_000, usize::MAX, Duration::from_millis(50)).expect("a poll");
-            if let Some(e) = source.connection_error() {
-                panic!("the poll failed: {e}");
-            }
-            if !got.is_empty() {
-                return got;
-            }
-            assert!(Instant::now() < deadline, "no records within 30s");
-        }
-    };
     let meta = source.meta();
     let mut first = open();
-    let got = read(&mut first);
+    let got = records(first.as_mut());
     let rows: Vec<RecordObject> = got.iter().map(|r| meta.record_object(r)).collect();
     assert_eq!(rows.iter().map(|o| o["who"].clone()).collect::<Vec<_>>(), ["ana", "li"]);
     assert_eq!(&*got[0].topic, format!("{host}:{port}/{DATABASE}"), "__source.database");
@@ -785,7 +762,7 @@ fn a_postgres_source_from_a_bundle_reads_its_record_and_resumes() {
     ));
     let mut second = open();
     second.resume(progress).expect("resumed");
-    let got = read(&mut second);
+    let got = records(second.as_mut());
     let rows: Vec<RecordObject> = got.iter().map(|r| meta.record_object(r)).collect();
     assert_eq!(
         rows.iter().map(|o| o["who"].clone()).collect::<Vec<_>>(),

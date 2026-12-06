@@ -2358,7 +2358,7 @@ mod tests {
 
     /// A row of `{a: 1, o: {k, j: 3}, x: 1}` cut to `record`, `{a: i64, o: {k: i64, ...}, ...}`, its other keys in
     /// each open struct's `OTHER_KEYS` column.
-    fn row_with_other_keys(schema: &Schema, k: i64) -> Columns {
+    fn row_with_other_keys(schema: &Schema, k: i64, o_keys: &str) -> Columns {
         let Arrow::Struct(o) = schema.arrow().field(1).data_type().clone() else {
             panic!("o is a struct")
         };
@@ -2366,7 +2366,7 @@ mod tests {
             o,
             vec![
                 Arc::new(Int64Array::from(vec![k])),
-                Arc::new(StringArray::from(vec![r#"{"j":3}"#])),
+                Arc::new(StringArray::from(vec![o_keys])),
             ],
             None,
         ));
@@ -2406,7 +2406,7 @@ mod tests {
         use arrow_array::cast::AsArray;
         let record = record_with_other_keys();
         let route = Schema::route(&record).unwrap();
-        let row = row_with_other_keys(&route, 2);
+        let row = row_with_other_keys(&route, 2, r#"{"j":3}"#);
         let names = |batch: &RecordBatch| -> Vec<String> {
             let mut names = Vec::new();
             for f in batch.schema().fields() {
@@ -2451,7 +2451,7 @@ mod tests {
         use arrow_array::cast::AsArray;
         let record = record_with_other_keys();
         let route = Schema::route(&record).unwrap();
-        let row = row_with_other_keys(&route, 2);
+        let row = row_with_other_keys(&route, 2, r#"{"j":3}"#);
         assert_eq!(
             keys_of_row(&row),
             [("o".to_string(), "j".to_string()), (String::new(), "x".to_string())]
@@ -2481,6 +2481,32 @@ mod tests {
         assert_eq!(o.column(1).as_string::<i32>().value(0), "3");
         assert!(o.column(2).is_null(0), "a key the row does not hold");
         assert_eq!(batch.column(2).as_string::<i32>().value(0), "1");
+    }
+
+    /// Under `each`, a `__` key below the record is written in a column of its own, and a key named `__other_keys` is
+    /// not, so it cannot clash with the column that holds the other keys.
+    #[test]
+    fn under_each_a_nested_internal_looking_key_is_written_and_one_named_other_keys_is_not() {
+        use arrow_array::cast::AsArray;
+        let record = record_with_other_keys();
+        let route = Schema::route(&record).unwrap();
+        let row = row_with_other_keys(&route, 2, &format!(r#"{{"__trace":3,"{OTHER_KEYS}":4}}"#));
+        let mut seen = crate::io::other_keys::Seen::default();
+        let added: Vec<bool> = (keys_of_row(&row).iter())
+            .map(|(path, key)| seen.add(path, key))
+            .collect();
+        assert_eq!(
+            added,
+            [true, false, true],
+            "o's `__trace` is new, o's `__other_keys` is never written, the record's `x` is new"
+        );
+        let widened = crate::io::other_keys::widened(&record, &seen);
+        let schema = route.with_keys(&widened).unwrap();
+        let batch = written_file(&schema, &row);
+        let o = batch.column(1).as_struct();
+        let inner: Vec<&str> = o.fields().iter().map(|f| f.name().as_str()).collect();
+        assert_eq!(inner, ["k", "__trace"]);
+        assert_eq!(o.column(1).as_string::<i32>().value(0), "3");
     }
 
     /// Under `each`, a row that lacks a key, or whose key holds null, writes its column's default, at any depth.
@@ -2543,7 +2569,7 @@ mod tests {
         use arrow_array::cast::AsArray;
         let record = record_with_other_keys();
         let route = Schema::route(&record).unwrap();
-        let row = row_with_other_keys(&route, 2);
+        let row = row_with_other_keys(&route, 2, r#"{"j":3}"#);
         let o = st(&[("k", DataType::I64), ("j", DataType::Variant)], true);
         let widened = st(&[("a", DataType::I64), ("o", o), ("x", DataType::Variant)], true);
         let file = written_file(&route.with_keys(&widened).unwrap(), &row);
@@ -2632,10 +2658,10 @@ mod tests {
         let narrow = schema.with_written(written);
         let route = Schema::route(&record).unwrap();
         assert_eq!(
-            narrow.unfit(&row_with_other_keys(&route, 300)).as_deref(),
+            narrow.unfit(&row_with_other_keys(&route, 300, r#"{"j":3}"#)).as_deref(),
             Some("o.k is 300, which an 8-bit integer column cannot hold")
         );
-        let row = row_with_other_keys(&route, 2);
+        let row = row_with_other_keys(&route, 2, r#"{"j":3}"#);
         assert_eq!(narrow.unfit(&row), None);
         let batch = written_file(&narrow, &row);
         assert_eq!(
