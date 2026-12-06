@@ -305,7 +305,7 @@
     <LimitedInput
       value={source.port}
       limit={{ min: 1, max: 65535, default: defaultPort }}
-      onchange={(n) => (source.port = n === defaultPort ? undefined : n)}
+      onchange={(n) => (source.port = n)}
     />
   </Field>
 </div>
