@@ -262,12 +262,12 @@ impl<'r> RowValue<'r> {
     /// Whether JSON shows it: it is not null, NaN or an infinity, and not an object that holds only such values. An
     /// empty object is null.
     pub(crate) fn shows_in_json(self) -> bool {
-        !self.is_null()
-            && match self.read() {
-                Read::F64(f) => f.is_finite(),
-                Read::Object(members) => members.into_iter().any(|(_, v)| v.shows_in_json()),
-                _ => true,
-            }
+        match self.read() {
+            Read::Null => false,
+            Read::F64(f) => f.is_finite(),
+            Read::Object(members) => members.into_iter().any(|(_, v)| v.shows_in_json()),
+            _ => true,
+        }
     }
 
     /// Whether it reads as no value, found without reading the members of an object.

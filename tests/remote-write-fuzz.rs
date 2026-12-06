@@ -26,7 +26,7 @@ use smeltr::io::prometheus::{self, Samples, Version};
 use smeltr::io::remote_write::{RemoteWrite, transport};
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{Address, DestinationKind, PrometheusDestinationConfig, Receiver, RemoteWriteVersion};
-use smeltr::io::{IoError, OwnedRecord, Rejection, Source, SourceRecord};
+use smeltr::io::{IoError, OwnedRecord, Rejection, Source};
 use smeltr::plan::compile::Plan;
 use smeltr::plan::config::Payload;
 use smeltr::plan::fields::SourceMeta;
@@ -35,7 +35,7 @@ use crate::certs;
 use crate::harness::destination::{self, Taken, send_and_wait};
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::harness::receiver::{self, Pki, Presents, Request, Tls, commit, free_loopback};
-use crate::harness::{Env, fake, remote_write, wait_until};
+use crate::harness::{remote_write, wait_until};
 
 /// One of `items`, owned.
 fn any(rng: &mut Rng, items: Vec<Value>) -> Value {
@@ -54,8 +54,8 @@ struct ReadBack {
     histograms: bool,
     /// Whether a record carries exemplars.
     exemplars: bool,
-    /// The bits of each sample value that is NaN or an infinity.
-    unwritable: Vec<u64>,
+    /// The name and bits of each sample whose value is NaN or an infinity.
+    unwritable: Vec<(String, u64)>,
 }
 
 /// Reads `body` as the Prometheus receiver and transform do, every record of it taken.
@@ -71,7 +71,7 @@ fn read_back(body: &[u8], version: RemoteWriteVersion) -> Result<ReadBack, Strin
             .position(|(e, _)| e.field() == Some(name))
             .unwrap()
     };
-    let (time, kind, exemplars, value) = (at("time"), at("type"), at("exemplars"), at("value"));
+    let (time, name, kind, exemplars, value) = (at("time"), at("name"), at("type"), at("exemplars"), at("value"));
     let mut read = ReadBack::default();
     while let Some(row) = samples.next_record() {
         // A metadata record names its family's type, and has no time.
@@ -82,7 +82,11 @@ fn read_back(body: &[u8], version: RemoteWriteVersion) -> Result<ReadBack, Strin
             && let variant::Value::F64(f) = variant::read(variant::Encoded::check(v))
             && !f.is_finite()
         {
-            read.unwritable.push(f.to_bits());
+            let name = match &row.0[name] {
+                Some(Cell::Text(name)) => name.clone(),
+                other => format!("{other:?}"),
+            };
+            read.unwritable.push((name, f.to_bits()));
         }
     }
     Ok(read)
@@ -93,12 +97,9 @@ fn row(document: Vec<u8>) -> OwnedRecord {
     crate::harness::encoded(&Payload::RemoteWrite, &String::from_utf8_lossy(&document))
 }
 
-/// A staleness marker: the NaN Prometheus writes when a series ends.
-const STALE: f64 = f64::from_bits(0x7ff0_0000_0000_0002);
-
 /// The values JSON cannot hold, so that only a receiver's records carry them, each with the name coverage gives it.
 const UNWRITABLE: [(f64, &str); 4] = [
-    (STALE, "a staleness marker"),
+    (crate::harness::STALE, "a staleness marker"),
     (f64::NAN, "NaN"),
     (f64::INFINITY, "+Inf"),
     (f64::NEG_INFINITY, "-Inf"),
@@ -137,25 +138,20 @@ impl Relay {
         }
     }
 
-    /// Rows of samples of values JSON cannot hold, as the pipeline hands them to the destination: each sent to the
-    /// receiver and taken from it.
-    fn rows(&mut self, rng: &mut Rng, coverage: &mut Coverage) -> (Vec<OwnedRecord>, Vec<u64>) {
-        let values: Vec<f64> = (0..1 + rng.below(4))
-            .map(|_| {
-                let (value, name) = *rng.pick(&UNWRITABLE);
-                coverage.reach(format!("{name} relayed"));
-                value
-            })
+    /// Rows of samples of values JSON cannot hold, as the pipeline hands them to the destination, each sent to the
+    /// receiver and taken from it; and the bits of each value. The series of value `i` is named `relayed_{first + i}`.
+    fn rows(&mut self, rng: &mut Rng, first: usize) -> (Vec<OwnedRecord>, Vec<u64>) {
+        let bits: Vec<u64> = (0..1 + rng.below(4))
+            .map(|_| rng.pick(&UNWRITABLE).0.to_bits())
             .collect();
-        let series = (values.iter().enumerate())
+        let series = (bits.iter().enumerate())
             .map(|(i, &value)| {
-                remote_write::series(
-                    &[("__name__", "relayed"), ("i", &i.to_string())],
-                    &[(value, 1_791_741_600_000)],
-                )
+                let name = format!("relayed_{}", first + i);
+                remote_write::series(&[("__name__", &name)], &[(f64::from_bits(value), 1_791_741_600_000)])
             })
             .collect();
         let body = remote_write::body(series);
+        let meta = SourceMeta::prometheus_receiver();
         let Relay { source, at, pki, plan } = self;
         let records = std::thread::scope(|s| {
             let sent = s.spawn(|| {
@@ -169,35 +165,15 @@ impl Relay {
                 };
                 receiver::exchange(*at, Tls::None, pki, &request).status
             });
-            let records = taken(source, || sent.is_finished());
+            let polled = receiver::poll_decoded(source, &meta, bits.len());
+            commit(source, &polled);
             assert_eq!(sent.join().unwrap(), 202, "the receiver took what was relayed");
-            records
+            polled.records
         });
-        let mut env = Env::new();
-        let meta = SourceMeta::prometheus_receiver();
-        let mut rows = Vec::new();
-        for batch in records.chunk_by(|a, b| Arc::ptr_eq(&a.chunk, &b.chunk)) {
-            let mut columns = smeltr::core::batch::Batch::new(&plan.slot_layout, batch.len(), 0);
-            meta.ingest(&mut columns, batch, None, None, Some("in"), &mut env.pool);
-            rows.extend(env.run_payloads(plan, &mut columns, &Payload::RemoteWrite));
-            columns.reclaim(&mut env.pool);
-        }
-        (rows, values.iter().map(|v| v.to_bits()).collect())
-    }
-}
-
-/// Every record `source` gives, each batch committed and decoded, until `answered` and a poll gives none.
-fn taken(source: &mut Box<dyn Source>, answered: impl Fn() -> bool) -> Vec<SourceRecord> {
-    let mut records = Vec::new();
-    loop {
-        let answered = answered();
-        let batch = fake::poll(source.as_mut(), 10_000, 1 << 26, Duration::from_millis(5)).unwrap();
-        commit(source, &batch);
-        let none = batch.is_empty();
-        records.extend(receiver::decoded(&SourceMeta::prometheus_receiver(), &batch));
-        if answered && none {
-            return records;
-        }
+        let rows = crate::harness::carry(&meta, plan, &records, |env, plan, batch| {
+            env.run_payloads(plan, batch, &Payload::RemoteWrite)
+        });
+        (rows, bits)
     }
 }
 
@@ -1243,10 +1219,6 @@ const ROW_OPTIONS: &[&str] = &[
     "exemplars read 1.0",
     "exemplars read 2.0",
     "miscounted body refused by the receiver",
-    "a staleness marker relayed",
-    "NaN relayed",
-    "+Inf relayed",
-    "-Inf relayed",
     "a staleness marker read back",
     "NaN read back",
     "+Inf read back",
@@ -1309,7 +1281,7 @@ fn fuzz_one(seed: u64, relay: &mut Relay, coverage: &mut Coverage) -> Result<(),
             .map(|_| row(random_row(&mut rng, miscount, coverage)))
             .collect();
         if rng.chance(4) {
-            let (more, bits) = relay.rows(&mut rng, coverage);
+            let (more, bits) = relay.rows(&mut rng, relayed.len());
             rows.extend(more);
             relayed.extend(bits);
         }
@@ -1370,10 +1342,12 @@ fn fuzz_one(seed: u64, relay: &mut Relay, coverage: &mut Coverage) -> Result<(),
                 if read.exemplars {
                     coverage.reach(format!("exemplars read {v}"));
                 }
-                for bits in read.unwritable {
-                    // A staleness marker is a NaN of its own bits, which the destination must keep.
-                    if !relayed.contains(&bits) {
-                        return Err(format!("sent a value of bits {bits:#x}, which nothing relayed"));
+                // A store's answer can drop a batch or have it sent again, so each value read back is held to its
+                // series' own, and not counted.
+                for (series, bits) in read.unwritable {
+                    let at = series.strip_prefix("relayed_").and_then(|i| i.parse::<usize>().ok());
+                    if at.and_then(|i| relayed.get(i)) != Some(&bits) {
+                        return Err(format!("sent {series} as bits {bits:#x}; relayed {relayed:#x?}"));
                     }
                     let (_, name) = UNWRITABLE.iter().find(|(f, _)| f.to_bits() == bits).expect("relayed");
                     coverage.reach(format!("{name} read back"));

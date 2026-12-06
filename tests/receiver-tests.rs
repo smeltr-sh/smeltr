@@ -2114,7 +2114,7 @@ fn a_histogram_counts_what_its_buckets_hold() {
         },
         Histogram {
             count_int: Some(0),
-            sum: f64::from_bits(0x7ff0_0000_0000_0002),
+            sum: crate::harness::STALE,
             ..Default::default()
         },
         // 0.1 + 0.2 is not 0.3 in doubles.
