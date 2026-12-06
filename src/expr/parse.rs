@@ -64,12 +64,17 @@ pub(crate) const MAX_DEPTH: u32 = 128;
 
 /// How deep in the tree a node stands, never past `MAX_DEPTH`.
 #[derive(Clone, Copy, Default)]
-struct Depth(u32);
+pub(crate) struct Depth(u32);
 
 impl Depth {
     /// This depth `levels` deeper, or `None` when that is past `MAX_DEPTH`.
-    fn deeper(self, levels: u32) -> Option<Depth> {
+    pub(crate) fn deeper(self, levels: u32) -> Option<Depth> {
         self.0.checked_add(levels).filter(|&d| d <= MAX_DEPTH).map(Depth)
+    }
+
+    /// One level up, toward the root.
+    pub(crate) fn shallower(self) -> Depth {
+        Depth(self.0.saturating_sub(1))
     }
 }
 

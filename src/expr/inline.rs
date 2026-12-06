@@ -17,7 +17,8 @@ use std::rc::Rc;
 
 use crate::core::column::DataType;
 use crate::expr::ast::{Expr, ExprKind, Function, Parameter, Region, Site, Span, Stmt, Value};
-use crate::expr::{parse, unpack};
+use crate::expr::parse::{self, Depth};
+use crate::expr::unpack;
 use crate::ops::{BinOp, UnOp};
 use crate::plan::{resolve, tree};
 
@@ -69,7 +70,7 @@ struct Inliner {
     /// Calls inlined so far, bounded by `MAX_INLINED_CALLS`.
     inlined: usize,
     /// How deep in the tree being made the inliner is, bounded by `parse::MAX_DEPTH`.
-    depth: u32,
+    depth: Depth,
     /// How deep the statements pushed onto the `out` being filled stand: a statement hoisted out of an expression
     /// stands there, not where the expression does.
     out_depth: u32,
@@ -134,6 +135,11 @@ fn check_optional(ty: Option<&DataType>, value: Expr, site: Site) -> Expr {
         Some(ty) => checked(ty, value, site),
         None => value,
     }
+}
+
+fn too_deep(span: Span) -> InlineError {
+    let message = parse::too_deep_message();
+    InlineError { span, message }
 }
 
 /// The site where `param` of `function` meets its argument.
@@ -631,13 +637,10 @@ impl Inliner {
         levels: u32,
         f: impl FnOnce(&mut Self) -> Result<T, InlineError>,
     ) -> Result<T, InlineError> {
-        if levels > parse::MAX_DEPTH.saturating_sub(self.depth) {
-            let message = parse::too_deep_message();
-            return Err(InlineError { span, message });
-        }
-        self.depth += levels;
+        let inner = self.depth.deeper(levels).ok_or_else(|| too_deep(span))?;
+        let at = std::mem::replace(&mut self.depth, inner);
         let r = f(self);
-        self.depth -= levels;
+        self.depth = at;
         r
     }
 
@@ -653,8 +656,8 @@ impl Inliner {
         levels: u32,
         f: impl FnOnce(&mut Self) -> Result<T, InlineError>,
     ) -> Result<T, InlineError> {
-        let at = std::mem::replace(&mut self.depth, self.out_depth - 1);
-        let r = self.deeper(span, levels, f);
+        let at = std::mem::take(&mut self.depth);
+        let r = self.deeper(span, self.out_depth - 1 + levels, f);
         self.depth = at;
         r
     }
@@ -761,9 +764,10 @@ impl Inliner {
 
     /// Runs `f`, whose value replaces the expression being rewritten, at that expression's own level.
     fn in_place<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
-        self.depth -= 1;
+        let at = self.depth;
+        self.depth = at.shallower();
         let r = f(self);
-        self.depth += 1;
+        self.depth = at;
         r
     }
 
@@ -1827,10 +1831,10 @@ mod tests {
     #[test]
     fn a_depth_past_the_bound_is_refused() {
         let mut inliner = Inliner {
-            depth: parse::MAX_DEPTH + 1,
+            out_depth: parse::MAX_DEPTH + 2,
             ..Default::default()
         };
-        assert!(inliner.deeper(Span::default(), 1, |_| Ok(())).is_err());
+        assert!(inliner.statement(Span::default(), 1, |_| Ok(())).is_err());
     }
 
     /// Code at the parser's bound expands: only a call's value standing where the call was adds depth.
