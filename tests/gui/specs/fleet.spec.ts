@@ -195,6 +195,32 @@ test('the issue ribbon names the first three issues and counts the rest', async 
   await expect(ribbon).toContainText('+2 more issues');
 });
 
+test('a name a warning backticks is drawn as code, on Status and on Issues', async ({
+  admin,
+  leader,
+}) => {
+  const warnings = [
+    {
+      condition: 'workerSilent',
+      subjectKind: 'worker',
+      subjectId: 'worker-a',
+      group: 'east',
+      severity: 'failed',
+      sinceMillis: null,
+      message: 'raise `batch` to send more',
+    },
+  ];
+  await admin.route('**/api/warnings*', (r) => r.fulfill({ json: { warnings } }));
+  await goto(admin, leader, '#/status');
+  const ribbon = admin.getByRole('link', { name: 'Active fleet issues' });
+  await expect(ribbon.locator('code', { hasText: 'batch' })).toBeVisible({ timeout: 20_000 });
+  await expect(ribbon).not.toContainText('`');
+  await goto(admin, leader, '#/status/issues');
+  const message = admin.locator('.issue-message');
+  await expect(message.locator('code')).toHaveText('batch');
+  await expect(message).toHaveText('raise batch to send more');
+});
+
 test("a worker's detail names where each receiver it runs listens", async ({
   admin,
   api,

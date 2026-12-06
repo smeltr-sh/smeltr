@@ -76,7 +76,8 @@ test('A1: a sample that does not load is listed on the Samples page and can be d
 
   await goto(admin, leader, '#/build');
   const unreadable = admin.getByRole('alert').filter({ hasText: 'shared/samples/old.json' });
-  await expect(unreadable).toContainText('missing field `columns`');
+  await expect(unreadable).toContainText('missing field columns');
+  await expect(unreadable.locator('code', { hasText: 'columns' })).toBeVisible();
   await expect(unreadable.getByRole('link', { name: 'Edit' })).toBeVisible();
   await admin.screenshot({ path: 'results/unreadable-sample.png' });
   await unreadable.getByRole('link', { name: 'Edit' }).click();
