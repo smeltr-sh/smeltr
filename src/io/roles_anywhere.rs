@@ -84,7 +84,8 @@ impl Certificate {
         match self.signer.scheme() {
             SignatureScheme::RSA_PKCS1_SHA256 => "AWS4-X509-RSA-SHA256",
             SignatureScheme::ECDSA_NISTP256_SHA256 => "AWS4-X509-ECDSA-SHA256",
-            _ => "AWS4-X509-MLDSA",
+            SignatureScheme::ML_DSA_44 | SignatureScheme::ML_DSA_65 | SignatureScheme::ML_DSA_87 => "AWS4-X509-MLDSA",
+            other => unreachable!("`held` chose {other:?}, which it does not offer"),
         }
     }
 
