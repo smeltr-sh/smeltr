@@ -218,6 +218,15 @@ fn an_elasticsearch_sender_of_small_documents() {
     );
 }
 
+/// Under a long index, each small document's action line is most of what it holds.
+#[test]
+fn an_elasticsearch_sender_of_small_documents_under_a_long_index() {
+    holds_what_it_is_counted_at(
+        |u| sized(u, "elasticsearch", r#","defaultIndex":"logs-application-2026.12.06""#),
+        |s| format!(r#"{{"m":"{}"}}"#, noise(8, s)),
+    );
+}
+
 #[test]
 fn a_splunk_hec_sender() {
     holds_what_it_is_counted_at(

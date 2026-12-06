@@ -12,6 +12,7 @@ use axum::extract::{Path, State};
 
 use crate::enrollment_code::{Authority, EnrollmentCode};
 use crate::leader::envelope::{Envelope, Refusal};
+use crate::leader::secrets::Secret;
 use crate::leader::store::{Actor, EnrollmentCodeRecord, NewEnrollmentCode, WorkerKind};
 use crate::leader::{AppState, auth, run_store, tls, warnings};
 
@@ -184,7 +185,11 @@ pub(crate) async fn mint(
     Envelope::ok(Minted {
         code: Some(MintedEnrollmentCode {
             id,
-            value: EnrollmentCode { authority, secret }.to_string(),
+            value: EnrollmentCode {
+                authority,
+                secret: Secret::from(secret),
+            }
+            .to_string(),
             group_id: request.group_id,
             kind: kind.as_str(),
             expires_at_millis: expires_at,

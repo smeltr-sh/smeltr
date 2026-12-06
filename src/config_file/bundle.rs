@@ -698,8 +698,10 @@ fn read_array_lenient<T: DeserializeOwned>(
     }
 }
 
-/// Read a bundle without discarding a file because another one is broken. For the GUI's reads only; a deployment
-/// loads through `load_group_dir`, which is all-or-nothing.
+/// Read a bundle without discarding a file because another one is broken. Each file is brought from the version its
+/// manifest names up to this build's; a bundle with no manifest takes every step. A file that does not load, and a
+/// manifest that names a version this build does not read, are listed in `unreadable` with their errors. A
+/// deployment loads through `load_group_dir`, which is all-or-nothing.
 pub fn read_raw_from(files: &mut dyn FileSet) -> RawBundle {
     let mut unreadable = Vec::new();
 

@@ -1971,7 +1971,7 @@ async fn enroll(State(state): State<AppState>, Json(req): Json<EnrollRequest>) -
                 .to_string(),
         );
     };
-    let code_hash = auth::hash_secret(&code.secret);
+    let code_hash = auth::hash_secret(code.secret.expose());
     let token = auth::generate_secret();
     let token_hash = auth::hash_secret(&token);
     // Kept for the rollback below, which may only take back the row this call created.
@@ -3199,26 +3199,29 @@ fn point_secret_references(
     let mut groups = Vec::new();
     let mut references = 0;
     for prefix in bundles {
+        let raw = crate::config_file::read_raw_from(&mut tree::TreeFiles::new(&repo, &parent, &prefix));
+        // The files edited must load, and so must the manifest, which names the version they are brought up from.
+        if let Some((path, error)) = raw
+            .unreadable
+            .iter()
+            .find(|(path, _)| ["system.json", "sources.json", "destinations.json"].contains(&path.as_str()))
+        {
+            return Err(Refusal::internal(format!(
+                "{prefix}/{path} does not load, so it cannot be edited: {error}"
+            )));
+        }
+        let mut file = raw.file;
         let mut moved_here = 0;
-        for (file, moved) in [
-            repoint_array::<crate::config_file::SourceDto>(&repo, &parent, &prefix, "sources.json", name, version)
-                .map_err(Refusal::internal)?,
-            repoint_array::<crate::config_file::DestinationDto>(
-                &repo,
-                &parent,
-                &prefix,
-                "destinations.json",
-                name,
-                version,
-            )
-            .map_err(Refusal::internal)?,
+        for (edit, moved) in [
+            repointed(&prefix, "sources.json", &mut file.sources, name, version),
+            repointed(&prefix, "destinations.json", &mut file.destinations, name, version),
         ]
         .into_iter()
         .flatten()
         {
             moved_here += moved;
-            files.push(file.path.clone());
-            edits.push(file);
+            files.push(edit.path.clone());
+            edits.push(edit);
         }
         if moved_here > 0 {
             references += moved_here;
@@ -3257,41 +3260,26 @@ fn point_secret_references(
     }
 }
 
-/// One bundle file rewritten, or `None` when it holds no reference that moved. The file is re-serialized from the
-/// DTOs it was parsed into, so nothing else in it moves.
-fn repoint_array<T>(
-    repo: &std::path::Path,
-    commit: &str,
+/// Points each of `items`' references to the secret `name` at `version`, in place. Returns the edit that writes them
+/// to `{prefix}/{file}` and how many moved; `None` where none moved, so the file keeps its bytes.
+fn repointed<T: serde::Serialize + PointsAtSecret>(
     prefix: &str,
     file: &str,
+    items: &mut [T],
     name: &str,
     version: i64,
-) -> Result<Option<(git::FileEdit, usize)>, String>
-where
-    T: serde::de::DeserializeOwned + serde::Serialize + PointsAtSecret,
-{
-    let path = format!("{prefix}/{file}");
-    let Some(bytes) = git::read_blobs(repo, commit, std::slice::from_ref(&path))
-        .map_err(|e| e.to_string())?
-        .pop()
-        .flatten()
-    else {
-        return Ok(None);
-    };
-    let mut items: Vec<T> =
-        serde_json::from_slice(&bytes).map_err(|e| format!("{path} does not load, so it cannot be edited: {e}"))?;
+) -> Option<(git::FileEdit, usize)> {
     let moved: usize = items.iter_mut().map(|i| i.point_secret_at(name, version)).sum();
-    if moved == 0 {
-        return Ok(None);
-    }
-    let content = serde_json::to_vec_pretty(&items).map_err(|e| format!("{path}: {e}"))?;
-    Ok(Some((
-        git::FileEdit {
-            path,
-            content: Some(content),
-        },
-        moved,
-    )))
+    (moved > 0).then(|| {
+        let content = serde_json::to_vec_pretty(items).expect("a config_file DTO always serializes");
+        (
+            git::FileEdit {
+                path: format!("{prefix}/{file}"),
+                content: Some(content),
+            },
+            moved,
+        )
+    })
 }
 
 /// What every bundle array has in common: somewhere inside, a credential names a secret at a version.
@@ -4768,6 +4756,96 @@ mod secrets_delivery_tests {
             .unwrap()
             .unwrap();
         assert!(change.title.contains("version 2"), "kept its title: {}", change.title);
+    }
+
+    /// `main` gains `edits` on top of what [`state`] deployed.
+    fn commit_to_main(state: &AppState, edits: &[(&str, &str)]) {
+        let repo = git::repo_path(&state.data_dir);
+        let parent = git::main_head(&repo).unwrap();
+        let edits: Vec<git::FileEdit> = edits
+            .iter()
+            .map(|(path, content)| git::FileEdit {
+                path: path.to_string(),
+                content: Some(content.as_bytes().to_vec()),
+            })
+            .collect();
+        git::commit_edits(
+            &repo,
+            git::MAIN_BRANCH,
+            &parent,
+            Some(&parent),
+            &edits,
+            "older files",
+            &store::Actor::system(),
+        )
+        .unwrap();
+    }
+
+    /// Files written at an older version are read through that version's upgrade steps, so a key a step removed
+    /// fails no parse. A file that names the secret is rewritten as this build writes it; one that does not keeps its
+    /// bytes, and the group still loads under the manifest's old version.
+    #[tokio::test]
+    async fn pointing_reads_files_written_at_an_older_version() {
+        let state = state("point-older");
+        state.store.add_secret_version("es-auth", "ApiKey def", None).unwrap();
+        let syslog = r#"[{"id":"fw","type":"syslogReceiver","port":6514,"allowFrom":["10.0.0.0/8"]}]"#;
+        commit_to_main(
+            &state,
+            &[
+                (
+                    "shared/sources.json",
+                    r#"[{"id":"api","type":"httpApi","url":"https://api.example.com/events","records":"array","recordsAt":"/data"}]"#,
+                ),
+                ("groups/old/system.json", r#"{"version":1}"#),
+                ("groups/old/sources.json", syslog),
+                ("groups/old/destinations.json", &destinations(1)),
+            ],
+        );
+
+        let out = point(&state, "es-auth", 2, "rotate-es").await;
+        assert!(out.succeeded(), "{:?}", out.errors);
+        assert_eq!(
+            out.files,
+            vec![
+                "groups/g/destinations.json".to_string(),
+                "groups/old/destinations.json".to_string()
+            ]
+        );
+
+        let repo = git::repo_path(&state.data_dir);
+        let tip = git::branch_tip(&repo, "rotate-es").unwrap();
+        let untouched = git::read_blobs(
+            &repo,
+            &tip,
+            &["shared/sources.json".to_string(), "groups/old/sources.json".to_string()],
+        )
+        .unwrap();
+        assert!(
+            String::from_utf8(untouched[0].clone().unwrap())
+                .unwrap()
+                .contains(r#""recordsAt":"/data""#)
+        );
+        assert_eq!(untouched[1].as_deref(), Some(syslog.as_bytes()));
+        let loaded = tree::load_group_at(&repo, &tip, "old");
+        assert!(loaded.is_ok(), "{:?}", loaded.err());
+    }
+
+    /// A file that does not load cannot be rewritten without losing what is in it, so pointing refuses, names it
+    /// and writes nothing.
+    #[tokio::test]
+    async fn pointing_refuses_a_file_that_does_not_load() {
+        let state = state("point-unreadable");
+        state.store.add_secret_version("es-auth", "ApiKey def", None).unwrap();
+        commit_to_main(&state, &[("groups/old/sources.json", "[{")]);
+
+        let out = point(&state, "es-auth", 2, "rotate-es").await;
+        assert!(!out.succeeded());
+        assert!(
+            out.errors[0].message.contains("groups/old/sources.json does not load"),
+            "{:?}",
+            out.errors
+        );
+        assert!(git::branch_tip(&git::repo_path(&state.data_dir), "rotate-es").is_none());
     }
 
     /// Retention keeps the newest few. The second clause is the one that matters: a version the fleet is running
