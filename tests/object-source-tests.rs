@@ -64,9 +64,10 @@ impl Queue for FakeQueue {
     }
 
     fn delete(&self, handles: &[String]) -> Vec<(String, String)> {
-        while self.0.lock().deletes_wait {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        // Bounded, so a source that waits on its deletes fails its test rather than hang it.
+        let _ = crate::harness::wait_for("the test to let deletes through", WAIT, || {
+            (!self.0.lock().deletes_wait).then_some(())
+        });
         let mut calls = self.0.lock();
         if calls.deletes_failing > 0 {
             calls.deletes_failing -= 1;
@@ -152,7 +153,7 @@ impl Setup {
             source.keep_membership(Duration::ZERO).unwrap();
             Some(self.deleted()).filter(|deleted| deleted.len() >= n)
         })
-        .unwrap_or_default()
+        .unwrap()
     }
 }
 
@@ -704,10 +705,17 @@ fn a_failed_delete_is_tried_again_and_never_shown_again() {
     let s = Setup::new();
     s.put("a", b"1\n");
     s.announce("m", &["a"]);
-    let mut source = s.source(Framing::Lines, HOUR);
+    let mut source = s.source(Framing::Lines, Duration::from_millis(400));
     let records = poll(&mut source);
-    s.queue.0.lock().deletes_failing = 1;
+    s.queue.0.lock().deletes_failing = usize::MAX;
     commit(&mut source, &records);
+    s.queue.0.lock().extended.clear();
+    let extended = extended(&s);
+    assert!(
+        !extended.is_empty() && extended.iter().all(|h| h == "m"),
+        "kept hidden while its delete fails"
+    );
+    s.queue.0.lock().deletes_failing = 0;
     assert_eq!(s.deleted_once(&mut source, 1), ["m"], "tried again on a later tend");
 
     s.put("b", b"2\n");
