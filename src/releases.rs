@@ -78,7 +78,9 @@ fn sample_heartbeat() -> HeartbeatRequest {
             "discoveredMs": 1700000000000i64,
             "attemptedMs": 1700000000000i64,
             "incarnation": 2,
-            "failure": "refused"
+            "failure": "refused",
+            "listens": [{"source": "web", "transport": "udp", "address": "0.0.0.0:514"}],
+            "hostName": "host-a"
         },
         "resources": {
             "cpuPercent": 12.5,
@@ -150,7 +152,12 @@ fn messages() -> Vec<(&'static str, serde_json::Value)> {
                         "columns": [{"name": "_raw", "type": "str"}, {"name": "__source.file", "type": "str"}],
                         "rows": [{"values": ["a line", "app/1.log"], "failed": [0], "worker": "w1"}]
                     }],
-                    "finished": {"failed": "refused"}
+                    "finished": {"failed": "refused"},
+                    "sql": {
+                        "columns": [{"name": "id", "databaseType": "int8", "suggested": "i64", "table": "orders"}],
+                        "verdict": {"type": "indexed", "indexes": ["orders_pkey"], "rows": 3}
+                    },
+                    "avro": [{"name": "id", "avroType": "long", "suggested": "i64"}]
                 }))
                 .expect("the sample is a report this build reads"),
             )
@@ -200,6 +207,50 @@ fn read_message(name: &str, message: &[u8]) -> Result<(), String> {
         _ => panic!("no reader for {name}"),
     }
     .map_err(|e| format!("{name}: {e}"))
+}
+
+/// A worker one release newer than its leader may send a value this build has never seen (control-plane.md,
+/// Upgrades). This reads every message a worker sends with each string in turn replaced by such a value, so an enum
+/// read without a fallback for a newer value fails here.
+#[test]
+fn the_leader_reads_a_newer_value_in_every_string() {
+    /// Strings read by their type, such as an address, where a newer name has no meaning.
+    const PARSED: &[&str] = &["address"];
+    let worker_sends = ["heartbeat.json", "capture-report.json", "enroll-request.json"];
+    for (name, message) in messages().into_iter().filter(|(name, _)| worker_sends.contains(name)) {
+        let mut strings = Vec::new();
+        string_pointers(&message, String::new(), &mut strings);
+        for pointer in strings
+            .iter()
+            .filter(|p| !PARSED.iter().any(|key| p.ends_with(&format!("/{key}"))))
+        {
+            let mut newer = message.clone();
+            *newer.pointer_mut(pointer).unwrap() = serde_json::json!("fromANewerBuild");
+            read_message(name, newer.to_string().as_bytes()).unwrap_or_else(|e| panic!("{pointer}: {e}"));
+        }
+    }
+}
+
+/// Adds to `into` the JSON pointer of every string in `value`, taking `at` as the pointer of `value`.
+fn string_pointers(value: &serde_json::Value, at: String, into: &mut Vec<String>) {
+    match value {
+        serde_json::Value::String(_) => into.push(at),
+        serde_json::Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                string_pointers(item, format!("{at}/{i}"), into);
+            }
+        }
+        serde_json::Value::Object(fields) => {
+            for (key, field) in fields {
+                string_pointers(
+                    field,
+                    format!("{at}/{}", key.replace('~', "~0").replace('/', "~1")),
+                    into,
+                );
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Write `tests/fixtures/releases/$SMELTR_RECORD_RELEASE/` from this build, and record its steps as released.

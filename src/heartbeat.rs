@@ -107,6 +107,9 @@ pub(crate) enum FieldValueDto {
     Uint(u64),
     Float(f64),
     Bool(bool),
+    /// A kind from a newer build, which this one does not read, kept as it arrived.
+    #[serde(untagged)]
+    Unknown(serde_json::Value),
 }
 
 impl From<&crate::logs::Event> for LogDto {
@@ -196,6 +199,7 @@ impl From<FieldValueDto> for crate::logs::Value {
             FieldValueDto::Uint(n) => crate::logs::Value::Uint(n),
             FieldValueDto::Float(n) => crate::logs::Value::Float(n),
             FieldValueDto::Bool(b) => crate::logs::Value::Bool(b),
+            FieldValueDto::Unknown(value) => crate::logs::Value::Str(value.to_string()),
         }
     }
 }
@@ -334,6 +338,9 @@ pub enum ThreadKind {
     /// Not a thread: the process itself. A worker with nothing deployed reports this alone, so it learns a
     /// directive; a deployed one reports its deployment-wide gauges under it.
     Worker,
+    /// A kind from a newer build, which this one does not read.
+    #[serde(other)]
+    Unknown,
 }
 
 /// What a worker's supervisor is doing, as distinct from what its deployment is doing. A heartbeat proves the
@@ -382,9 +389,30 @@ pub struct Supervising {
 pub(crate) struct Listening {
     /// The source the receiver is.
     pub(crate) source: String,
-    pub(crate) transport: crate::io::settings::Transport,
+    pub(crate) transport: ListenTransport,
     /// Every address of the host when its IP is unspecified.
     pub(crate) address: std::net::SocketAddr,
+}
+
+/// A receiver's transport as a heartbeat carries it. Its own type, apart from `settings::Transport`, so that a
+/// transport from a newer build reads here while every receiver still matches on a closed set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ListenTransport {
+    Tcp,
+    Udp,
+    /// A transport from a newer build, which this one does not read, kept as it arrived.
+    #[serde(untagged)]
+    Unknown(String),
+}
+
+impl From<crate::io::settings::Transport> for ListenTransport {
+    fn from(transport: crate::io::settings::Transport) -> ListenTransport {
+        match transport {
+            crate::io::settings::Transport::Tcp => ListenTransport::Tcp,
+            crate::io::settings::Transport::Udp => ListenTransport::Udp,
+        }
+    }
 }
 
 /// What this worker -- its supervisor and the runtime it runs -- is spending against what it is
@@ -1265,6 +1293,9 @@ pub enum SqlVerdict {
     },
     /// The poll reads the whole of `relation`, about `rows` rows.
     FullScan { relation: String, rows: u64 },
+    /// A verdict from a newer build, which this one does not read, kept as it arrived.
+    #[serde(untagged)]
+    Unknown(serde_json::Value),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1278,6 +1309,9 @@ pub enum CaptureEnd {
     /// worker found it, standing in for the log that would otherwise be the only place it appeared.
     /// `CaptureReport::batches` is what was captured before it stopped.
     Failed(String),
+    /// A bound from a newer build, which this one does not read, kept as it arrived. The capture still ended.
+    #[serde(untagged)]
+    Unknown(serde_json::Value),
 }
 
 /// What a capture saw, as columns: each named and typed once, then rows of values in column order. The same at a
@@ -2392,7 +2426,7 @@ mod tests {
             failure: Some("a reason".to_string()),
             listens: vec![Listening {
                 source: "web".to_string(),
-                transport: crate::io::settings::Transport::Tcp,
+                transport: super::ListenTransport::Tcp,
                 address: "0.0.0.0:8088".parse().unwrap(),
             }],
             host_name: Some("host-a".to_string()),
@@ -2597,6 +2631,59 @@ mod tests {
         );
         assert_eq!(serde_json::from_str::<CaptureEnd>(&json).unwrap(), end);
         assert_eq!(serde_json::to_string(&CaptureEnd::Matches).unwrap(), r#""matches""#);
+    }
+
+    /// A value from a newer build reads as `Unknown`, and is sent on as it arrived, whether it is a bare name or
+    /// carries data, except a thread kind, which keeps no name; a known one still reads as itself.
+    #[test]
+    fn a_newer_value_reads_as_unknown_and_is_kept_as_it_arrived() {
+        for json in [r#""stoppedEarly""#, r#"{"stoppedEarly":{"after":3}}"#] {
+            let end = serde_json::from_str::<CaptureEnd>(json).unwrap();
+            assert!(matches!(end, CaptureEnd::Unknown(_)), "{json}");
+            assert_eq!(serde_json::to_string(&end).unwrap(), json);
+        }
+        assert_eq!(
+            serde_json::from_str::<CaptureEnd>(r#""bytes""#).unwrap(),
+            CaptureEnd::Bytes
+        );
+
+        let verdict = r#"{"type":"partitionScan","partitions":2}"#;
+        assert!(matches!(
+            serde_json::from_str::<SqlVerdict>(verdict).unwrap(),
+            SqlVerdict::Unknown(_)
+        ));
+        assert_eq!(
+            serde_json::to_string(&serde_json::from_str::<SqlVerdict>(verdict).unwrap()).unwrap(),
+            verdict
+        );
+
+        assert_eq!(
+            serde_json::from_str::<ThreadKind>(r#""sidecar""#).unwrap(),
+            ThreadKind::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<ThreadKind>(r#""egress""#).unwrap(),
+            ThreadKind::Egress
+        );
+
+        let transport = serde_json::from_str::<ListenTransport>(r#""unix""#).unwrap();
+        assert_eq!(transport, ListenTransport::Unknown("unix".to_string()));
+        assert_eq!(serde_json::to_string(&transport).unwrap(), r#""unix""#);
+        assert_eq!(
+            serde_json::from_str::<ListenTransport>(r#""udp""#).unwrap(),
+            ListenTransport::Udp
+        );
+    }
+
+    /// A log field of a kind this build does not know is shown as the JSON it arrived as, rather than lost.
+    #[test]
+    fn a_log_field_of_a_newer_kind_reads_as_its_json() {
+        let field = serde_json::from_str::<FieldValueDto>(r#"{"kind":"duration","value":{"secs":3}}"#).unwrap();
+        assert!(
+            matches!(crate::logs::Value::from(field), crate::logs::Value::Str(ref s) if s == r#"{"kind":"duration","value":{"secs":3}}"#)
+        );
+        let known = serde_json::from_str::<FieldValueDto>(r#"{"kind":"uint","value":3}"#).unwrap();
+        assert!(matches!(crate::logs::Value::from(known), crate::logs::Value::Uint(3)));
     }
 
     /// `MetricValueDto::Text` never comes out of the registry -- `Metrics` has no string-valued kind -- so a caller

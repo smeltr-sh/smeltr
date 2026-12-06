@@ -509,16 +509,14 @@ impl Supervisor {
         let lookup_files = self.fetch_lookup_files(commit)?;
         let held = self.secrets.lock().clone();
         let (system, _, _) = load_target(&self.repo_dir, commit, &self.config.group_id, &held)?;
-        let listening: Vec<heartbeat::Listening> = system
-            .topology
-            .sources
-            .iter()
-            .filter_map(|s| {
-                s.kind.listens().map(|l| heartbeat::Listening {
-                    source: s.name.clone(),
-                    transport: l.transport,
-                    address: l.address,
-                })
+        let listens: Vec<(&str, crate::io::settings::Listen)> = (system.topology.sources.iter())
+            .filter_map(|s| Some((s.name.as_str(), s.kind.listens()?)))
+            .collect();
+        let listening = (listens.iter())
+            .map(|(source, l)| heartbeat::Listening {
+                source: source.to_string(),
+                transport: l.transport.into(),
+                address: l.address,
             })
             .collect();
         Ok(Validated {
@@ -529,13 +527,7 @@ impl Supervisor {
                 .collect(),
             sources: system.topology.sources.iter().map(|s| s.name.clone()).collect(),
             lookup_files,
-            listens: listening
-                .iter()
-                .map(|l| crate::io::settings::Listen {
-                    transport: l.transport,
-                    address: l.address,
-                })
-                .collect(),
+            listens: listens.into_iter().map(|(_, l)| l).collect(),
             listening,
         })
     }
@@ -4518,7 +4510,7 @@ mod tests {
         supervisor.supervising.lock().incarnation = Some(4);
         supervisor.supervising.lock().listens = vec![heartbeat::Listening {
             source: "in".to_string(),
-            transport: crate::io::settings::Transport::Tcp,
+            transport: heartbeat::ListenTransport::Tcp,
             address: "[::]:8088".parse().unwrap(),
         }];
         *supervisor.commit.lock() = Some("c0ffee".to_string());
@@ -4676,7 +4668,7 @@ mod tests {
         let listening = supervisor.validate(&head).unwrap().listening;
         assert_eq!(listening.len(), 1, "{listening:?}");
         assert_eq!(listening[0].source, "in");
-        assert_eq!(listening[0].transport, crate::io::settings::Transport::Tcp);
+        assert_eq!(listening[0].transport, heartbeat::ListenTransport::Tcp);
         assert_eq!(listening[0].address.port(), 18088);
     }
 

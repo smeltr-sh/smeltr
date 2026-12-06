@@ -1966,6 +1966,23 @@ mod tests {
         assert!(status.waiting_on.is_empty());
     }
 
+    /// A worker one release newer may end its capture on a bound this build does not know. It has still answered,
+    /// so it is not waited on.
+    #[test]
+    fn a_capture_ended_by_a_newer_bound_has_answered() {
+        let captures = opened(request(Some(60)), &["w1", "w2"], &[]);
+        captures.invitations_for("w1", "prod-west", |_| None);
+        let newer = CaptureEnd::Unknown(serde_json::json!("fromANewerBuild"));
+        captures.record(CaptureReport {
+            finished: Some(newer.clone()),
+            ..progress_report("s1", "w1", &["a"])
+        });
+
+        let status = captures.status("s1").unwrap();
+        assert_eq!(status.ended, vec![("w1".to_string(), newer)]);
+        assert_eq!(status.waiting_on, vec!["w2".to_string()], "only w2 is still filling");
+    }
+
     /// A worker is handed only the captures opened against its own group.
     #[test]
     fn a_worker_is_not_invited_to_another_groups_capture() {
