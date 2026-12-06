@@ -348,7 +348,11 @@ pub(crate) mod tests {
         let log = seen.clone();
         std::thread::spawn(move || {
             for answer in answers {
-                let Answer { status, headers: extra, body } = answer.into();
+                let Answer {
+                    status,
+                    headers: extra,
+                    body,
+                } = answer.into();
                 let (conn, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(conn);
                 let mut request = String::new();
@@ -373,7 +377,10 @@ pub(crate) mod tests {
                 };
                 log.lock().push(keep(asked));
                 let mut conn = reader.into_inner();
-                let extra: String = extra.iter().map(|(name, value)| format!("{name}: {value}\r\n")).collect();
+                let extra: String = extra
+                    .iter()
+                    .map(|(name, value)| format!("{name}: {value}\r\n"))
+                    .collect();
                 write!(
                     conn,
                     "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\

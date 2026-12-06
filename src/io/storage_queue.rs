@@ -568,14 +568,19 @@ mod tests {
             account: "acme".to_string(),
             endpoint: Some(url.trim_end_matches("/q").to_string()),
             auth_endpoint: None,
-            credential: Some(crate::io::settings::AzureCredential::AccessKey(SecretRef::LeaderStored {
-                name: "key".to_string(),
-                version: 1,
-            })),
+            credential: Some(crate::io::settings::AzureCredential::AccessKey(
+                SecretRef::LeaderStored {
+                    name: "key".to_string(),
+                    version: 1,
+                },
+            )),
         };
         let runtime = crate::io::objects::runtime().unwrap();
         let azure = Azure::new(&access, None, &secrets, &runtime).unwrap();
-        (StorageQueue::new(&url, &access, max_deliveries, azure, runtime).unwrap(), seen)
+        (
+            StorageQueue::new(&url, &access, max_deliveries, azure, runtime).unwrap(),
+            seen,
+        )
     }
 
     /// A get's answer holding message `m1` under `receipt`, received `deliveries` times.
@@ -633,7 +638,14 @@ mod tests {
     #[test]
     fn a_message_received_too_often_is_moved_or_left_when_the_move_fails() {
         let (queue, seen) = queue_answering(
-            vec![holding_m1("r1", 3), answer(201), answer(201), answer(204), holding_m1("r2", 4), answer(403)],
+            vec![
+                holding_m1("r1", 3),
+                answer(201),
+                answer(201),
+                answer(204),
+                holding_m1("r2", 4),
+                answer(403),
+            ],
             2,
         );
         assert!(queue.get(1, HIDDEN).unwrap().is_empty());
