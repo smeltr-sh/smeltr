@@ -204,7 +204,7 @@ pub enum OtherKeys {
     /// None of them.
     Drop,
     /// Each in a variant column of its own, named by its key, added the first time the key arrives; a destination
-    /// with no variant type writes it as JSON text (`io::other_keys`).
+    /// with no variant type writes it as a string (`io::other_keys`).
     Each,
 }
 
@@ -577,13 +577,8 @@ fn commit_pointer(
     path: &str,
     named: &str,
 ) -> Result<crate::lookup::store::Pointer, crate::lookup::LookupError> {
-    let failed = |e: String| crate::lookup::LookupError(format!("couldn't read lookup file `{named}`: {e}"));
-    let blob = crate::leader::git::read_blobs(repo, commit, &[path.to_string()])
-        .map_err(|e| failed(e.message))?
-        .pop()
-        .flatten()
-        .ok_or_else(|| crate::lookup::LookupError(format!("lookup file `{named}` is not in commit {commit}")))?;
-    crate::lookup::store::pointer_in(&blob, named)
+    crate::lookup::store::pointer_at(repo, commit, path, named)?
+        .ok_or_else(|| crate::lookup::LookupError(format!("lookup file `{named}` is not in commit {commit}")))
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]

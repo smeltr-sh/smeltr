@@ -673,16 +673,19 @@ fn live_a_listed_object_is_read_and_deleted_once_committed() {
 
     source.commit(&records.ids).expect("committed");
     assert_eq!(source.take_progress(), None, "a deleting listing keeps no ledger");
-    let listing = ureq::get(format!("{endpoint}/{bucket}?list-type=2"))
-        .call()
-        .expect("listed")
+    // The source deletes what it finished on a thread of its own, started as it tends its messages.
+    let listing = harness::wait_for("the read object to be deleted", Duration::from_secs(10), || {
+        source.keep_membership(Duration::ZERO).expect("kept");
+        let listing = (ureq::get(format!("{endpoint}/{bucket}?list-type=2"))
+            .call()
+            .expect("listed"))
         .body_mut()
         .read_to_string()
         .unwrap();
-    assert!(
-        !listing.contains("<Key>in/2024-01.log</Key>") && listing.contains("<Key>other.log</Key>"),
-        "the read object was deleted: {listing}"
-    );
+        Some(listing).filter(|l| !l.contains("<Key>in/2024-01.log</Key>"))
+    })
+    .unwrap_or_else(|late| panic!("{late}"));
+    assert!(listing.contains("<Key>other.log</Key>"), "{listing}");
 }
 
 /// `method` on `url` with `headers` and `body`, signed with Azurite's account key: the answer's status, headers and
