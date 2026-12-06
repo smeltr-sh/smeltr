@@ -15,6 +15,8 @@ export class FakeElasticsearch {
   requests = 0;
   /** The documents answered with success, in the order they came. */
   documents: Record<string, unknown>[] = [];
+  /** How many documents answered with success each index took. */
+  byIndex = new Map<string, number>();
 
   private constructor(
     private server: http.Server,
@@ -61,7 +63,11 @@ export class FakeElasticsearch {
       return;
     }
     this.indexed += docs;
-    for (let i = 1; i < lines.length; i += 2) this.documents.push(JSON.parse(lines[i]));
+    for (let i = 1; i < lines.length; i += 2) {
+      const [action] = Object.values(JSON.parse(lines[i - 1])) as { _index: string }[];
+      this.byIndex.set(action._index, (this.byIndex.get(action._index) ?? 0) + 1);
+      this.documents.push(JSON.parse(lines[i]));
+    }
     res.writeHead(200, { 'content-type': 'application/json' }).end('{"errors":false}');
   }
 

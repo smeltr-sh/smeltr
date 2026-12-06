@@ -628,6 +628,7 @@ fn regex_family_follows_javascript_end_to_end() {
         chars = split("abc", "");
         swapped = replaceFirst("2026-09", /(?<y>\d+)-(?<m>\d+)/, "$<m>/$<y>");
         wrapped = replaceFirst("abc", /b/, "[$&]");
+        suffixed = replaceAll("w=12", /w=(\d+)/, "$1px");
         "#,
     )]);
     let mut env = Env::new();
@@ -648,6 +649,7 @@ fn regex_family_follows_javascript_end_to_end() {
     assert_eq!(rows[0]["chars"], serde_json::json!(["a", "b", "c"]));
     assert_eq!(rows[0]["swapped"], "09/2026");
     assert_eq!(rows[0]["wrapped"], "a[b]c");
+    assert_eq!(rows[0]["suffixed"], "12px");
     b.reclaim(&mut env.pool);
 }
 

@@ -188,7 +188,7 @@ fn a_leader_seeds_pushes_to_and_follows_a_real_git_host() {
     let remote = Remote {
         url: format!("{host}/{USER}/{name}.git"),
         user: USER.to_string(),
-        token: Some(token),
+        token: Some(smeltr::leader::secrets::Secret::from(token)),
         poll: None,
         approve_pushes: false,
     };

@@ -431,7 +431,8 @@ export function watchRequests(page: Page) {
 }
 
 /** Waits until `page` has had everything it asked the leader for answered, and asked nothing new for half a
- * second: what its page shows has come. A poll, asking again for what was answered, is not waited on. The page
+ * second: what its page shows has come. A poll, asking again for what was answered during this wait, is not waited
+ * on; what was answered before it is asked for anew, so a page re-reading after an action is waited for. The page
  * must be watched (`watchRequests`). */
 export async function settled(page: Page) {
   const s = watched.get(page)!;
@@ -446,6 +447,7 @@ export async function settled(page: Page) {
       { timeout: 15_000 },
     )
     .toBe(true);
+  s.answered.clear();
 }
 
 /** The administrator of a fresh `leader`, signed in over the API. The one-time password is spent here, swapped for

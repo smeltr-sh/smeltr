@@ -30,6 +30,8 @@ export class Validation {
   placed: Placed[] = $state([]);
   /** Counts the saves answered: what `placed` names by position, such as a rule, is where it was at this count. */
   answered = $state(0);
+  /** How many fields on screen are marked wrong (`LimitedInput`). Save and Add wait while any is. */
+  marked = $state(0);
   #focusers = new Map<string, () => void>();
   /** What opens an item to show its fields: the item's card, and any
    * disclosure inside it. */
@@ -126,6 +128,12 @@ export class Validation {
       if (this.#focusers.get(key) !== focus) return;
       this.#focusers.delete(key);
     };
+  }
+
+  /** Notes that a field on screen is now marked wrong, and returns the function that notes it is marked no longer. */
+  mark(): () => void {
+    this.marked++;
+    return () => this.marked--;
   }
 
   /** Something that opens item `id`. Returns its removal. */
