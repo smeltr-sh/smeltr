@@ -9,6 +9,7 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import { type ByteCount, byteCount, exactBytes, parseBytes } from './bytes';
+  import { pageValidation } from './validation.svelte';
 
   let {
     value,
@@ -64,6 +65,11 @@
             : `From ${show(limit.min)} to ${show(limit.max)}.`
           : undefined,
   );
+
+  const validation = pageValidation();
+  $effect(() => {
+    if (refusal !== undefined && validation) return untrack(() => validation.mark());
+  });
 
   // The store moved under the field -- a list keyed by index slid another item in, or a reload put the saved value
   // back -- and the text does not say what it holds. Text that already reads as the value is left alone, so typing

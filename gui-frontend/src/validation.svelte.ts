@@ -30,6 +30,8 @@ export class Validation {
   placed: Placed[] = $state([]);
   /** Counts the saves answered: what `placed` names by position, such as a rule, is where it was at this count. */
   answered = $state(0);
+  /** How many fields hold a value they keep out of the item (`LimitedInput`). Save and Add wait while any does. */
+  marked = $state(0);
   #focusers = new Map<string, () => void>();
   /** What opens an item to show its fields: the item's card, and any
    * disclosure inside it. */
@@ -126,6 +128,13 @@ export class Validation {
       if (this.#focusers.get(key) !== focus) return;
       this.#focusers.delete(key);
     };
+  }
+
+  /** Notes that a field now holds a value it keeps out of the item, and returns the function that notes it holds none
+   * again. */
+  mark(): () => void {
+    this.marked++;
+    return () => this.marked--;
   }
 
   /** Something that opens item `id`. Returns its removal. */

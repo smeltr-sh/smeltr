@@ -258,3 +258,37 @@ test('a refused receiver setting is counted on the fold that holds it, folded or
   await encoding.fill('utf-8');
   await expect(advanced).not.toContainText('error');
 });
+
+test('a number field marked wrong holds back Save and Add until it is fixed', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await api.put(`/api/areas/shared/destinations?branch=work`, [
+    { id: 'archive', type: 's3', bucket: 'archive-bucket', stallAfterSecs: 60 },
+  ]);
+  await goto(admin, leader, '#/build/destinations');
+  await admin.getByRole('button', { name: /^archive\b/ }).click();
+  const stall = admin.getByRole('spinbutton', { name: /^stall after/ });
+  const save = admin.getByRole('button', { name: 'Save', exact: true });
+  // Save shows once the destination holds a change.
+  await stall.fill('90');
+  await stall.fill('5000');
+  await expect(save).toBeDisabled();
+  await expect(save).toHaveAttribute('data-why', 'Fill in or correct the fields first.');
+  await stall.fill('120');
+  await expect(save).toBeEnabled();
+
+  await goto(admin, leader, '#/build/sources');
+  await admin.getByRole('button', { name: '+ Add source' }).click();
+  await admin.getByRole('button', { name: /^Push, all workers/ }).click();
+  await admin.getByRole('button', { name: 'Syslog receiver', exact: true }).click();
+  const form = admin.getByRole('dialog', { name: /new Syslog receiver source/ });
+  await form.getByRole('textbox', { name: /^id/ }).fill('syslog-in');
+  const add = form.getByRole('button', { name: 'Add', exact: true });
+  const port = form.getByRole('spinbutton', { name: /^port\b/ });
+  await port.fill('70000');
+  await expect(add).toBeDisabled();
+  await port.fill('5514');
+  await expect(add).toBeEnabled();
+});
