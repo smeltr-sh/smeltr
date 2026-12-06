@@ -661,8 +661,10 @@ impl Folded {
         match event["type"].as_str().unwrap_or_default() {
             "message_start" => self.answer = event["message"].clone(),
             "content_block_start" => {
-                let blocks = self.answer["content"]
-                    .as_array_mut()
+                let blocks = self
+                    .answer
+                    .get_mut("content")
+                    .and_then(Value::as_array_mut)
                     .ok_or("the endpoint streamed a block before its message")?;
                 if blocks.len() != at {
                     return Err("the endpoint streamed its blocks out of order".to_string());
@@ -679,32 +681,39 @@ impl Folded {
                 if delta["type"] == "text_delta" {
                     (heard.0)(delta["text"].as_str().unwrap_or_default());
                 }
-                let block = self.answer["content"]
-                    .get_mut(at)
-                    .ok_or("the endpoint streamed into a block it never started")?;
+                let block = self.block(at)?;
                 // Text, thinking, a signature, a summary: each piece adds to the block's field of the same name.
                 for (field, piece) in delta.as_object().into_iter().flatten().filter(|(k, _)| *k != "type") {
                     match piece.as_str() {
-                        Some(piece) => append(&mut block[field], piece),
-                        None => block[field] = piece.clone(),
+                        Some(piece) => append(block.entry(field.clone()).or_insert(Value::Null), piece),
+                        None => _ = block.insert(field.clone(), piece.clone()),
                     }
                 }
             }
             "content_block_stop" => {
                 if let Some(input) = self.input.remove(&at) {
-                    self.answer["content"][at]["input"] = match input.trim() {
+                    let input = match input.trim() {
                         "" => json!({}),
                         input => serde_json::from_str(input)
                             .map_err(|e| format!("the endpoint streamed a tool input that is not JSON: {e}"))?,
                     };
+                    self.block(at)?.insert("input".to_string(), input);
                 }
             }
             "message_delta" => {
+                let answer = self
+                    .answer
+                    .as_object_mut()
+                    .ok_or("the endpoint streamed the end of a message it never started")?;
                 for (field, value) in event["delta"].as_object().into_iter().flatten() {
-                    self.answer[field] = value.clone();
+                    answer.insert(field.clone(), value.clone());
                 }
-                for (field, value) in event["usage"].as_object().into_iter().flatten() {
-                    self.answer["usage"][field] = value.clone();
+                if let Some(more) = event["usage"].as_object() {
+                    match answer.entry("usage").or_insert(Value::Null) {
+                        Value::Object(usage) => usage.extend(more.clone()),
+                        usage @ Value::Null => *usage = Value::Object(more.clone()),
+                        _ => return Err("the endpoint streamed usage that is not an object".to_string()),
+                    }
                 }
             }
             "message_stop" => self.done = true,
@@ -712,6 +721,16 @@ impl Folded {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Block `at` of the answer. The stream must have started it: a block it never started is an error that ends the
+    /// turn.
+    fn block(&mut self, at: usize) -> Result<&mut serde_json::Map<String, Value>, String> {
+        self.answer
+            .get_mut("content")
+            .and_then(|blocks| blocks.get_mut(at))
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| "the endpoint streamed into a block it never started".to_string())
     }
 
     /// OpenAI's last event carries the whole response.
@@ -1945,6 +1964,77 @@ mod tests {
         let model = model(endpoint(Provider::OpenAiCompatible, &format!("{base}/compat/v1"))).unwrap();
         let (reply, _) = streamed(model.as_ref()).await;
         assert_eq!(reply.unwrap_err(), "the endpoint streamed its tool calls out of order");
+    }
+
+    /// The error of the first event an Anthropic stream of `events` refuses, if it refuses one.
+    fn fold_anthropic(events: &[Value]) -> Result<(), String> {
+        let mut folded = Folded::new(Provider::Anthropic);
+        events
+            .iter()
+            .try_for_each(|event| folded.add(&event.to_string(), Heard(&|_: &str| {})))
+    }
+
+    #[test]
+    fn a_malformed_anthropic_stream_is_refused() {
+        let started = json!({"type": "message_start", "message": {"content": [], "usage": {"input_tokens": 1}}});
+        let cases = [
+            (
+                "a tool input for a block never started",
+                vec![
+                    started.clone(),
+                    json!({"type": "content_block_delta", "index": 5, "delta": {"type": "input_json_delta", "partial_json": "{}"}}),
+                    json!({"type": "content_block_stop", "index": 5}),
+                ],
+                "the endpoint streamed into a block it never started",
+            ),
+            (
+                "a block that is not an object",
+                vec![
+                    started.clone(),
+                    json!({"type": "content_block_start", "index": 0, "content_block": "text"}),
+                    json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hi"}}),
+                ],
+                "the endpoint streamed into a block it never started",
+            ),
+            (
+                "a message that is not an object",
+                vec![
+                    json!({"type": "message_start", "message": "msg_1"}),
+                    json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}}),
+                ],
+                "the endpoint streamed the end of a message it never started",
+            ),
+            (
+                "a message's end before its start",
+                vec![json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}})],
+                "the endpoint streamed the end of a message it never started",
+            ),
+            (
+                "usage that is not an object",
+                vec![
+                    json!({"type": "message_start", "message": {"content": [], "usage": 3}}),
+                    json!({"type": "message_delta", "usage": {"output_tokens": 2}}),
+                ],
+                "the endpoint streamed usage that is not an object",
+            ),
+        ];
+        for (case, events, refused) in cases {
+            assert_eq!(fold_anthropic(&events), Err(refused.to_string()), "{case}");
+        }
+    }
+
+    #[test]
+    fn an_anthropic_message_with_null_usage_takes_the_usage_its_end_sends() {
+        let mut folded = Folded::new(Provider::Anthropic);
+        let events = [
+            json!({"type": "message_start", "message": {"content": [], "usage": null}}),
+            json!({"type": "message_delta", "usage": {"output_tokens": 2}}),
+            json!({"type": "message_stop"}),
+        ];
+        for event in events {
+            folded.add(&event.to_string(), Heard(&|_: &str| {})).unwrap();
+        }
+        assert_eq!(folded.answer().unwrap()["usage"], json!({"output_tokens": 2}));
     }
 
     #[test]

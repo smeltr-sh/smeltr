@@ -25,12 +25,12 @@ pub(crate) mod container;
 pub mod registry;
 pub(crate) mod row;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use apache_avro::Schema;
 use apache_avro::reader::datum::GenericDatumReader;
-use apache_avro::schema::{NamesRef, ResolvedSchema};
+use apache_avro::schema::{NamesRef, RecordField, ResolvedSchema};
 use apache_avro::types::Value as Avro;
 use arrow_schema::{DataType as Arrow, Fields, Schema as ArrowSchema};
 
@@ -107,7 +107,15 @@ impl Parsed {
     pub(crate) fn new(text: &str, referenced: &[String]) -> Result<Parsed, String> {
         let (schema, referenced) = Schema::parse_str_with_list(text, referenced).map_err(|e| e.to_string())?;
         referenced.iter().chain([&schema]).try_for_each(precise)?;
-        Ok(Parsed { schema, referenced })
+        let parsed = Parsed { schema, referenced };
+        match endless(parsed.resolved()?.get_names()) {
+            true => Err(concat!(
+                "a record that holds itself, directly or through other records, with no union, array or map between, ",
+                "so no value of it ends; make one of those fields a union with null"
+            )
+            .into()),
+            false => Ok(parsed),
+        }
     }
 
     /// The schema itself, without what it references.
@@ -136,6 +144,23 @@ fn precise(schema: &Schema) -> Result<(), String> {
         Schema::Union(u) => u.variants().iter().try_for_each(precise),
         _ => Ok(()),
     }
+}
+
+/// Whether a record in `names` holds itself with no union, array or map between: decoding it would never end.
+fn endless(names: &NamesRef<'_>) -> bool {
+    let mut ended = HashSet::new();
+    // A record whose fields hold only records already known to end itself ends. Repeat until no more do; each record
+    // left never ends.
+    let ends = |ended: &HashSet<_>, f: &RecordField| match resolve(&f.schema, names) {
+        Schema::Record(inner) => ended.contains(&inner.name),
+        _ => true,
+    };
+    while let Some((name, _)) = names.iter().find(|(name, s)| {
+        !ended.contains(name) && !matches!(s, Schema::Record(r) if !r.fields.iter().all(|f| ends(&ended, f)))
+    }) {
+        ended.insert(name);
+    }
+    ended.len() < names.len()
 }
 
 /// The schema `id` names, with every schema it references, asked of `registry`.
@@ -178,9 +203,9 @@ fn fetch_reference(
 }
 
 /// The writers' schemas a registry holds for a source's payloads, by the id each payload is framed with. The source
-/// fills it before a payload naming a new id leaves it, and transform decodes with it. It holds one entry for each
-/// registry schema the source has met, which are few, so it never lets one go: a batch still on its way may name any
-/// of them. A container file's schema is not one of them: it comes with the file's chunks (`RecordChunk::avro_schema`).
+/// fills it before a payload naming a new id leaves it, and transform decodes with it. It keeps every schema, as a
+/// batch on its way may name any, and up to `MAX_REFUSED` refusals (`insert`). A container file's schema is not one of
+/// them: it comes with the file's chunks (`RecordChunk::avro_schema`).
 #[derive(Default)]
 pub struct Writers {
     held: crate::sync::RwLock<Schemas>,
@@ -199,14 +224,13 @@ impl std::fmt::Debug for Writers {
 }
 
 impl Writers {
-    /// Whether schema `id` has an entry: the schema, or why it will never have one.
-    pub(crate) fn knows(&self, id: SchemaId) -> bool {
-        self.held.read().by_id.contains_key(&id)
-    }
-
-    /// Takes `answer` as schema `id`'s.
+    /// Takes `answer` as schema `id`'s. Past `MAX_REFUSED` refusals it forgets them all, so the registry is asked again.
     pub(crate) fn insert(&self, id: SchemaId, answer: Result<Arc<Parsed>, String>) {
-        self.held.write().by_id.insert(id, answer);
+        let mut held = self.held.write();
+        if answer.is_err() && held.by_id.values().filter(|a| a.is_err()).count() >= MAX_REFUSED {
+            held.by_id.retain(|_, a| a.is_ok());
+        }
+        held.by_id.insert(id, answer);
     }
 
     /// The entries of every id in `ids`.
@@ -216,14 +240,17 @@ impl Writers {
     }
 }
 
+/// The most refusals `Writers` keeps, which bounds the memory they take.
+const MAX_REFUSED: usize = 1024;
+
 /// How a source asks for the writers' schemas its payloads name: the registry it asks, and where it keeps each answer.
 pub struct AvroReader {
     registry: Option<Registry>,
     writers: Arc<Writers>,
 }
 
-/// The schema ids a reader of payloads has seen `Writers` hold an entry for: read for every payload, so without the
-/// writers' lock.
+/// The ids of the schemas `Writers` holds, which it never forgets. A reader of payloads reads this for every payload,
+/// so without the writers' lock.
 #[derive(Default)]
 pub(crate) struct Known(std::collections::HashSet<SchemaId>);
 
@@ -235,11 +262,11 @@ impl Known {
         if self.0.contains(&id) {
             return None;
         }
-        if !writers.knows(id) {
-            return Some(id);
+        let held = writers.held.read().by_id.get(&id).map(Result::is_ok);
+        if held == Some(true) {
+            self.0.insert(id);
         }
-        self.0.insert(id);
-        None
+        held.is_none().then_some(id)
     }
 }
 
@@ -381,9 +408,8 @@ fn read_one<'s>(
         Ok((reader, names))
     });
     let (reader, names) = reader.as_ref().map_err(String::clone)?;
-    let value = reader
-        .read_value(&mut body)
-        .map_err(|e| format!("an Avro value that does not read with schema {id}: {e}"))?;
+    let value =
+        read_value(reader, &mut body).map_err(|e| format!("an Avro value that does not read with schema {id}: {e}"))?;
     if !body.is_empty() {
         return Err(format!("an Avro value with {} bytes after it", body.len()));
     }
@@ -410,6 +436,41 @@ fn read_one<'s>(
         }
     });
     Ok((id, read.collect()))
+}
+
+/// A value's bytes as the Avro decoder reads them. Each read checks the memory budget, then fails once decoding has
+/// used more than `STACK_ALLOWANCE` of stack, so a value nested too deep fails with an error and does not overflow the
+/// stack.
+struct Guarded<'r, 'b> {
+    bytes: &'r mut &'b [u8],
+    /// The stack's address when decoding began.
+    base: usize,
+}
+
+/// The most stack decoding one value may use.
+const STACK_ALLOWANCE: usize = 1024 * 1024;
+
+impl std::io::Read for Guarded<'_, '_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        crate::core::buffer::check();
+        if self.base.abs_diff(stack()) > STACK_ALLOWANCE {
+            return Err(std::io::Error::other("an Avro value nested too deep"));
+        }
+        self.bytes.read(buf)
+    }
+}
+
+/// Decodes the value at the front of `bytes` with `reader` and advances `bytes` past it. It checks the memory budget as
+/// it reads, and fails with an error where the value is nested too deep for the stack.
+pub(crate) fn read_value(reader: &GenericDatumReader<'_>, bytes: &mut &[u8]) -> apache_avro::AvroResult<Avro> {
+    reader.read_value(&mut Guarded { bytes, base: stack() })
+}
+
+/// The stack's current address: a local in this function's own frame, so it is never inlined into a caller's.
+#[inline(never)]
+fn stack() -> usize {
+    let here = 0u8;
+    std::hint::black_box(&here) as *const u8 as usize
 }
 
 /// The members of the object at `keys` that no field of the record claims by its key there, as one object; `held` is

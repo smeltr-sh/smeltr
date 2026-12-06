@@ -315,8 +315,7 @@ impl Container {
         let mut rest = block.data.as_slice();
         for _ in 0..block.count {
             let before = rest;
-            reader
-                .read_value(&mut rest)
+            super::read_value(&reader, &mut rest)
                 .map_err(|e| format!("an Avro value that does not read with its file's schema: {e}"))?;
             each(&before[..before.len() - rest.len()])?;
         }

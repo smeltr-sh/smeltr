@@ -20,6 +20,7 @@ use axum::body::Body;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use futures_util::FutureExt;
 use serde_json::{Value, json};
 
 use smeltr::leader::access::ByAgent;
@@ -401,20 +402,31 @@ async fn begin(
         picked,
     };
     tokio::spawn(async move {
-        let outcome = match job {
-            Job::Message(message) => turn(&host, turns, message).await,
-            Job::Fresh { summarize } => fresh(&host, turns, summarize).await,
-        };
-        if let Some(run) = hold(&host.slot).as_mut() {
-            run.running = false;
-            run.writing.clear();
-            match outcome {
-                Ok(ended) => run.ended = Some(ended),
-                Err(e) => run.error = Some(e),
+        let turn = async {
+            match job {
+                Job::Message(message) => turn(&host, turns, message).await,
+                Job::Fresh { summarize } => fresh(&host, turns, summarize).await,
             }
-        }
+        };
+        end(&host.slot, turn).await;
     });
     Ok(())
+}
+
+/// Runs `turn`, then ends its turn in `slot`: with what `turn` returned, or as failed if `turn` panicked.
+async fn end(slot: &Slot, turn: impl Future<Output = Result<Ended, String>>) {
+    let outcome = std::panic::AssertUnwindSafe(turn).catch_unwind().await;
+    if let Some(run) = hold(slot).as_mut() {
+        run.running = false;
+        run.writing.clear();
+        match outcome {
+            Ok(Ok(ended)) => run.ended = Some(ended),
+            Ok(Err(e)) => run.error = Some(e),
+            Err(_) => {
+                run.error = Some("Your agent stopped on an error in the leader. Send your message again.".to_string())
+            }
+        }
+    }
 }
 
 async fn turn(host: &Turned, turns: Vec<Turn>, message: String) -> Result<Ended, String> {
@@ -964,6 +976,42 @@ pub async fn sweep(auth: Auth) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A running conversation's slot.
+    fn running_slot() -> Slot {
+        Arc::new(Mutex::new(Some(Run {
+            stop: Arc::new(AtomicBool::new(false)),
+            running: true,
+            ended: None,
+            error: None,
+            writing: "half an answer".to_string(),
+        })))
+    }
+
+    /// A turn whose task panics ends as failed, so its conversation takes the next message.
+    #[tokio::test]
+    async fn a_turn_whose_task_panics_still_ends() {
+        let slot = running_slot();
+        end(&slot, async { panic!("a bug in the turn") }).await;
+        let run = hold(&slot);
+        let run = run.as_ref().unwrap();
+        assert!(!run.running);
+        assert!(run.writing.is_empty());
+        assert_eq!(
+            run.error.as_deref(),
+            Some("Your agent stopped on an error in the leader. Send your message again.")
+        );
+    }
+
+    /// A turn that returns ends with what it returned.
+    #[tokio::test]
+    async fn a_turn_that_returns_ends_with_its_outcome() {
+        let slot = running_slot();
+        end(&slot, async { Err("the endpoint failed".to_string()) }).await;
+        let run = hold(&slot);
+        assert_eq!(run.as_ref().unwrap().error.as_deref(), Some("the endpoint failed"));
+        assert!(!run.as_ref().unwrap().running);
+    }
 
     /// A snippet keeps to whole characters around what was found, and says where it was cut.
     #[test]
