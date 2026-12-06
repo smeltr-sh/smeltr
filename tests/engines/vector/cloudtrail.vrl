@@ -1,0 +1,23 @@
+# tests/reference/cloudtrail.rs's mapping to ECS: a delivery's events, a document each, and what the mapping does not
+# read under `aws.cloudtrail`. A remap that leaves an array sends each of its objects as an event of its own.
+. = map_values(array!(.Records)) -> |e| {
+  e = object!(e)
+  outcome = if e.errorCode == null { "success" } else { "failure" }
+  doc = {
+    "@timestamp": parse_timestamp!(del(e.eventTime), "%+"),
+    "event": {
+      "action": del(e.eventName),
+      "provider": del(e.eventSource),
+      "outcome": outcome
+    },
+    "user": {"id": e.userIdentity.arn, "type": e.userIdentity.type},
+    "source": {"ip": del(e.sourceIPAddress)},
+    "cloud": {"provider": "aws", "region": del(e.awsRegion), "account": {"id": del(e.recipientAccountId)}}
+  }
+  del(e.userIdentity)
+  if exists(e.errorCode) { e.error_code = del(e.errorCode) }
+  # A field the event did not have is left out; what CloudTrail sent rides as it came.
+  doc = compact(doc, string: false, object: true, array: false)
+  doc.aws = {"cloudtrail": e}
+  doc
+}

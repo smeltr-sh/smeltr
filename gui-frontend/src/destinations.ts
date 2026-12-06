@@ -1,5 +1,14 @@
 /** What a destination is, by its type: its name, where it writes, and a new one of it. */
-import { LIMITS, type CloudStore, type DestinationDto, type ObjectStore } from './api';
+import {
+  LIMITS,
+  type CloudStore,
+  type Compression,
+  type DestinationDto,
+  type Newlines,
+  type ObjectStore,
+  type OtherKeys,
+  type SchemaRegistry,
+} from './api';
 import { byteCount } from './bytes';
 import { accessModified } from './ConnectorAccess.svelte';
 import { requestDeliveryModified } from './RequestDelivery.svelte';
@@ -8,6 +17,54 @@ import { tlsSet, type HeaderedDestination } from './http';
 import type { CatalogType } from './TypeCatalog.svelte';
 import { SYSTEM_GLYPHS, SYSTEM_LABELS } from './systemGlyphs';
 import { suggestId } from './ids';
+
+/** What the shared format select edits: a destination's `format`, the `field` only `text` and `bytes` write,
+ * the `newlines` only `text` and `bytes` read, the `variant` only `parquet` reads, the other keys only `parquet`,
+ * `avro` and `csv` write, the `compressionLevel` whose range `parquet` changes, the `schemaRegistry` only a
+ * stream's `avro` registers in, and the `compression` an Avro file has no `lz4` of. */
+export type Formatted = OtherKeys & {
+  format?: string;
+  field?: string;
+  newlines?: Newlines;
+  variant?: string;
+  compressionLevel?: number;
+  schemaRegistry?: SchemaRegistry;
+  compression?: Compression;
+};
+
+/** Sets `d`'s format, `fallback` when absent, and drops what the new format does not take. A `stream`'s
+ * compression is its client's, which takes lz4 with any format; a `file`'s is the file's own. */
+export function setFormat(
+  d: Formatted,
+  format: string,
+  fallback: string,
+  writes: 'stream' | 'file',
+) {
+  const was = d.format ?? fallback;
+  // text and bytes default their field apart, so one named for either does not carry to the other.
+  if (format !== was) delete d.field;
+  if (format === fallback) delete d.format;
+  else d.format = format;
+  // Only text and bytes read newlines; the load refuses it beside any other format.
+  if (format !== 'text' && format !== 'bytes') delete d.newlines;
+  // Only parquet reads variant.
+  if (format !== 'parquet') delete d.variant;
+  // Only a format that writes the record type writes other keys.
+  if (format !== 'parquet' && format !== 'avro' && format !== 'csv') {
+    delete d.otherKeys;
+    delete d.otherKeysColumn;
+  }
+  // The parquet writer compresses a parquet file, and its levels are not smeltr's.
+  if ((format === 'parquet') !== (was === 'parquet')) delete d.compressionLevel;
+  // Only a stream's Avro registers in a schema registry.
+  if (format !== 'avro') delete d.schemaRegistry;
+  else if (writes === 'stream') d.schemaRegistry ??= { url: '' };
+  // An Avro file has no lz4 codec, and a level set for lz4 means nothing to the codec that replaces it.
+  if (writes === 'file' && format === 'avro' && d.compression === 'lz4') {
+    delete d.compression;
+    delete d.compressionLevel;
+  }
+}
 
 /** A destination that writes objects to a cloud's bucket or files to an SFTP server's directory. */
 export type ObjectDestination = Extract<DestinationDto, { type: ObjectStore }>;
@@ -32,8 +89,6 @@ export function objectModified(d: ObjectDestination): boolean {
     (isCloud(d) && d.storageClass !== undefined) ||
     (d.inFlight ?? LIMITS.inFlight.default) !== LIMITS.inFlight.default ||
     byteCount(d.maxObjectBytes, LIMITS.maxObjectBytes.default) !== LIMITS.maxObjectBytes.default ||
-    byteCount(d.bufferBytes, LIMITS.objectBufferBytes.default) !==
-      LIMITS.objectBufferBytes.default ||
     (d.stallAfterSecs ?? LIMITS.stallAfterSecs.default) !== LIMITS.stallAfterSecs.default ||
     (d.fileIntervalSecs ?? LIMITS.fileIntervalSecs.default) !== LIMITS.fileIntervalSecs.default
   );

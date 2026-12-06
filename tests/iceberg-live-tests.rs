@@ -9,11 +9,11 @@
 //! rather than skips.
 
 use crate::harness;
+use crate::harness::iceberg_read_back::{self, ReadBack};
 use crate::live;
 
 use std::time::Duration;
 
-use smeltr::io::iceberg::manifest::{read_manifest, read_manifest_list};
 use smeltr::io::parquet::Columns;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
@@ -78,6 +78,32 @@ fn current(metadata: &serde_json::Value) -> &serde_json::Value {
         .expect("the current snapshot")
 }
 
+/// The table `metadata` names, as `iceberg` reads it from the bucket.
+fn read_back(s3: &str, metadata: &serde_json::Value) -> ReadBack {
+    let location = metadata["metadata"]["location"].as_str().expect("the table's location");
+    let prefix = location
+        .strip_prefix(&format!("s3://{BUCKET}/"))
+        .expect("a table in the bucket");
+    let get = |key: &str| {
+        ureq::get(format!("{s3}/{BUCKET}/{key}"))
+            .call()
+            .expect("read")
+            .body_mut()
+            .read_to_vec()
+            .unwrap()
+    };
+    let listing = ureq::get(format!("{s3}/{BUCKET}?list-type=2&prefix={prefix}/"))
+        .call()
+        .expect("listed")
+        .body_mut()
+        .read_to_string()
+        .unwrap();
+    let objects = (listing.split("<Key>").skip(1))
+        .map(|k| &k[..k.find("</Key>").unwrap()])
+        .map(|key| (format!("s3://{BUCKET}/{key}"), get(key)));
+    iceberg_read_back::read(&metadata["metadata"], objects).expect("the table read back")
+}
+
 /// The current snapshot's summary.
 fn summary(metadata: &serde_json::Value) -> serde_json::Value {
     current(metadata)["summary"].clone()
@@ -137,6 +163,7 @@ fn live_rows_are_committed_as_snapshots_of_a_table_it_creates() {
     let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), record)]);
     let mut d = smeltr::io::build_destination(
         &crate::harness::destination(DestinationKind::Iceberg(config)),
+        &crate::harness::queue_account(),
         metrics,
         &secrets,
         Some(&records),
@@ -202,25 +229,8 @@ fn live_rows_are_committed_as_snapshots_of_a_table_it_creates() {
     assert_eq!(s["total-records"], "4", "{s}");
     assert_eq!(s["total-data-files"], "3", "{s}");
 
-    // The files the snapshot's manifests name are the files in the bucket: one listing, and one read per manifest.
-    let read = |uri: &str| {
-        let key = uri.strip_prefix("s3://").expect("an S3 address");
-        ureq::get(format!("{s3}/{key}"))
-            .call()
-            .expect("read")
-            .body_mut()
-            .read_to_vec()
-            .unwrap()
-    };
-    let mut named = Vec::new();
-    for m in read_manifest_list(&read(current(&second)["manifest-list"].as_str().unwrap())).unwrap() {
-        named.extend(
-            read_manifest(&read(&m.manifest_path), &m)
-                .unwrap()
-                .into_iter()
-                .map(|e| e.file_path),
-        );
-    }
+    // The files the snapshot's manifests name are the files in the bucket.
+    let mut named: Vec<String> = read_back(&s3, &second).files.into_iter().map(|f| f.path).collect();
     named.sort();
     let listing = ureq::get(format!("{s3}/{BUCKET}?list-type=2&prefix={namespace}/access/data/"))
         .call()
@@ -310,6 +320,7 @@ fn live_a_table_made_with_narrower_columns_takes_rows_as_its_types() {
     let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), record)]);
     let d = smeltr::io::build_destination(
         &crate::harness::destination(DestinationKind::Iceberg(config)),
+        &crate::harness::queue_account(),
         metrics,
         &secrets,
         Some(&records),
@@ -375,30 +386,22 @@ fn live_a_table_made_with_narrower_columns_takes_rows_as_its_types() {
             .read_to_vec()
             .unwrap()
     };
-    let list = read_manifest_list(&read(current(&table)["manifest-list"].as_str().unwrap())).unwrap();
-    let file = read_manifest(&read(&list[0].manifest_path), &list[0])
-        .unwrap()
-        .remove(0);
-    use smeltr::io::iceberg::metadata::Literal;
+    let file = read_back(&s3, &table).files.remove(0);
+    use iceberg::spec::Literal;
     assert_eq!(
         file.partition,
-        [Some(Literal::Date(20_756)), Some(Literal::Double(0.1f32 as f64))],
+        [Some(Literal::date(20_756)), Some(Literal::float(0.1f32))],
         "partitioned by its day and its ratio as a float"
     );
-    assert!(
-        file.file_path.contains("/at_day=2026-10-30/ratio=0.1/"),
-        "{}",
-        file.file_path
-    );
-    let batch = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(read(
-        &file.file_path,
-    )))
-    .unwrap()
-    .build()
-    .unwrap()
-    .next()
-    .unwrap()
-    .unwrap();
+    assert!(file.path.contains("/at_day=2026-10-30/ratio=0.1/"), "{}", file.path);
+    let batch =
+        parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(read(&file.path)))
+            .unwrap()
+            .build()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
     let column = |name: &str| batch.column_by_name(name).expect("written").clone();
     let written: Vec<Arrow> = ["n", "ratio", "day", "at"]
         .map(|name| column(name).data_type().clone())

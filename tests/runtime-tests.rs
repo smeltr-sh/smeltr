@@ -13,7 +13,7 @@ use smeltr::io::settings::SourceMetas;
 use smeltr::io::{BatchId, Destination, IoError, PartitionLag, Rejection, Source, SourceRecord, TopicPartition};
 use smeltr::metrics::{MetricValue, Metrics, MetricsHandle};
 use smeltr::plan::compile::compile;
-use smeltr::plan::config::{Answer, OnException, Payload, PipelineConfig, Step};
+use smeltr::plan::config::{Answer, OnException, Payload, PipelineConfig, Step, Wrap};
 use smeltr::plan::fields::SourceMeta;
 use smeltr::runtime::egress::Egress;
 use smeltr::runtime::handoff::{BlockCause, Handoff, reports};
@@ -228,7 +228,7 @@ fn writes(w: &mut TickDriver, dest: DestId, payload: Payload) {
 
 /// `_raw` as text.
 fn raw_text() -> Payload {
-    Payload::Text { field: "_raw".into() }
+    Payload::text("_raw")
 }
 
 /// Answer unprocessable rows with `answer`. Set after the worker is built: a test worker's topology is its own.
@@ -1958,7 +1958,11 @@ fn a_delivered_row_reaches_its_target_and_not_the_deliver_rules() {
             Payload::Bytes { .. } | Payload::Text { .. } => {
                 assert_eq!(failed[0].value, br#"{"status": 0}"#, "verbatim")
             }
-            Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro { .. } | Payload::Csv { .. } => {
+            Payload::Otlp { .. }
+            | Payload::RemoteWrite
+            | Payload::Avro { .. }
+            | Payload::Csv { .. }
+            | Payload::Hec { .. } => {
                 unreachable!("the test delivers no such form")
             }
         }
@@ -2007,7 +2011,7 @@ fn a_text_destination_writes_its_field_and_refuses_a_row_without_it() {
     let p = pipeline(0, vec![code(0, r#"msg: str; Object.assign($, json(_raw));"#)]);
     let src = FakeSource::new([record(r#"{"msg":"hello"}"#, 0, 0), record(r#"{"other":1}"#, 1, 0)]);
     let mut w = worker_with_dlqs(plain_route(), vec![p], &src, &[(DestId::new(0), vec![DestId::new(1)])]);
-    writes(&mut w, DestId::new(0), Payload::Text { field: "msg".into() });
+    writes(&mut w, DestId::new(0), Payload::text("msg"));
     let (main, dlq) = (FakeDestination::new(), FakeDestination::new());
     w.add_destination(target_with(DestId::new(0), main.clone(), salvage_to(&[DestId::new(1)])));
     w.add_destination(target_with(DestId::new(1), dlq.clone(), Answer::Drop));
@@ -2104,7 +2108,7 @@ fn a_row_two_kinds_deliver_reaches_both_targets() {
 // -- unmatched rows -----------------------------------------------------------
 
 /// Under deliver, a row no route took goes to the unmatched destination as it arrived, and is counted either way.
-/// Routing leaves `__live` holding every row: what makes a row unmatched is the union of the routes' own masks.
+/// Routing leaves the pipeline's mask holding every row: what makes a row unmatched is the union of the routes' own masks.
 #[test]
 fn a_row_no_route_took_reaches_the_unmatched_destination_as_source_bytes() {
     let routes = vec![route_cfg(
@@ -2869,11 +2873,12 @@ fn a_row_keeps_its_own_form_through_a_dlq_that_writes_another() {
     );
 }
 
-/// A record unrolled into rows that are all refused reaches a DLQ writing source bytes once. Refused there too, every
-/// row goes on to the next DLQ as itself.
+/// A record unrolled into rows that are all refused reaches a DLQ that writes source bytes, which it writes once, as
+/// they are or on one line. If that DLQ refuses them too, every row goes on to the next DLQ unchanged.
 #[test]
 fn a_refused_unroll_reaches_a_source_bytes_dlq_once_and_goes_on_whole() {
-    for bytes_refuses in [false, true] {
+    let wraps = [Wrap::AsIs, Wrap::Line(smeltr::io::settings::Newlines::Escape)];
+    for (bytes_refuses, wrap) in [false, true].into_iter().flat_map(|r| wraps.clone().map(|w| (r, w))) {
         let record_text = r#"{"tags":[1,2,3]}"#;
         let src = FakeSource::new([record(record_text, 0, 0)]);
         let (main, bytes, last) = (FakeDestination::new(), FakeDestination::new(), FakeDestination::new());
@@ -2897,7 +2902,7 @@ fn a_refused_unroll_reaches_a_source_bytes_dlq_once_and_goes_on_whole() {
                 (DestId::new(1), vec![DestId::new(2)]),
             ],
         );
-        writes(&mut w, DestId::new(1), Payload::source_bytes());
+        writes(&mut w, DestId::new(1), Payload::source_bytes().wrapped(wrap.clone()));
         w.add_destination(target_with(DestId::new(0), main.clone(), salvage_to(&[DestId::new(1)])));
         w.add_destination(target_with(
             DestId::new(1),
@@ -2915,7 +2920,7 @@ fn a_refused_unroll_reaches_a_source_bytes_dlq_once_and_goes_on_whole() {
             let tags: Vec<_> = last.iter().map(|r| body(&r.value)["tags"].as_i64()).collect();
             assert_eq!(tags, [Some(1), Some(2), Some(3)], "every row, as itself");
         } else {
-            assert_eq!(bytes.len(), 1, "the record once");
+            assert_eq!(bytes.len(), 1, "the record once, {wrap:?}");
             assert_eq!(bytes[0].value, record_text.as_bytes());
             assert!(last.is_empty());
         }
@@ -3124,15 +3129,7 @@ fn a_late_rejection_for_an_older_batch_is_counted_and_both_commit() {
     };
     assert_eq!(dest.sent(), 6, "every row through both routes");
     // Refuse a document of the first batch after the second is in flight.
-    dest.complete_with(
-        first,
-        vec![Rejection {
-            doc: 1,
-            reason: "mapping conflict".into(),
-            kind: smeltr::io::RejectionKind::Refused,
-            record: None,
-        }],
-    );
+    dest.complete_with(first, vec![Rejection::of(&[], 1, "mapping conflict")]);
     dest.complete(second);
     w.settle().unwrap();
 
@@ -3311,6 +3308,7 @@ fn a_new_egress_reports_its_rows_delivered_at_zero() {
         Box::new(AsyncDestination::new()),
         Duration::from_secs(5),
         16_000_000,
+        crate::harness::account(16_000_000),
         MetricsHandle::new(registry.clone(), "egress-3"),
     );
     let read = registry.take_delta(&mut smeltr::metrics::Cursor::default());
@@ -3333,6 +3331,7 @@ fn a_failed_delivery_is_re_sent_and_only_then_committed() {
         Box::new(dest.clone()),
         Duration::from_secs(5),
         16_000_000,
+        crate::harness::account(16_000_000),
         MetricsHandle::new(Arc::new(Metrics::new()), "test"),
     );
     let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
@@ -3623,12 +3622,7 @@ fn salvaging_worker(src: &FakeSource) -> (TickDriver, AsyncDestination, AsyncDes
 }
 
 fn refusal(doc: usize) -> Rejection {
-    Rejection {
-        doc,
-        reason: "mapping conflict".into(),
-        kind: smeltr::io::RejectionKind::Refused,
-        record: None,
-    }
+    Rejection::of(&[], doc, "mapping conflict")
 }
 
 /// A refusal that comes back with the acknowledgment goes to every DLQ, sealed under the same batch, and the batch
@@ -3786,6 +3780,7 @@ fn salvaged_unit_bytes(raw: &str) -> usize {
         Box::new(dlq.clone()),
         Duration::from_secs(5),
         16_000_000,
+        crate::harness::account(16_000_000),
         MetricsHandle::new(registry.clone(), "egress-1"),
     );
     w.add_destination(Target::of(DestId::new(1), probe));
@@ -3821,6 +3816,7 @@ fn a_dlq_without_room_holds_the_refusing_destinations_acknowledgment() {
         Box::new(dlq2.clone()),
         Duration::from_secs(5),
         salvaged_unit_bytes("a"),
+        crate::harness::account(salvaged_unit_bytes("a")),
         MetricsHandle::new(Arc::new(Metrics::new()), "test"),
     );
     w.add_destination(Target::of(DestId::new(2), one_row));
@@ -3897,6 +3893,7 @@ fn a_blocking_destination_blocks_the_source_until_its_refused_row_lands() {
         Box::new(dest.clone()),
         Duration::from_secs(5),
         16_000_000,
+        crate::harness::account(16_000_000),
         w.metrics().clone(),
     )
     .holding_refusals();
@@ -3937,6 +3934,7 @@ fn a_batch_waiting_for_room_is_handed_over_without_running_again() {
         Box::new(dest.clone()),
         Duration::from_secs(5),
         unit_bytes(&["a"]),
+        crate::harness::account(unit_bytes(&["a"])),
         MetricsHandle::new(Arc::new(Metrics::new()), "test"),
     );
     let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
@@ -3982,6 +3980,7 @@ fn a_batch_handed_over_in_parts_waits_for_room_for_its_next_part() {
         Box::new(dest.clone()),
         Duration::from_secs(5),
         2 * unit_bytes(&["a"]),
+        crate::harness::account(2 * unit_bytes(&["a"])),
         MetricsHandle::new(Arc::new(Metrics::new()), "test"),
     );
     let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
@@ -4016,6 +4015,7 @@ fn unit_bytes(raws: &[&str]) -> usize {
         Box::new(dest.clone()),
         Duration::from_secs(5),
         16_000_000,
+        crate::harness::account(16_000_000),
         MetricsHandle::new(registry.clone(), "egress-0"),
     );
     w.add_destination(Target::of(DestId::new(0), stage));
@@ -4041,6 +4041,7 @@ fn drain_sends_a_batch_parked_for_room() {
         Box::new(dest.clone()),
         Duration::from_secs(5),
         room,
+        crate::harness::account(room),
         MetricsHandle::new(Arc::new(Metrics::new()), "egress-0"),
     );
     w.add_destination(Target::of(DestId::new(0), stage));
@@ -4072,6 +4073,7 @@ fn drain_reads_on_past_a_turn_that_only_waits_on_acknowledgments() {
         Box::new(dest.clone()),
         Duration::from_secs(5),
         1 << 20,
+        crate::harness::account(1 << 20),
         MetricsHandle::new(Arc::new(Metrics::new()), "egress-0"),
     );
     w.add_destination(Target::of(DestId::new(0), stage));
@@ -4096,6 +4098,7 @@ fn a_delivery_unit_too_large_to_hold_whole_goes_in_parts_and_commits_once_all_la
         Box::new(dest.clone()),
         Duration::from_secs(5),
         unit_bytes(&["a"]),
+        crate::harness::account(unit_bytes(&["a"])),
         MetricsHandle::new(Arc::new(Metrics::new()), "test"),
     );
     let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
@@ -4145,6 +4148,7 @@ fn a_row_too_large_for_its_destination_alone_meets_the_unprocessable_answer() {
             Box::new(dest.clone()),
             Duration::from_secs(5),
             2 * unit_bytes(&["a"]),
+            crate::harness::account(2 * unit_bytes(&["a"])),
             MetricsHandle::new(Arc::new(Metrics::new()), "test"),
         );
         let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
@@ -4528,18 +4532,8 @@ fn a_row_too_large_for_its_destination_meets_the_unprocessable_answer() {
     main.complete_with(
         batch,
         vec![
-            Rejection {
-                doc: 0,
-                reason: "refused".into(),
-                kind: smeltr::io::RejectionKind::Refused,
-                record: None,
-            },
-            Rejection {
-                doc: 1,
-                reason: "too large".into(),
-                kind: smeltr::io::RejectionKind::TooLarge,
-                record: None,
-            },
+            Rejection::of(&[], 0, "refused"),
+            Rejection::too_large(&[], 1, "too large"),
         ],
     );
     settle_until(&mut w, "each row to meet its answer", || {

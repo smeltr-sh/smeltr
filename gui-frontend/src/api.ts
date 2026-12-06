@@ -108,8 +108,8 @@ export type TlsDto = {
  * credential-valued property in the first map.
  *
  * Properties smeltr sets itself (`brokers`, `groupId`, `compression`,
- * `fetchBytes`, `bufferBytes`, `start`) are refused in both maps, and so are the fetch sizes the worker
- * derives from `fetchBytes` at deployment. */
+ * `start`) are refused in both maps, and so are the fetch and queue sizes the worker
+ * sizes to its memory. */
 export type KafkaProps = {
   properties?: Record<string, string>;
   credentials?: Record<string, SecretRef>;
@@ -158,7 +158,6 @@ export type SourceDto =
       start?: StartPosition;
       /** Where it ends, exclusive. Absent keeps reading. */
       stop?: StopPosition;
-      fetchBytes?: ByteCount;
       /** `auto` (absent) detects each record's encoding; anything else is a
        * WHATWG label the save validates. */
       encoding?: string;
@@ -176,7 +175,6 @@ export type SourceDto =
       /** As a Kafka source's. */
       start?: StartPosition;
       stop?: StopPosition;
-      fetchBytes?: ByteCount;
       encoding?: string;
     } & StreamReadFormat)
   | (TlsDto &
@@ -528,7 +526,7 @@ export const ACKS = ['none', 'one', 'all'] as const;
 export type Acks = (typeof ACKS)[number];
 
 /** Bounds and defaults of the numeric delivery settings, mirroring the
- * newtypes in `config_file::dto` (`BulkBytes`, `FetchBytes`, ...). The Rust
+ * newtypes in `config_file::dto` (`BulkBytes`, `ObjectBytes`, ...). The Rust
  * side is the authority, and `config_file::load`'s
  * `the_gui_offers_the_bounds_a_save_enforces` keeps these equal to it, so the
  * inputs never offer a value the save would reject. */
@@ -550,27 +548,19 @@ export const LIMITS = {
   /** A Log Analytics destination's `maxRequestBytes`: at most what the Logs Ingestion API takes in one call. */
   logAnalyticsRequestBytes: { min: 4 * 1024, max: 1024 * 1024, default: 1024 * 1024 },
   /** A receiver's `maxRequestBytes` (`MaxRequestBytes`): at most what one request may hold of its inbox. */
-  receiverRequestBytes: { min: 2048, max: 64 * 1024 * 1024, default: 10 * 1024 * 1024 },
+  receiverRequestBytes: { min: 2048, default: 64 * 1024 * 1024 },
   /** A receiver's `maxConnections` (`ConnectionLimits::MOST`), on each worker. Absent, the worker's budget. */
   maxConnections: { min: 1, max: 1_000_000 },
-  maxObjectBytes: { min: 64 * 1024, max: 64 * 1024 * 1024 * 1024, default: 64 * 1024 * 1024 },
+  maxObjectBytes: { min: 64 * 1024, max: 64 * 1024 * 1024 * 1024, default: 512 * 1024 * 1024 },
   stallAfterSecs: { min: 1, max: 3600, default: 30 },
-  bufferBytes: { min: 4 * 1024 * 1024, max: 1024 * 1024 * 1024, default: 64 * 1024 * 1024 },
   /** An object store or table destination's `fileIntervalSecs` (`FileInterval`). */
   fileIntervalSecs: { min: 5, max: 3600, default: 300 },
-  /** An object store destination's `bufferBytes`: it sizes the files (`BufferBytes::OBJECT_DEFAULT`). */
-  objectBufferBytes: {
-    min: 4 * 1024 * 1024,
-    max: 32 * 1024 * 1024 * 1024 * 1024,
-    default: 256 * 1024 * 1024,
-  },
-  fetchBytes: { min: 4 * 1024 * 1024, max: 4 * 1024 * 1024 * 1024, default: 64 * 1024 * 1024 },
   visibilitySecs: { min: 1, max: 43_200, default: 60 },
   /** A Pub/Sub/GCS source's `visibilitySecs`: Pub/Sub's ack deadline is at most ten minutes. */
   ackDeadlineSecs: { min: 1, max: 600, default: 60 },
   maxDeliveries: { min: 1, max: 1000, default: 5 },
-  /** The load bounds it only from below. */
-  pollIntervalSecs: { min: 1, max: Number.MAX_SAFE_INTEGER, default: 60 },
+  pollIntervalSecs: { min: 1, default: 60 },
+  sqlBatch: { min: 1, max: 100_000, default: 5000 },
 } as const;
 
 /** What the HTTP, Prometheus and OTLP destinations share: each POSTs to its url over the HTTP destination core. */
@@ -585,7 +575,6 @@ type HttpRequestsDto = TlsDto & {
   credentials?: Record<string, SecretRef>;
   inFlight?: number;
   maxRequestBytes?: ByteCount;
-  bufferBytes?: ByteCount;
   stallAfterSecs?: number;
 };
 
@@ -615,7 +604,6 @@ export type DestinationDto = {
       acks?: Acks;
       idempotent?: boolean;
       stallAfterSecs?: number;
-      bufferBytes?: ByteCount;
       /** Where `format` is `avro`: the registry each route's record is registered with. */
       schemaRegistry?: SchemaRegistry;
     } & OtherKeys &
@@ -636,7 +624,6 @@ export type DestinationDto = {
       compression?: 'none' | 'gzip';
       compressionLevel?: number;
       stallAfterSecs?: number;
-      bufferBytes?: ByteCount;
       schemaRegistry?: SchemaRegistry;
     } & OtherKeys)
   | (TlsDto & {
@@ -659,7 +646,6 @@ export type DestinationDto = {
       compressionLevel?: number;
       inFlight?: number;
       maxBulkBytes?: ByteCount;
-      bufferBytes?: ByteCount;
       stallAfterSecs?: number;
       /** Whether a worker learns the cluster's nodes from `url` and spreads its requests across them. */
       sniff?: boolean;
@@ -691,7 +677,6 @@ export type DestinationDto = {
       compressionLevel?: number;
       inFlight?: number;
       maxRequestBytes?: ByteCount;
-      bufferBytes?: ByteCount;
       stallAfterSecs?: number;
     })
   | (HttpRequestsDto & {
@@ -743,7 +728,6 @@ export type DestinationDto = {
         stream: string;
         inFlight?: number;
         maxRequestBytes?: ByteCount;
-        bufferBytes?: ByteCount;
         stallAfterSecs?: number;
       })
   | (ObjectSettings &
@@ -810,8 +794,6 @@ export type DestinationDto = {
         /** Parts of one file uploading at once. */
         inFlight?: number;
         maxObjectBytes?: ByteCount;
-        /** Memory for records not yet committed. Absent is `LIMITS.objectBufferBytes.default`. */
-        bufferBytes?: ByteCount;
         stallAfterSecs?: number;
         /** Seconds files stay open before they are committed. Within `LIMITS.fileIntervalSecs`. */
         fileIntervalSecs?: number;
@@ -833,8 +815,6 @@ export type DestinationDto = {
         /** Parts of one file uploading at once. */
         inFlight?: number;
         maxObjectBytes?: ByteCount;
-        /** Memory for records not yet committed. Absent is `LIMITS.objectBufferBytes.default`. */
-        bufferBytes?: ByteCount;
         stallAfterSecs?: number;
         /** Seconds files stay open before they are committed. Within `LIMITS.fileIntervalSecs`. */
         fileIntervalSecs?: number;
@@ -984,10 +964,6 @@ export type HecToken = {
   acknowledgement?: boolean;
 };
 
-/** Every destination's `bufferBytes` help, in the reference too (`connector-reference.json`). */
-export const BUFFER_HELP =
-  'Recommended: auto. The max in-flight bytes each worker holds for this destination. With auto, the worker gives it a share of its available memory, holding up to what the connection can carry. If set too small, it limits throughput.';
-
 /** How an S2S receiver breaks one sourcetype's stream into events, mirroring `config_file::dto::SourcetypeDto`. */
 export type Sourcetype = {
   /** A pattern whose first capture group is where an event ends, the group dropped, as Splunk's `LINE_BREAKER`. */
@@ -1080,8 +1056,6 @@ export interface ObjectSettings extends OtherKeys {
   compressionLevel?: number;
   inFlight?: number;
   maxObjectBytes?: ByteCount;
-  /** Unset is 512 MiB. */
-  bufferBytes?: ByteCount;
   stallAfterSecs?: number;
   /** Seconds a file stays open, taking batch after batch, before it is finished. */
   fileIntervalSecs?: number;
@@ -1152,9 +1126,8 @@ export interface PipelineDto {
   produces?: string[];
 }
 
-/** A shared lookup table, referenced by id from any `lookup` step. `headers`
- * on `csv` is a GUI-only hint for the column pickers; the compiler reads
- * the file itself.
+/** A shared lookup table, referenced by id from any `lookup` step. A file's
+ * columns are read from the file itself (`getLookupColumns`).
  *
  * `path` is relative to the bundle declaring the table (`lookups/<name>`,
  * which is what the upload hands back), so the same commit resolves on the
@@ -1166,9 +1139,8 @@ export type LookupTableDto =
       type: 'csv';
       path: string;
       delimiter: string;
-      headers: string[];
-      /** Edited rows, as the file's whole text: Save writes it as a new file and sets `path` and
-       * `headers` from it. Sent only for a table whose rows were edited. */
+      /** Edited rows, as the file's whole text: Save writes it as a new file and sets `path` to
+       * it. Sent only for a table whose rows were edited. */
       contents?: string;
     }
   | { id: string; type: 'inline'; headers: string[]; rows: string[][] }
@@ -1799,12 +1771,10 @@ export interface UploadLookupResult {
   errors: ApiError[];
   /** The path a lookup table should name, relative to its bundle. */
   path?: string;
-  /** The header row of a CSV; absent for an MMDB. */
-  headers?: string[];
   commit?: string;
 }
 
-/** `delimiter` is a CSV table's own, which the leader splits the header row on. `base` is the
+/** `delimiter` is a CSV table's own, which the leader reads the file with. `base` is the
  * commit the caller read, as `putLookupTables` takes it. */
 export function uploadLookupFile(
   file: File,
@@ -1851,6 +1821,28 @@ export interface LookupMmdbResult {
   networks: number;
   record?: unknown;
   commit?: string;
+}
+
+export interface LookupColumnsResult {
+  ok: boolean;
+  errors: ApiError[];
+  columns?: string[];
+  commit?: string;
+}
+
+/** The columns a lookup step can read from a table's file: a CSV's header row, or every path an
+ * MMDB file's records give a value at. `area` is the area that declares the table; when absent,
+ * the open area. */
+export function getLookupColumns(
+  table: Extract<LookupTableDto, { type: 'csv' | 'mmdb' }>,
+  area?: string,
+): Promise<LookupColumnsResult> {
+  const q = new URLSearchParams({ path: table.path, type: table.type });
+  if (table.type === 'csv') q.set('delimiter', table.delimiter);
+  return configJson(inArea(`/lookups/columns?${q}`, area), undefined, {
+    adopt: false,
+    weight: 'quiet',
+  });
 }
 
 export function getLookupMmdb(path: string, ip?: string): Promise<LookupMmdbResult> {
@@ -3183,6 +3175,8 @@ export interface AvroField {
 export interface CaptureStatus extends Omit<CaptureStatusDto, 'records'> {
   columns: { name: string; type: string }[];
   records: HeldRecord[];
+  /** The order its records are in, as the leader last said: sent back to read only the records after these. */
+  order?: number;
 }
 
 export interface StartCaptureResult {
@@ -3201,30 +3195,47 @@ export interface CaptureStatusResult {
   capture?: CaptureStatus;
 }
 
-/** `res`'s capture with what it holds: `prior`'s records while its revision stands, read again once it moves. */
+type Held = Pick<CaptureStatus, 'columns' | 'records' | 'order'>;
+
+/** `res`'s capture with what it holds: `prior`'s records while its revision stands, and once it moves, `prior`'s
+ * records with the ones after them. */
 async function withRecords(
   res: Promise<Omit<CaptureStatusResult, 'capture'> & { capture?: CaptureStatusDto }>,
   prior?: CaptureStatus | null,
 ): Promise<CaptureStatusResult> {
   const { capture, ...rest } = await res;
   if (!capture) return rest;
-  const same = prior?.session === capture.session && prior.revision === capture.revision;
-  const held = same
-    ? { columns: prior.columns, records: prior.records }
-    : await heldRecords(capture.session);
+  const had = prior?.session === capture.session ? prior : undefined;
+  const held: Held =
+    had?.revision === capture.revision
+      ? { columns: had.columns, records: had.records, order: had.order }
+      : await heldRecords(capture.session, had);
   return { ...rest, capture: { ...capture, ...held } };
 }
 
-/** What `session` holds so far, running or over. */
-async function heldRecords(session: string): Promise<Pick<CaptureStatus, 'columns' | 'records'>> {
-  const res: { ok: boolean; errors: ApiError[] } & Partial<CaptureBatchDto> = await apiJson(
-    `/api/captures/${encodeURIComponent(session)}/records`,
+/** What `session` holds so far, running or over: as many of `had`'s records as the leader says still stand (its
+ * `from`), with the ones after them. When their order moved, that is none, and these are all of them. */
+async function heldRecords(session: string, had?: Held): Promise<Held> {
+  const after = had?.order === undefined ? '' : `?after=${had.records.length}&order=${had.order}`;
+  const res: {
+    ok: boolean;
+    errors: ApiError[];
+    from?: number;
+    order?: number;
+  } & Partial<CaptureBatchDto> = await apiJson(
+    `/api/captures/${encodeURIComponent(session)}/records${after}`,
     undefined,
     'quiet',
   );
   if (!res.ok) throw new Error(errorText(res.errors) || "the capture's records could not be read");
   const table = { columns: res.columns ?? [], rows: res.rows ?? [] };
-  return { columns: table.columns, records: tableRecords(table) };
+  const records = tableRecords(table);
+  const from = res.from ?? 0;
+  return {
+    columns: table.columns,
+    records: had && from > 0 ? [...had.records.slice(0, from), ...records] : records,
+    order: res.order,
+  };
 }
 
 export interface SaveCaptureResult {
@@ -3495,17 +3506,6 @@ export type ThreadHealth = {
   metrics: MetricSampleDto[];
 };
 
-export type Health = {
-  threads: ThreadHealth[];
-  /** How long a worker may go without a heartbeat before it is silent: the leader's own `workerSilent` window. */
-  silentAfterMs: number;
-};
-
-/** Each worker thread's last heartbeat, in the groups the person views. */
-export function getHealth(): Promise<Health> {
-  return readJson('/api/health');
-}
-
 /** The groups the fleet runs that the person views. */
 export async function liveGroups(): Promise<WorkerGroupDto[]> {
   const { groups } = await readJson<{ groups: WorkerGroupDto[] }>(
@@ -3540,13 +3540,18 @@ export type WorkerKind = 'permanent' | 'ephemeral';
 /** What an operator can ask of a worker, which it takes on its next heartbeat. */
 export type DirectiveAction = 'restart' | 'shutdown';
 
-export type WorkerCredentialDto = {
+/** Where a worker stands, by the leader's own rule, the one `workerSilent` is raised on. */
+export type WorkerStatus = 'revoked' | 'online' | 'silent' | 'neverHeartbeated' | 'stopped';
+
+export type WorkerDto = {
   workerId: string;
   revoked: boolean;
   /** Absent only where the roster has no entry for a worker that is heartbeating. */
   kind?: WorkerKind;
-  /** What it does when asked, as of its last heartbeat to this leader. Absent from a worker older than
-   * directives, and from one this leader has not heard from since it started. */
+  status: WorkerStatus;
+  /** Its threads in the groups the person views, by thread id. */
+  threads: ThreadHealth[];
+  /** What it can be asked now; absent unless the worker is online and takes directives. */
   accepts?: DirectiveAction[];
   /** What it has been asked and has not yet taken. */
   asked?: DirectiveAction;
@@ -3713,8 +3718,14 @@ export function withdrawEnrollmentCode(id: string, weight?: Weight): Promise<Adm
   return apiJson(`/api/enrollment-codes/${encodeURIComponent(id)}`, { method: 'DELETE' }, weight);
 }
 
-export async function listWorkers(): Promise<WorkerCredentialDto[]> {
-  return (await readJson<{ workers: WorkerCredentialDto[] }>('/api/workers')).workers;
+export type Workers = {
+  workers: WorkerDto[];
+  /** How long a worker may go without a heartbeat before it is silent. */
+  silentAfterMs: number;
+};
+
+export function listWorkers(): Promise<Workers> {
+  return readJson('/api/workers');
 }
 
 /** How long an ephemeral worker may be silent before the leader forgets it.
@@ -5903,25 +5914,28 @@ export function beginRotation(
 }
 
 /** Signs under the incoming authority now. A worker that has not yet taken it
- * stops being able to verify this leader. */
-export function cutOverRotation(): Promise<CertificatesDto | AccountRefusal> {
-  return accountCall('/api/settings/tls/rotation/cutover', {
-    method: 'POST',
-  });
+ * stops being able to verify this leader. `incoming` is the fingerprint of the
+ * incoming root the page showed: the leader refuses unless that rotation is the open one. */
+export function cutOverRotation(incoming: string): Promise<CertificatesDto | AccountRefusal> {
+  return accountCall('/api/settings/tls/rotation/cutover', json('POST', { incoming }));
 }
 
-/** Moves when the open rotation cuts over without the fleet. */
+/** Moves when the open rotation cuts over without the fleet. `incoming` as for
+ * `cutOverRotation`. */
 export function setRotationDeadline(
+  incoming: string,
   deadlineMillis: number,
 ): Promise<CertificatesDto | AccountRefusal> {
-  return accountCall('/api/settings/tls/rotation/deadline', json('PUT', { deadlineMillis }));
+  return accountCall(
+    '/api/settings/tls/rotation/deadline',
+    json('PUT', { incoming, deadlineMillis }),
+  );
 }
 
-/** Drops the incoming authority. This leader keeps serving what it serves today. */
-export function abandonRotation(): Promise<CertificatesDto | AccountRefusal> {
-  return accountCall('/api/settings/tls/rotation', {
-    method: 'DELETE',
-  });
+/** Drops the incoming authority. This leader keeps serving what it serves today.
+ * `incoming` as for `cutOverRotation`. */
+export function abandonRotation(incoming: string): Promise<CertificatesDto | AccountRefusal> {
+  return accountCall('/api/settings/tls/rotation', json('DELETE', { incoming }));
 }
 
 /** The ACME settings, and what the last order left. */
@@ -6043,6 +6057,8 @@ export interface ConversationDto extends ConversationSummaryDto {
   context?: { used: number; window: number };
   /** While a turn runs, the answer its model is writing, so far. */
   writing?: string;
+  /** How many turns the conversation holds. */
+  turns: number;
 }
 
 /** How hard the model works at an answer. Unset, the provider's default. */
@@ -6081,10 +6097,12 @@ export function listConversations(): Promise<
   return accountCall('/api/agent/conversations', { method: 'GET' });
 }
 
+/** The conversation with the items of its turns after the first `since`, and how many turns it holds. */
 export function getConversation(
   id: string,
+  since: number,
 ): Promise<{ conversation: ConversationDto } | AccountRefusal> {
-  return accountCall(conversationPath(id), { method: 'GET' });
+  return accountCall(conversationPath(id, `?since=${since}`), { method: 'GET' });
 }
 
 export function startConversation(

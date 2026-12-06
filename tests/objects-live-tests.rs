@@ -107,7 +107,14 @@ fn writing(config: ObjectsDestinationConfig, record: Option<&DataType>) -> Box<d
         stall_after: Duration::from_secs(60),
         ..crate::harness::destination(DestinationKind::Objects(config))
     };
-    smeltr::io::build_destination(&destination, metrics, &secrets, records.as_ref()).expect("built")
+    smeltr::io::build_destination(
+        &destination,
+        &crate::harness::queue_account(),
+        metrics,
+        &secrets,
+        records.as_ref(),
+    )
+    .expect("built")
 }
 
 fn row(value: &str, prefix: Option<&str>) -> OwnedRecord {

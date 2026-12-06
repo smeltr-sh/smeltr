@@ -1093,7 +1093,6 @@ const HUB_DRAIN: Duration = Duration::from_secs(60);
 /// their own sides of the stop.
 const HUB_CLOCK_MOVES: Duration = Duration::from_millis(1_100);
 
-const HUB_FETCHES: &[Option<&str>] = &[None, Some("4 MiB"), Some("8MB"), Some("64MiB")];
 const HUB_ENCODINGS: &[&str] = &["auto", "utf-8", "latin1", "utf-16le", "none"];
 
 const HUB_COVERAGE: &[&str] = &[
@@ -1101,10 +1100,6 @@ const HUB_COVERAGE: &[&str] = &[
     "start time",
     "a stop inside what was sent",
     "no stop",
-    "fetch default",
-    "fetch 4 MiB",
-    "fetch 8MB",
-    "fetch 64MiB",
     "encoding auto",
     "encoding utf-8",
     "encoding latin1",
@@ -1165,7 +1160,6 @@ struct HubPlan {
     start: HubStart,
     /// Where each partition ends: this many records into what the seed sent to the partition given.
     stop: Option<(i32, usize)>,
-    fetch: Option<&'static str>,
     encoding: &'static str,
     steps: Vec<HubStep>,
 }
@@ -1250,7 +1244,6 @@ impl HubPlan {
             // Each its own rotation, so a few seeds reach every one in a different combination.
             start: [HubStart::Earliest, HubStart::Time][seed as usize % 2],
             stop,
-            fetch: HUB_FETCHES[seed as usize % HUB_FETCHES.len()],
             encoding: HUB_ENCODINGS[seed as usize % HUB_ENCODINGS.len()],
             steps,
         }
@@ -1284,9 +1277,6 @@ fn hub_execute(plan: &HubPlan, namespace: &str) -> Result<BTreeSet<&'static str>
             HubStart::Time => serde_json::json!({"type": "timestamp", "millis": sent_at - 3_600_000}),
         },
     });
-    if let Some(fetch) = plan.fetch {
-        source_json["fetchBytes"] = fetch.into();
-    }
 
     // Sent with the settings the source signs in with, the password written out. The partitions' ends are read
     // first, so each record sent is counted at its offset; the stop is one of them.
@@ -1499,13 +1489,7 @@ fn check_loaded(
     if Some(loaded.encoding) != Encoding::for_label(plan.encoding) {
         return mismatch("encoding", format!("{:?} for {:?}", loaded.encoding, plan.encoding));
     }
-    let fetch = match plan.fetch {
-        None => LARGE_FETCH,
-        Some("4 MiB") => 4 << 20,
-        Some("8MB") => 8_000_000,
-        Some(_) => 64 << 20,
-    };
-    if config.fetch_bytes != fetch {
+    if config.fetch_bytes != smeltr::io::settings::DEFAULT_FETCH_BYTES {
         return mismatch("fetch bytes", config.fetch_bytes.to_string());
     }
     let start_ok = matches!(
@@ -1525,12 +1509,6 @@ fn check_loaded(
     reached.insert(match plan.stop {
         Some((p, k)) if k < plan.counts[p as usize] => "a stop inside what was sent",
         Some(_) | None => "no stop",
-    });
-    reached.insert(match plan.fetch {
-        None => "fetch default",
-        Some("4 MiB") => "fetch 4 MiB",
-        Some("8MB") => "fetch 8MB",
-        Some(_) => "fetch 64MiB",
     });
     reached.insert(match plan.encoding {
         "auto" => "encoding auto",

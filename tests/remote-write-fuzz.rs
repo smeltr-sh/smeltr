@@ -9,6 +9,7 @@
 //! The last fuzzer runs the destination against a real Prometheus, where what it sends is read back by a query.
 
 use smeltr::core::id::DestId;
+use smeltr::core::variant;
 use smeltr::sync::Mutex;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -24,15 +25,17 @@ use smeltr::io::otlp::Cell;
 use smeltr::io::prometheus::{self, Samples, Version};
 use smeltr::io::remote_write::{RemoteWrite, transport};
 use smeltr::io::secrets::HeldSecrets;
-use smeltr::io::settings::{Address, DestinationKind, PrometheusDestinationConfig, RemoteWriteVersion};
-use smeltr::io::{IoError, OwnedRecord, Rejection};
+use smeltr::io::settings::{Address, DestinationKind, PrometheusDestinationConfig, Receiver, RemoteWriteVersion};
+use smeltr::io::{IoError, OwnedRecord, Rejection, Source};
+use smeltr::plan::compile::Plan;
 use smeltr::plan::config::Payload;
+use smeltr::plan::fields::SourceMeta;
 
 use crate::certs;
 use crate::harness::destination::{self, Taken, send_and_wait};
 use crate::harness::fuzz::{self, Coverage, Rng};
-use crate::harness::receiver::free_loopback;
-use crate::harness::wait_until;
+use crate::harness::receiver::{self, Pki, Presents, Request, Tls, commit, free_loopback};
+use crate::harness::{remote_write, wait_until};
 
 /// One of `items`, owned.
 fn any(rng: &mut Rng, items: Vec<Value>) -> Value {
@@ -44,33 +47,126 @@ fn any(rng: &mut Rng, items: Vec<Value>) -> Value {
 /// holds, never its size.
 const READ_LIMIT: usize = 1 << 40;
 
-/// Reads `body` as the Prometheus receiver and transform do, every record of it taken: whether a record is a
-/// histogram, and whether one carries exemplars.
-fn read_back(body: &[u8], version: RemoteWriteVersion) -> Result<(bool, bool), String> {
+/// What the receiver read of the bodies of one seed.
+#[derive(Default)]
+struct ReadBack {
+    /// Whether a record is a histogram.
+    histograms: bool,
+    /// Whether a record carries exemplars.
+    exemplars: bool,
+    /// The name and bits of each sample whose value is NaN or an infinity.
+    unwritable: Vec<(String, u64)>,
+}
+
+/// Reads `body` as the Prometheus receiver and transform do, every record of it taken.
+fn read_back(body: &[u8], version: RemoteWriteVersion) -> Result<ReadBack, String> {
     let version = match version {
         RemoteWriteVersion::V1 => Version::V1,
         RemoteWriteVersion::V2 => Version::V2,
     };
     let mut samples = Samples::read(&prometheus::decompress(body)?, version, READ_LIMIT)?;
-    let meta = smeltr::plan::fields::SourceMeta::prometheus_receiver();
+    let meta = SourceMeta::prometheus_receiver();
     let at = |name| {
         (meta.record().iter())
             .position(|(e, _)| e.field() == Some(name))
             .unwrap()
     };
-    let (time, kind, exemplars) = (at("time"), at("type"), at("exemplars"));
-    let (mut histograms, mut exemplared) = (false, false);
+    let (time, name, kind, exemplars, value) = (at("time"), at("name"), at("type"), at("exemplars"), at("value"));
+    let mut read = ReadBack::default();
     while let Some(row) = samples.next_record() {
         // A metadata record names its family's type, and has no time.
-        histograms |= row.0[time].is_some() && matches!(&row.0[kind], Some(Cell::Text(t)) if t.ends_with("istogram"));
-        exemplared |= row.0[exemplars].is_some();
+        read.histograms |=
+            row.0[time].is_some() && matches!(&row.0[kind], Some(Cell::Text(t)) if t.ends_with("istogram"));
+        read.exemplars |= row.0[exemplars].is_some();
+        if let Some(Cell::Variant(v)) = &row.0[value]
+            && let variant::Value::F64(f) = variant::read(variant::Encoded::check(v))
+            && !f.is_finite()
+        {
+            let name = match &row.0[name] {
+                Some(Cell::Text(name)) => name.clone(),
+                other => format!("{other:?}"),
+            };
+            read.unwritable.push((name, f.to_bits()));
+        }
     }
-    Ok((histograms, exemplared))
+    Ok(read)
 }
 
 fn row(document: Vec<u8>) -> OwnedRecord {
     // A source decodes its payloads to text before a pipeline reads them as JSON.
     crate::harness::encoded(&Payload::RemoteWrite, &String::from_utf8_lossy(&document))
+}
+
+const RELAY_HEADERS: &[u8] =
+    b"Authorization: Bearer s3cret\r\nContent-Type: application/x-protobuf\r\nContent-Encoding: snappy\r\n";
+
+/// smeltr's own Prometheus receiver and a pipeline that changes nothing: the way a sample's NaN or infinity reaches
+/// the destination.
+struct Relay {
+    source: Box<dyn Source>,
+    at: std::net::SocketAddr,
+    pki: Pki,
+    plan: Plan,
+}
+
+impl Relay {
+    fn open() -> Relay {
+        let at = free_loopback();
+        let pki = Pki::new();
+        let (config, secrets) = receiver::configured(
+            Receiver::Prometheus,
+            at,
+            Tls::None,
+            &["s3cret".into()],
+            "relay",
+            1 << 20,
+            &pki,
+        );
+        Relay {
+            source: receiver::opened(config, &secrets),
+            at,
+            pki,
+            plan: crate::harness::compile_ok_for(SourceMeta::prometheus_receiver(), Vec::new()),
+        }
+    }
+
+    /// Rows of samples of values JSON cannot hold, as the pipeline hands them to the destination, each sent to the
+    /// receiver and taken from it; and the bits of each value. The series of value `i` is named `relayed_{first + i}`.
+    fn rows(&mut self, rng: &mut Rng, first: usize) -> (Vec<OwnedRecord>, Vec<u64>) {
+        let bits: Vec<u64> = (0..1 + rng.below(4))
+            .map(|_| rng.pick(&crate::harness::UNWRITABLE).0.to_bits())
+            .collect();
+        let series = (bits.iter().enumerate())
+            .map(|(i, &value)| {
+                let name = format!("relayed_{}", first + i);
+                remote_write::series(&[("__name__", &name)], &[(f64::from_bits(value), 1_791_741_600_000)])
+            })
+            .collect();
+        let body = remote_write::body(series);
+        let meta = SourceMeta::prometheus_receiver();
+        let Relay { source, at, pki, plan } = self;
+        let records = std::thread::scope(|s| {
+            let sent = s.spawn(|| {
+                let request = Request {
+                    method: "POST",
+                    path: "/api/v1/write",
+                    headers: RELAY_HEADERS,
+                    body: &body,
+                    chunked: false,
+                    presents: Presents::Nothing,
+                };
+                receiver::exchange(*at, Tls::None, pki, &request).status
+            });
+            let polled = receiver::poll_decoded(source, &meta, bits.len());
+            commit(source, &polled);
+            assert_eq!(sent.join().unwrap(), 202, "the receiver took what was relayed");
+            polled.records
+        });
+        let rows = crate::harness::carry(&meta, plan, &records, |env, plan, batch| {
+            env.run_payloads(plan, batch, &Payload::RemoteWrite)
+        });
+        (rows, bits)
+    }
 }
 
 type Sent = Arc<Mutex<Vec<Vec<u8>>>>;
@@ -375,15 +471,13 @@ fn random_system(rng: &mut Rng, authority: &str) -> (String, Vec<String>, Option
         };
         d.insert("inFlight".into(), in_flight);
     }
-    for field in ["maxRequestBytes", "bufferBytes"] {
-        if rng.chance(2) {
-            let size = if loose(rng) {
-                size(rng)
-            } else {
-                any(rng, vec![json!(4096), json!("256 KiB"), json!("4 MiB"), json!(4 << 20)])
-            };
-            d.insert(field.into(), size);
-        }
+    if rng.chance(2) {
+        let size = if loose(rng) {
+            size(rng)
+        } else {
+            any(rng, vec![json!(4096), json!("256 KiB"), json!("4 MiB"), json!(4 << 20)])
+        };
+        d.insert("maxRequestBytes".into(), size);
     }
     if rng.chance(2) {
         let stall = if loose(rng) {
@@ -470,7 +564,7 @@ fn settle(json: &str, secrets: &HeldSecrets, taken: Option<&Taken>) -> Result<Re
     let mut d = HttpDestinationBuilder::new(RemoteWrite::new(c))
         .with_max_request_bytes(c.max_request_bytes)
         .with_stall_after(destination.stall_after)
-        .with_senders_from(store, c.in_flight);
+        .with_senders_from(store, c.in_flight, &crate::harness::queue_account());
     let sample = br#"{"time":"2026-10-11T18:00:00Z","name":"up","value":1,"attributes":{"job":"api"}}"#;
     let refused = deliver(&mut d, vec![row(sample.to_vec())]).map_err(|e| format!("delivering a sample: {e}"))?;
     if !refused.is_empty() {
@@ -507,7 +601,7 @@ fn deliver<T: Transport>(
 }
 
 /// Every setting of a Prometheus destination, as a bundle names it.
-const SETTINGS: [&str; 12] = [
+const SETTINGS: [&str; 11] = [
     "url",
     "zoneUrls",
     "version",
@@ -518,7 +612,6 @@ const SETTINGS: [&str; 12] = [
     "trustPublic",
     "inFlight",
     "maxRequestBytes",
-    "bufferBytes",
     "stallAfterSecs",
 ];
 
@@ -631,7 +724,7 @@ fn time(rng: &mut Rng) -> Value {
     }
 }
 
-/// A number field's value. JSON holds no NaN nor infinity, so one that was arrives as null.
+/// A number field's value. JSON holds no NaN nor infinity: those come relayed through the receiver.
 fn number(rng: &mut Rng) -> Value {
     match rng.below(18) {
         0 => Value::Null,
@@ -1118,11 +1211,15 @@ const ROW_OPTIONS: &[&str] = &[
     "exemplars read 1.0",
     "exemplars read 2.0",
     "miscounted body refused by the receiver",
+    "a staleness marker read back",
+    "NaN read back",
+    "+Inf read back",
+    "-Inf read back",
 ];
 
 /// One seed: a destination of random version and request size, over a store answering at random, delivered
 /// several random batches; then every body it sent, read back by the receiver.
-fn fuzz_one(seed: u64, coverage: &mut Coverage) -> Result<(), String> {
+fn fuzz_one(seed: u64, relay: &mut Relay, coverage: &mut Coverage) -> Result<(), String> {
     let mut rng = Rng::seeded(seed);
     let version = *rng.pick(&[RemoteWriteVersion::V1, RemoteWriteVersion::V2]);
     let named = |v: RemoteWriteVersion| if v == RemoteWriteVersion::V2 { "2.0" } else { "1.0" };
@@ -1168,11 +1265,18 @@ fn fuzz_one(seed: u64, coverage: &mut Coverage) -> Result<(), String> {
     // Miscounted histograms come only in seeds of their own, which the receiver may refuse, so every other seed
     // holds the round trip to every body.
     let miscount = rng.chance(8);
+    // The bits of every value relayed, so that what is read back can be held to them.
+    let mut relayed = Vec::new();
     // Several batches through one destination, as 2.0 remembers each family's metadata across them.
     for _ in 0..1 + rng.below(3) {
-        let rows: Vec<OwnedRecord> = (0..rng.below(40))
+        let mut rows: Vec<OwnedRecord> = (0..rng.below(40))
             .map(|_| row(random_row(&mut rng, miscount, coverage)))
             .collect();
+        if rng.chance(4) {
+            let (more, bits) = relay.rows(&mut rng, relayed.len());
+            rows.extend(more);
+            relayed.extend(bits);
+        }
         let given = rows.clone();
         let shown = || {
             (given.iter())
@@ -1204,7 +1308,9 @@ fn fuzz_one(seed: u64, coverage: &mut Coverage) -> Result<(), String> {
             // A store asking for less: the rows go back to egress, with the wait it asked for.
             Ok(Err(e)) if e.throttled_wait().is_some() => coverage.reach("a batch throttled"),
             // The store's own answer, or the stall threshold passed: an error the destination names.
-            Ok(Err(e)) if e.message.starts_with("the store ") => coverage.reach("a batch failed by the store"),
+            Ok(Err(e)) if e.message.starts_with("prometheus: the store ") => {
+                coverage.reach("a batch failed by the store")
+            }
             Ok(Err(e)) if e.message.contains("still undelivered after") => coverage.reach("a batch stalled"),
             Ok(Err(e)) => return Err(format!("failed a batch for another reason: {e:?}")),
         }
@@ -1220,13 +1326,26 @@ fn fuzz_one(seed: u64, coverage: &mut Coverage) -> Result<(), String> {
                     "the receiver panicked reading what the destination sent: {body:02x?}"
                 ));
             }
-            Ok(Ok((histograms, exemplars))) => {
+            Ok(Ok(read)) => {
                 coverage.reach(format!("read {v}"));
-                if histograms {
+                if read.histograms {
                     coverage.reach(format!("histograms read {v}"));
                 }
-                if exemplars {
+                if read.exemplars {
                     coverage.reach(format!("exemplars read {v}"));
+                }
+                // A store's answer can drop a batch or have it sent again, so each value read back is held to its
+                // series' own, and not counted.
+                for (series, bits) in read.unwritable {
+                    let at = series.strip_prefix("relayed_").and_then(|i| i.parse::<usize>().ok());
+                    if at.and_then(|i| relayed.get(i)) != Some(&bits) {
+                        return Err(format!("sent {series} as bits {bits:#x}; relayed {relayed:#x?}"));
+                    }
+                    let (_, name) = crate::harness::UNWRITABLE
+                        .iter()
+                        .find(|(f, _)| f.to_bits() == bits)
+                        .expect("relayed");
+                    coverage.reach(format!("{name} read back"));
                 }
             }
             Ok(Err(e)) if miscount && e.contains("observations") => {
@@ -1239,11 +1358,13 @@ fn fuzz_one(seed: u64, coverage: &mut Coverage) -> Result<(), String> {
 }
 
 /// Random batches against random answers: the destination never panics, fails a batch only for the store's answer
-/// or its stall threshold, refuses only rows it was given, each once, and sends only what the receiver reads.
+/// or its stall threshold, refuses only rows it was given, each once, and sends only what the receiver reads. A NaN,
+/// staleness marker or infinity relayed through the receiver is sent with its bits.
 #[test]
 fn random_rows_and_answers_send_only_what_the_receiver_reads() {
     let mut coverage = Coverage::new(ROW_OPTIONS.iter().copied());
-    fuzz::run(1..1_200, |seed| fuzz_one(seed, &mut coverage));
+    let mut relay = Relay::open();
+    fuzz::run(1..1_200, |seed| fuzz_one(seed, &mut relay, &mut coverage));
     coverage.assert_complete();
 }
 

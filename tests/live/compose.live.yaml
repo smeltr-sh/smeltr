@@ -30,8 +30,10 @@ services:
       # otherwise silently depend on.
       KAFKA_NUM_PARTITIONS: 1
     healthcheck:
+      # Ready once its group coordinator answers: asking for a group makes `__consumer_offsets`, and until it is loaded
+      # the first commit is refused with NOT_COORDINATOR.
       test:
-        ["CMD", "/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", "localhost:19092", "--list"]
+        ["CMD-SHELL", "/opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:19092 --describe --group smeltr-ready 2>&1 | grep -q 'does not exist'"]
       interval: 5s
       timeout: 10s
       retries: 20

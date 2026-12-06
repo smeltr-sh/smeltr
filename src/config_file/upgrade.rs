@@ -6,27 +6,53 @@ use super::CURRENT_VERSION;
 use serde_json::Value;
 
 /// The oldest `"version"` this build reads.
-const OLDEST_VERSION: u32 = 1;
+pub(super) const OLDEST_VERSION: u32 = 1;
 
 /// Whether this build reads a file of `version`.
 pub(super) fn reads(version: u32) -> bool {
     (OLDEST_VERSION..=CURRENT_VERSION).contains(&version)
 }
 
+/// Brings the items of a bundle's array file `path` (`sources.json`) written at `version` to the current version.
+pub(super) fn array(path: &str, version: u32, items: &mut [Value]) {
+    match path {
+        "sources.json" => sources(version, items),
+        "destinations.json" => destinations(version, items),
+        "lookup-tables.json" => lookup_tables(version, items),
+        _ => {}
+    }
+}
+
 /// Brings sources written at `version` to the current version.
-pub(super) fn sources(version: u32, sources: &mut [Value]) {
+fn sources(version: u32, sources: &mut [Value]) {
     if version < 2 {
         sources.iter_mut().for_each(syslog_is_a_socket_receiver);
     }
     if version < 4 {
         sources.iter_mut().for_each(http_frames_as_every_source_does);
     }
+    if version < 5 {
+        sources.iter_mut().for_each(|s| sized_by_the_worker(s, "fetchBytes"));
+    }
 }
 
 /// Brings destinations written at `version` to the current version.
-pub(super) fn destinations(version: u32, destinations: &mut [Value]) {
+fn destinations(version: u32, destinations: &mut [Value]) {
     if version < 3 {
         destinations.iter_mut().for_each(smeltr_gzips_at_most_3);
+    }
+    if version < 5 {
+        destinations
+            .iter_mut()
+            .for_each(|d| sized_by_the_worker(d, "bufferBytes"));
+    }
+}
+
+/// Brings lookup tables written at `version` to the current version.
+fn lookup_tables(version: u32, tables: &mut [Value]) {
+    if version < 5 {
+        tables.iter_mut().for_each(columns_come_from_the_file);
+        tables.iter_mut().for_each(files_are_in_lookups);
     }
 }
 
@@ -48,6 +74,9 @@ pub(super) fn file(file: &mut Value) {
     }
     if let Some(Value::Array(written)) = file.get_mut("destinations") {
         destinations(version, written);
+    }
+    if let Some(Value::Array(written)) = file.get_mut("lookupTables") {
+        lookup_tables(version, written);
     }
     file["version"] = CURRENT_VERSION.into();
 }
@@ -102,6 +131,37 @@ fn http_frames_as_every_source_does(source: &mut Value) {
         source.insert("framing".into(), "lines".into());
     }
     source.remove("recordsAt");
+}
+
+/// Version 5: a CSV lookup table's columns are read from its file when they are needed, so the `headers` a table
+/// carried as a copy of its header row are removed. An inline table's `headers` are its data, and stay.
+fn columns_come_from_the_file(table: &mut Value) {
+    let Some(table) = table.as_object_mut() else {
+        return;
+    };
+    if table.get("type").and_then(Value::as_str) == Some("csv") {
+        table.remove("headers");
+    }
+}
+
+/// Version 5: a table's path names a file in `lookups/`, so a path elsewhere, which no pipeline could read, becomes
+/// `""`: the table's file is not uploaded yet.
+fn files_are_in_lookups(table: &mut Value) {
+    let outside = |path: &&mut Value| {
+        path.as_str()
+            .is_some_and(|p| super::dto::no_file_yet::parse(p).is_err())
+    };
+    if let Some(path) = table.get_mut("path").filter(outside) {
+        *path = "".into();
+    }
+}
+
+/// Version 5: a worker sizes every destination's queue budget and every Kafka source's fetches to its memory
+/// (`worker::memory::fit`), so `bufferBytes` and `fetchBytes` are removed.
+fn sized_by_the_worker(item: &mut Value, field: &str) {
+    if let Some(item) = item.as_object_mut() {
+        item.remove(field);
+    }
 }
 
 #[cfg(test)]
@@ -171,6 +231,48 @@ mod tests {
     }
 
     #[test]
+    fn a_version_4_csv_lookup_table_reads_its_columns_from_its_file() {
+        let mut v4 = json!({"version": 4, "lookupTables": [
+            {"id": "a", "type": "csv", "path": "lookups/a.csv", "delimiter": ",", "headers": ["ip", "site"]},
+            {"id": "b", "type": "inline", "headers": ["k", "v"], "rows": [["x", "y"]]},
+            {"id": "c", "type": "mmdb", "path": "lookups/c.mmdb"}]});
+        file(&mut v4);
+        assert_eq!(
+            v4,
+            json!({"version": CURRENT_VERSION, "lookupTables": [
+                {"id": "a", "type": "csv", "path": "lookups/a.csv", "delimiter": ","},
+                {"id": "b", "type": "inline", "headers": ["k", "v"], "rows": [["x", "y"]]},
+                {"id": "c", "type": "mmdb", "path": "lookups/c.mmdb"}]})
+        );
+    }
+
+    #[test]
+    fn a_version_4_lookup_table_naming_a_file_outside_lookups_has_no_file_yet() {
+        let table = |path: &str| json!({"id": "a", "type": "mmdb", "path": path});
+        for path in ["/etc/passwd", "../x.mmdb", "x.mmdb", "lookups/../x.mmdb"] {
+            let mut tables = [table(path)];
+            array("lookup-tables.json", 4, &mut tables);
+            assert_eq!(tables, [table("")], "{path}");
+        }
+        for path in ["", "lookups/x.mmdb"] {
+            let mut tables = [table(path)];
+            array("lookup-tables.json", 4, &mut tables);
+            assert_eq!(tables, [table(path)], "{path}");
+        }
+    }
+
+    /// A bundle's `lookup-tables.json` takes the same step as a whole file's `lookupTables`.
+    #[test]
+    fn a_bundles_lookup_tables_take_their_steps() {
+        let mut tables = [json!({"id": "a", "type": "csv", "path": "lookups/a.csv", "delimiter": ",", "headers": []})];
+        array("lookup-tables.json", 4, &mut tables);
+        assert_eq!(
+            tables,
+            [json!({"id": "a", "type": "csv", "path": "lookups/a.csv", "delimiter": ","})]
+        );
+    }
+
+    #[test]
     fn a_version_this_build_does_not_read_is_left_for_the_load_to_refuse() {
         for version in [0, CURRENT_VERSION + 1] {
             let mut unread = json!({"version": version, "sources": [{"id": "s", "type": "syslogReceiver"}]});
@@ -178,5 +280,27 @@ mod tests {
             file(&mut unread);
             assert_eq!(unread, before);
         }
+    }
+
+    #[test]
+    fn a_version_4_buffer_or_fetch_size_is_left_to_the_worker() {
+        let mut v4 = json!({"version": 4,
+            "sources": [
+                {"id": "k", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g", "fetchBytes": "128 MiB"},
+                {"id": "h", "type": "eventHubs", "namespace": "n", "eventHub": "e", "fetchBytes": 8388608}],
+            "destinations": [
+                {"id": "es", "type": "elasticsearch", "url": "http://es:9200", "defaultIndex": "i", "bufferBytes": "1 GiB"},
+                {"id": "lake", "type": "s3", "bucket": "b", "format": "parquet", "bufferBytes": "2 GiB"}]});
+        file(&mut v4);
+        assert_eq!(
+            v4,
+            json!({"version": CURRENT_VERSION,
+                "sources": [
+                    {"id": "k", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g"},
+                    {"id": "h", "type": "eventHubs", "namespace": "n", "eventHub": "e"}],
+                "destinations": [
+                    {"id": "es", "type": "elasticsearch", "url": "http://es:9200", "defaultIndex": "i"},
+                    {"id": "lake", "type": "s3", "bucket": "b", "format": "parquet"}]})
+        );
     }
 }

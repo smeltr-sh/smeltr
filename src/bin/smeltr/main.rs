@@ -678,10 +678,7 @@ fn merge_shared_into(req: &mut PreviewRequest, reading: &config_api::Reading) ->
 
 /// `config`, a scope's own bundle as the editor sent it. `None` when it does not parse.
 fn own_bundle(config: &str) -> Option<config_file::RawBundle> {
-    Some(config_file::RawBundle {
-        file: serde_json::from_str(config).ok()?,
-        unreadable: Vec::new(),
-    })
+    Some(config_file::RawBundle::current(serde_json::from_str(config).ok()?))
 }
 
 // -- lookup file upload ------------------------------------------------
@@ -693,9 +690,6 @@ struct Upload {
     /// The path a lookup table should name, relative to the bundle it is declared in.
     #[serde(skip_serializing_if = "Option::is_none")]
     path: Option<String>,
-    /// The header row of a CSV; `None` for an MMDB.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    headers: Option<Vec<String>>,
     /// The commit the file landed in, so the editor saving a table that names it works from the same base.
     #[serde(skip_serializing_if = "Option::is_none")]
     commit: Option<String>,
@@ -763,8 +757,8 @@ async fn upload_lookup(
     saved
 }
 
-/// Name an upload in the store and commit its pointer into the lookup directory `writing` names. A CSV's headers are
-/// read with `delimiter`. Blocking.
+/// Name an upload in the store and commit its pointer into the lookup directory `writing` names. A CSV is read with
+/// `delimiter`. Blocking.
 fn save_lookup_file(
     writing: &config_api::Writing,
     filename: &str,
@@ -789,8 +783,7 @@ fn save_lookup_file(
         author,
     ) {
         Ok(commit) => Envelope::ok(Upload {
-            path: Some(stored.path),
-            headers: stored.headers,
+            path: Some(stored.path.to_string()),
             commit: Some(commit),
         }),
         Err(e) => {
@@ -1031,7 +1024,13 @@ fn start_worker(
     // Every setting here can refuse, so all are read before anything says a worker is starting.
     cfg::worker_listen_address();
     let thread_limit = cfg::worker_thread_limit();
-    let memory = smeltr::worker::deploy::memory_to_fit();
+    let memory = smeltr::worker::deploy::memory_to_fit().unwrap_or_else(|| {
+        eprintln!(
+            "smeltr: refusing to start -- this worker cannot read its container's memory limit or its host's \
+             memory; set worker.runtime.memory"
+        );
+        std::process::exit(1);
+    });
     let stop_after_unreachable_secs = cfg::worker_stop_after_unreachable_secs();
     let exit_after_blocked_secs = cfg::worker_exit_after_blocked_secs();
     let leader_trust_public = cfg::leader_trust_public();
@@ -2264,6 +2263,7 @@ async fn run_leader() {
         .route("/api/preview/format", post(format))
         .route("/api/areas/:area/lookups/file", get(config_api::get_lookup_file))
         .route("/api/areas/:area/lookups/mmdb", get(config_api::get_lookup_mmdb))
+        .route("/api/areas/:area/lookups/columns", get(config_api::get_lookup_columns))
         // GET/POST `/api/worker-groups` and PUT `/api/worker-groups/:id/hue` are on `stateful_routes` instead:
         // both need `State<AppState>`, which only that router carries.
         .route(
@@ -3274,12 +3274,7 @@ mod tests {
         let data = std::env::temp_dir().join(format!("smeltr-upload-pointer-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         let first = upload(&data, b"ip,host\n10.0.0.1,web\n", b',');
-        assert_eq!(
-            first.headers,
-            Some(vec!["ip".to_string(), "host".to_string()]),
-            "{:?}",
-            first.errors
-        );
+        assert!(first.errors.is_empty(), "{:?}", first.errors);
         let path = first.path.clone().unwrap();
         assert_eq!(
             upload(&data, b"ip,host\n10.0.0.1,web\n", b',').path.as_ref(),
@@ -3302,15 +3297,6 @@ mod tests {
         };
         assert!(file.pointer().unwrap().is_some(), "the commit holds a pointer");
         assert_eq!(&file.map().unwrap()[..], b"ip,host\n10.0.0.1,web\n");
-        std::fs::remove_dir_all(&data).ok();
-    }
-
-    #[test]
-    fn an_upload_reads_its_headers_with_the_delimiter_it_names() {
-        let data = std::env::temp_dir().join(format!("smeltr-upload-delimiter-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&data);
-        let r = upload(&data, b"ip;host\n10.0.0.1;web\n", b';');
-        assert_eq!(r.body.headers.expect("headers"), ["ip", "host"]);
         std::fs::remove_dir_all(&data).ok();
     }
 
@@ -3403,9 +3389,8 @@ mod tests {
             lookup_tables: vec![LookupTableDto {
                 id: "geo".to_string(),
                 source: LookupSourceDto::Csv {
-                    path: "lookups/geo.csv".to_string(),
+                    path: Some("lookups/geo.csv".to_string().try_into().unwrap()),
                     delimiter: ",".to_string(),
-                    headers: vec![],
                 },
             }],
             pipelines: vec![PipelineDto {
@@ -4178,26 +4163,23 @@ mod tests {
             steps,
             produces: vec![],
         };
-        let raw = RawBundle {
-            file: FileConfig {
-                version: smeltr::config_file::CURRENT_VERSION,
-                sources: vec![],
-                destinations: vec![],
-                pipelines: vec![
-                    pipeline("orders", vec![calls("enrich-geo")]),
-                    pipeline("clicks", vec![calls("enrich-geo")]),
-                    pipeline("audit", vec![calls("enrich-geo")]),
-                    pipeline("enrich-geo", vec![]),
-                ],
-                routes: vec![],
-                lookup_tables: vec![],
-                grok_patterns: vec![],
-                on_exception: None,
-                name: None,
-                schemas: vec![],
-            },
-            unreadable: Vec::new(),
-        };
+        let raw = RawBundle::current(FileConfig {
+            version: smeltr::config_file::CURRENT_VERSION,
+            sources: vec![],
+            destinations: vec![],
+            pipelines: vec![
+                pipeline("orders", vec![calls("enrich-geo")]),
+                pipeline("clicks", vec![calls("enrich-geo")]),
+                pipeline("audit", vec![calls("enrich-geo")]),
+                pipeline("enrich-geo", vec![]),
+            ],
+            routes: vec![],
+            lookup_tables: vec![],
+            grok_patterns: vec![],
+            on_exception: None,
+            name: None,
+            schemas: vec![],
+        });
 
         let response = super::run_pipeline_callers(raw);
 

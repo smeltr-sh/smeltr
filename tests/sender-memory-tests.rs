@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use smeltr::config_file::load_str;
 use smeltr::io::OwnedRecord;
-use smeltr::io::http::Protocol;
+use smeltr::io::http::{Protocol, Sent};
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::DestinationKind;
 use smeltr::plan::config::Payload;
@@ -102,7 +102,8 @@ fn holds_what_it_is_counted_at(destination: impl Fn(&str) -> String, row: impl F
     let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "test");
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([("hec".to_string(), 1, "token".to_string())]);
-    let d = smeltr::io::build_destination(destination, metrics, &secrets, None).unwrap();
+    let d =
+        smeltr::io::build_destination(destination, &crate::harness::queue_account(), metrics, &secrets, None).unwrap();
     let mut seed = 0x9e37_79b9_7f4a_7c15;
     let mut rows = Vec::new();
     let mut bytes = 0;
@@ -142,7 +143,7 @@ fn holds_what_it_is_counted_at(destination: impl Fn(&str) -> String, row: impl F
     let copies = d
         .sending_cost()
         .expect("a destination that sends requests counts their copies")(&rows);
-    let counted = smeltr::worker::sender_bytes(destination) + copies / SENDERS;
+    let counted = smeltr::worker::SENDER_BYTES + copies / SENDERS;
     println!("each sender held {} MiB, counted at {} MiB", each >> 20, counted >> 20);
     assert!(
         each <= counted,
@@ -158,11 +159,11 @@ fn counted_at(kind: &DestinationKind, row: &OwnedRecord) -> usize {
     match kind {
         DestinationKind::Prometheus(p) => {
             let protocol = smeltr::io::remote_write::RemoteWrite::new(p);
-            protocol.size(&protocol.item(row).expect("a sample"), None)
+            protocol.size(&protocol.item(Sent::of(row)).expect("a sample"), None)
         }
         DestinationKind::Otlp(o) => {
             let protocol = smeltr::io::otlp::export::Otlp::new(o);
-            protocol.size(&protocol.item(row).expect("a record"), None)
+            protocol.size(&protocol.item(Sent::of(row)).expect("a record"), None)
         }
         _ => row.value.len(),
     }
@@ -174,10 +175,7 @@ fn sized(url: &str, kind: &str, extra: &str) -> String {
     } else {
         "maxRequestBytes"
     };
-    format!(
-        r#"{{"id":"d","type":"{kind}","url":"{url}","{field}":{REQUEST},"bufferBytes":{},"inFlight":{SENDERS}{extra}}}"#,
-        SENDERS * REQUEST
-    )
+    format!(r#"{{"id":"d","type":"{kind}","url":"{url}","{field}":{REQUEST},"inFlight":{SENDERS}{extra}}}"#)
 }
 
 #[test]

@@ -63,9 +63,9 @@ fn open(config: SplunkHecDestinationConfig, token: &str) -> Box<dyn Destination>
     smeltr::io::build_destination(
         &smeltr::io::settings::DestinationConfig {
             stall_after: Duration::from_secs(60),
-            buffer_bytes: 4 * 1024 * 1024,
             ..crate::harness::destination(DestinationKind::SplunkHec(config))
         },
+        &crate::harness::queue_account(),
         metrics,
         &secrets,
         None,

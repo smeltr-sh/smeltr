@@ -175,8 +175,10 @@ pub struct Grant {
     pub refresh_token: String,
     /// The nonce the session's ID token was issued with. A refreshed ID token that carries one must carry this.
     pub nonce: String,
-    /// The provider that issued the grant. A grant from a provider no longer configured is not refreshed.
+    /// The provider (`issuer`) and client (`client_id`) the grant was issued to. A grant whose provider or client
+    /// is no longer the one configured can never be spent, so its session ends.
     pub issuer: String,
+    pub client_id: String,
 }
 
 // Written out so a log line or a panic message carrying a grant does not carry the credential in it.
@@ -186,6 +188,7 @@ impl std::fmt::Debug for Grant {
             .field("refresh_token", &"<redacted>")
             .field("nonce", &self.nonce)
             .field("issuer", &self.issuer)
+            .field("client_id", &self.client_id)
             .finish()
     }
 }
@@ -196,8 +199,7 @@ impl std::fmt::Debug for Grant {
 pub struct SessionKey(String);
 
 /// A grant whose refresh is due, handed out to the one caller that will make it. Until that caller answers with
-/// [`Sessions::renewed`], [`Sessions::retry_later`], [`Sessions::drop_grant`] or [`Sessions::end`], the grant
-/// is not handed out again.
+/// [`Sessions::renewed`], [`Sessions::retry_later`] or [`Sessions::end`], the grant is not handed out again.
 #[derive(Debug)]
 pub struct Due {
     pub key: SessionKey,
@@ -458,14 +460,8 @@ impl Sessions {
         });
     }
 
-    /// Stop refreshing this session and leave it signed in, for when the provider's settings changed under it.
-    pub fn drop_grant(&self, key: &SessionKey) {
-        if let Some(entry) = self.0.lock().entries.get_mut(&key.0) {
-            entry.grant = None;
-        }
-    }
-
-    /// End the session `key` names, for when the provider refused its grant. Whether there was one to end.
+    /// Ends the session `key` names, when its grant was refused or can no longer be spent. Answers whether there was
+    /// one.
     pub fn end(&self, key: &SessionKey) -> bool {
         self.0.lock().entries.remove(&key.0).is_some()
     }
@@ -646,6 +642,7 @@ mod tests {
             refresh_token: refresh_token.to_string(),
             nonce: "n_1".to_string(),
             issuer: "https://idp.example".to_string(),
+            client_id: "smeltr".to_string(),
         }
     }
 
@@ -723,18 +720,6 @@ mod tests {
         s.retry_later(&key, now + EVERY);
         assert!(s.due_grants(now + EVERY * 2 - Duration::from_secs(1), EVERY).is_empty());
         assert_eq!(s.due_grants(now + EVERY * 2, EVERY).len(), 1);
-    }
-
-    #[test]
-    fn a_dropped_grant_is_never_due_and_the_session_stays() {
-        let s = Sessions::default();
-        let now = Instant::now();
-        let token = signed_in(&s, "u_1", now);
-        let key = s.due_grants(now + EVERY, EVERY).remove(0).key;
-
-        s.drop_grant(&key);
-        assert!(s.due_grants(now + EVERY * 3, EVERY).is_empty());
-        assert!(s.resolve(&token, now + EVERY * 3).is_ok());
     }
 
     #[test]

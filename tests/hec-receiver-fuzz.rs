@@ -23,9 +23,8 @@ use smeltr::io::{Source, SourceRecord};
 use smeltr::plan::fields::SourceMeta;
 
 use crate::harness::docker::{Container, Hook, Scratch, container_logs, share};
-use crate::harness::fake;
 use crate::harness::fuzz::{self, Coverage, Rng};
-use crate::harness::receiver::{self, Answer, Pki, Presents, Request, Tls, commit};
+use crate::harness::receiver::{self, Answer, Pki, Presents, Request, Tls};
 use crate::harness::wait_for;
 
 /// One receiver's settings, as an operator could save them.
@@ -92,7 +91,7 @@ fn random_settings(rng: &mut Rng, ipv6: bool) -> Settings {
     }
 }
 
-fn open(settings: &Settings, pki: &Pki, limits: ConnectionLimits) -> Box<dyn Source> {
+fn open(settings: &Settings, pki: &Pki, limits: ConnectionLimits, after_delivery: bool) -> Box<dyn Source> {
     let sourcetypes = (settings.sourcetypes.iter())
         .map(|b| {
             let (name, pattern) = b.sourcetype();
@@ -121,6 +120,7 @@ fn open(settings: &Settings, pki: &Pki, limits: ConnectionLimits) -> Box<dyn Sou
             pki,
         );
         receiver::receiver_of(&mut config).connections = limits;
+        receiver::receiver_of(&mut config).answer_after_delivery = after_delivery;
         receiver::opened(config, &secrets)
     }
 }
@@ -1086,7 +1086,8 @@ fn every_setting_answers_random_hec_requests_as_hec_does() {
                 .map(String::from),
             )
             .chain(statuses.iter().map(|status| format!("answered {status}")))
-            .chain(receiver::CONNECTION_LIMITS.iter().map(|s| s.to_string())),
+            .chain(receiver::CONNECTION_LIMITS.iter().map(|s| s.to_string()))
+            .chain(receiver::ANSWERS.iter().map(|s| s.to_string())),
     );
     fuzz::run(1..201, |seed| {
         let mut rng = Rng::seeded(seed);
@@ -1109,28 +1110,21 @@ fn every_setting_answers_random_hec_requests_as_hec_does() {
         cov.reach(limit.1);
         let (limits, limited) = receiver::random_connection_limits(&mut rng);
         cov.reach(limited);
-        let mut source = open(&settings, &pki, limits);
+        let (after_delivery, answered) = receiver::answer_of(seed);
+        cov.reach(answered);
+        let mut source = open(&settings, &pki, limits, after_delivery);
         let sent: Vec<Sent> = (0..12).map(|_| random_request(&mut rng, &settings, &mut cov)).collect();
         let sending = Arc::new(sent);
         let (connect, tls) = (settings.connect, settings.tls);
         let requests = sending.clone();
         let senders_pki = pki.clone();
         let sender = std::thread::spawn(move || send_all(connect, tls, &senders_pki, &requests));
-        // A held request is answered once its records are committed, so they are taken as they arrive.
-        let deadline = Instant::now() + Duration::from_secs(60);
         let mut records = Vec::new();
-        while !sender.is_finished() {
-            if Instant::now() > deadline {
-                return Err("the sender is still waiting".into());
-            }
-            let batch = fake::poll(source.as_mut(), 10_000, 1 << 26, Duration::from_millis(10)).unwrap();
-            commit(&mut source, &batch);
-            records.extend(read_back(&batch));
-        }
-        let heard = sender.join().unwrap();
-        let batch = fake::poll(source.as_mut(), 10_000, 1 << 26, Duration::from_millis(50)).unwrap();
-        commit(&mut source, &batch);
-        records.extend(read_back(&batch));
+        let heard =
+            receiver::take_while_sending(&mut source, sender, after_delivery, Duration::from_secs(60), |batch| {
+                records.extend(read_back(batch));
+                Ok(())
+            })?;
 
         let mut given: BTreeMap<String, Vec<u64>> = BTreeMap::new();
         let mut expected_records = Vec::new();
@@ -1428,7 +1422,7 @@ fn live_senders_deliver_every_line_once_under_random_configurations() {
             "{sender:?} under {:?}, listening on {}, told {told:?}",
             settings.tls, settings.listen
         );
-        let mut source = open(&settings, &pki, ConnectionLimits::default());
+        let mut source = open(&settings, &pki, ConnectionLimits::default(), true);
 
         let scratch = Scratch(std::env::temp_dir().join(format!("smeltr-hec-fuzz-{}-{seed}", std::process::id())));
         let dir = &scratch.0;

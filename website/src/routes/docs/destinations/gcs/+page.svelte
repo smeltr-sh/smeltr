@@ -79,9 +79,9 @@
       >&lt;prefix&gt;&lt;random id&gt;.&lt;extension&gt;</code
     >, and finishes it when it reaches <code>maxObjectBytes</code> on disk, when
     <code>fileIntervalSecs</code>
-    passes, when <code>bufferBytes</code> fills on the worker, or when a 65th object opens and this one
-    was written least recently. A batch is acknowledged once every object holding its records has been
-    written. Two objects never share a key, so records written again after a failure make new objects.
+    passes, when its share of the worker's memory fills, or when a 65th object opens and this one was
+    written least recently. A batch is acknowledged once every object holding its records has been written.
+    Two objects never share a key, so records written again after a failure make new objects.
   </p>
 
   <h2 id="verify">Verify</h2>

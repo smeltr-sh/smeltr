@@ -180,7 +180,7 @@ fn in_area(method: &Method, within: &[&str]) -> Option<Level> {
             | ["sources", _, "past" | "chart"]
             | ["sources", _, "senders"]
             | ["sources", _, "senders", "past" | "chart"]
-            | ["lookups", "file" | "mmdb"]
+            | ["lookups", "file" | "mmdb" | "columns"]
             | [_, _, "connections"],
         ) => Level::Viewer,
         (
@@ -319,6 +319,7 @@ mod tests {
             "/api/areas/payments/stats",
             "/api/areas/payments/lookups/file",
             "/api/areas/payments/lookups/mmdb",
+            "/api/areas/payments/lookups/columns",
             "/api/areas/payments/files/sources.json",
         ] {
             assert_eq!(get(path), area("payments", Level::Viewer), "{path}");

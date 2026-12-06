@@ -486,13 +486,15 @@ const ZONES: &[(&str, &str, &str)] = &[
     ("^state(-link)?$", "ha", "state"),
 ];
 
-fn zone_table() -> serde_json::Value {
-    let rows: Vec<Vec<&str>> = ZONES.iter().map(|(p, z, c)| vec![*p, *z, *c]).collect();
-    serde_json::json!({
-        "id": "zones", "type": "inline",
-        "headers": ["pattern", "zone", "category"],
-        "rows": rows,
-    })
+/// The lookup files, each by its name under `lookups/`: the zones' CSV.
+pub fn files() -> Vec<(&'static str, Vec<u8>)> {
+    let rows = (ZONES.iter()).map(|(p, z, c)| vec![p.to_string(), z.to_string(), c.to_string()]);
+    vec![("zones.csv", super::csv("pattern,zone,category", rows).into_bytes())]
+}
+
+/// The table over the zones' CSV, naming its file as `lookups/<name>`.
+pub fn tables() -> Vec<serde_json::Value> {
+    vec![serde_json::json!({"id": "zones", "type": "csv", "path": "lookups/zones.csv", "delimiter": ","})]
 }
 
 // -- the pipeline -------------------------------------------------------------
@@ -776,12 +778,20 @@ fn ecs_steps() -> Vec<serde_json::Value> {
     ]
 }
 
-fn bundle() -> String {
+/// The pipeline's steps: the envelope, a branch per handled id, the zones, and the mapping.
+pub fn steps() -> Vec<serde_json::Value> {
     let mut steps = vec![header_step()];
     steps.extend(branches());
     steps.extend(lookup_steps());
     steps.extend(ecs_steps());
-    super::bundle(steps, vec![zone_table()])
+    steps
+}
+
+fn bundle() -> String {
+    for (name, contents) in files() {
+        super::lookup_file(name, &contents);
+    }
+    super::bundle(steps(), tables())
 }
 
 // -- the check ----------------------------------------------------------------

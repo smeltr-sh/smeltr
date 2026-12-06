@@ -183,18 +183,14 @@ fn written_fields(record: &DataType) -> Vec<(Entry, DataType)> {
     written
 }
 
-/// Every `__` field a pipeline's plan holds at its end, as a column with the slot that holds it: its `__source` fields
-/// and any `__destination` field it set. Not `__live`, which is true on every row a destination is sent, and not a name
-/// in `DESTINATION_COLUMNS`, which a destination capture fills with what the row was actually given.
+/// Every `__` field a pipeline's plan holds at its end, as a column with the slot that holds it: its `__source` fields,
+/// and any it wrote itself, a `__destination` field included. Not a name in `DESTINATION_COLUMNS`, which a destination
+/// capture fills with what the row was actually given.
 fn internal_columns(plan: &crate::plan::compile::Plan) -> Vec<(CaptureColumn, crate::core::id::SlotId)> {
     plan.tree
         .leaves()
         .into_iter()
-        .filter(|(name, _)| {
-            name.starts_with("__")
-                && name != "__live"
-                && !crate::heartbeat::DESTINATION_COLUMNS.contains(&name.as_str())
-        })
+        .filter(|(name, _)| name.starts_with("__") && !crate::heartbeat::DESTINATION_COLUMNS.contains(&name.as_str()))
         .map(|(name, slot)| {
             let ty = plan.slot_layout[slot].spell();
             (CaptureColumn { name, ty }, slot)
@@ -335,6 +331,7 @@ pub(crate) mod tests {
     use crate::core::buffer::BufferPool;
     use crate::worker::capture::session::Admitted;
     use crate::worker::capture::session::tests::held;
+    use crate::worker::capture::tests::with_room;
 
     use std::collections::HashSet;
     use std::sync::Arc;
@@ -365,22 +362,22 @@ pub(crate) mod tests {
         let a = writer(r#"{"type":"record","name":"A","fields":[{"name":"id","type":"long"}]}"#);
         let b = writer(r#"{"type":"record","name":"B","fields":[{"name":"n","type":"string"}]}"#);
         let names = |r: &CaptureReport| r.avro.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
-        let captures = Arc::new(Captures::default());
+        let captures = Arc::new(with_room());
         let s1 = captures.admit(&[invitation("s1", 3, 1_000_000, 60)]).remove(0);
 
         offer(&captures, &s1, 0, &a);
-        assert_eq!(names(&captures.progress("w1")[0]), ["id"]);
-        assert!(captures.progress("w1").is_empty(), "nothing new");
+        assert_eq!(names(&captures.reports("w1")[0]), ["id"]);
+        assert!(captures.reports("w1").is_empty(), "nothing new");
         offer(&captures, &s1, 1, &a);
         assert_eq!(
-            names(&captures.progress("w1")[0]),
+            names(&captures.reports("w1")[0]),
             ["id"],
             "a report carries the fields it holds"
         );
 
         offer(&captures, &s1, 2, &b);
         assert!(!captures.open(&s1), "hit its match count");
-        assert_eq!(names(&captures.finished("w1")[0]), ["n"], "the newest schema's");
+        assert_eq!(names(&captures.reports("w1")[0]), ["n"], "the newest schema's");
     }
 
     /// A payload that did not read is captured with why, in its record's first field.
@@ -403,7 +400,7 @@ pub(crate) mod tests {
     /// A captured record keeps everything its source set, whether a pipeline reads it or not.
     #[test]
     fn a_captured_record_keeps_its_source_fields() {
-        let captures = Arc::new(Captures::default());
+        let captures = Arc::new(with_room());
         captures.admit(&[invitation("s1", 10, 1_000_000, 60)]);
         let mut stamped = crate::io::RecordChunkBuilder::new();
         let headers = Some(vec![("trace".to_string(), b"t1".to_vec())]);
@@ -434,7 +431,7 @@ pub(crate) mod tests {
     /// destination refuses them, and captures come and go.
     #[test]
     fn a_held_row_forgets_the_captures_that_ended() {
-        let captures = Arc::new(Captures::default());
+        let captures = Arc::new(with_room());
         captures.admit(&[at_destination("s1", "es", 10)]);
         let at = captures.at_destinations().remove(0);
         let mut shown = HashSet::from([at.admission + 100]);

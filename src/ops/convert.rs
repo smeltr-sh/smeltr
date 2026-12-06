@@ -315,7 +315,7 @@ pub(crate) fn coerce(ctx: &mut Ctx, col: &Column, to: &DataType) -> Column {
 
 /// `coerce`, with the refused rows as a bitmap for the caller to raise: an array's element refusals are its
 /// rows', not the child's, and a parser owes its own field exception rather than a coercion's.
-fn coerce_with_refusals(ctx: &mut Ctx, col: &Column, to: &DataType) -> (Column, Option<Vec<u64>>) {
+pub(crate) fn coerce_with_refusals(ctx: &mut Ctx, col: &Column, to: &DataType) -> (Column, Option<Vec<u64>>) {
     let len = col.len();
     let from = col.data_type();
     if col.is_unbound() {

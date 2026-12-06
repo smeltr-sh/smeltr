@@ -275,17 +275,11 @@ pub(crate) const RESERVED_KAFKA_PROPS: &[(&str, &str)] = &[
         "request.required.acks",
         "another name for acks, which is set from this destination's `acks` field",
     ),
-    // That field makes a reader's memory footprint a number this deployment chose.
-    (
-        "queued.max.messages.kbytes",
-        "set from this source's `fetchBytes` field",
-    ),
-    ("queued.min.messages", "set from this source's `fetchBytes` field"),
-    // That field bounds the producer's queue.
-    (
-        "queue.buffering.max.kbytes",
-        "set from this destination's `bufferBytes` field",
-    ),
+    // The worker sizes a reader's queue to its memory (`worker::memory::fit`).
+    ("queued.max.messages.kbytes", "sized to the worker's memory"),
+    ("queued.min.messages", "sized to the worker's memory"),
+    // The worker sizes the producer's queue to its memory.
+    ("queue.buffering.max.kbytes", "sized to the worker's memory"),
     // smeltr reports librdkafka's own statistics as `smeltr_destination_throttled_seconds_total` and
     // `smeltr_destination_buffered_bytes`, which is the only way broker-enforced quota throttling is visible at all;
     // setting it to 0 would switch those series off with nothing to say they had stopped.
@@ -295,17 +289,18 @@ pub(crate) const RESERVED_KAFKA_PROPS: &[(&str, &str)] = &[
     ),
     (
         "queue.buffering.max.messages",
-        "set to its maximum, so this destination's `bufferBytes` field bounds the queue",
+        "set to its maximum, so the worker's memory bounds the queue",
     ),
-    // Each broker's fetch is sized so what it holds once it arrives stays within that field (`io::kafka::ClientSizing::ceiling`).
-    ("fetch.max.bytes", "set from this source's `fetchBytes` field"),
+    // Each broker's fetch is sized so what it holds once it arrives stays within the source's share of the worker's
+    // memory (`io::kafka::ClientSizing`).
+    ("fetch.max.bytes", "sized to the worker's memory"),
     // librdkafka refuses a fetch larger than the message that carries it.
     (
         "receive.message.max.bytes",
-        "kept above the fetch size, as librdkafka requires; the fetch size is set from this source's `fetchBytes` field",
+        "kept above the fetch size, as librdkafka requires; the fetch size follows the worker's memory",
     ),
     // The same as `fetch.max.bytes`, so one hot partition may fill a fetch.
-    ("fetch.message.max.bytes", "set from this source's `fetchBytes` field"),
+    ("fetch.message.max.bytes", "sized to the worker's memory"),
     ("enable.idempotence", "set from this destination's `idempotent` field"),
     (
         "transactional.id",
@@ -409,7 +404,7 @@ pub(super) fn listed(queue: ObjectQueue, framing: &FramingSettingsDto) -> Source
 pub(super) fn to_list(place: ListPlace, listing: &ListingDto) -> ObjectQueue {
     ObjectQueue::List {
         place,
-        prefix: listing.prefix.to_string(),
+        prefix: listed_prefix(&listing.prefix).to_string(),
         poll_interval: Duration::from_secs(listing.poll_interval_secs.0),
         start: match listing.start {
             ListStartDto::Everything => ListStart::Everything,
@@ -420,9 +415,28 @@ pub(super) fn to_list(place: ListPlace, listing: &ListingDto) -> ObjectQueue {
             AfterCommitDto::Delete => AfterCommit::Delete,
             // Validation refused a move with no prefix before any of this ran.
             AfterCommitDto::Move => AfterCommit::Move {
-                prefix: listing.move_prefix.clone().unwrap_or_default(),
+                prefix: move_target(
+                    listed_prefix(&listing.prefix),
+                    listing.move_prefix.as_deref().unwrap_or_default(),
+                ),
             },
         },
+    }
+}
+
+/// The prefix a listing matches keys by. A key never starts with `/`, so a leading one is dropped.
+fn listed_prefix(prefix: &str) -> &str {
+    prefix.trim_start_matches('/')
+}
+
+/// Where a move puts what follows `prefix` in a key: `to` with no leading `/`, ending in `/` exactly when `prefix`
+/// does, so the `/` between the prefix and the rest of a key is kept in the moved key.
+fn move_target(prefix: &str, to: &str) -> String {
+    let stem = to.trim_matches('/');
+    if prefix.ends_with('/') {
+        format!("{stem}/")
+    } else {
+        stem.to_string()
     }
 }
 
@@ -562,45 +576,23 @@ pub(super) fn check_listing(listing: &ListingDto, what: &str, errors: &mut ItemE
              again"
         ));
     }
-    if prefix.starts_with('/') {
-        errors.at("prefix").push(format!(
-            "{what} has the prefix {prefix:?}, which starts with \"/\" and so matches no key; drop the leading \"/\""
-        ));
-    }
-    match (after_commit, move_prefix) {
+    let prefix = listed_prefix(prefix);
+    match (after_commit, move_prefix.as_deref().map(|to| move_target(prefix, to))) {
         (AfterCommitDto::Move, None) => {
             errors.at("movePrefix").push(format!(
                 "{what} moves what it reads and names no movePrefix to move it under"
             ));
         }
-        (AfterCommitDto::Move, Some(to)) if to.trim().is_empty() => {
+        (AfterCommitDto::Move, Some(to)) if to.trim_end_matches('/').trim().is_empty() => {
             errors
                 .at("movePrefix")
                 .push(format!("{what} has an empty movePrefix; name where a read object goes"));
         }
-        (AfterCommitDto::Move, Some(to)) if to.starts_with('/') => {
-            errors.at("movePrefix").push(format!(
-                "{what} moves what it reads under {to:?}, which starts with \"/\"; drop the leading \"/\""
-            ));
-        }
-        // A moved key is `movePrefix` + what follows `prefix` in it, so a `/` on one and not the other doubles or
-        // drops the `/` between them.
-        (AfterCommitDto::Move, Some(to)) if (prefix.is_empty() || prefix.ends_with('/')) != to.ends_with('/') => {
-            let listed = if prefix.is_empty() {
-                "the whole bucket".to_string()
-            } else {
-                format!("the prefix {prefix:?}")
-            };
-            errors.at("movePrefix").push(format!(
-                "{what} lists {listed} and moves what it reads under {to:?}, so a moved key gains or loses a \"/\". \
-                 End both in \"/\" or neither; an empty prefix ends in \"/\""
-            ));
-        }
-        // `Path::parse` takes `done//` by dropping both `/`s, yet refuses the key `done//x`, so a stem it rewrites
-        // is refused.
+        // `Path::parse` takes some stems by rewriting them, yet refuses the keys under the stem as written, so a stem
+        // it rewrites is refused.
         (AfterCommitDto::Move, Some(to))
             if {
-                let stem = to.strip_suffix('/').unwrap_or(to);
+                let stem = to.strip_suffix('/').unwrap_or(&to);
                 !object_store::path::Path::parse(stem).is_ok_and(|p| p.as_ref() == stem)
             } =>
         {
@@ -1344,21 +1336,6 @@ pub(crate) fn line_breaker_refusal(what: &str, pattern: &str) -> Option<String> 
     }
 }
 
-/// Refuses a Kafka consumer's fetch size outside what one reader may hold.
-pub(super) fn check_fetch_bytes(fetch_bytes: Option<FetchBytes>, id: &str, errors: &mut ItemErrors<'_>) {
-    if let Some(fetch_bytes) = fetch_bytes.filter(|f| f.0 < FetchBytes::MIN || f.0 > FetchBytes::MAX) {
-        errors.at("fetchBytes").push(format!(
-            "source {id:?} lets its consumer hold {} of fetched records; it must \
-             be between {} and {}. Below the floor a reader waits on fetches rather \
-             than working; above the ceiling one reader's queue outweighs every other \
-             buffer the worker holds put together",
-            bytes::exact(fetch_bytes.0),
-            bytes::exact(FetchBytes::MIN),
-            bytes::exact(FetchBytes::MAX)
-        ));
-    }
-}
-
 /// The bootstrap address of an Event Hubs namespace: a bare name is in Azure's public cloud, and a host without a port
 /// is reached on 9093, Event Hubs' Kafka port.
 pub(crate) fn event_hubs_brokers(namespace: &str) -> String {
@@ -1626,21 +1603,6 @@ pub(super) fn to_entra_sign_in(sign_in: &EntraSignInDto) -> EntraSignIn {
     }
 }
 
-/// Refuses a Kafka producer's `bufferBytes` outside the range a worker can hold.
-pub(super) fn check_kafka_buffer(buffer_bytes: Option<BufferBytes>, id: &str, errors: &mut ItemErrors<'_>) {
-    if let Some(buffer_bytes) = buffer_bytes.filter(|b| b.0 < BufferBytes::MIN || b.0 > BufferBytes::MAX) {
-        errors.at("bufferBytes").push(format!(
-            "destination {id:?} lets egress and its producer each hold {}; it must be between {} \
-             and {}. Below the floor an ordinary batch fills the queue and reports a \
-             stall it is not in; above the ceiling a destination that stops draining \
-             costs more memory than the rest of the worker put together",
-            bytes::exact(buffer_bytes.0),
-            bytes::exact(BufferBytes::MIN),
-            bytes::exact(BufferBytes::MAX)
-        ));
-    }
-}
-
 /// Whether `url` names this host: `localhost` or a loopback address. `url` may be a bare `host:port`.
 pub(crate) fn on_loopback(url: &str) -> bool {
     let url = url.trim();
@@ -1807,13 +1769,11 @@ pub(super) fn check_objects(id: &str, o: &ObjectSettingsDto, url: &str, tls: &Tl
             request_limits: (ObjectBytes::MIN, ObjectBytes::MAX),
             request_what: "an object size",
             limit_why: "a file is finished early at this size",
-            // Bounded below, against the object's own limits: files upload in parts, so it need not hold one.
-            buffer_bytes: None,
             stall_after: o.stall_after_secs,
         },
         errors,
     );
-    check_file_limits(id, o.in_flight, o.buffer_bytes, errors);
+    check_file_limits(id, o.in_flight, errors);
     if let Err(why) = crate::io::objects::check_prefix(&o.prefix.0) {
         errors
             .at("prefix")
@@ -1849,25 +1809,8 @@ pub(super) fn check_objects(id: &str, o: &ObjectSettingsDto, url: &str, tls: &Tl
     check_file_interval(o.file_interval_secs, &format!("destination {id:?}"), "written", errors);
 }
 
-/// The buffer and upload concurrency of a destination that writes files: one that uploads them in parts, so its
-/// buffer need not hold a whole file.
-pub(super) fn check_file_limits(
-    id: &str,
-    in_flight: InFlight,
-    buffer_bytes: Option<BufferBytes>,
-    errors: &mut ItemErrors<'_>,
-) {
-    if let Some(stated) = buffer_bytes
-        && (stated.0 < BufferBytes::MIN || stated.0 > BufferBytes::OBJECT_MAX)
-    {
-        errors.at("bufferBytes").push(format!(
-            "destination {id:?} lets egress hold {} for it; it must be between {} and {}. A file is finished once \
-             the rows it holds reach 3/4 of this, so it sizes the files, and egress holds those rows until then",
-            bytes::exact(stated.0),
-            bytes::exact(BufferBytes::MIN),
-            bytes::exact(BufferBytes::OBJECT_MAX)
-        ));
-    }
+/// The upload concurrency of a destination that writes files.
+pub(super) fn check_file_limits(id: &str, in_flight: InFlight, errors: &mut ItemErrors<'_>) {
     if in_flight.0 == 0 || in_flight.0 > crate::io::settings::MAX_SENDERS {
         errors.at("inFlight").push(format!(
             "destination {id:?} uploads {} parts of a file at once; it must be between 1 and {}",
@@ -2062,12 +2005,8 @@ pub(super) fn to_payload(format: FormatDto, field: &Option<String>) -> Payload {
     match format {
         // An Avro destination writes its record by its own encoder, which `KafkaDestinationConfig::avro` holds.
         FormatDto::Json | FormatDto::Avro => Payload::Record,
-        FormatDto::Text => Payload::Text {
-            field: text_field(field).into(),
-        },
-        FormatDto::Bytes => Payload::Bytes {
-            field: bytes_field(field).into(),
-        },
+        FormatDto::Text => Payload::text(&text_field(field)),
+        FormatDto::Bytes => Payload::bytes(&bytes_field(field)),
     }
 }
 
@@ -2159,7 +2098,6 @@ pub(super) struct HttpDelivery<'a> {
     pub(super) request_limits: (usize, usize),
     pub(super) request_what: &'a str,
     pub(super) limit_why: &'a str,
-    pub(super) buffer_bytes: Option<BufferBytes>,
     pub(super) stall_after: StallAfter,
 }
 
@@ -2187,28 +2125,6 @@ pub(super) fn check_http_delivery(d: &HttpDelivery<'_>, errors: &mut ItemErrors<
             bytes::exact(max),
             d.limit_why
         ));
-    }
-    if let Some(stated) = d.buffer_bytes {
-        if stated.0 < BufferBytes::MIN || stated.0 > BufferBytes::MAX {
-            errors.at("bufferBytes").push(format!(
-                "destination {id:?} lets egress hold {} for it; it must be between \
-                 {} and {}. Egress holds a batch from acceptance until the service \
-                 answers for it, so this bounds both the queue and the requests \
-                 outstanding against it",
-                bytes::exact(stated.0),
-                bytes::exact(BufferBytes::MIN),
-                bytes::exact(BufferBytes::MAX)
-            ));
-        }
-        if stated.0 < d.request_bytes {
-            errors.at("bufferBytes").push(format!(
-                "destination {id:?} lets egress hold {} but sends requests of up to \
-                 {}. The buffer must fit a whole request, or there is never room to \
-                 hand one over",
-                bytes::exact(stated.0),
-                bytes::exact(d.request_bytes)
-            ));
-        }
     }
     let Some(in_flight) = d.in_flight else {
         return;
@@ -2361,12 +2277,11 @@ pub(super) fn check_listener(
              the list"
         ));
     }
-    if !(MaxRequestBytes::MIN..=MaxRequestBytes::MAX).contains(&max_request_bytes.0) {
+    if max_request_bytes.0 < MaxRequestBytes::MIN {
         errors.at("maxRequestBytes").push(format!(
-            "{what} reads requests of up to {} bytes; maxRequestBytes is between {} and {}",
+            "{what} reads requests of up to {} bytes; maxRequestBytes is at least {}",
             max_request_bytes.0,
-            MaxRequestBytes::MIN,
-            MaxRequestBytes::MAX
+            MaxRequestBytes::MIN
         ));
     }
     for fingerprint in &tls.sender_fingerprints {
@@ -3010,15 +2925,6 @@ impl RequestCompressionDto {
     }
 }
 
-/// What egress may hold for an HTTP destination. Unset takes the default, or one whole request if that is larger:
-/// raising the request size alone must never leave a destination unable to hand a request over.
-pub(super) fn effective_buffer_bytes(stated: Option<BufferBytes>, request_bytes: usize) -> usize {
-    match stated {
-        Some(b) => b.0,
-        None => BufferBytes::DEFAULT.max(request_bytes),
-    }
-}
-
 /// What `newlines` names, where absent is `escape`.
 pub(super) fn to_newlines(newlines: Option<NewlinesDto>) -> Newlines {
     match newlines {
@@ -3059,4 +2965,94 @@ pub(super) fn to_objects(cloud: Cloud, o: &ObjectSettingsDto, settings: &CloudSe
         max_object_bytes: o.max_object_bytes.0,
         file_interval: std::time::Duration::from_secs(o.file_interval_secs.0),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SOURCE_HEADERS, move_target, to_list};
+    use crate::config_file::dto::{AfterCommitDto, AppSignInDto, ListingDto, SecretRefDto};
+    use crate::io::settings::{AfterCommit, ListPlace, ObjectQueue, S3Access};
+
+    #[test]
+    fn a_listing_drops_the_leading_slash_from_both_its_prefixes() {
+        let listing = ListingDto {
+            prefix: "/in/".into(),
+            after_commit: AfterCommitDto::Move,
+            move_prefix: Some("/done/".into()),
+            ..ListingDto::default()
+        };
+        let place = ListPlace::S3 {
+            bucket: "archive".into(),
+            access: S3Access::default(),
+        };
+        let ObjectQueue::List {
+            prefix,
+            after_commit: AfterCommit::Move { prefix: to },
+            ..
+        } = to_list(place, &listing)
+        else {
+            panic!("a listing that moves what it reads");
+        };
+        assert_eq!((prefix.as_str(), to.as_str()), ("in/", "done/"));
+    }
+
+    /// The GUI's `APP_SIGN_IN` (`gui-frontend/src/http.ts`) names every field of an app sign-in, as the load reads them.
+    #[test]
+    fn the_gui_knows_every_field_of_an_app_sign_in() {
+        let source = include_str!("../../../gui-frontend/src/http.ts");
+        let list = &source[source.find("APP_SIGN_IN = [").expect("APP_SIGN_IN")..];
+        let list = &list[list.find('[').expect("its list") + 1..list.find(']').expect("its end")];
+        // Prettier may end the list with a comma.
+        let mut offered: Vec<&str> = list
+            .split(',')
+            .map(|f| f.trim().trim_matches('\''))
+            .filter(|f| !f.is_empty())
+            .collect();
+        let fields = serde_json::to_value(AppSignInDto {
+            client_id: Some(String::new()),
+            client_secret: Some(SecretRefDto::WorkerLocal(String::new())),
+            private_key: Some(SecretRefDto::WorkerLocal(String::new())),
+            key_id: Some(String::new()),
+            token_url: Some(String::new()),
+            issuer: Some(String::new()),
+            scope: Some(String::new()),
+        })
+        .expect("a sign-in serializes");
+        let mut want: Vec<&str> = fields
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        want.sort_unstable();
+        offered.sort_unstable();
+        assert_eq!(offered, want);
+    }
+
+    /// The GUI's `SOURCE_OWNED_HEADERS` (`gui-frontend/src/http.ts`) refuses, in the row, the headers the load
+    /// refuses.
+    #[test]
+    fn the_gui_refuses_the_headers_an_api_source_sets_itself() {
+        let source = include_str!("../../../gui-frontend/src/http.ts");
+        let set = &source[source
+            .find("SOURCE_OWNED_HEADERS = new Set([")
+            .expect("SOURCE_OWNED_HEADERS")..];
+        let set = &set[set.find('[').expect("its list") + 1..set.find(']').expect("its end")];
+        let offered: Vec<&str> = set.split(',').map(|h| h.trim().trim_matches('\'')).collect();
+        assert_eq!(offered, SOURCE_HEADERS);
+    }
+
+    #[test]
+    fn a_move_keeps_the_slash_the_listed_key_had_whatever_slashes_the_move_prefix_carries() {
+        for (prefix, to, moved) in [
+            ("in/", "done/", "done/"),
+            ("in/", "done", "done/"),
+            ("in/", "/done/", "done/"),
+            ("in", "done/", "done"),
+            ("in", "done", "done"),
+            ("app/", "archive/app/", "archive/app/"),
+        ] {
+            assert_eq!(move_target(prefix, to), moved, "{prefix} -> {to}");
+        }
+    }
 }

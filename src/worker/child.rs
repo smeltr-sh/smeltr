@@ -180,8 +180,7 @@ pub(crate) struct StartSpec {
     pub(crate) group_id: String,
     pub(crate) thread_limit: usize,
     /// `WorkerConfig::memory`.
-    #[serde(default)]
-    pub(crate) memory: Option<usize>,
+    pub(crate) memory: usize,
     /// How often the leader has this worker beat, which the runtime tallies its streams at.
     pub(crate) heartbeat_interval: Duration,
     pub(crate) worker_id: String,
@@ -366,6 +365,26 @@ fn send<T: Frame>(out: &mut impl Write, frame: &T) -> std::io::Result<()> {
             "a {bytes} byte frame is past the {limit} byte limit"
         ))),
         Err(Refused::Write(e)) => Err(e),
+    }
+}
+
+/// Sends each capture's next report ([`Captures::reports`](super::capture::session::Captures::reports)). A final
+/// report the pipe takes lets its session go, and one it refuses is offered again on the next tick. A progress report
+/// the pipe refuses is lost with its rows. At shutdown there is no next tick, so a report the pipe refused is lost.
+fn send_captures(
+    out: &mut impl Write,
+    incarnation: u64,
+    captures: &super::capture::session::Captures,
+    worker_id: &str,
+) {
+    for report in captures.reports(worker_id) {
+        let (session, last) = (report.session.clone(), report.finished.is_some());
+        let report = Box::new(report);
+        match (send(out, &FromRuntime::Captured { incarnation, report }).is_ok(), last) {
+            (true, true) => captures.sent(&session),
+            (false, true) => captures.unsent(&session),
+            _ => {}
+        }
     }
 }
 
@@ -604,7 +623,7 @@ pub fn run_runtime_child() -> ! {
         deployment.relog_memory_warning();
         deployment.note_banks();
         let mut locked = out.lock();
-        let pending = collect_report(&facts, registry, held);
+        let pending = collect_report(&facts, registry, held, spec.memory);
         let owed = Pending {
             report: RuntimeReport::default(),
             peeked: pending.peeked,
@@ -639,33 +658,8 @@ pub fn run_runtime_child() -> ! {
                 )
             }
         }
-        for report in captures.finished(&spec.worker_id) {
-            let session = report.session.clone();
-            if send(
-                &mut locked,
-                &FromRuntime::Captured {
-                    incarnation,
-                    report: Box::new(report),
-                },
-            )
-            .is_ok()
-            {
-                captures.sent(&session);
-            }
-        }
-        // A session still filling, offered as it grows. Best effort, on the same pipe and the same interval as
-        // everything else here: a frame this write loses is not retried, since the next tick's larger growth --
-        // or the eventual final report, which always carries everything -- covers it. Nothing a progress report
-        // ends by not reaching the supervisor is unrecoverable.
-        for report in captures.progress(&spec.worker_id) {
-            let _ = send(
-                &mut locked,
-                &FromRuntime::Captured {
-                    incarnation,
-                    report: Box::new(report),
-                },
-            );
-        }
+        // Each capture's rows since its last report, on the same pipe and the same interval as everything else here.
+        send_captures(&mut locked, incarnation, captures, &spec.worker_id);
         drop(locked);
         std::thread::sleep(REPORT_INTERVAL);
     }
@@ -681,20 +675,12 @@ pub fn run_runtime_child() -> ! {
     // session in the replacement and never the records this one already held.
     captures.end_all("the runtime serving this capture stopped");
     let mut locked = out.lock();
-    for report in captures.finished(&spec.worker_id) {
-        let _ = send(
-            &mut locked,
-            &FromRuntime::Captured {
-                incarnation,
-                report: Box::new(report),
-            },
-        );
-    }
+    send_captures(&mut locked, incarnation, captures, &spec.worker_id);
     // One last report, so what the drain committed is not lost with the process that committed it, and as many
     // more as the progress it yielded needs.
     // A report that does not go hands its progress back, so a last report too large for its logs leaves the
     // progress to the reports that carry nothing else.
-    let pending = collect_report(&facts, registry, held);
+    let pending = collect_report(&facts, registry, held, spec.memory);
     let _ = send_report(&mut locked, incarnation, pending.report, held);
     loop {
         let progress = held.take_progress(LEDGER_PER_REPORT, PROGRESS_BYTES_PER_REPORT);
@@ -776,17 +762,19 @@ impl Pending {
 }
 
 /// What this runtime is doing, as of now. Nothing is committed here; see [`Pending`]. The progress it carries is
-/// taken from `held`, and the caller hands it back if the report does not go.
+/// taken from `held`, and the caller hands it back if the report does not go. `memory` is what the deployment was
+/// sized to.
 fn collect_report(
     facts: &super::deploy::DeployedFacts,
     registry: &Arc<crate::metrics::Metrics>,
     held: &super::held::Held,
+    memory: usize,
 ) -> Pending {
     super::report::record_log_counts(registry, "runtime");
     let resident = super::report::record_memory_gauge(registry, "runtime");
     // The deployment was sized to fill the worker's memory, so pages freed and not yet handed back can carry the
     // runtime past its limit. Past its size, they are handed back now.
-    if super::deploy::memory_to_fit().is_some_and(|fit| resident > fit as u64) {
+    if resident > memory as u64 {
         crate::core::buffer::purge_freed();
     }
     let peeked = registry.peek_delta(crate::metrics::SUBSCRIBER_HEARTBEAT);
@@ -1264,7 +1252,7 @@ mod tests {
             commit: "c0ffee".to_string(),
             group_id: "g".to_string(),
             thread_limit: 1,
-            memory: None,
+            memory: 4 << 30,
             heartbeat_interval: Duration::from_secs(1),
             worker_id: "w1".to_string(),
             secrets: vec![],
@@ -1304,8 +1292,11 @@ mod tests {
         let inbox = Arc::new(RuntimeInbox::default());
         let mut cmd = std::process::Command::new("sh");
         // `setsid` puts the sleep in a session -- and so a process group -- of its own; the group kill this
-        // worker sends is a signal to *its* group, and never reaches one.
-        cmd.arg("-c").arg("read -r _; setsid sleep 30 & exit 0");
+        // worker sends is a signal to *its* group, and never reaches one. The shell exits only once the descendant
+        // says, through a fifo, that it has left: a kill before then would still reach it.
+        cmd.arg("-c").arg(
+            r#"read -r _; f=$(mktemp -u); mkfifo "$f"; setsid sh -c ': > "$1"; exec sleep 30' _ "$f" & read -r _ < "$f"; rm "$f"; exit 0"#,
+        );
         let mut handle = RuntimeHandle::start_as(cmd, spec(), &inbox).expect("a runtime stands up");
 
         let unconfirmed = (0..500).any(|_| {
@@ -1369,10 +1360,8 @@ mod tests {
             report: Box::new(crate::heartbeat::CaptureReport {
                 session: "s1".to_string(),
                 worker_id: "w1".to_string(),
-                batches: vec![],
                 finished: Some(crate::heartbeat::CaptureEnd::Bytes),
-                sql: None,
-                avro: Vec::new(),
+                ..Default::default()
             }),
         })
         .expect("a frame encodes");
@@ -1588,8 +1577,7 @@ mod tests {
                 }],
             }],
             finished: Some(crate::heartbeat::CaptureEnd::Bytes),
-            sql: None,
-            avro: Vec::new(),
+            ..Default::default()
         };
         let mut written = Vec::new();
         send(

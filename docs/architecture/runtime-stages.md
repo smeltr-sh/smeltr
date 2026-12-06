@@ -100,7 +100,11 @@ A receiver answers a request once it is in the inbox, so a sender never waits
 on a destination; a stop delivers what the inbox holds, and a crash loses
 it. Set to answer after delivery, it answers once every batch holding the
 request's records is done, and a protocol whose answer is its acknowledgement
-always does. A receiver counts everything it holds against one ceiling.
+always does. An S2S receiver is the exception for one case. A Splunk forwarder
+sends no more of a line while its window, the bytes it has sent and not had
+acknowledged, is full, so the receiver acknowledges a line longer than the
+window before the line ends, and a stop or crash before then loses it. A
+receiver counts everything it holds against one ceiling.
 
 ## Reader
 
@@ -170,7 +174,8 @@ propagation time), as the IETF draft
 specifies it, with a batch for a packet and for the send quantum.
 The destination's budget is the congestion window: a delivery unit is handed
 over once the window has room for it, or nothing is in flight. The window is
-never over the destination's limit and never under four batches. A delivery
+four batches or more when the destination's limit allows, and never over the
+limit; a limit under one batch still gives one batch. A delivery
 unit is made before it takes room, so the next one is ready while the last is
 on the wire. An answer that asks to be
 sent less (429, 503, or a full queue) counts as loss. Its rows come back to
@@ -218,28 +223,26 @@ on purpose.
 
 ## Queues are the memory budget
 
-Where the worker does not know its memory, each queue's account is its buffer,
-so flow memory is linear in the number of sources and destinations. A worker
-that knows its memory sets aside what the bundle fixes and every reserve, and
-shares the rest through two memory banks
+A worker sets aside every reserve, and shares the rest through two memory banks
 ([definitions](../definitions.md#memory)), one for sources and one for egress
-queues, so a source never stops a queue from draining. A destination's
-`bufferBytes` is its reserve, and its queue borrows above it. A delivery unit
+queues, so a source never stops a queue from draining. A destination reserves
+one batch, and its queue borrows above it. The records the captures a worker
+serves hold are charged to the sources' bank, above a reserve of the most one
+capture may hold. A delivery unit
 takes one grant for its rows and what sending them holds, so it is queued only
 with room for its own sending.
 `memory_bank` states the bank's rules. Pacing keeps each queue to its share of
 its bank, so a busy destination takes what idle ones leave. A delivery
 unit too large for its account goes in parts that fit; a record too large alone
-meets the `Unprocessable` answer. A file destination's open files hold their
-encoded records and their codecs' state within its buffer. While they fill it,
+meets the `Unprocessable` answer. A file destination is not paced: it commits
+its files when what it holds reaches its share less `COMMIT_ROOM`, and never
+under half its share. Its open files hold their encoded records and their
+codecs' state in half its share, the half its account charges for them, or in
+twice what one file's codecs hold where that is more. Past half its share, they
+hold memory no account charges. While they fill that room,
 the open file holding the most bytes uploads what it has encoded so far, and
 with nothing to upload it is closed early. So many partitions behind a codec
-with a large state are written as more, smaller files. A save refuses a buffer
-under twice what one file's codecs hold. A configuration already committed with
-such a buffer still loads on the leader, and a worker refuses to deploy it when
-the destination starts, so the worker keeps running what it ran. The
-destination also counts its table's own columns and, for Iceberg, the table's
-codec, so it can refuse a buffer a save accepted.
+with a large state are written as more, smaller files.
 
 Transform has one budget of its own, checked on allocation: the memory it
 takes to turn one batch into another, which no queue cap can see. The logs

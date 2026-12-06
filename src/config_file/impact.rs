@@ -60,10 +60,12 @@ pub enum Reason {
 }
 
 /// Every pipeline `after` behaves differently in, or might, and every route whose routing or delivery differs,
-/// given what changed from `before`.
-pub fn pipelines_touched(before: &FileConfig, after: &FileConfig) -> Impact {
+/// given what changed from `before`. `files_changed` names the lookup tables whose file changed: editing a table's
+/// rows keeps its path, so `before` and `after` cannot tell.
+pub fn pipelines_touched(before: &FileConfig, after: &FileConfig, files_changed: &HashSet<String>) -> Impact {
     let links = Links::of(after);
-    let changed = Changed::between(before, after, &links);
+    let mut changed = Changed::between(before, after, &links);
+    changed.lookup_tables.extend(files_changed.iter().cloned());
 
     let mut pipelines: BTreeMap<String, BTreeSet<Reason>> = BTreeMap::new();
     for pipeline in &after.pipelines {
@@ -318,7 +320,6 @@ mod tests {
                 tls: Default::default(),
                 start: Default::default(),
                 stop: None,
-                fetch_bytes: Default::default(),
                 encoding: Default::default(),
                 props: Default::default(),
             }),
@@ -378,12 +379,12 @@ mod tests {
         };
         let before = config(vec![], vec![], vec![pipeline("orders", vec![])]);
         assert!(
-            pipelines_touched(&before, &with("Refused", AnswerDto::Drop))
+            pipelines_touched(&before, &with("Refused", AnswerDto::Drop), &HashSet::new())
                 .pipelines
                 .is_empty()
         );
         assert_eq!(
-            pipelines_touched(&before, &with("NaN", AnswerDto::Drop)).pipelines,
+            pipelines_touched(&before, &with("NaN", AnswerDto::Drop), &HashSet::new()).pipelines,
             vec![reached("orders", vec![Reason::Edited])]
         );
     }
@@ -401,7 +402,7 @@ mod tests {
             vec![],
             vec![pipeline("orders", vec![call("enrich")]), pipeline("clicks", vec![])],
         );
-        let impact = pipelines_touched(&before, &after);
+        let impact = pipelines_touched(&before, &after, &HashSet::new());
         assert_eq!(impact.pipelines, vec![reached("orders", vec![Reason::Edited])]);
         assert!(impact.routes.is_empty());
     }
@@ -422,7 +423,7 @@ mod tests {
         let after = config(vec![], vec![], pipelines(vec![lookup("geo")]));
 
         assert_eq!(
-            pipelines_touched(&before, &after).pipelines,
+            pipelines_touched(&before, &after, &HashSet::new()).pipelines,
             vec![
                 reached(
                     "audit",
@@ -491,7 +492,7 @@ mod tests {
         };
         let reason = |p: &str| Reason::NamesGrokPattern { pattern: p.to_string() };
         assert_eq!(
-            pipelines_touched(&with("a"), &with("b")).pipelines,
+            pipelines_touched(&with("a"), &with("b"), &HashSet::new()).pipelines,
             vec![
                 reached(
                     "caller",
@@ -517,7 +518,7 @@ mod tests {
         let after = config(vec![], vec![], vec![pipeline("orders", vec![call("enrich")])]);
 
         assert_eq!(
-            pipelines_touched(&before, &after).pipelines,
+            pipelines_touched(&before, &after, &HashSet::new()).pipelines,
             vec![reached(
                 "orders",
                 vec![Reason::Calls {
@@ -535,9 +536,8 @@ mod tests {
         let table = |delimiter: &str| LookupTableDto {
             id: "geo".to_string(),
             source: LookupSourceDto::Csv {
-                path: "lookups/geo.csv".to_string(),
+                path: Some("lookups/geo.csv".to_string().try_into().unwrap()),
                 delimiter: delimiter.to_string(),
-                headers: vec![],
             },
         };
         let with = |steps: Vec<StepDto>, delimiter: &str| FileConfig {
@@ -557,7 +557,7 @@ mod tests {
         );
 
         assert_eq!(
-            pipelines_touched(&before, &after).pipelines,
+            pipelines_touched(&before, &after, &HashSet::new()).pipelines,
             vec![reached(
                 "clicks",
                 vec![
@@ -585,7 +585,7 @@ mod tests {
         let after = config(vec![], vec![], pipelines(vec![lookup("geo")]));
 
         assert_eq!(
-            pipelines_touched(&before, &after).pipelines,
+            pipelines_touched(&before, &after, &HashSet::new()).pipelines,
             vec![
                 reached(
                     "audit",
@@ -629,7 +629,7 @@ mod tests {
             pipelines,
         );
 
-        let impact = pipelines_touched(&before, &after);
+        let impact = pipelines_touched(&before, &after, &HashSet::new());
         assert_eq!(
             impact.routes,
             vec![
@@ -682,7 +682,6 @@ mod tests {
                 acks: crate::config_file::dto::AcksDto::All,
                 idempotent: false,
                 stall_after_secs: Default::default(),
-                buffer_bytes: Default::default(),
                 props: Default::default(),
             }),
             accepts: vec![],
@@ -701,7 +700,7 @@ mod tests {
             ..config(vec![source("orders-west", "orders")], routes.clone(), pipelines.clone())
         };
 
-        let impact = pipelines_touched(&with("dlq-v1"), &with("dlq-v2"));
+        let impact = pipelines_touched(&with("dlq-v1"), &with("dlq-v2"), &HashSet::new());
         assert_eq!(
             impact.routes,
             vec![reached(
@@ -729,9 +728,8 @@ mod tests {
         let table = |delimiter: &str| LookupTableDto {
             id: "geo".to_string(),
             source: LookupSourceDto::Csv {
-                path: "lookups/geo.csv".to_string(),
+                path: Some("lookups/geo.csv".to_string().try_into().unwrap()),
                 delimiter: delimiter.to_string(),
-                headers: vec![],
             },
         };
         let with = |t: LookupTableDto| FileConfig {
@@ -740,13 +738,44 @@ mod tests {
         };
 
         assert_eq!(
-            pipelines_touched(&with(table(",")), &with(table(";"))).pipelines,
+            pipelines_touched(&with(table(",")), &with(table(";")), &HashSet::new()).pipelines,
             vec![reached(
                 "clicks",
                 vec![Reason::ReadsTable {
                     table: "geo".to_string()
                 }]
             )]
+        );
+    }
+
+    /// A table whose file changed at the same path reaches the pipelines that read it.
+    #[test]
+    fn a_table_whose_file_changed_reaches_its_readers() {
+        let table = LookupTableDto {
+            id: "geo".to_string(),
+            source: LookupSourceDto::Csv {
+                path: Some("lookups/geo.csv".to_string().try_into().unwrap()),
+                delimiter: ",".to_string(),
+            },
+        };
+        let file = FileConfig {
+            lookup_tables: vec![table],
+            ..config(
+                vec![],
+                vec![],
+                vec![pipeline("clicks", vec![lookup("geo")]), pipeline("orders", vec![])],
+            )
+        };
+        let reads_geo = vec![reached(
+            "clicks",
+            vec![Reason::ReadsTable {
+                table: "geo".to_string(),
+            }],
+        )];
+        assert!(pipelines_touched(&file, &file, &HashSet::new()).pipelines.is_empty());
+        assert_eq!(
+            pipelines_touched(&file, &file, &HashSet::from(["geo".to_string()])).pipelines,
+            reads_geo
         );
     }
 
@@ -772,7 +801,7 @@ mod tests {
             pipelines,
         );
 
-        let impact = pipelines_touched(&before, &after);
+        let impact = pipelines_touched(&before, &after, &HashSet::new());
         assert_eq!(impact.routes, vec![reached("r1", vec![Reason::Edited])]);
         assert!(
             impact.pipelines.is_empty(),
@@ -795,7 +824,7 @@ mod tests {
             vec![pipeline("shared-id", vec![call("enrich")])],
         );
 
-        let impact = pipelines_touched(&before, &after);
+        let impact = pipelines_touched(&before, &after, &HashSet::new());
         assert_eq!(impact.pipelines, vec![reached("shared-id", vec![Reason::Edited])]);
         assert!(impact.routes.is_empty(), "the route under that id is gone");
     }
@@ -810,7 +839,7 @@ mod tests {
         let before = config(vec![], vec![], vec![named("p-1", "Orders"), named("p-2", "Enrich")]);
         let after = config(vec![], vec![], vec![named("p-1", "Orders v2")]);
         assert_eq!(
-            pipelines_touched(&before, &after).pipeline_names,
+            pipelines_touched(&before, &after, &HashSet::new()).pipeline_names,
             BTreeMap::from([
                 ("p-1".to_string(), "Orders v2".to_string()),
                 ("p-2".to_string(), "Enrich".to_string()),
@@ -827,7 +856,7 @@ mod tests {
             vec![pipeline("orders", vec![]), pipeline("clicks", vec![])],
         );
         let after = config(vec![], vec![], vec![pipeline("clicks", vec![])]);
-        assert!(pipelines_touched(&before, &after).pipelines.is_empty());
+        assert!(pipelines_touched(&before, &after, &HashSet::new()).pipelines.is_empty());
     }
 
     #[test]
@@ -837,7 +866,7 @@ mod tests {
             vec![route("r1", "orders-west", "orders", &["es"])],
             vec![pipeline("orders", vec![])],
         );
-        let impact = pipelines_touched(&c, &c);
+        let impact = pipelines_touched(&c, &c, &HashSet::new());
         assert!(impact.pipelines.is_empty());
         assert!(impact.routes.is_empty());
     }

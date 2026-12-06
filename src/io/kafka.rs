@@ -67,7 +67,7 @@ const STALE_BURST_REPEAT: Duration = Duration::from_secs(10 * 60);
 const LAG_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 
 // `session.timeout.ms`, `heartbeat.interval.ms` and `queued.min.messages` stay at librdkafka's defaults. The fetch
-// sizes follow `fetchBytes`. The producer's batch, linger and requests in flight stay at librdkafka's own; its record
+// sizes follow `fetch_bytes`. The producer's batch, linger and requests in flight stay at librdkafka's own; its record
 // may be as large as the broker takes, and its batch is lowered to that where it is less (`message_ceiling`).
 // Compression and security are the operator's, through `apply_props`.
 
@@ -108,7 +108,7 @@ const REQUEST_BATCHES: usize = 2;
 /// returns to its caller.
 const REPORT_EVENTS_A_POLL: usize = 1024;
 
-/// What a record costs the producer's share of `bufferBytes` while librdkafka holds it, measured as the memory it
+/// What a record costs the producer's share of its queue budget while librdkafka holds it, measured as the memory it
 /// takes. librdkafka holds the record in its queue until its delivery report, and in the request that carries it until
 /// the broker answers. Each request holds a buffer as large as `message.max.bytes`, up to `REQUEST_BATCHES` batches,
 /// whenever it may copy payloads into it (`message.copy.max.bytes` above 0), and a record pays its share of it:
@@ -227,6 +227,8 @@ fn is_rejection(e: &KafkaError) -> bool {
             | RDKafkaErrorCode::InvalidMessage
             | RDKafkaErrorCode::InvalidMessageSize
             | RDKafkaErrorCode::InvalidRecord
+            | RDKafkaErrorCode::TopicAuthorizationFailed
+            | RDKafkaErrorCode::ClusterAuthorizationFailed
     )
 }
 
@@ -1103,12 +1105,7 @@ impl Completion {
                     })
                     .rows
                     .push(row),
-                Failure::Refused(reason) => failed.refused.push(Rejection {
-                    doc: row,
-                    reason,
-                    kind: crate::io::RejectionKind::Refused,
-                    record: None,
-                }),
+                Failure::Refused(reason) => failed.refused.push(Rejection::of(&[], row, reason)),
             }
         }
     }
@@ -1181,7 +1178,7 @@ fn publish_stats(stats: &Statistics, destination: &str, metrics: &MetricsHandle)
         throttled.max(0) as f64 / 1e3,
     );
 
-    // What `bufferBytes` bounds, as librdkafka currently holds it: waiting for a partition, and ready to transmit.
+    // What the queue budget bounds, as librdkafka currently holds it: waiting for a partition, and ready to transmit.
     // Partition -1 is the internal unassigned queue, which a message leaves for a real partition, so nothing is
     // counted twice.
     let buffered: u64 = stats
@@ -1197,8 +1194,8 @@ fn publish_stats(stats: &Statistics, destination: &str, metrics: &MetricsHandle)
     );
 
     // The link as the producer sees it: the mean round trip over the brokers that answered a request this interval.
-    // What `bufferBytes` reaches over it is bytes in flight over this figure, and the leader draws that beside the
-    // queue.
+    // The queue budget divided by this round trip is the most the producer can deliver each second, so the leader draws
+    // the round trip beside the queue.
     let answered: Vec<i64> = stats
         .brokers
         .values()
@@ -1542,7 +1539,7 @@ fn named_brokers(brokers: &str) -> usize {
 /// of its size at a time, so it can hold three quarters more than its records, seven quarters in all.
 const DECOMPRESS_SLACK_QUARTERS: usize = 7;
 
-/// How a Kafka source's client is sized from its `fetchBytes`: the request it asks of each broker, its queue's bounds,
+/// How a Kafka source's client is sized from its `fetch_bytes`: the request it asks of each broker, its queue's bounds,
 /// and the most it holds.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ClientSizing {
@@ -1559,7 +1556,7 @@ pub(crate) struct ClientSizing {
     fill_queues: usize,
 }
 
-/// The sizing of a client that names no brokers and has no `fetchBytes`, as a client's routes are before it is built.
+/// The sizing of a client that names no brokers and has no `fetch_bytes`, as a client's routes are before it is built.
 impl Default for ClientSizing {
     fn default() -> Self {
         Self {
@@ -1603,7 +1600,7 @@ impl ClientSizing {
     }
 
     /// The decompressed payload the librdkafka queue behind one fill queue may hold before librdkafka stops fetching for
-    /// it. The fill queues together hold a quarter of `fetchBytes` once their buffers' slack is counted, and each gets
+    /// it. The fill queues together hold a quarter of `fetch_bytes` once their buffers' slack is counted, and each gets
     /// its share of that. librdkafka's own record for each message takes the other quarter
     /// ([`ClientSizing::queue_records`], at [`FETCHED_RECORD_BYTES`] each), and both bounds can be full at once.
     fn queue_payload_bytes(self) -> usize {
@@ -1611,13 +1608,13 @@ impl ClientSizing {
     }
 
     /// The records the librdkafka queue behind one fill queue may hold before librdkafka stops fetching for it: its share of as many as a
-    /// quarter of `fetchBytes` holds at [`FETCHED_RECORD_BYTES`] each, within librdkafka's range for
+    /// quarter of `fetch_bytes` holds at [`FETCHED_RECORD_BYTES`] each, within librdkafka's range for
     /// `queued.min.messages`.
     fn queue_records(self) -> usize {
         (self.fetch_bytes / 4 / FETCHED_RECORD_BYTES / self.fill_queues).clamp(1, 10_000_000)
     }
 
-    /// The most the client holds for one of its sources: that source's fill queues, together at half of `fetchBytes`
+    /// The most the client holds for one of its sources: that source's fill queues, together at half of `fetch_bytes`
     /// with the records and buffers behind them. Only the queues' bounds stop a fetch, so every queue and the fetches
     /// in flight can be full at once.
     pub(crate) fn queue(self) -> usize {
@@ -1630,7 +1627,7 @@ impl ClientSizing {
         self.brokers * self.request() * self.expansion
     }
 
-    /// The most [`ClientSizing::ceiling`] can exceed `fetchBytes` by, whatever `fetchBytes` is: the least request in
+    /// The most [`ClientSizing::ceiling`] can exceed `fetch_bytes` by, whatever `fetch_bytes` is: the least request in
     /// flight to each broker, at `expansion` times the request's wire bytes.
     pub(crate) fn floor(self) -> usize {
         self.brokers * self.least * self.expansion
@@ -1675,9 +1672,11 @@ fn request_sizes(ceiling: usize) -> (usize, usize) {
 }
 
 impl KafkaDestination {
-    /// Destination `d`, counting into `metrics` as `d`. Panics when `d` is not a Kafka destination.
+    /// Destination `d`, its producer's queue bounded at `queue_most`, counting into `metrics` as `d`. Panics when `d`
+    /// is not a Kafka destination.
     pub fn new(
         d: &DestinationConfig,
+        queue_most: usize,
         metrics: MetricsHandle,
         secrets: &HeldSecrets,
         records: Option<&crate::io::settings::Records>,
@@ -1699,11 +1698,11 @@ impl KafkaDestination {
             )
             .set("acks", config.delivery.acks().as_property())
             // The egress queue in front of this one takes what librdkafka holds of each record with its row
-            // (`sending_cost`), so it keeps this queue within `bufferBytes`, or within the most the egress queue may
-            // hold when the worker sizes this destination. `queue.buffering.max.kbytes` only keeps librdkafka's own 1 GB
+            // (`sending_cost`), so it keeps this queue within `queue_most`, the most the egress queue may hold.
+            // `queue.buffering.max.kbytes` only keeps librdkafka's own 1 GB
             // default from being the bound if egress's charge ever falls short; a full producer queue fails the
             // hand-over (`produce`).
-            .set("queue.buffering.max.kbytes", (d.buffer_bytes / 1024).to_string())
+            .set("queue.buffering.max.kbytes", (queue_most / 1024).to_string())
             // The egress queue bounds the records by their bytes, so librdkafka's limit on their count, 100,000 by
             // default, is never what stops a link with a long round trip from having as many records in flight as the
             // buffer has room for.
@@ -2129,7 +2128,10 @@ mod tests {
     use rdkafka::consumer::ConsumerContext;
     use rdkafka::producer::BaseRecord;
 
-    /// `config` as destination 7, with no TLS, a 30-second stall and a 64 MiB buffer.
+    /// The egress queue budget these tests build a destination with.
+    const TEST_QUEUE_BYTES: usize = 64 * 1024 * 1024;
+
+    /// `config` as destination 7, with no TLS and a 30-second stall.
     fn destination(config: KafkaDestinationConfig) -> DestinationConfig {
         DestinationConfig {
             id: DestId::new(7),
@@ -2138,7 +2140,6 @@ mod tests {
             on_reject: crate::plan::config::Answer::Block,
             tls: None,
             stall_after: Duration::from_secs(30),
-            buffer_bytes: 64 * 1024 * 1024,
         }
     }
 
@@ -2551,7 +2552,7 @@ mod tests {
             expansion: FETCH_EXPANSION,
             fill_queues: 1,
         };
-        // What a client with one source holds: `fetchBytes`, unless the least request is more than each broker's share.
+        // What a client with one source holds: `fetch_bytes`, unless the least request is more than each broker's share.
         let ceiling = |s: ClientSizing| s.queue() + s.in_flight();
         assert_eq!(sized(fetch, 1).request(), 10 << 20);
         assert_eq!(sized(fetch, 5).request(), 2 << 20);
@@ -2568,22 +2569,25 @@ mod tests {
             + sized(fetch, 1).queue_records() * FETCHED_RECORD_BYTES;
         assert!(
             queue <= fetch / 2,
-            "the queue's two bounds, both full, hold half of `fetchBytes`"
+            "the queue's two bounds, both full, hold half of `fetch_bytes`"
         );
         assert_eq!(named_brokers("b1:9092,b2:9092, b3:9092"), 3);
         assert_eq!(named_brokers(""), 1, "it reaches one broker at least");
     }
 
-    /// The smallest and largest `fetchBytes` the loader allows build a consumer, with librdkafka's own
+    /// The smallest and largest fetch sizes a worker gives a Kafka source build a consumer, with librdkafka's own
     /// `message.max.bytes` or an operator's larger one: librdkafka accepts the request and queue bounds they set.
     #[test]
-    fn every_fetch_buffer_the_loader_allows_builds_a_consumer() {
+    fn every_fetch_buffer_a_worker_gives_builds_a_consumer() {
         let operators = KafkaProps {
             literal: vec![("message.max.bytes".into(), "10000000".into())],
             credentials: Vec::new(),
         };
         for props in [KafkaProps::default(), operators] {
-            for fetch in [crate::config_file::FetchBytes::MIN, crate::config_file::FetchBytes::MAX] {
+            for fetch in [
+                crate::io::settings::LEAST_FETCH_BYTES,
+                crate::io::settings::MOST_FETCH_BYTES,
+            ] {
                 for brokers in [1, 100] {
                     let least = least_fetch_request_bytes(&props);
                     let sizing = ClientSizing {
@@ -3381,6 +3385,7 @@ mod tests {
                     },
                     avro: None,
                 }),
+                TEST_QUEUE_BYTES,
                 MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7"),
                 &Default::default(),
                 None,
@@ -3420,6 +3425,7 @@ mod tests {
                 props: Default::default(),
                 avro: Some(avro),
             }),
+            TEST_QUEUE_BYTES,
             MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7"),
             &Default::default(),
             Some(&records),
@@ -3458,6 +3464,7 @@ mod tests {
                 props: Default::default(),
                 avro: None,
             }),
+            TEST_QUEUE_BYTES,
             MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7"),
             &Default::default(),
             None,
@@ -3552,6 +3559,7 @@ mod tests {
                     avro: None,
                 })
             },
+            TEST_QUEUE_BYTES,
             MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7"),
             &Default::default(),
             None,
@@ -3608,27 +3616,25 @@ mod tests {
 
     use crate::metrics::{MetricValue, Metrics};
 
-    /// A Kafka destination of `topic` on `mock` with `bufferBytes` of `buffer_bytes`, its metrics in `registry`.
+    /// A Kafka destination of `topic` on `mock`, its queue bounded at `queue_most`, its metrics in `registry`.
     fn full_queue_destination(
         mock: &rdkafka::mocking::MockCluster<'static, rdkafka::producer::DefaultProducerContext>,
         topic: &str,
-        buffer_bytes: usize,
+        queue_most: usize,
         registry: &Arc<Metrics>,
     ) -> KafkaDestination {
         KafkaDestination::new(
-            &DestinationConfig {
-                buffer_bytes,
-                ..destination(KafkaDestinationConfig {
-                    payload: crate::plan::config::Payload::Record,
-                    compression: crate::io::settings::Compression::None,
-                    delivery: crate::io::settings::KafkaDelivery::Acks(crate::io::settings::Acks::All),
-                    brokers: mock.bootstrap_servers(),
-                    default_topic: topic.to_string(),
-                    service: crate::io::settings::KafkaService::Kafka,
-                    props: Default::default(),
-                    avro: None,
-                })
-            },
+            &destination(KafkaDestinationConfig {
+                payload: crate::plan::config::Payload::Record,
+                compression: crate::io::settings::Compression::None,
+                delivery: crate::io::settings::KafkaDelivery::Acks(crate::io::settings::Acks::All),
+                brokers: mock.bootstrap_servers(),
+                default_topic: topic.to_string(),
+                service: crate::io::settings::KafkaService::Kafka,
+                props: Default::default(),
+                avro: None,
+            }),
+            queue_most,
             MetricsHandle::new(registry.clone(), "egress-7"),
             &Default::default(),
             None,
@@ -3646,7 +3652,7 @@ mod tests {
             })
     }
 
-    /// A producer whose broker is gone queues records only while librdkafka's queue, bounded by `bufferBytes`, has
+    /// A producer whose broker is gone queues records only while librdkafka's queue, bounded by `buffer_bytes`, has
     /// room. Once it is full, the next hand-over fails at once and is counted.
     #[test]
     fn a_hand_over_the_full_queue_cannot_take_fails_at_once_and_is_counted() {
@@ -3675,8 +3681,8 @@ mod tests {
         assert_eq!(client_full(&registry), 2);
     }
 
-    /// Egress's budget of `bufferBytes`, charged with what librdkafka holds of each record, stops hand-overs
-    /// before the Kafka client's queue, bounded by the same `bufferBytes`, is full.
+    /// Egress's budget of `buffer_bytes`, charged with what librdkafka holds of each record, stops hand-overs
+    /// before the Kafka client's queue, bounded by the same `buffer_bytes`, is full.
     #[test]
     fn the_egress_budget_keeps_the_clients_queue_from_filling() {
         let topic = "budget-topic";
@@ -3691,6 +3697,7 @@ mod tests {
             Box::new(dest),
             Duration::from_secs(30),
             buffer_bytes,
+            crate::memory_bank::MemoryBank::new(buffer_bytes).open(buffer_bytes),
             MetricsHandle::new(registry.clone(), "egress-7"),
         );
         let mut egress = stage.handle();
@@ -3769,6 +3776,7 @@ mod tests {
                 },
                 avro: None,
             }),
+            TEST_QUEUE_BYTES,
             MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7"),
             &Default::default(),
             None,
@@ -3895,6 +3903,7 @@ mod tests {
                 props: Default::default(),
                 avro: None,
             }),
+            TEST_QUEUE_BYTES,
             MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7"),
             &Default::default(),
             None,
@@ -3949,6 +3958,7 @@ mod tests {
                 },
                 avro: None,
             }),
+            TEST_QUEUE_BYTES,
             MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7"),
             &Default::default(),
             None,
@@ -3987,6 +3997,7 @@ mod tests {
                 },
                 avro: None,
             }),
+            TEST_QUEUE_BYTES,
             MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7"),
             &Default::default(),
             None,
@@ -4344,6 +4355,7 @@ mod tests {
                 props: Default::default(),
                 avro: None,
             }),
+            TEST_QUEUE_BYTES,
             MetricsHandle::new(registry.clone(), "egress-7"),
             &Default::default(),
             None,
@@ -4555,6 +4567,20 @@ mod tests {
             KafkaError::MessageProduction(RDKafkaErrorCode::MessageSizeTooLarge),
         ] {
             assert!(!is_stale_commit(&e), "{e} should stay an error");
+        }
+    }
+
+    /// A producer the broker does not let write to the topic stays refused until someone changes its ACLs, so the
+    /// record is refused; a broker it cannot reach, or that is busy, is waited for.
+    #[test]
+    fn a_record_the_broker_does_not_authorize_is_refused() {
+        for (code, refused) in [
+            (RDKafkaErrorCode::TopicAuthorizationFailed, true),
+            (RDKafkaErrorCode::ClusterAuthorizationFailed, true),
+            (RDKafkaErrorCode::MessageTimedOut, false),
+            (RDKafkaErrorCode::NotEnoughReplicas, false),
+        ] {
+            assert_eq!(is_rejection(&KafkaError::MessageProduction(code)), refused, "{code:?}");
         }
     }
 

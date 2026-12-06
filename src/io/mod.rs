@@ -33,6 +33,7 @@ pub mod elastic_nodes;
 mod elastic_receiver;
 pub(crate) mod entra;
 pub mod files;
+pub mod forms;
 pub mod framing;
 mod gzip;
 pub(crate) mod hec;
@@ -124,27 +125,22 @@ pub fn build_source(
     }
 }
 
-/// Where a destination takes the memory a sender it spawns holds, from its egress queue's memory account: see
-/// [`Destination::lend`].
-pub trait Lender: Send + Sync {
-    /// Take what one more sender holds, past those the destination started with. Held for as long as the destination
-    /// lives.
-    fn take_sender(&self) -> bool;
-}
-
 /// What sending a delivery unit's rows holds beside the rows themselves until they are acknowledged, measured from the
 /// rows: see [`Destination::sending_cost`].
 pub type SendingCost = std::sync::Arc<dyn Fn(&[OwnedRecord]) -> usize + Send + Sync>;
 
-/// Opens `destination` as a live destination. `records` is what it writes, route by route, which only a Parquet
-/// destination needs (`CompiledTopology::records`). Every kind is compiled into every build, so any binary can run any
-/// bundle.
+/// Opens `destination` as a live destination whose memory is held on `account`, its egress queue's: a Kafka producer's
+/// own queue is bounded at what the account may hold, a file destination commits within its share, and the senders an
+/// HTTP destination spawns past those it starts with take their memory from it. `records` is what it writes, route by
+/// route, which only a Parquet destination needs (`CompiledTopology::records`). Every kind is compiled into every
+/// build, so any binary can run any bundle.
 ///
 /// `metrics` reaches a transport that reports on itself: librdkafka's statistics arrive on its own thread, and an HTTP
 /// destination's senders each run on one, not on the egress thread that owns this client. What an Elasticsearch or
 /// Prometheus store says it did not write is in its answer, which only the protocol reads.
 pub fn build_destination(
     destination: &crate::io::settings::DestinationConfig,
+    account: &Arc<crate::memory_bank::MemoryAccount>,
     metrics: crate::metrics::MetricsHandle,
     secrets: &crate::io::secrets::HeldSecrets,
     records: Option<&crate::io::settings::Records>,
@@ -152,16 +148,22 @@ pub fn build_destination(
     use crate::io::settings::DestinationKind;
     let d = destination;
     match &d.kind {
-        DestinationKind::Kafka(_) => Ok(Box::new(kafka::KafkaDestination::new(d, metrics, secrets, records)?)),
-        DestinationKind::Elasticsearch(c) => elastic::open(c, d, metrics, secrets),
-        DestinationKind::SplunkHec(c) => splunk::open(c, d, metrics, secrets),
-        DestinationKind::Http(c) => http_post::open(c, d, metrics, secrets),
-        DestinationKind::LogAnalytics(c) => http_post::open_log_analytics(c, d, metrics, secrets),
-        DestinationKind::Otlp(c) => otlp::export::open(c, d, metrics, secrets),
-        DestinationKind::Prometheus(c) => remote_write::open(c, d, metrics, secrets),
-        DestinationKind::Objects(c) => objects::open(c, d, records, secrets),
-        DestinationKind::Iceberg(c) => Ok(Box::new(iceberg::table::destination(c, d, records, secrets)?)),
-        DestinationKind::Delta(c) => Ok(Box::new(delta::table::destination(c, d, records, secrets)?)),
+        DestinationKind::Kafka(_) => Ok(Box::new(kafka::KafkaDestination::new(
+            d,
+            account.largest(),
+            metrics,
+            secrets,
+            records,
+        )?)),
+        DestinationKind::Elasticsearch(c) => elastic::open(c, d, account, metrics, secrets),
+        DestinationKind::SplunkHec(c) => splunk::open(c, d, account, metrics, secrets),
+        DestinationKind::Http(c) => http_post::open(c, d, account, metrics, secrets),
+        DestinationKind::LogAnalytics(c) => http_post::open_log_analytics(c, d, account, metrics, secrets),
+        DestinationKind::Otlp(c) => otlp::export::open(c, d, account, metrics, secrets),
+        DestinationKind::Prometheus(c) => remote_write::open(c, d, account, metrics, secrets),
+        DestinationKind::Objects(c) => objects::open(c, d, account, records, secrets),
+        DestinationKind::Iceberg(c) => Ok(Box::new(iceberg::table::destination(c, d, account, records, secrets)?)),
+        DestinationKind::Delta(c) => Ok(Box::new(delta::table::destination(c, d, account, records, secrets)?)),
     }
 }
 
@@ -387,6 +389,9 @@ impl RecordChunkBuilder {
             let mut home = self.home.lock();
             let bytes = self.size - self.at.iter().map(|at| headers_size(&at.3)).sum::<usize>();
             (home.rows, home.bytes) = (self.at.len(), bytes);
+            // The next poll reserves as much as this one held, so buffers its chunks give back past that are freed, not
+            // kept for a poll that would not take them.
+            home.pool.cap_idle(self.raw.charged());
             let column = self.raw.finish_growing();
             // Frees what the polls before outgrew: the next poll reserves its room up front.
             home.pool.trim();
@@ -612,6 +617,8 @@ impl Drop for RecordChunk {
                 for column in self.columns.drain(..) {
                     column.reclaim(&mut home.pool);
                 }
+                // A reader that goes quiet builds no next chunk, so it would otherwise keep these until it polls again.
+                home.pool.shed();
             }
             None => {
                 let mut pool = crate::core::buffer::BufferPool::new();
@@ -729,6 +736,17 @@ impl IoError {
         IoError {
             message: message.into(),
             kind: IoErrorKind::Rejected,
+        }
+    }
+
+    /// What a service's answer of `status` means, when nothing else in the answer says: a 4xx is a rejection, since the
+    /// service answers alike until someone changes what the request is sent with; any other status, and a 408 or 429,
+    /// which say to wait, is transient.
+    pub(crate) fn of_status(status: u16, message: String) -> IoError {
+        match status {
+            408 | 429 => IoError::transient(message),
+            400..=499 => IoError::rejected(message),
+            _ => IoError::transient(message),
         }
     }
 
@@ -1224,11 +1242,14 @@ impl OwnedRecord {
 /// Why a row has no `payload` form to write. Only a text field the row lacks is missing from a row egress made.
 pub(crate) fn no_form(payload: &Payload) -> String {
     match payload {
-        Payload::Text { field } => format!("it has no {field} to write as text"),
-        Payload::Record | Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro { .. } | Payload::Csv { .. } => {
-            "it carries no record".to_string()
-        }
-        Payload::Bytes { field } => format!("it has no {field} to write as bytes"),
+        Payload::Text { field, .. } => format!("it has no {field} to write as text"),
+        Payload::Record
+        | Payload::Otlp { .. }
+        | Payload::RemoteWrite
+        | Payload::Avro { .. }
+        | Payload::Csv { .. }
+        | Payload::Hec { .. } => "it carries no record".to_string(),
+        Payload::Bytes { field, .. } => format!("it has no {field} to write as bytes"),
     }
 }
 
@@ -1264,43 +1285,6 @@ impl RowSchemas {
             }
         }
         schemas
-    }
-}
-
-/// `record` encoded as `payload`, a format with its own fields, or why its destination could never send it. `None`
-/// for a payload of another kind. `schemas` is the route's `RowSchemas`, which Avro and CSV write with (`Columnar`). A
-/// time in text with no year takes its year from `now`.
-pub(crate) fn encode_fields(
-    payload: &Payload,
-    record: crate::format::row_value::RowValue,
-    schemas: Option<&RowSchemas>,
-    now: i64,
-) -> Option<Result<Vec<u8>, String>> {
-    match payload {
-        Payload::Otlp { signal } => Some(otlp::export::payload(*signal, record)),
-        Payload::RemoteWrite => Some(remote_write::payload(record)),
-        // Its keys are written where it is delivered, each a column of the destination's (`other_keys::RowParts`).
-        Payload::Avro {
-            other_keys: OtherKeys::Each,
-        }
-        | Payload::Csv {
-            other_keys: OtherKeys::Each,
-        } => {
-            let mut out = Vec::new();
-            record.write_variant(&mut out);
-            Some(Ok(out))
-        }
-        Payload::Avro { other_keys } => Some(match schemas.and_then(|s| s.avro.get(other_keys)) {
-            Some(Ok(schema)) => schema.write(record, now),
-            Some(Err(why)) => Err(why.clone()),
-            None => Err("this row's record type cannot be written as Avro".to_string()),
-        }),
-        Payload::Csv { other_keys } => Some(match schemas.and_then(|s| s.csv.get(other_keys)) {
-            Some(Ok(schema)) => schema.write(record, now),
-            Some(Err(why)) => Err(why.clone()),
-            None => Err("this row's record type cannot be written as CSV".to_string()),
-        }),
-        Payload::Record | Payload::Text { .. } | Payload::Bytes { .. } => None,
     }
 }
 
@@ -1404,10 +1388,11 @@ pub trait Destination: Send + Sync {
     /// committed.
     fn poll_completions(&self) -> Result<Vec<BatchCompletion>, IoError>;
 
-    /// Where a destination takes what a sender it spawns past those it started with holds. Given once, before the
-    /// first delivery unit is sent, and only when its queue borrows from a memory bank. One that spawns none ignores
-    /// it.
-    fn lend(&self, _lender: std::sync::Arc<dyn Lender>) {}
+    /// How much of its egress queue's account the senders it spawned past those it started with hold, which its
+    /// delivery units cannot take. 0 for a destination that spawns none.
+    fn senders_held(&self) -> usize {
+        0
+    }
 
     /// What sending a delivery unit's rows holds beside them, such as the copies Kafka's client keeps until they are
     /// acknowledged, or the open files a file destination encodes them into. Its egress queue takes it with the rows, in
@@ -1553,6 +1538,31 @@ mod tests {
             records.iter().map(SourceRecord::read_size).collect::<Vec<_>>(),
             [1, 2, 0]
         );
+    }
+
+    /// A reader whose chunks all let go keeps idle no more than its last poll held, which is what its next one
+    /// reserves.
+    #[test]
+    fn a_drained_reader_keeps_only_what_its_next_poll_takes() {
+        std::thread::spawn(|| {
+            let mut held = 0;
+            let chunks: Vec<RecordChunk> = (0..20)
+                .map(|_| {
+                    let mut b = RecordChunkBuilder::new();
+                    for _ in 0..9 {
+                        b.push(&[b'x'; 1000], 0, 0, Arc::from("t"), None);
+                    }
+                    held = b.raw.charged();
+                    b.into_chunk()
+                })
+                .collect();
+            drop(chunks);
+            let idle = HOME.with(|home| home.lock().pool.idle());
+            assert!(idle <= held, "{idle} idle, past the {held} a poll holds");
+            assert!(idle > 0, "the next poll's buffers are kept");
+        })
+        .join()
+        .unwrap();
     }
 
     /// A record taken back leaves the chunk as if it was never pushed, and comes back whole.

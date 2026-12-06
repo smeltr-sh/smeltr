@@ -97,10 +97,7 @@ mod tests {
     use crate::config_file::{BundleAt, RawBundle};
 
     fn raw(file: serde_json::Value) -> RawBundle {
-        RawBundle {
-            file: serde_json::from_value(file).unwrap(),
-            unreadable: Vec::new(),
-        }
+        RawBundle::current(serde_json::from_value(file).unwrap())
     }
 
     fn group(id: &str, file: serde_json::Value) -> GroupBundle {

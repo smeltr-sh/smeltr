@@ -49,7 +49,6 @@ const LIVE_SEEDS: u64 = 24;
 const UNSET_VARIABLE: &str = "SMELTR_FUZZ_NEVER_SET";
 
 const KIB: usize = 1024;
-const MIB: usize = 1024 * KIB;
 
 /// Past the largest message the producer sends to the mock (librdkafka's default request ceiling) and to a broker
 /// left at its own default, so the producer refuses it before sending.
@@ -83,8 +82,6 @@ const OPTIONS: &[&str] = &[
     "acks.none",
     "idempotent",
     "stallAfterSecs",
-    "bufferBytes",
-    "bufferBytes.text",
     "tls.trustedAuthorities",
     "tls.certificate",
     "properties",
@@ -122,7 +119,6 @@ const OPTIONS: &[&str] = &[
     "broken.sasl.login",
     "broken.sasl.case",
     "broken.stallAfterSecs",
-    "broken.bufferBytes",
     "broken.compressionLevel",
     "mangled",
 ];
@@ -247,15 +243,6 @@ fn draw(rng: &mut Rng, cov: &mut Reached, target: Target) -> Draw {
         cov.reach("stallAfterSecs");
         d.insert("stallAfterSecs".into(), json!(rng.pick(&[1, 5, 30, 120])));
     }
-    if rng.chance(2) {
-        if rng.chance(2) {
-            cov.reach("bufferBytes.text");
-            d.insert("bufferBytes".into(), json!(rng.pick(&["4 MiB", "16MiB", "1 GiB"])));
-        } else {
-            cov.reach("bufferBytes");
-            d.insert("bufferBytes".into(), json!(rng.pick(&[4 * MIB, 64 * MIB, 1024 * MIB])));
-        }
-    }
 
     let mut properties = Map::new();
     if rng.chance(2) {
@@ -376,7 +363,6 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> &'static str 
         "sasl.login",
         "sasl.case",
         "stallAfterSecs",
-        "bufferBytes",
         "compressionLevel",
     ]);
     cov.reach(format!("broken.{what}"));
@@ -533,10 +519,6 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> &'static str 
             d.insert("stallAfterSecs".into(), json!(rng.pick(&[0, 3601, 86_400])));
             "stallAfterSecs"
         }
-        "bufferBytes" => {
-            d.insert("bufferBytes".into(), json!(rng.pick(&[0, 4 * MIB - 1, 1024 * MIB + 1])));
-            "bufferBytes"
-        }
         // Past the top of the codec's levels, or any level for a codec that takes none.
         "compressionLevel" => {
             let level = match d.get("compression").and_then(Value::as_str) {
@@ -643,12 +625,8 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig) -> Result<(), String> {
     let field = s("field");
     let payload = match s("format").as_deref() {
         None | Some("json") => Payload::Record,
-        Some("text") => Payload::Text {
-            field: field.unwrap_or_else(|| "_raw".into()).into(),
-        },
-        _ => Payload::Bytes {
-            field: field.unwrap_or_else(|| "__source.bytes".into()).into(),
-        },
+        Some("text") => Payload::text(&field.unwrap_or_else(|| "_raw".into())),
+        _ => Payload::bytes(&field.unwrap_or_else(|| "__source.bytes".into())),
     };
     expect("format", format!("{payload:?}"), format!("{:?}", c.payload));
     let compression = s("compression").unwrap_or_else(|| "none".into());
@@ -676,11 +654,6 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig) -> Result<(), String> {
         stall.to_string(),
         loaded.stall_after.as_secs().to_string(),
     );
-    let buffer = d.get("bufferBytes").map_or(64 * MIB, |v| match v {
-        Value::String(s) => smeltr::config_file::bytes::parse(s).unwrap(),
-        v => v.as_u64().unwrap() as usize,
-    });
-    expect("bufferBytes", buffer.to_string(), loaded.buffer_bytes.to_string());
     let tls = loaded.tls.as_ref().map(|t| match t.certificate {
         Some(_) => ClientTls::Presents,
         None => ClientTls::Trusts,
@@ -1084,7 +1057,7 @@ fn offline_seed(seed: u64, reached: &mut Reached, pki: &Pki) -> Result<(), Strin
     let secrets = secrets_held(&draw, pki);
     let build = || {
         let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
-        smeltr::io::build_destination(&config, metrics, &secrets, None)
+        smeltr::io::build_destination(&config, &crate::harness::queue_account(), metrics, &secrets, None)
     };
     if draw.unheld {
         // Refused before it reaches for a broker, naming where the credential was to come from.
@@ -1318,7 +1291,7 @@ fn live_seed(seed: u64, brokers: &str, reached: &mut Reached, pki: &Pki) -> Resu
     let checked = (|| {
         let secrets = secrets_held(&draw, pki);
         let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
-        let mut d = smeltr::io::build_destination(&config, metrics, &secrets, None)
+        let mut d = smeltr::io::build_destination(&config, &crate::harness::queue_account(), metrics, &secrets, None)
             .map_err(|e| format!("does not build: {e:?}"))?;
         let marker = format!("{run}:");
         let sent = batches(&mut rng, reached, c, &marker, &other_topic);
