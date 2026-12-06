@@ -39,8 +39,8 @@ use smeltr::io::kafka::{Clients, KafkaSource};
 use smeltr::io::settings::{KafkaService, KafkaSourceConfig, SourceConfig, SourceKind, StartPosition, StopPosition};
 use smeltr::io::{BatchId, Source, SourceRecord};
 
-use crate::harness::fake;
 use crate::harness::fuzz::{self, Coverage, Rng};
+use crate::harness::{self, fake};
 use crate::live;
 
 const SEEDS: std::ops::Range<u64> = 0..8;
@@ -79,6 +79,7 @@ const COVERAGE: &[&str] = &[
     "several partitions",
     "start earliest",
     "start time",
+    "start latest",
     "a start moved over an older commit",
     "stop time",
     "an empty range",
@@ -196,6 +197,9 @@ enum Start {
     Earliest,
     /// Just before the record at this offset in every partition: records are stamped one second apart by offset.
     Time(i64),
+    /// The end of each partition when its group first places it. Only a source that names topics present from the
+    /// start has it, and nothing is written until it is placed, so it starts after each topic's first records.
+    Latest,
 }
 
 #[derive(Debug)]
@@ -277,7 +281,7 @@ impl Plan {
                         }
                     }
                 }
-                Spec {
+                let mut spec = Spec {
                     named,
                     patterns: pats,
                     group: usize::from(rng.chance(4)),
@@ -289,7 +293,11 @@ impl Plan {
                     },
                     moved: moves.chance(3),
                     stop: rng.chance(2).then(|| *rng.pick(&[2, 5, 40, 1_000_000])),
+                };
+                if !spec.named.is_empty() && moves.chance(4) {
+                    spec.start = Start::Latest;
                 }
+                spec
             })
             .collect();
 
@@ -383,18 +391,25 @@ impl Plan {
         })
     }
 
-    /// The offset source `s` starts every partition at.
-    fn start(&self, s: usize) -> i64 {
+    /// The offset source `s` starts partition `p` of topic `t` at.
+    fn start(&self, s: usize, t: usize, p: i32) -> i64 {
         match self.sources[s].start {
             Start::Earliest => 0,
             Start::Time(n) => n,
+            Start::Latest => self.topics[t].counts[p as usize] as i64,
         }
     }
 
-    /// What two sources must agree on to share a client. Every start here resets to the earliest.
-    fn client_key(&self, s: usize) -> (usize, usize, usize) {
+    /// What two sources must agree on to share a client. A latest start resets to the latest, every other to the
+    /// earliest.
+    fn client_key(&self, s: usize) -> (usize, usize, usize, bool) {
         let spec = &self.sources[s];
-        (spec.group, spec.brokers, spec.fetch_bytes)
+        (
+            spec.group,
+            spec.brokers,
+            spec.fetch_bytes,
+            matches!(spec.start, Start::Latest),
+        )
     }
 }
 
@@ -648,7 +663,7 @@ impl Reader {
             return Err(format!("{at}: at or past its stop {stop}"));
         }
         let key = (r.topic.to_string(), r.partition);
-        let start = plan.start(me);
+        let start = plan.start(me, t, r.partition);
         let want = self.next.get(&key).copied().unwrap_or(start);
         if r.offset != want {
             // Only a revoke starts a partition over, at its start or past a commit.
@@ -744,6 +759,7 @@ fn execute(plan: &Plan, brokers: &str) -> Result<BTreeSet<&'static str>, String>
                 start: match spec.start {
                     Start::Earliest => StartPosition::Earliest,
                     Start::Time(n) => StartPosition::Timestamp(stamp(broker.base, n as usize) - 500),
+                    Start::Latest => StartPosition::Latest,
                 },
                 stop: spec
                     .stop
@@ -768,6 +784,28 @@ fn execute(plan: &Plan, brokers: &str) -> Result<BTreeSet<&'static str>, String>
                 headers_dropped_then_read: false,
                 headers_read: false,
             });
+        }
+
+        // A latest start is the end its group first places a partition at, so nothing is written until then.
+        for (s, spec) in plan
+            .sources
+            .iter()
+            .enumerate()
+            .filter(|(_, spec)| matches!(spec.start, Start::Latest))
+        {
+            let r = &mut readers[s];
+            harness::wait_for(&format!("source {s} to own its topics"), DRAIN, || {
+                let owned = r.source.assigned_partitions();
+                let placed = spec.named.iter().all(|&t| {
+                    let name = &plan.topics[t].name;
+                    (0..plan.topics[t].counts.len()).all(|p| owned.contains(&(name.clone(), p as i32)))
+                });
+                if placed || r.refused().is_some() {
+                    return Some(Ok(()));
+                }
+                let joining = r.source.keep_membership(Duration::from_millis(100));
+                joining.err().map(|e| Err(format!("source {s} joining: {e}")))
+            })??;
         }
 
         let mut reached: BTreeSet<&'static str> = BTreeSet::new();
@@ -916,7 +954,7 @@ fn unread(plan: &Plan, readers: &[Reader], written: &[Vec<usize>], live: &[usize
                         .filter_map(|(p, &count)| {
                             let key = (name.clone(), p as i32);
                             let end = plan.sources[s].stop.map_or(count as i64, |stop| stop.min(count as i64));
-                            let at = r.next.get(&key).copied().unwrap_or(plan.start(s));
+                            let at = r.next.get(&key).copied().unwrap_or(plan.start(s, t, p as i32));
                             if !owned.contains(&key) {
                                 Some(format!("p{p} unassigned"))
                             } else if at < end {
@@ -1032,12 +1070,17 @@ fn settle(plan: &Plan, readers: &[Reader], live: &[usize], reached: &mut BTreeSe
         reached.insert(match spec.start {
             Start::Earliest => "start earliest",
             Start::Time(_) => "start time",
+            Start::Latest => "start latest",
         });
-        if spec.moved {
+        // The older commit's start is latest, so only another start moves it.
+        if spec.moved && !matches!(spec.start, Start::Latest) {
             reached.insert("a start moved over an older commit");
         }
         reached.insert(if spec.stop.is_some() { "stop time" } else { "no stop" });
-        if spec.stop.is_some_and(|stop| stop <= plan.start(s)) {
+        let mut starts = (0..plan.topics.len())
+            .filter(|&t| plan.wants(s, t))
+            .flat_map(|t| (0..plan.topics[t].counts.len()).map(move |p| plan.start(s, t, p as i32)));
+        if spec.stop.is_some_and(|stop| starts.any(|start| stop <= start)) {
             reached.insert("an empty range");
         }
         if r.headers_read {
@@ -1098,6 +1141,7 @@ const HUB_ENCODINGS: &[&str] = &["auto", "utf-8", "latin1", "utf-16le", "none"];
 const HUB_COVERAGE: &[&str] = &[
     "start earliest",
     "start time",
+    "start latest",
     "a stop inside what was sent",
     "no stop",
     "encoding auto",
@@ -1169,6 +1213,8 @@ enum HubStart {
     Earliest,
     /// An hour before the seed sends.
     Time,
+    /// The group has committed where the seed begins, so it reads on from there.
+    Latest,
 }
 
 #[derive(Debug)]
@@ -1242,7 +1288,7 @@ impl HubPlan {
             spread: 1 + rng.below(500),
             headers: rng.chance(2) || switches,
             // Each its own rotation, so a few seeds reach every one in a different combination.
-            start: [HubStart::Earliest, HubStart::Time][seed as usize % 2],
+            start: [HubStart::Earliest, HubStart::Time, HubStart::Latest][seed as usize % 3],
             stop,
             encoding: HUB_ENCODINGS[seed as usize % HUB_ENCODINGS.len()],
             steps,
@@ -1275,6 +1321,7 @@ fn hub_execute(plan: &HubPlan, namespace: &str) -> Result<BTreeSet<&'static str>
         "start": match plan.start {
             HubStart::Earliest => serde_json::json!({"type": "earliest"}),
             HubStart::Time => serde_json::json!({"type": "timestamp", "millis": sent_at - 3_600_000}),
+            HubStart::Latest => serde_json::json!({"type": "latest"}),
         },
     });
 
@@ -1284,21 +1331,36 @@ fn hub_execute(plan: &HubPlan, namespace: &str) -> Result<BTreeSet<&'static str>
     let SourceKind::Kafka(signing_in) = &signing_in.kind else {
         unreachable!("load_hub_source only answers a Kafka source")
     };
-    let mut producer_config = ClientConfig::new();
-    producer_config
-        .set("bootstrap.servers", &signing_in.brokers)
-        // One request in flight, so a retry cannot reorder what is sent.
-        .set("max.in.flight.requests.per.connection", "1");
+    let mut signed_in = ClientConfig::new();
+    signed_in.set("bootstrap.servers", &signing_in.brokers);
     for (k, v) in &signing_in.props.literal {
-        producer_config.set(k, v);
+        signed_in.set(k, v);
     }
-    producer_config.set("sasl.password", EVENT_HUBS_EMULATOR);
-    let producer: BaseProducer = producer_config
+    signed_in.set("sasl.password", EVENT_HUBS_EMULATOR);
+    let producer: BaseProducer = signed_in
+        .clone()
+        // One request in flight, so a retry cannot reorder what is sent.
+        .set("max.in.flight.requests.per.connection", "1")
         .create()
         .map_err(|e| format!("a producer for the emulator: {e}"))?;
     let mut first: Vec<i64> = Vec::new();
     for p in 0..HUB_PARTITIONS {
         first.push(watermark(&producer, HUB, p)?);
+    }
+    // Latest places a partition with no commit after what is sent next, so the group commits where this seed begins.
+    if let HubStart::Latest = plan.start {
+        let committer: rdkafka::consumer::BaseConsumer = signed_in
+            .clone()
+            .set("group.id", HUB_GROUP)
+            .create()
+            .map_err(|e| format!("a committer for the emulator: {e}"))?;
+        let mut ends = rdkafka::TopicPartitionList::new();
+        for p in 0..HUB_PARTITIONS {
+            ends.add_partition_offset(HUB, p, rdkafka::Offset::Offset(first[p as usize]))
+                .map_err(|e| e.to_string())?;
+        }
+        rdkafka::consumer::Consumer::commit(&committer, &ends, rdkafka::consumer::CommitMode::Sync)
+            .map_err(|e| format!("committing where the seed begins: {e}"))?;
     }
     // The hub stamps each record with when it took it, so the stop is a time taken between sends: each
     // partition's first `k` records go before it, the rest after.
@@ -1494,7 +1556,9 @@ fn check_loaded(
     }
     let start_ok = matches!(
         (plan.start, config.start),
-        (HubStart::Earliest, StartPosition::Earliest) | (HubStart::Time, StartPosition::Timestamp(_))
+        (HubStart::Earliest, StartPosition::Earliest)
+            | (HubStart::Time, StartPosition::Timestamp(_))
+            | (HubStart::Latest, StartPosition::Latest)
     );
     if !start_ok {
         return mismatch("start", format!("{:?}", config.start));
@@ -1505,6 +1569,7 @@ fn check_loaded(
     reached.insert(match plan.start {
         HubStart::Earliest => "start earliest",
         HubStart::Time => "start time",
+        HubStart::Latest => "start latest",
     });
     reached.insert(match plan.stop {
         Some((p, k)) if k < plan.counts[p as usize] => "a stop inside what was sent",
