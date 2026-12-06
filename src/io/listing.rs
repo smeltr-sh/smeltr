@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
+use futures_util::stream::BoxStream;
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 
@@ -89,6 +90,8 @@ struct State {
     /// For a listing read [`Listing::when_steady`], what each key held at the last listing that found it new or
     /// changed, and that listing's number.
     unsteady: HashMap<String, (String, u64)>,
+    /// The pages of the listing under way, or `None` when none is.
+    pages: Option<BoxStream<'static, object_store::Result<ObjectMeta>>>,
     /// The number of the last listing started.
     generation: u64,
     last_listing: Option<Instant>,
@@ -305,39 +308,53 @@ impl Listing {
         }
     }
 
-    /// Lists the bucket, marking each ledger key seen and finding what is new or changed. Only a listing that
+    /// Walks the listing under way, or starts one, until it has found `max` objects to read. Marks each ledger key
+    /// found as seen and finds what is new or changed, so it holds at most a page ahead of what is read. A first
+    /// listing that starts from [`ListStart::New`] walks to the end. Answers whether the listing goes on; only one that
     /// completes says what is gone. One the source's closing stops fails.
-    fn list(&self) -> Result<(), IoError> {
-        let generation = {
+    fn pull(&self, max: usize) -> Result<bool, IoError> {
+        let (mut pages, generation) = {
             let mut state = self.state();
-            state.generation += 1;
-            state.last_listing = Some(Instant::now());
-            state.found.clear();
-            state.empty.clear();
-            state.generation
+            let pages = state.pages.take().unwrap_or_else(|| {
+                state.generation += 1;
+                state.last_listing = Some(Instant::now());
+                state.found.clear();
+                state.empty.clear();
+                self.store.list(self.listed_under.as_ref())
+            });
+            (pages, state.generation)
         };
-        let mut pages = self.store.list(self.listed_under.as_ref());
-        let listed = self.runtime.block_on(async {
+        let enough = || {
+            let state = self.state();
+            state.found.len() >= max && (state.started || self.start == ListStart::Everything)
+        };
+        let walked = self.runtime.block_on(async {
             loop {
                 if self.state().stopping {
                     return Err("the source is closing".to_string());
                 }
-                let next = std::future::poll_fn(|cx| pages.as_mut().poll_next(cx));
-                match tokio::time::timeout(self.page_timeout, next).await {
+                if enough() {
+                    return Ok(true);
+                }
+                match tokio::time::timeout(self.page_timeout, pages.next()).await {
                     Err(_) => return Err(format!("no answer within {:?}", self.page_timeout)),
-                    Ok(None) => return Ok(()),
+                    Ok(None) => return Ok(false),
                     Ok(Some(Err(e))) => return Err(listing_failed(&e)),
                     Ok(Some(Ok(meta))) => self.saw(generation, &meta),
                 }
             }
         });
-        if let Err(why) = listed {
+        let more = walked.map_err(|why| {
             // Only part of the bucket. Left to read, a start from new would read what its first listing that
             // completes takes as already there.
             self.state().found.clear();
-            return Err(IoError::transient(format!("bucket {}: listing: {why}", self.bucket)));
+            IoError::transient(format!("bucket {}: listing: {why}", self.bucket))
+        })?;
+        if more {
+            self.state().pages = Some(pages);
+        } else {
+            self.completed(generation);
         }
-        self.completed(generation);
         let empty = std::mem::take(&mut self.state().empty);
         let changed = self.change(&empty);
         for ((key, _), changed) in empty.into_iter().zip(changed) {
@@ -348,7 +365,7 @@ impl Listing {
                     "an empty object was not removed; trying again on the next listing");
             }
         }
-        Ok(())
+        Ok(more)
     }
 
     fn saw(&self, generation: u64, meta: &ObjectMeta) {
@@ -533,8 +550,9 @@ impl Queue for Listing {
         &self.bucket
     }
 
-    /// What the last listing found, or if nothing and one is due, what a new listing finds. Otherwise waits until one
-    /// is due, up to `wait` or until the source closes, and answers nothing.
+    /// What the listing under way has found, walking it further if need be; or, with none under way and one due, what
+    /// a new listing finds. Otherwise waits until one is due, up to `wait` or until the source closes, and answers
+    /// nothing.
     fn receive(&self, max: usize, wait: Duration, visibility: Duration) -> Result<Vec<Message>, IoError> {
         let offered = self.offer(max, visibility);
         if !offered.is_empty() {
@@ -543,17 +561,20 @@ impl Queue for Listing {
         let state = self.state();
         let due = state.last_listing.map(|at| at + self.poll_interval);
         let now = Instant::now();
-        match due {
-            Some(due) if due > now => {
-                let _ = self
-                    .stopped
-                    .wait_timeout_while(state, wait.min(due - now), |s| !s.stopping);
-                Ok(Vec::new())
-            }
-            _ => {
-                drop(state);
-                self.list()?;
-                Ok(self.offer(max, visibility))
+        if state.pages.is_none()
+            && let Some(due) = due.filter(|due| *due > now)
+        {
+            let _ = self
+                .stopped
+                .wait_timeout_while(state, wait.min(due - now), |s| !s.stopping);
+            return Ok(Vec::new());
+        }
+        drop(state);
+        loop {
+            let more = self.pull(max)?;
+            let offered = self.offer(max, visibility);
+            if !offered.is_empty() || !more {
+                return Ok(offered);
             }
         }
     }
@@ -950,6 +971,76 @@ mod tests {
         assert_eq!((s.exists("in/a"), s.exists("other")), (false, true));
         assert!(receive(&listing).is_empty());
         assert_eq!(listing.take_progress(), None);
+    }
+
+    /// A listing walks only as far as a receive needs, and completes once a receive walks it to its end.
+    #[test]
+    fn a_listing_walks_only_as_far_as_it_reads() {
+        let s = Setup::new();
+        let keys: Vec<String> = (0..10).map(|i| format!("k{i:02}")).collect();
+        for key in &keys {
+            s.put(key, "1");
+        }
+        let listing = s.listing("", ListStart::Everything, AfterCommit::Delete);
+        let mut read = Vec::new();
+        while read.len() < keys.len() {
+            let handles: Vec<String> = (listing.receive(3, Duration::ZERO, HOUR).unwrap().into_iter())
+                .map(|m| m.handle)
+                .collect();
+            assert_eq!(handles.len(), 3.min(keys.len() - read.len()));
+            assert!(listing.state().found.is_empty(), "nothing found beyond what was read");
+            let ended = read.len() + handles.len() == keys.len();
+            assert_eq!(
+                listing.state().pages.is_none(),
+                ended,
+                "only the last receive walks to the end"
+            );
+            assert!(listing.delete(&handles).is_empty());
+            read.extend(handles);
+        }
+        assert_eq!(read, keys);
+    }
+
+    /// A walk that fails part way removes nothing from the ledger, and the next listing starts over without offering
+    /// again what is in flight. A walk that ends removes what it did not see.
+    #[test]
+    fn a_walk_that_fails_part_way_starts_over() {
+        let s = Setup::new();
+        let keys: Vec<String> = (0..10).map(|i| format!("k{i:02}")).collect();
+        for key in &keys {
+            s.put(key, "1");
+        }
+        let listing = s.listing("", ListStart::Everything, AfterCommit::Keep);
+        let gone = LedgerEntry {
+            item: "gone".to_string(),
+            entry: "{}".to_string(),
+        };
+        (listing.resume(Progress {
+            cursor: Some(LISTED.to_string()),
+            added: vec![gone],
+            removed: Vec::new(),
+        }))
+        .unwrap();
+        let first: Vec<String> = (listing.receive(3, Duration::ZERO, HOUR).unwrap().into_iter())
+            .map(|m| m.handle)
+            .collect();
+        assert_eq!(first, keys[..3]);
+        listing.state().stopping = true;
+        assert!(listing.receive(3, Duration::ZERO, HOUR).is_err());
+        listing.state().stopping = false;
+        assert!(
+            listing.state().ledger.contains_key("gone"),
+            "a failed walk removes nothing"
+        );
+        assert_eq!(
+            receive(&listing),
+            keys[3..],
+            "the next listing starts over, skipping what is in flight"
+        );
+        assert!(
+            !listing.state().ledger.contains_key("gone"),
+            "a walk that ends removes what it did not see"
+        );
     }
 
     /// How long each delete takes in [`a_commit_deletes_its_objects_side_by_side`].
