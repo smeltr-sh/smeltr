@@ -393,6 +393,9 @@ fn spawn(w: TickDriver) -> Running {
 /// Long enough for an egress thread to have reported what its destination told it.
 const SETTLED: Duration = Duration::from_millis(50);
 
+/// Long enough for the reader, which looks for a stop between polls of 5 ms, to have seen one.
+const STOP_SEEN: Duration = Duration::from_millis(50);
+
 fn until(what: &str, done: impl FnMut() -> bool) {
     crate::harness::wait_until(what, Duration::from_secs(5), done);
 }
@@ -440,20 +443,19 @@ fn a_batch_in_flight_at_shutdown_is_still_committed() {
     });
     assert!(src.committed().is_empty());
 
-    // Stop while the destination still owes an acknowledgment.
-    let batches = dest.outstanding();
-    let stop = running.stop.clone();
-    let finisher = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(20));
-        for b in batches {
-            dest.complete(b);
-        }
-    });
-    stop.store(true, Ordering::Relaxed);
+    // Stop while the destination still owes an acknowledgment: the reader waits for it rather than ending.
+    running.stop.store(true, Ordering::Relaxed);
+    std::thread::sleep(STOP_SEEN);
+    assert!(
+        !running.threads[0].is_finished(),
+        "the reader ended with an acknowledgment owed"
+    );
+    for b in dest.outstanding() {
+        dest.complete(b);
+    }
     for t in running.threads {
         t.join().unwrap();
     }
-    finisher.join().unwrap();
 
     assert!(
         !src.committed().is_empty(),
