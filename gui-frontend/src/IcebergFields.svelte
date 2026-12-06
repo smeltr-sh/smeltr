@@ -97,8 +97,8 @@
 <Field label="catalog sign-in">
   {#snippet help()}
     What it signs in to the catalog with. AWS signatures sign every catalog call for Glue's Iceberg
-    endpoint or S3 Tables, with the storage credential and role under Catalog and storage, else the
-    host's credentials.
+    endpoint or S3 Tables, with the storage credential and role under Catalog and storage, else each
+    worker's credentials.
   {/snippet}
   <select value={signIn} onchange={(e) => setSignIn(d, e.currentTarget.value as CatalogSignIn)}>
     {#each Object.entries(SIGN_INS) as [choice, label] (choice)}
