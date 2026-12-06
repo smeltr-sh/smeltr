@@ -139,11 +139,14 @@ export class SectionEditor<T> extends Baseline<T> {
    * other from `onLoaded`. */
   async adoptRead(res: GetConfigResult): Promise<boolean> {
     if (!res.config) return false;
-    this.adopt(this.#opts.pick(res.config));
+    this.put(this.#opts.pick(res.config));
     this.readAtCommit = res.commit ?? null;
     this.adoptHeld();
     if (!res.ok) this.bundleProblems = res.errors.map((e) => e.message);
     await this.#opts.onLoaded?.(res.config, res);
+    // The page shows once what `onLoaded` reads is in. This also ends the load of an editor filled from another's
+    // read; such an editor runs no `load` of its own.
+    this.loading = false;
     return true;
   }
 
@@ -227,7 +230,7 @@ export class SectionEditor<T> extends Baseline<T> {
       this.#opts.what ?? this.file,
       (items) => this.#opts.put(items, this.readAtCommit),
       (items, res) => {
-        this.adopt(items);
+        this.put(items);
         this.readAtCommit = res.commit ?? null;
       },
     );

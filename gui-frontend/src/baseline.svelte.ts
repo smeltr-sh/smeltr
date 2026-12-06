@@ -24,12 +24,17 @@ export class Baseline<T> {
     this.#text = text;
   }
 
-  /** Puts `value` on the form as what is saved. */
+  /** Puts `value` on the form as what is saved, and ends the load. */
   adopt(value: T): void {
+    this.put(value);
+    this.loading = false;
+  }
+
+  /** Puts `value` on the form as what is saved, for a caller that ends the load itself. */
+  protected put(value: T): void {
     this.#show(value);
     this.value = value;
     this.saved = this.#text();
-    this.loading = false;
   }
 
   /** Puts the saved value back on the form; does nothing before a value is loaded. */
