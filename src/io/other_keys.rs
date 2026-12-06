@@ -120,11 +120,11 @@ pub(crate) struct Widening<T> {
     refused: Vec<Refusal>,
 }
 
-/// A set of new keys, each by its open struct's path, that a build refused, with why and when.
+/// A set of new keys, each by its open struct's path, that a build refused, with why and the time the refusal ends.
 struct Refusal {
     keys: Vec<(String, String)>,
     why: String,
-    at: Instant,
+    until: Instant,
 }
 
 impl<T> Widening<T> {
@@ -165,7 +165,7 @@ impl<T> Widening<T> {
             return self.current();
         }
         let now = Instant::now();
-        self.refused.retain(|r| now.duration_since(r.at) < RETRY_REFUSED);
+        self.refused.retain(|r| now < r.until);
         if let Some(r) = (self.refused.iter()).find(|r| r.keys.iter().all(|k| new.contains(k))) {
             return Err(r.why.clone());
         }
@@ -175,7 +175,7 @@ impl<T> Widening<T> {
                 self.refused.push(Refusal {
                     keys: new,
                     why: why.clone(),
-                    at: now,
+                    until: now + RETRY_REFUSED,
                 });
                 return Err(why);
             }
@@ -470,7 +470,7 @@ mod tests {
         assert_eq!(widening.take([("", "bad")], build), Err("no".to_string()));
         assert_eq!(widening.take([("", "x"), ("", "bad")], build), Err("no".to_string()));
         assert_eq!(built.get(), 4, "a refused key is not built again");
-        widening.refused[0].at -= RETRY_REFUSED;
+        widening.refused[0].until = Instant::now();
         assert_eq!(widening.take([("", "bad")], build), Err("no".to_string()));
         assert_eq!(
             built.get(),
