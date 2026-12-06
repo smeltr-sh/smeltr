@@ -783,7 +783,7 @@ fn save_lookup_file(
         author,
     ) {
         Ok(commit) => Envelope::ok(Upload {
-            path: Some(stored.path),
+            path: Some(stored.path.to_string()),
             commit: Some(commit),
         }),
         Err(e) => {
@@ -3389,7 +3389,7 @@ mod tests {
             lookup_tables: vec![LookupTableDto {
                 id: "geo".to_string(),
                 source: LookupSourceDto::Csv {
-                    path: "lookups/geo.csv".to_string(),
+                    path: Some("lookups/geo.csv".to_string().try_into().unwrap()),
                     delimiter: ",".to_string(),
                 },
             }],

@@ -42,7 +42,7 @@ function find(steps: Tree[], id: string): Tree | undefined {
 }
 
 function listOf(steps: Tree[], ref: ListRef): Tree[] {
-  return ref.owner === null ? steps : find(steps, ref.owner)![ref.branch!];
+  return ref.owner === null ? steps : find(steps, ref.owner)![ref.branch!]!;
 }
 
 /** The place that dropping step `id` at `index` of `ref` puts it in; `index` is counted before the step leaves its
@@ -285,7 +285,7 @@ test('a finger held on a step drags it, rather than scrolling the page', async (
   await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 1 });
   const badge = (await page.locator('#step-b > .card-head .type-badge').boundingBox())!;
   const from = { x: badge.x + badge.width / 2, y: badge.y + badge.height / 2 };
-  const touch = (type: string, at: { x: number; y: number }) =>
+  const touch = (type: 'touchStart' | 'touchMove' | 'touchEnd', at: { x: number; y: number }) =>
     cdp.send('Input.dispatchTouchEvent', {
       type,
       touchPoints: type === 'touchEnd' ? [] : [{ x: at.x, y: at.y }],
