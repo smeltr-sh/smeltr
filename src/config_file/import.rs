@@ -715,7 +715,8 @@ mod tests {
         assert_eq!(source["certificate"], json!("fw-client"));
     }
 
-    /// The certificate an S3 source signs in with through IAM Roles Anywhere is matched like a TLS one.
+    /// An imported S3 source's `rolesAnywhereCertificate`, the certificate it signs in with through IAM Roles Anywhere,
+    /// is matched to a local certificate as a Kafka source's `certificate` is.
     #[test]
     fn a_roles_anywhere_certificate_is_matched_to_one_here() {
         let mut objects = imported();
