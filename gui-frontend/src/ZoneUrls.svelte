@@ -10,10 +10,9 @@
   /** One zone as it is edited: its name and its URL. */
   export type ZoneRow = { key: string; url: string };
 
-  /** Why `rows[i]` cannot be saved, or nothing. The save refuses a zone with no URL and a URL with no zone; a row
-   * with neither is not written. */
-  export function zoneRefusal(rows: ZoneRow[], i: number, tls: TlsDto): string | undefined {
-    const { key, url } = rows[i];
+  /** Why a row cannot be saved, or nothing. The save refuses a zone with no URL, a URL with no zone, and a URL that
+   * cannot carry `tls`; a row with neither a zone nor a URL is not written. */
+  export function zoneRefusal({ key, url }: ZoneRow, tls: TlsDto): string | undefined {
     if (key.trim() === '' && url.trim() === '') return undefined;
     if (key.trim() === '') return 'Name the zone this URL is for.';
     if (url.trim() === '') return 'Give this zone a URL.';
@@ -71,7 +70,7 @@
   blank={() => ({ key: '', url: '' })}
   {help}
   noun="zone"
-  refusal={(i) => zoneRefusal(rows, i, value)}
+  refusal={(i) => zoneRefusal(rows[i], value)}
   onchange={sync}
 >
   {#snippet cells(row)}

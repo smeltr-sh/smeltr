@@ -10,13 +10,13 @@ let field: ReturnType<typeof mount> | undefined;
 let target: HTMLDivElement;
 const held = $state<{ value: ByteCount | undefined }>({ value: undefined });
 
-type Limit = { min: number; max: number; default?: number };
+type Limit = { min: number; max?: number; default?: number };
 
 function show(
-  limit: Limit = { min: 2048, max: Number.MAX_SAFE_INTEGER, default: 64 * MIB },
-  { bytes = true, required = false, write = (n: number | undefined) => n } = {},
+  limit: Limit = { min: 2048, default: 64 * MIB },
+  { bytes = true, required = false } = {},
 ) {
-  field = mount(LimitedInput, {
+  field = mount(LimitedInput<boolean>, {
     target,
     props: {
       get value() {
@@ -25,7 +25,7 @@ function show(
       limit,
       bytes,
       required,
-      onchange: (n: number | undefined) => (held.value = write(n)),
+      onchange: (n: number | undefined) => (held.value = n),
     },
   });
   flushSync();
@@ -126,17 +126,25 @@ describe('a count field', () => {
     expect(held.value).toBe(1e20);
   });
 
-  it('keeps typing past the default where the caller stores the default as absent', () => {
+  it('stores the default as absent, and keeps typing past it', () => {
     held.value = 3000;
-    const input = show(ports, {
-      bytes: false,
-      write: (n) => (n === ports.default ? undefined : n),
-    });
+    const input = show(ports, { bytes: false });
     for (const text of ['2', '22', '222', '2222']) {
       type(input, text);
       expect(input.value).toBe(text);
+      if (text === '22') expect(held.value).toBeUndefined();
     }
     expect(held.value).toBe(2222);
+  });
+
+  it('says a number past the most a number holds exactly is too large, where the limit has no most', () => {
+    const input = show({ min: 1 }, { bytes: false });
+    // A browser reads `1e20` as a number but happy-dom calls it bad input, so the test tells the input it is valid.
+    Object.defineProperty(input, 'validity', { value: { badInput: false } });
+    type(input, '1e20');
+    expect(refusal()).toBe('Too large.');
+    type(input, '0');
+    expect(refusal()).toBe('At least 1.');
   });
 
   it('writes nothing for text a number input cannot read', () => {

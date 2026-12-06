@@ -4,7 +4,6 @@
   hash (`metricsView.ts`), so a view is a link, and the agent hands one over.
 -->
 <script lang="ts">
-  import { untrack } from 'svelte';
   import { Polled } from './poll.svelte';
   import SectionShell from './SectionShell.svelte';
   import PageHeader from './PageHeader.svelte';
@@ -132,8 +131,7 @@
   async function read(asked: MetricsView) {
     // Which labels each metric carries decides which filters it takes, so the first read waits for them.
     const listed = readMetrics();
-    // Untracked: the list arriving must not set the effect that calls this asking again.
-    if (untrack(() => metrics) === null) await listed;
+    if (metrics === null) await listed;
     const offset = -new Date().getTimezoneOffset();
     const each = (ago: number) =>
       Promise.all(
@@ -160,11 +158,9 @@
     every: REFRESH_MS,
     // A chart in a reply is read once: a long conversation would otherwise keep asking for each of its charts.
     repeat: () => !inline,
-    follow: () => {
-      // The split's names too, so a change in them (known to the page only once read) asks again.
-      for (const v of metric?.labels[view.by] ?? []) valueName(view.by, v);
-      return view;
-    },
+    // The split's names too, so a change in them (known to the page only once read) asks again.
+    follow: () =>
+      JSON.stringify([view, (metric?.labels[view.by] ?? []).map((v) => valueName(view.by, v))]),
     apply: adopt,
   });
   let failed = $derived(chart.error instanceof Error ? chart.error.message : listFailed);

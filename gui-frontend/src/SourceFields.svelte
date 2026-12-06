@@ -363,7 +363,7 @@
         {/snippet}
         <LimitedInput
           value={prefix.offset}
-          limit={{ min: 0, max: Number.MAX_SAFE_INTEGER, default: 0 }}
+          limit={{ min: 0, default: 0 }}
           onchange={(n) => (prefix.offset = n)}
         />
       </Field>
@@ -410,7 +410,7 @@
         <LimitedInput
           required
           value={source.fixedBytes}
-          limit={{ min: 1, max: Number.MAX_SAFE_INTEGER }}
+          limit={{ min: 1 }}
           onchange={(n) => (source.fixedBytes = n)}
         />
       </Field>
@@ -654,7 +654,7 @@
         {/snippet}
         <LimitedInput
           value={source.sinceOverlapSecs}
-          limit={{ min: 0, max: Number.MAX_SAFE_INTEGER, default: 0 }}
+          limit={{ min: 0, default: 0 }}
           onchange={(n) => source.type === 'httpApi' && (source.sinceOverlapSecs = n)}
         />
       </Field>
@@ -980,7 +980,7 @@
       value={source.port}
       limit={{ min: 1, max: 65535 }}
       required
-      onchange={(n) => n !== undefined && (source.port = n)}
+      onchange={(n) => (source.port = n)}
     />
   </Field>
   {#if source.type === 'otlpReceiver'}
@@ -1242,7 +1242,7 @@
     {/snippet}
     <LimitedInput
       value={source.idleTimeoutSecs}
-      limit={{ min: 1, max: Number.MAX_SAFE_INTEGER }}
+      limit={{ min: 1 }}
       placeholder="none"
       onchange={(n) => (source.idleTimeoutSecs = n)}
     />
@@ -1392,8 +1392,8 @@
       <LimitedInput
         value={source.bucketSeconds}
         required
-        limit={{ min: 1, max: Number.MAX_SAFE_INTEGER }}
-        onchange={(n) => source.type === 'metrics' && n !== undefined && (source.bucketSeconds = n)}
+        limit={{ min: 1 }}
+        onchange={(n) => source.type === 'metrics' && (source.bucketSeconds = n)}
       />
     </Field>
   {:else}
