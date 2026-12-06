@@ -171,6 +171,16 @@ impl<'r> RowValue<'r> {
         }
     }
 
+    /// Writes it as its string: a string as itself, without quotes, a datetime or bytes as their text (`Read::text`),
+    /// and any other value as its JSON. `false`, writing nothing, where it reads as no value.
+    pub(crate) fn write_string(self, out: &mut Vec<u8>) -> bool {
+        match self.read().text() {
+            Some(text) => out.extend_from_slice(text.as_bytes()),
+            None => return self.write_json(out),
+        }
+        true
+    }
+
     /// Writes it as one variant (`core::variant`), each value of its own type, as `read` reads it: a value that reads as
     /// no value is null.
     pub(crate) fn write_variant(self, out: &mut Vec<u8>) {

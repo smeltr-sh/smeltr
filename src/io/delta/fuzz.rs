@@ -1140,7 +1140,7 @@ fn identity_values(start: i64, step: i64, mark: Option<i64>, n: usize) -> Option
 
 /// Each column the table gives an id is written with it as its field id, at any depth.
 /// Err when a top-level column the record holds a variant in is not written as the table holds it: Parquet's variant
-/// group for a `variant`, JSON text for a `string`.
+/// group for a `variant`, the variant as a string for a `string` column.
 fn variants(record: &DataType, table: &[schema::StructField], written: &Fields) -> Result<(), String> {
     let DataType::Struct(fields, _) = record else {
         return Ok(());
@@ -1895,7 +1895,7 @@ impl Run {
             }
         }
         // Under `each`, a partition on a string column the record lacks reads the row's key named like the column, as
-        // JSON text.
+        // a string.
         let keyed = (self.default.as_ref())
             .filter(|d| d.delta == "string" && committer.partitions.iter().any(|p| p.name == d.name))
             .filter(|_| self.other_keys == OtherKeys::Each && matches!(self.record, DataType::Struct(_, true)))
@@ -1909,9 +1909,13 @@ impl Run {
                     1 => Some("{}".to_string()),
                     2 => Some(json!({ name: null }).to_string()),
                     _ => {
-                        let value = *self.rng.pick(&[r#""us""#, r#""x y""#, "5", "true"]);
-                        *key = Some(value);
-                        Some(format!("{{{}:{value}}}", json!(name)))
+                        // A key that is a string is written as itself, any other key as its JSON.
+                        let (json, text) =
+                            *self
+                                .rng
+                                .pick(&[(r#""us""#, "us"), (r#""x y""#, "x y"), ("5", "5"), ("true", "true")]);
+                        *key = Some(text);
+                        Some(format!("{{{}:{json}}}", json!(name)))
                     }
                 })
                 .collect();

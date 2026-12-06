@@ -1401,7 +1401,8 @@ pub enum ObjectFormat {
         newlines: Newlines,
     },
     /// One Parquet file, its columns the record of the route whose rows it holds (`CompiledTopology::records`). With
-    /// `native_variants`, a variant is Parquet's variant rather than JSON text (`parquet::Schema::with_native_variants`).
+    /// `native_variants`, a variant is Parquet's variant rather than a string
+    /// (`parquet::Schema::with_native_variants`).
     Parquet {
         native_variants: bool,
         other_keys: OtherKeys,
