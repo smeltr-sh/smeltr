@@ -39,8 +39,8 @@ use smeltr::io::kafka::{Clients, KafkaSource};
 use smeltr::io::settings::{KafkaService, KafkaSourceConfig, SourceConfig, SourceKind, StartPosition, StopPosition};
 use smeltr::io::{BatchId, Source, SourceRecord};
 
-use crate::harness::fake;
 use crate::harness::fuzz::{self, Coverage, Rng};
+use crate::harness::{self, fake};
 use crate::live;
 
 const SEEDS: std::ops::Range<u64> = 0..8;
@@ -787,28 +787,25 @@ fn execute(plan: &Plan, brokers: &str) -> Result<BTreeSet<&'static str>, String>
         }
 
         // A latest start is the end its group first places a partition at, so nothing is written until then.
-        let deadline = Instant::now() + DRAIN;
-        for (s, spec) in plan.sources.iter().enumerate() {
-            if !matches!(spec.start, Start::Latest) {
-                continue;
-            }
+        for (s, spec) in plan
+            .sources
+            .iter()
+            .enumerate()
+            .filter(|(_, spec)| matches!(spec.start, Start::Latest))
+        {
             let r = &mut readers[s];
-            loop {
+            harness::wait_for(&format!("source {s} to own its topics"), DRAIN, || {
                 let owned = r.source.assigned_partitions();
                 let placed = spec.named.iter().all(|&t| {
                     let name = &plan.topics[t].name;
                     (0..plan.topics[t].counts.len()).all(|p| owned.contains(&(name.clone(), p as i32)))
                 });
                 if placed || r.refused().is_some() {
-                    break;
+                    return Some(Ok(()));
                 }
-                if Instant::now() >= deadline {
-                    return Err(format!("source {s} owns only {owned:?} after {DRAIN:?}"));
-                }
-                r.source
-                    .keep_membership(Duration::from_millis(100))
-                    .map_err(|e| format!("source {s} joining: {e}"))?;
-            }
+                let joining = r.source.keep_membership(Duration::from_millis(100));
+                joining.err().map(|e| Err(format!("source {s} joining: {e}")))
+            })??;
         }
 
         let mut reached: BTreeSet<&'static str> = BTreeSet::new();
