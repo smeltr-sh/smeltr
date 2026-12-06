@@ -166,7 +166,7 @@
       {noun} read while it is still being written is read only in part. With <code>keep</code>, it
       is read again whole once it changes, so the records already read arrive twice. With
       <code>delete</code> or <code>move</code>, it is removed once what was read is committed, so
-      the rest may never be read.
+      the source never reads the rest.
     {/snippet}
     <select
       value={value.readWhen ?? readWhen}
