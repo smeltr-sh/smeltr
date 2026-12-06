@@ -114,9 +114,9 @@
   {/if}
   <Field field="start" label="start at">
     {#snippet help()}
-      What it reads first: <code>everything</code> its first listing finds, or only what arrives or
-      changes after the source first starts, <code>new</code>. A restart reads what arrived while
-      the source was down.
+      <code>everything</code> starts with every {noun} its first listing finds. <code>new</code> starts
+      with what arrives or changes after the source first starts. A restart reads what arrived while the
+      source was stopped.
     {/snippet}
     <select
       value={value.start ?? 'everything'}
