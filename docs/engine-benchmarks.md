@@ -149,15 +149,17 @@ keeps. More is a duplicate and less is a loss, and either fails the run.
   disk and slows as it fills.
 - **The clock** starts when the engine has warmed: it has delivered a tenth of the run's records, has run for at least
   20 seconds, and has delivered in its last 5-second window a number of records within 5% of the window before. An
-  engine not steady after 120 seconds starts the clock anyway. This lets
-  the JVM engines compile their hot paths first. Under Kafka, the clock starts when no more than the records the run
-  times are left in the input topic, steady or not, and a run whose engine was not steady by then is repeated with
-  enough records to warm for 120 seconds at the speed it timed, and never fewer than twice the records it had. A run
-  times as many records as the same engine's last run of the same pipeline and transport delivered in 30 seconds,
-  scaled to this run's cores. The first such run times 100,000 records. A run that took under 20 seconds is repeated
-  with as many records as its speed gives in 30 seconds. When that is no more than the run had, because its engine
-  delivered so many of them during the warm-up, it is repeated with ten times the records it had.
-  From S3, no run times more than `ENGINE_ROWS` (2,000,000), all the bucket holds.
+  engine not steady after 120 seconds starts the clock anyway. This lets the JVM engines compile their hot paths
+  first. The clock runs for 30 seconds, read in 10-second slices. A run with a slice more than 20% above or below the
+  median slice is invalid: a stall or a swing would otherwise only lower its average. An S3 or Azure Blob output's
+  count moves a whole object at a time and is read once a second, which no 5- or 10-second window can compare, so
+  its run warms as above without the steady check, and is timed without the slice check.
+- **Finite inputs.** Kafka, syslog and S3 hold a quarter more than what the same engine's last run of the same
+  pipeline and transport delivered over that run's warm-up, one more 5-second window and the clock, scaled to this
+  run's cores; the first such run holds 100,000 records. A run whose input runs out before its clock stops runs again
+  once, sized the same way from the fastest speed it reached and the longest warm-up, and is invalid if it runs out
+  again. A case whose runs have only run out starts its next round sized that way from the fastest speed the last of
+  them reached. From S3, no run reads more than `ENGINE_ROWS` (4,000,000), all the bucket holds.
 - **Order.** Each of `ENGINE_ROUNDS` rounds, three by default, does every run. Each round starts with a different engine
   and runs the core counts in the reverse of the order the round before used, so a host that slows as it warms costs
   every engine alike.

@@ -309,7 +309,7 @@ mod tests {
             harness: 0.25,
             documents: 1_000,
             seconds: 2.0,
-            warmed: true,
+            warm: Duration::from_secs(20),
             swung: None,
             delivered: 3_000,
         }
