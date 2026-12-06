@@ -5,11 +5,13 @@
   "scripts": {
     "test": "playwright test",
     "format": "prettier --write .",
-    "format:check": "prettier --check ."
+    "format:check": "prettier --check .",
+    "check": "tsc -p . && prettier --check ."
   },
   "devDependencies": {
     "@playwright/test": "1.63.0",
     "@types/node": "^26.6.6",
-    "prettier": "^3.9.6"
+    "prettier": "^3.9.6",
+    "typescript": "~6.0.2"
   }
 }
