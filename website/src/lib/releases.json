@@ -293,6 +293,10 @@
           {
             "text": "A running capture's workers now send the leader only the records the leader does not hold yet, and the capture window downloads only new records. Capturing 1,000 records averaging 338 bytes over 30 seconds, with a report every 500 ms, a worker sends 338,198 bytes. Before, it resent the whole capture in each report: 10,315,039 bytes.",
             "prs": [1252]
+          },
+          {
+            "text": "A Code step with 4,000 `if`s compiles in 0.06 s. Before, it took 8 s.",
+            "prs": [1238, 1349]
           }
         ]
       }
