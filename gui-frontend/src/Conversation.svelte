@@ -111,9 +111,6 @@
   $effect(() => {
     if (open && !running) untrack(() => conversation.now());
   });
-  $effect(() => {
-    if (conversation.error) reported(conversation.error);
-  });
 
   function take(answer: { got: Awaited<ReturnType<typeof getConversation>>; since: number }) {
     if (refused(answer.got)) return;
