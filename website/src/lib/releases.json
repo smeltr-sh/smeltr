@@ -259,6 +259,10 @@
           {
             "text": "Amazon S3, Google Cloud Storage, Azure Blob Storage and SFTP sources that read by listing can set `start` to `new` whatever `afterCommit` is. `new` reads only what arrives or changes after the source first starts. A source that already started from `new` keeps reading from where it is.",
             "prs": [1326]
+          },
+          {
+            "text": "When another writer changes a Delta destination's table so that the files smeltr wrote no longer fit it, such as a column's default or the table's partitioning, the destination reads the table again and writes the same records to fit it. Before, it retried the same files until it stalled.",
+            "prs": [1367]
           }
         ]
       },
