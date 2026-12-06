@@ -39,8 +39,9 @@ fn gssapi_props(keytab: &str) -> KafkaProps {
 }
 
 /// Through smeltr's own path, not a hand-built client: a regression that
-/// dropped a `sasl.*` key from the source's client would authenticate as
-/// nobody while a test that assembled its own `ClientConfig` still passed.
+/// dropped a `sasl.*` key from the source's client would leave it
+/// unauthenticated while a test that assembled its own `ClientConfig` still
+/// passed.
 #[test]
 fn a_gssapi_source_authenticates_through_the_paths_deploy_uses() {
     let name = "a_gssapi_source_authenticates_through_the_paths_deploy_uses";

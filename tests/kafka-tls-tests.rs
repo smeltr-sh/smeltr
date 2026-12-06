@@ -25,7 +25,7 @@ use smeltr::io::{Destination, OutgoingRecord, OwnedRecord, Source};
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, Consumer, DefaultConsumerContext};
 
-/// How long a source may take to be assigned its partitions, or refused.
+/// How long a source may take to be assigned its partitions, or to report that the broker refused it.
 const ASSIGNED_WITHIN: Duration = Duration::from_secs(60);
 /// How long one poll of a source waits for records.
 const POLL: Duration = Duration::from_millis(100);
@@ -105,7 +105,7 @@ fn source(brokers: &str) -> KafkaSourceConfig {
 }
 
 /// Through smeltr's own path, not a hand-built client: a regression that dropped the TLS settings from the source's
-/// client would connect as nobody while a test that assembled its own `ClientConfig` still passed.
+/// client would connect without TLS while a test that assembled its own `ClientConfig` still passed.
 #[test]
 fn a_source_under_a_certificate_connects_through_the_paths_deploy_uses() {
     let name = "a_source_under_a_certificate_connects_through_the_paths_deploy_uses";
