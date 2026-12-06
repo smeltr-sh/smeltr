@@ -308,6 +308,10 @@
           {
             "text": "In Admin › System › Leader certificate, Cut over now, Abandon rotation, Abandon switch and a new Cut over by time act only on the rotation the page shows. Before, they acted on whichever rotation was open. Pressing Cut over now on a page that still showed a replaced rotation could put in force an authority no worker held yet. Every worker then had to be enrolled again.",
             "prs": [1216]
+          },
+          {
+            "text": "On the Secrets page, New value now points every reference at the new value. Before, it stored the value and pointed nothing at it when a group held a syslog receiver saved by 1.2 or earlier, or an HTTP receiver or HTTP API source saved by 1.3 or earlier with `records` or `recordsAt` set. It showed “Stored, but nothing was pointed at it” and that the file does not load.",
+            "prs": [1324]
           }
         ]
       },
