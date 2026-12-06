@@ -26,7 +26,7 @@ pub fn bulk_item(action: BulkAction, index: &str, id: Option<&str>, document: &[
     out.extend_from_slice(opening(action));
     push_json_string(&mut out, index);
     if let Some(id) = id {
-        out.extend_from_slice(ID);
+        out.extend_from_slice(ID_KEY);
         push_json_string(&mut out, id);
     }
     out.extend_from_slice(b"}}\n");
@@ -35,7 +35,7 @@ pub fn bulk_item(action: BulkAction, index: &str, id: Option<&str>, document: &[
     out
 }
 
-const ID: &[u8] = br#","_id":"#;
+const ID_KEY: &[u8] = br#","_id":"#;
 
 fn opening(action: BulkAction) -> &'static [u8] {
     match action {
@@ -46,7 +46,7 @@ fn opening(action: BulkAction) -> &'static [u8] {
 
 /// The length of the action line [`bulk_item`] writes, its newline included.
 fn action_len(action: BulkAction, index: &str, id: Option<&str>) -> usize {
-    opening(action).len() + json_string_len(index) + id.map_or(0, |id| ID.len() + json_string_len(id)) + 3
+    opening(action).len() + json_string_len(index) + id.map_or(0, |id| ID_KEY.len() + json_string_len(id)) + 3
 }
 
 /// Reads one bulk response body and says what to do with each document. An item that cannot be found or parsed is
