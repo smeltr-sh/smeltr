@@ -524,6 +524,7 @@ fn a_capture_report_over_tls_trusts_the_same_pinned_cert() {
         .report_capture(&smeltr::heartbeat::CaptureReport {
             session: "s1".to_string(),
             worker_id: "w1".to_string(),
+            seq: Some(1),
             batches: vec![smeltr::heartbeat::CaptureBatch {
                 columns: vec![smeltr::heartbeat::CaptureColumn {
                     name: "_raw".to_string(),
@@ -536,8 +537,7 @@ fn a_capture_report_over_tls_trusts_the_same_pinned_cert() {
                 }],
             }],
             finished: Some(smeltr::heartbeat::CaptureEnd::Bytes),
-            sql: None,
-            avro: Vec::new(),
+            ..Default::default()
         })
         .expect("a capture over pinned TLS succeeds");
 }
@@ -702,6 +702,7 @@ fn a_capture_report_larger_than_a_framework_default_body_is_accepted() {
     let report = smeltr::heartbeat::CaptureReport {
         session: "s1".to_string(),
         worker_id: "w1".to_string(),
+        seq: Some(1),
         batches: vec![smeltr::heartbeat::CaptureBatch {
             columns: vec![smeltr::heartbeat::CaptureColumn {
                 name: "_raw".to_string(),
@@ -714,8 +715,7 @@ fn a_capture_report_larger_than_a_framework_default_body_is_accepted() {
             }],
         }],
         finished: Some(smeltr::heartbeat::CaptureEnd::Bytes),
-        sql: None,
-        avro: Vec::new(),
+        ..Default::default()
     };
     let status = ureq::post(format!("{base}/api/worker/capture-report"))
         .header("Authorization", &format!("Bearer {token}"))
@@ -938,7 +938,7 @@ fn an_ephemeral_enrollment_code_has_no_cap_and_no_expiry() {
     }
     let workers = roster(&base);
     assert_eq!(workers.len(), 60);
-    assert!(workers.iter().all(|w| w.kind == "ephemeral"));
+    assert!(workers.iter().all(|w| w.kind.as_deref() == Some("ephemeral")));
 }
 
 /// A heartbeat from `worker_id`, saying it is stopping or not, answered with its status.

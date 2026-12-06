@@ -105,9 +105,9 @@ impl TopologyConfig {
 // -- compiling ----------------------------------------------------------
 
 /// A `RouteConfig` with its condition (if any) resolved to `Ir` — compiled against a minimal, ingest-fields-only
-/// `SymbolTable` (`plan::ingest_fields()` gives exactly `__live`/`__source.offset`/`_raw`), not any target pipeline's
-/// declared fields. Routing has to decide which pipeline (and therefore which parser, which declared fields)
-/// applies before any of that exists.
+/// `SymbolTable` (`plan::ingest_fields()` gives exactly the pipeline's mask, `_raw` and `__source.offset`), not any
+/// target pipeline's declared fields. Routing has to decide which pipeline (and therefore which parser, which declared
+/// fields) applies before any of that exists.
 #[derive(Clone, Debug)]
 pub struct CompiledRoute {
     /// `RouteConfig::id`, carried through compiling so a caller holding only the compiled form can still name the
@@ -310,25 +310,12 @@ impl CompiledTopology {
 
     /// By `meta`'s record field, whether a destination writes it as bytes, as the source read it.
     pub(crate) fn kept_bytes(&self, meta: &SourceMeta) -> Vec<bool> {
-        let written =
-            |field: &str| (self.payloads.values()).any(|p| matches!(p, Payload::Bytes { field: f } if **f == *field));
+        let written = |field: &str| {
+            (self.payloads.values()).any(|p| matches!(p, Payload::Bytes { field: f, .. } if **f == *field))
+        };
         (meta.record.iter())
             .map(|(entry, ty)| *ty == DataType::Bytes && entry.field().is_some_and(written))
             .collect()
-    }
-
-    /// Every field a destination writes as text, each once, sorted.
-    pub(crate) fn text_fields(&self) -> Vec<String> {
-        let mut fields: Vec<String> = Vec::new();
-        for p in self.payloads.values() {
-            if let Payload::Text { field } = p
-                && !fields.iter().any(|f| **f == **field)
-            {
-                fields.push(field.to_string());
-            }
-        }
-        fields.sort();
-        fields
     }
 
     /// What `source`'s records carry, as its plans were compiled to expect.
@@ -613,8 +600,9 @@ pub(crate) fn output_condition(
 }
 
 /// Evaluate every route belonging to `source` against `batch` — which must have the source's `ingest_fields` layout,
-/// its record filled (and `__source.offset`, if the source has one) and `__live` primed all-true. Routes are unordered:
-/// each sees the whole batch, so a row matching two routes runs both pipelines, and `__live` is left as it came.
+/// its record filled (and `__source.offset`, if the source has one) and the pipeline's mask primed all-true. Routes are
+/// unordered: each sees the whole batch, so a row matching two routes runs both pipelines, and the mask is left as it
+/// came.
 ///
 /// Returns, for each route belonging to `source`, its index into `routes` and the Bool mask of rows dispatched to it.
 /// A route that matches nothing still gets an all-false mask, since a batch's routing shape can vary row to row.
@@ -962,8 +950,8 @@ mod tests {
         SourceMetas::from([(source, SourceMeta::KAFKA)])
     }
 
-    /// `rows` raw byte strings, in a batch laid out for a Kafka source, with `__live` primed all-true and `__source.offset`
-    /// set to the row index.
+    /// `rows` raw byte strings, in a batch laid out for a Kafka source, with the pipeline's mask primed all-true and
+    /// `__source.offset` set to the row index.
     fn seed_batch(pool: &mut BufferPool, docs: &[&str]) -> Batch {
         use crate::core::batch::{RAW_SLOTS, SLOT_RAW, raw_layout};
 
@@ -1069,7 +1057,7 @@ mod tests {
         assert_eq!(
             rows(batch.get(SLOT_LIVE)),
             vec![true, true],
-            "routing leaves __live as it came"
+            "routing leaves the pipeline's mask as it came"
         );
         batch.reclaim(&mut pool);
         masks.into_iter().for_each(|(_, c)| c.reclaim(&mut pool));

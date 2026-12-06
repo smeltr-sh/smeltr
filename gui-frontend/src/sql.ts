@@ -72,6 +72,28 @@ export function positionFor(columns: SqlColumn[], column: string): string[] {
   return tie ? [column, tie] : [column];
 }
 
+/** Sets `mode`'s position to `column`, with the column that tells its rows apart. Only a time waits for late
+ * commits, so a column that is not one drops the wait; a start value written for a time does not fit an integer,
+ * nor one for an integer a time, so a column of the other kind starts from now. */
+export function setPosition(
+  mode: Extract<SqlMode, { position: string[] }>,
+  columns: SqlColumn[],
+  column: string,
+) {
+  const kind = (name: string | undefined) => {
+    const c = columns.find((c) => c.name === name);
+    return c && isTime(c);
+  };
+  const was = kind(mode.position[0]);
+  const now = kind(column);
+  mode.position = positionFor(columns, column);
+  if (now === false) delete mode.settleSecs;
+  if (was !== undefined && now !== undefined && was !== now && mode.start === 'from') {
+    delete mode.start;
+    delete mode.startFrom;
+  }
+}
+
 /** The mode a result points to. A time named for updates reads updates; a time named for inserts,
  * or a unique integer, reads each row once; a unique key alone compares; anything else reads every
  * poll. The author confirms it: smeltr cannot know that an id only grows. */

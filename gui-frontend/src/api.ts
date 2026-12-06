@@ -548,7 +548,7 @@ export const LIMITS = {
   /** A Log Analytics destination's `maxRequestBytes`: at most what the Logs Ingestion API takes in one call. */
   logAnalyticsRequestBytes: { min: 4 * 1024, max: 1024 * 1024, default: 1024 * 1024 },
   /** A receiver's `maxRequestBytes` (`MaxRequestBytes`): at most what one request may hold of its inbox. */
-  receiverRequestBytes: { min: 2048, max: Number.MAX_SAFE_INTEGER, default: 64 * 1024 * 1024 },
+  receiverRequestBytes: { min: 2048, default: 64 * 1024 * 1024 },
   /** A receiver's `maxConnections` (`ConnectionLimits::MOST`), on each worker. Absent, the worker's budget. */
   maxConnections: { min: 1, max: 1_000_000 },
   maxObjectBytes: { min: 64 * 1024, max: 64 * 1024 * 1024 * 1024, default: 512 * 1024 * 1024 },
@@ -559,8 +559,8 @@ export const LIMITS = {
   /** A Pub/Sub/GCS source's `visibilitySecs`: Pub/Sub's ack deadline is at most ten minutes. */
   ackDeadlineSecs: { min: 1, max: 600, default: 60 },
   maxDeliveries: { min: 1, max: 1000, default: 5 },
-  /** The load bounds it only from below. */
-  pollIntervalSecs: { min: 1, max: Number.MAX_SAFE_INTEGER, default: 60 },
+  pollIntervalSecs: { min: 1, default: 60 },
+  sqlBatch: { min: 1, max: 100_000, default: 5000 },
 } as const;
 
 /** What the HTTP, Prometheus and OTLP destinations share: each POSTs to its url over the HTTP destination core. */
@@ -3175,6 +3175,8 @@ export interface AvroField {
 export interface CaptureStatus extends Omit<CaptureStatusDto, 'records'> {
   columns: { name: string; type: string }[];
   records: HeldRecord[];
+  /** The order its records are in, as the leader last said: sent back to read only the records after these. */
+  order?: number;
 }
 
 export interface StartCaptureResult {
@@ -3193,30 +3195,47 @@ export interface CaptureStatusResult {
   capture?: CaptureStatus;
 }
 
-/** `res`'s capture with what it holds: `prior`'s records while its revision stands, read again once it moves. */
+type Held = Pick<CaptureStatus, 'columns' | 'records' | 'order'>;
+
+/** `res`'s capture with what it holds: `prior`'s records while its revision stands, and once it moves, `prior`'s
+ * records with the ones after them. */
 async function withRecords(
   res: Promise<Omit<CaptureStatusResult, 'capture'> & { capture?: CaptureStatusDto }>,
   prior?: CaptureStatus | null,
 ): Promise<CaptureStatusResult> {
   const { capture, ...rest } = await res;
   if (!capture) return rest;
-  const same = prior?.session === capture.session && prior.revision === capture.revision;
-  const held = same
-    ? { columns: prior.columns, records: prior.records }
-    : await heldRecords(capture.session);
+  const had = prior?.session === capture.session ? prior : undefined;
+  const held: Held =
+    had?.revision === capture.revision
+      ? { columns: had.columns, records: had.records, order: had.order }
+      : await heldRecords(capture.session, had);
   return { ...rest, capture: { ...capture, ...held } };
 }
 
-/** What `session` holds so far, running or over. */
-async function heldRecords(session: string): Promise<Pick<CaptureStatus, 'columns' | 'records'>> {
-  const res: { ok: boolean; errors: ApiError[] } & Partial<CaptureBatchDto> = await apiJson(
-    `/api/captures/${encodeURIComponent(session)}/records`,
+/** What `session` holds so far, running or over: as many of `had`'s records as the leader says still stand (its
+ * `from`), with the ones after them. When their order moved, that is none, and these are all of them. */
+async function heldRecords(session: string, had?: Held): Promise<Held> {
+  const after = had?.order === undefined ? '' : `?after=${had.records.length}&order=${had.order}`;
+  const res: {
+    ok: boolean;
+    errors: ApiError[];
+    from?: number;
+    order?: number;
+  } & Partial<CaptureBatchDto> = await apiJson(
+    `/api/captures/${encodeURIComponent(session)}/records${after}`,
     undefined,
     'quiet',
   );
   if (!res.ok) throw new Error(errorText(res.errors) || "the capture's records could not be read");
   const table = { columns: res.columns ?? [], rows: res.rows ?? [] };
-  return { columns: table.columns, records: tableRecords(table) };
+  const records = tableRecords(table);
+  const from = res.from ?? 0;
+  return {
+    columns: table.columns,
+    records: had && from > 0 ? [...had.records.slice(0, from), ...records] : records,
+    order: res.order,
+  };
 }
 
 export interface SaveCaptureResult {
@@ -3487,17 +3506,6 @@ export type ThreadHealth = {
   metrics: MetricSampleDto[];
 };
 
-export type Health = {
-  threads: ThreadHealth[];
-  /** How long a worker may go without a heartbeat before it is silent: the leader's own `workerSilent` window. */
-  silentAfterMs: number;
-};
-
-/** Each worker thread's last heartbeat, in the groups the person views. */
-export function getHealth(): Promise<Health> {
-  return readJson('/api/health');
-}
-
 /** The groups the fleet runs that the person views. */
 export async function liveGroups(): Promise<WorkerGroupDto[]> {
   const { groups } = await readJson<{ groups: WorkerGroupDto[] }>(
@@ -3532,13 +3540,18 @@ export type WorkerKind = 'permanent' | 'ephemeral';
 /** What an operator can ask of a worker, which it takes on its next heartbeat. */
 export type DirectiveAction = 'restart' | 'shutdown';
 
-export type WorkerCredentialDto = {
+/** Where a worker stands, by the leader's own rule, the one `workerSilent` is raised on. */
+export type WorkerStatus = 'revoked' | 'online' | 'silent' | 'neverHeartbeated' | 'stopped';
+
+export type WorkerDto = {
   workerId: string;
   revoked: boolean;
   /** Absent only where the roster has no entry for a worker that is heartbeating. */
   kind?: WorkerKind;
-  /** What it does when asked, as of its last heartbeat to this leader. Absent from a worker older than
-   * directives, and from one this leader has not heard from since it started. */
+  status: WorkerStatus;
+  /** Its threads in the groups the person views, by thread id. */
+  threads: ThreadHealth[];
+  /** What it can be asked now; absent unless the worker is online and takes directives. */
   accepts?: DirectiveAction[];
   /** What it has been asked and has not yet taken. */
   asked?: DirectiveAction;
@@ -3705,8 +3718,14 @@ export function withdrawEnrollmentCode(id: string, weight?: Weight): Promise<Adm
   return apiJson(`/api/enrollment-codes/${encodeURIComponent(id)}`, { method: 'DELETE' }, weight);
 }
 
-export async function listWorkers(): Promise<WorkerCredentialDto[]> {
-  return (await readJson<{ workers: WorkerCredentialDto[] }>('/api/workers')).workers;
+export type Workers = {
+  workers: WorkerDto[];
+  /** How long a worker may go without a heartbeat before it is silent. */
+  silentAfterMs: number;
+};
+
+export function listWorkers(): Promise<Workers> {
+  return readJson('/api/workers');
 }
 
 /** How long an ephemeral worker may be silent before the leader forgets it.
@@ -6038,6 +6057,8 @@ export interface ConversationDto extends ConversationSummaryDto {
   context?: { used: number; window: number };
   /** While a turn runs, the answer its model is writing, so far. */
   writing?: string;
+  /** How many turns the conversation holds. */
+  turns: number;
 }
 
 /** How hard the model works at an answer. Unset, the provider's default. */
@@ -6076,10 +6097,12 @@ export function listConversations(): Promise<
   return accountCall('/api/agent/conversations', { method: 'GET' });
 }
 
+/** The conversation with the items of its turns after the first `since`, and how many turns it holds. */
 export function getConversation(
   id: string,
+  since: number,
 ): Promise<{ conversation: ConversationDto } | AccountRefusal> {
-  return accountCall(conversationPath(id), { method: 'GET' });
+  return accountCall(conversationPath(id, `?since=${since}`), { method: 'GET' });
 }
 
 export function startConversation(

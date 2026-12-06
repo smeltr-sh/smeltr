@@ -183,18 +183,14 @@ fn written_fields(record: &DataType) -> Vec<(Entry, DataType)> {
     written
 }
 
-/// Every `__` field a pipeline's plan holds at its end, as a column with the slot that holds it: its `__source` fields
-/// and any `__destination` field it set. Not `__live`, which is true on every row a destination is sent, and not a name
-/// in `DESTINATION_COLUMNS`, which a destination capture fills with what the row was actually given.
+/// Every `__` field a pipeline's plan holds at its end, as a column with the slot that holds it: its `__source` fields,
+/// and any it wrote itself, a `__destination` field included. Not a name in `DESTINATION_COLUMNS`, which a destination
+/// capture fills with what the row was actually given.
 fn internal_columns(plan: &crate::plan::compile::Plan) -> Vec<(CaptureColumn, crate::core::id::SlotId)> {
     plan.tree
         .leaves()
         .into_iter()
-        .filter(|(name, _)| {
-            name.starts_with("__")
-                && name != "__live"
-                && !crate::heartbeat::DESTINATION_COLUMNS.contains(&name.as_str())
-        })
+        .filter(|(name, _)| name.starts_with("__") && !crate::heartbeat::DESTINATION_COLUMNS.contains(&name.as_str()))
         .map(|(name, slot)| {
             let ty = plan.slot_layout[slot].spell();
             (CaptureColumn { name, ty }, slot)
@@ -370,18 +366,18 @@ pub(crate) mod tests {
         let s1 = captures.admit(&[invitation("s1", 3, 1_000_000, 60)]).remove(0);
 
         offer(&captures, &s1, 0, &a);
-        assert_eq!(names(&captures.progress("w1")[0]), ["id"]);
-        assert!(captures.progress("w1").is_empty(), "nothing new");
+        assert_eq!(names(&captures.reports("w1")[0]), ["id"]);
+        assert!(captures.reports("w1").is_empty(), "nothing new");
         offer(&captures, &s1, 1, &a);
         assert_eq!(
-            names(&captures.progress("w1")[0]),
+            names(&captures.reports("w1")[0]),
             ["id"],
             "a report carries the fields it holds"
         );
 
         offer(&captures, &s1, 2, &b);
         assert!(!captures.open(&s1), "hit its match count");
-        assert_eq!(names(&captures.finished("w1")[0]), ["n"], "the newest schema's");
+        assert_eq!(names(&captures.reports("w1")[0]), ["n"], "the newest schema's");
     }
 
     /// A payload that did not read is captured with why, in its record's first field.

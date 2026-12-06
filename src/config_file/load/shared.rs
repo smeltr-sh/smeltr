@@ -404,7 +404,7 @@ pub(super) fn listed(queue: ObjectQueue, framing: &FramingSettingsDto) -> Source
 pub(super) fn to_list(place: ListPlace, listing: &ListingDto) -> ObjectQueue {
     ObjectQueue::List {
         place,
-        prefix: listing.prefix.to_string(),
+        prefix: listed_prefix(&listing.prefix).to_string(),
         poll_interval: Duration::from_secs(listing.poll_interval_secs.0),
         start: match listing.start {
             ListStartDto::Everything => ListStart::Everything,
@@ -415,9 +415,28 @@ pub(super) fn to_list(place: ListPlace, listing: &ListingDto) -> ObjectQueue {
             AfterCommitDto::Delete => AfterCommit::Delete,
             // Validation refused a move with no prefix before any of this ran.
             AfterCommitDto::Move => AfterCommit::Move {
-                prefix: listing.move_prefix.clone().unwrap_or_default(),
+                prefix: move_target(
+                    listed_prefix(&listing.prefix),
+                    listing.move_prefix.as_deref().unwrap_or_default(),
+                ),
             },
         },
+    }
+}
+
+/// The prefix a listing matches keys by. A key never starts with `/`, so a leading one is dropped.
+fn listed_prefix(prefix: &str) -> &str {
+    prefix.trim_start_matches('/')
+}
+
+/// Where a move puts what follows `prefix` in a key: `to` with no leading `/`, ending in `/` exactly when `prefix`
+/// does, so the `/` between the prefix and the rest of a key is kept in the moved key.
+fn move_target(prefix: &str, to: &str) -> String {
+    let stem = to.trim_matches('/');
+    if prefix.ends_with('/') {
+        format!("{stem}/")
+    } else {
+        stem.to_string()
     }
 }
 
@@ -557,45 +576,23 @@ pub(super) fn check_listing(listing: &ListingDto, what: &str, errors: &mut ItemE
              again"
         ));
     }
-    if prefix.starts_with('/') {
-        errors.at("prefix").push(format!(
-            "{what} has the prefix {prefix:?}, which starts with \"/\" and so matches no key; drop the leading \"/\""
-        ));
-    }
-    match (after_commit, move_prefix) {
+    let prefix = listed_prefix(prefix);
+    match (after_commit, move_prefix.as_deref().map(|to| move_target(prefix, to))) {
         (AfterCommitDto::Move, None) => {
             errors.at("movePrefix").push(format!(
                 "{what} moves what it reads and names no movePrefix to move it under"
             ));
         }
-        (AfterCommitDto::Move, Some(to)) if to.trim().is_empty() => {
+        (AfterCommitDto::Move, Some(to)) if to.trim_end_matches('/').trim().is_empty() => {
             errors
                 .at("movePrefix")
                 .push(format!("{what} has an empty movePrefix; name where a read object goes"));
         }
-        (AfterCommitDto::Move, Some(to)) if to.starts_with('/') => {
-            errors.at("movePrefix").push(format!(
-                "{what} moves what it reads under {to:?}, which starts with \"/\"; drop the leading \"/\""
-            ));
-        }
-        // A moved key is `movePrefix` + what follows `prefix` in it, so a `/` on one and not the other doubles or
-        // drops the `/` between them.
-        (AfterCommitDto::Move, Some(to)) if (prefix.is_empty() || prefix.ends_with('/')) != to.ends_with('/') => {
-            let listed = if prefix.is_empty() {
-                "the whole bucket".to_string()
-            } else {
-                format!("the prefix {prefix:?}")
-            };
-            errors.at("movePrefix").push(format!(
-                "{what} lists {listed} and moves what it reads under {to:?}, so a moved key gains or loses a \"/\". \
-                 End both in \"/\" or neither; an empty prefix ends in \"/\""
-            ));
-        }
-        // `Path::parse` takes `done//` by dropping both `/`s, yet refuses the key `done//x`, so a stem it rewrites
-        // is refused.
+        // `Path::parse` takes some stems by rewriting them, yet refuses the keys under the stem as written, so a stem
+        // it rewrites is refused.
         (AfterCommitDto::Move, Some(to))
             if {
-                let stem = to.strip_suffix('/').unwrap_or(to);
+                let stem = to.strip_suffix('/').unwrap_or(&to);
                 !object_store::path::Path::parse(stem).is_ok_and(|p| p.as_ref() == stem)
             } =>
         {
@@ -2008,12 +2005,8 @@ pub(super) fn to_payload(format: FormatDto, field: &Option<String>) -> Payload {
     match format {
         // An Avro destination writes its record by its own encoder, which `KafkaDestinationConfig::avro` holds.
         FormatDto::Json | FormatDto::Avro => Payload::Record,
-        FormatDto::Text => Payload::Text {
-            field: text_field(field).into(),
-        },
-        FormatDto::Bytes => Payload::Bytes {
-            field: bytes_field(field).into(),
-        },
+        FormatDto::Text => Payload::text(&text_field(field)),
+        FormatDto::Bytes => Payload::bytes(&bytes_field(field)),
     }
 }
 
@@ -2972,4 +2965,94 @@ pub(super) fn to_objects(cloud: Cloud, o: &ObjectSettingsDto, settings: &CloudSe
         max_object_bytes: o.max_object_bytes.0,
         file_interval: std::time::Duration::from_secs(o.file_interval_secs.0),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SOURCE_HEADERS, move_target, to_list};
+    use crate::config_file::dto::{AfterCommitDto, AppSignInDto, ListingDto, SecretRefDto};
+    use crate::io::settings::{AfterCommit, ListPlace, ObjectQueue, S3Access};
+
+    #[test]
+    fn a_listing_drops_the_leading_slash_from_both_its_prefixes() {
+        let listing = ListingDto {
+            prefix: "/in/".into(),
+            after_commit: AfterCommitDto::Move,
+            move_prefix: Some("/done/".into()),
+            ..ListingDto::default()
+        };
+        let place = ListPlace::S3 {
+            bucket: "archive".into(),
+            access: S3Access::default(),
+        };
+        let ObjectQueue::List {
+            prefix,
+            after_commit: AfterCommit::Move { prefix: to },
+            ..
+        } = to_list(place, &listing)
+        else {
+            panic!("a listing that moves what it reads");
+        };
+        assert_eq!((prefix.as_str(), to.as_str()), ("in/", "done/"));
+    }
+
+    /// The GUI's `APP_SIGN_IN` (`gui-frontend/src/http.ts`) names every field of an app sign-in, as the load reads them.
+    #[test]
+    fn the_gui_knows_every_field_of_an_app_sign_in() {
+        let source = include_str!("../../../gui-frontend/src/http.ts");
+        let list = &source[source.find("APP_SIGN_IN = [").expect("APP_SIGN_IN")..];
+        let list = &list[list.find('[').expect("its list") + 1..list.find(']').expect("its end")];
+        // Prettier may end the list with a comma.
+        let mut offered: Vec<&str> = list
+            .split(',')
+            .map(|f| f.trim().trim_matches('\''))
+            .filter(|f| !f.is_empty())
+            .collect();
+        let fields = serde_json::to_value(AppSignInDto {
+            client_id: Some(String::new()),
+            client_secret: Some(SecretRefDto::WorkerLocal(String::new())),
+            private_key: Some(SecretRefDto::WorkerLocal(String::new())),
+            key_id: Some(String::new()),
+            token_url: Some(String::new()),
+            issuer: Some(String::new()),
+            scope: Some(String::new()),
+        })
+        .expect("a sign-in serializes");
+        let mut want: Vec<&str> = fields
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        want.sort_unstable();
+        offered.sort_unstable();
+        assert_eq!(offered, want);
+    }
+
+    /// The GUI's `SOURCE_OWNED_HEADERS` (`gui-frontend/src/http.ts`) refuses, in the row, the headers the load
+    /// refuses.
+    #[test]
+    fn the_gui_refuses_the_headers_an_api_source_sets_itself() {
+        let source = include_str!("../../../gui-frontend/src/http.ts");
+        let set = &source[source
+            .find("SOURCE_OWNED_HEADERS = new Set([")
+            .expect("SOURCE_OWNED_HEADERS")..];
+        let set = &set[set.find('[').expect("its list") + 1..set.find(']').expect("its end")];
+        let offered: Vec<&str> = set.split(',').map(|h| h.trim().trim_matches('\'')).collect();
+        assert_eq!(offered, SOURCE_HEADERS);
+    }
+
+    #[test]
+    fn a_move_keeps_the_slash_the_listed_key_had_whatever_slashes_the_move_prefix_carries() {
+        for (prefix, to, moved) in [
+            ("in/", "done/", "done/"),
+            ("in/", "done", "done/"),
+            ("in/", "/done/", "done/"),
+            ("in", "done/", "done"),
+            ("in", "done", "done"),
+            ("app/", "archive/app/", "archive/app/"),
+        ] {
+            assert_eq!(move_target(prefix, to), moved, "{prefix} -> {to}");
+        }
+    }
 }
