@@ -140,6 +140,17 @@ describe('IAM Roles Anywhere', () => {
       );
   });
 
+  it('draws each field by its kind: a certificate picker, a secret reference or text', () => {
+    const drawn = (value: object) =>
+      render(ConnectorAccess, { props: { store: 's3', value, show: 'credential' } }).body;
+    const anywhereBody = drawn({ ...sqs(), roleArn: role, ...anywhere });
+    expect(anywhereBody).toContain('add a certificate');
+    expect(anywhereBody.match(/<input type="text"/g)).toHaveLength(3);
+    const keyBody = drawn({ ...sqs(), accessKeyId: { secret: 'k', version: 1 } });
+    expect(keyBody.match(/<div class="ref/g)).toHaveLength(2);
+    expect(keyBody).not.toContain('add a certificate');
+  });
+
   it("explains each Roles Anywhere ARN, with AWS's page on it", () => {
     const body = render(ConnectorAccess, {
       props: { store: 's3', value: { ...sqs(), roleArn: role, ...anywhere }, show: 'credential' },

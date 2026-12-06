@@ -59,8 +59,8 @@
   export type CredentialField = {
     key: string;
     name: string;
-    secret: boolean;
-    certificate?: boolean;
+    /** What the field holds: a secret reference, a certificate's name, or text where it is left out. */
+    kind?: 'secret' | 'certificate';
     placeholder?: string;
     help?: string;
     /** A link to the cloud's own page on the field, AWS's or Azure's: `text` is the link's words, shown after the
@@ -79,7 +79,6 @@
       {
         key: 'managedIdentityClientId',
         name: 'client id',
-        secret: false,
         help: "The client id of the managed identity to sign in as. Pick this when the worker's host has more than one managed identity.",
       },
     ],
@@ -87,18 +86,17 @@
   const AZURE_SERVICE_PRINCIPAL: Credential = {
     label: 'a service principal',
     fields: [
-      { key: 'tenantId', name: 'tenant id', secret: false },
-      { key: 'clientId', name: 'client id', secret: false },
-      { key: 'clientSecret', name: 'client secret', secret: true },
+      { key: 'tenantId', name: 'tenant id' },
+      { key: 'clientId', name: 'client id' },
+      { key: 'clientSecret', name: 'client secret', kind: 'secret' },
     ],
   };
   /** An AWS role to assume, and the external ID its trust policy may require. */
   const awsRole = (help: string, optional = false): CredentialField[] => [
-    { key: 'roleArn', name: 'role ARN', secret: false, optional, help },
+    { key: 'roleArn', name: 'role ARN', optional, help },
     {
       key: 'externalId',
       name: 'external ID',
-      secret: false,
       optional: true,
       help: "The external ID the role's trust policy requires, if it has one.",
     },
@@ -106,8 +104,8 @@
   const AWS_ACCESS_KEY: Credential = {
     label: 'an access key',
     fields: [
-      { key: 'accessKeyId', name: 'access key ID', secret: true },
-      { key: 'secretAccessKey', name: 'secret access key', secret: true },
+      { key: 'accessKeyId', name: 'access key ID', kind: 'secret' },
+      { key: 'secretAccessKey', name: 'secret access key', kind: 'secret' },
       ...awsRole('A role to assume with the key, for resources in another account.', true),
     ],
   };
@@ -117,14 +115,12 @@
       {
         key: 'rolesAnywhereCertificate',
         name: 'certificate',
-        secret: false,
-        certificate: true,
+        kind: 'certificate',
         help: 'The certificate each worker signs in with. It must chain to the trust anchor.',
       },
       {
         key: 'trustAnchorArn',
         name: 'trust anchor ARN',
-        secret: false,
         placeholder: 'arn:aws:rolesanywhere:region:account:trust-anchor/id',
         help: 'The trust anchor for the certificate authority that issued the certificate.',
         docs: {
@@ -135,7 +131,6 @@
       {
         key: 'profileArn',
         name: 'profile ARN',
-        secret: false,
         placeholder: 'arn:aws:rolesanywhere:region:account:profile/id',
         help: "The profile that lists the role. The profile's session policies can limit what a session may do.",
         docs: {
@@ -146,7 +141,6 @@
       {
         key: 'roleArn',
         name: 'role ARN',
-        secret: false,
         help: "The role each worker signs in as: the worker gets its permissions. The role's trust policy must trust IAM Roles Anywhere.",
         docs: {
           href: 'https://docs.aws.amazon.com/rolesanywhere/latest/userguide/trust-model.html',
@@ -192,7 +186,7 @@
       host: { label: "each worker's Application Default Credentials", fields: [] },
       serviceAccountKey: {
         label: 'a service account key',
-        fields: [{ key: 'serviceAccountKey', name: 'service account key', secret: true }],
+        fields: [{ key: 'serviceAccountKey', name: 'service account key', kind: 'secret' }],
       },
     },
     azureBlob: {
@@ -200,35 +194,35 @@
       managedIdentity: AZURE_MANAGED_IDENTITY,
       accessKey: {
         label: 'an account access key',
-        fields: [{ key: 'accessKey', name: 'account key', secret: true }],
+        fields: [{ key: 'accessKey', name: 'account key', kind: 'secret' }],
       },
       sasToken: {
         label: 'a SAS token',
-        fields: [{ key: 'sasToken', name: 'SAS token', secret: true }],
+        fields: [{ key: 'sasToken', name: 'SAS token', kind: 'secret' }],
       },
       servicePrincipal: AZURE_SERVICE_PRINCIPAL,
     },
     sftp: {
       password: {
         label: 'a password',
-        fields: [{ key: 'password', name: 'password', secret: true }],
+        fields: [{ key: 'password', name: 'password', kind: 'secret' }],
       },
       privateKey: {
         label: 'a private key',
-        fields: [{ key: 'privateKey', name: 'private key', secret: true }],
+        fields: [{ key: 'privateKey', name: 'private key', kind: 'secret' }],
       },
     },
     elasticsearch: {
       none: { label: 'none', fields: [] },
       apiKey: {
         label: 'an API key',
-        fields: [{ key: 'auth', name: 'API key', secret: true }],
+        fields: [{ key: 'auth', name: 'API key', kind: 'secret' }],
       },
       basic: {
         label: 'a username and password',
         fields: [
-          { key: 'username', name: 'username', secret: false },
-          { key: 'password', name: 'password', secret: true },
+          { key: 'username', name: 'username' },
+          { key: 'password', name: 'password', kind: 'secret' },
         ],
       },
     },
@@ -237,7 +231,7 @@
       managedIdentity: AZURE_MANAGED_IDENTITY,
       connectionString: {
         label: 'a connection string',
-        fields: [{ key: 'connectionString', name: 'connection string', secret: true }],
+        fields: [{ key: 'connectionString', name: 'connection string', kind: 'secret' }],
       },
       servicePrincipal: AZURE_SERVICE_PRINCIPAL,
     },
@@ -446,7 +440,7 @@
         {#snippet fieldHelp()}{about}{#if f.docs}{' '}See
             <a class="link" href={f.docs.href} target="_blank" rel="noreferrer">{f.docs.text}</a
             >.{/if}{/snippet}
-        {#if f.certificate}
+        {#if f.kind === 'certificate'}
           <!-- The field holds '' until a certificate is chosen, so the form still shows this credential. -->
           <CertificatePicker
             bind:value={
@@ -467,7 +461,7 @@
             label={f.name}
             help={about ? fieldHelp : undefined}
           >
-            {#if f.secret}
+            {#if f.kind === 'secret'}
               <SecretRefInput
                 value={v as SecretRef | undefined}
                 {secrets}
