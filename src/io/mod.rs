@@ -42,6 +42,7 @@ mod http_api;
 pub mod http_post;
 pub mod iceberg;
 pub mod kafka;
+mod ledger;
 pub mod line_breaker;
 pub mod lines;
 pub mod listing;

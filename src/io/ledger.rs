@@ -1,0 +1,325 @@
+//! A source's ledger: what it has read, by key, kept between reads so that a key read again unchanged is not read
+//! twice, and a key no longer there is found gone.
+//!
+//! ```text
+//!   a read's keys ──► stamp(key, entry, generation) ──► New / Changed: to keep once read
+//!                                                       Same: nothing to read
+//!                                                       Again: the read named the key twice
+//!   keep(entries, room) ── room held first ──► entries
+//!   gone(generation) ──► every key that generation did not stamp, removed, its bytes given back
+//! ```
+//!
+//! The rules:
+//!
+//! 1. A ledger holds, for each key, the entry last kept for it and the last generation that stamped it.
+//! 2. What it holds is measured, every key, entry and the table they sit in, and held of its source's account.
+//! 3. An entry is kept only once room for it is held. Refused room keeps nothing.
+//! 4. A removed entry, and each entry a generation did not stamp once that generation is gone, gives its bytes back.
+
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+
+use crate::memory_bank::{MemoryGrant, TooLarge};
+
+/// One read of a source's ledger: each read stamps the keys it finds with its own.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Generation(u64);
+
+impl Generation {
+    /// The generation after this one.
+    pub(crate) fn next(self) -> Generation {
+        Generation(self.0 + 1)
+    }
+}
+
+/// What a read found for one key, against the ledger.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Seen {
+    /// The ledger has no entry for the key.
+    New,
+    /// The ledger has another entry for the key.
+    Changed,
+    /// The ledger has this entry for the key.
+    Same,
+    /// This generation stamped the key already.
+    Again,
+}
+
+/// One key's entry, and the last generation that stamped it.
+struct Kept {
+    entry: String,
+    stamped: Generation,
+}
+
+/// The bytes one slot of the table takes: the key's and the entry's `String`s, the generation, and the table's control
+/// byte.
+const SLOT: usize = std::mem::size_of::<(String, Kept)>() + 1;
+
+pub(crate) struct Ledger {
+    entries: HashMap<String, Kept>,
+    /// The capacity of every key and entry it holds.
+    strings: usize,
+    /// What [`Ledger::measured`] counted when it last changed, held of its source's account.
+    held: MemoryGrant,
+}
+
+impl Ledger {
+    /// An empty ledger, its bytes to be held in `held`, a grant of its source's account.
+    pub(crate) fn new(held: MemoryGrant) -> Ledger {
+        Ledger {
+            entries: HashMap::new(),
+            strings: 0,
+            held,
+        }
+    }
+
+    /// The bytes it holds of its source's account.
+    pub(crate) fn held(&self) -> usize {
+        self.held.bytes()
+    }
+
+    /// What `key` at `entry` is against the ledger, the key stamped with `generation` when it has an entry.
+    pub(crate) fn stamp(&mut self, key: &str, entry: &str, generation: Generation) -> Seen {
+        let Some(kept) = self.entries.get_mut(key) else {
+            return Seen::New;
+        };
+        if kept.stamped == generation {
+            return Seen::Again;
+        }
+        kept.stamped = generation;
+        match kept.entry == entry {
+            true => Seen::Same,
+            false => Seen::Changed,
+        }
+    }
+
+    /// Keeps each key's entry, stamped with `generation`, once the bytes they add are held: taken of `room`, which
+    /// grows by them, waiting on this thread while its bank has no room. `TooLarge` keeps nothing.
+    pub(crate) fn keep(
+        &mut self,
+        entries: Vec<(String, String)>,
+        generation: Generation,
+        room: &mut MemoryGrant,
+    ) -> Result<(), TooLarge> {
+        // At most what they add: an entry replaced gives its bytes back once kept.
+        let mut most = self.strings;
+        let mut added = 0;
+        for (key, entry) in &entries {
+            most += entry.capacity();
+            if !self.entries.contains_key(key) {
+                most += key.capacity();
+                added += 1;
+            }
+        }
+        // The table grows before it is counted, so what it then holds is measured, not foretold.
+        let capacity = self.entries.capacity();
+        self.entries.reserve(added);
+        let more = Self::measure(self.entries.capacity(), most).saturating_sub(self.held.bytes());
+        if let Err(e) = room.grow_blocking(more) {
+            self.entries.shrink_to(capacity);
+            return Err(e);
+        }
+        self.held.join(room.split(more));
+        for (key, entry) in entries {
+            let bytes = entry.capacity();
+            let kept = Kept {
+                entry,
+                stamped: generation,
+            };
+            match self.entries.entry(key) {
+                Entry::Occupied(mut was) => {
+                    self.strings = self.strings - was.get().entry.capacity() + bytes;
+                    was.insert(kept);
+                }
+                Entry::Vacant(slot) => {
+                    self.strings += slot.key().capacity() + bytes;
+                    slot.insert(kept);
+                }
+            }
+        }
+        self.settle();
+        Ok(())
+    }
+
+    /// Removes `key`'s entry, if it has one.
+    pub(crate) fn remove(&mut self, key: &str) {
+        if let Some((key, kept)) = self.entries.remove_entry(key) {
+            self.strings -= key.capacity() + kept.entry.capacity();
+            self.settle();
+        }
+    }
+
+    /// Removes every key `generation` did not stamp, and returns them.
+    pub(crate) fn gone(&mut self, generation: Generation) -> Vec<String> {
+        let mut gone = Vec::new();
+        let mut freed = 0;
+        self.entries.retain(|key, kept| {
+            let stamped = kept.stamped == generation;
+            if !stamped {
+                freed += key.capacity() + kept.entry.capacity();
+                gone.push(key.clone());
+            }
+            stamped
+        });
+        self.strings -= freed;
+        self.settle();
+        gone
+    }
+
+    /// The bytes a table of `capacity` slots and `strings` bytes of keys and entries take. The table has a slot for
+    /// every eighth of capacity more than it fills.
+    fn measure(capacity: usize, strings: usize) -> usize {
+        (capacity + capacity / 7) * SLOT + strings
+    }
+
+    fn measured(&self) -> usize {
+        Self::measure(self.entries.capacity(), self.strings)
+    }
+
+    /// Gives back what it holds past what it measures.
+    fn settle(&mut self) {
+        let surplus = self.held.bytes().saturating_sub(self.measured());
+        drop(self.held.split(surplus));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory_bank::MemoryBank;
+
+    const MIB: usize = 1024 * 1024;
+
+    fn entries(n: usize, entry: &str) -> Vec<(String, String)> {
+        (0..n).map(|i| (format!("key-{i}"), entry.to_string())).collect()
+    }
+
+    #[test]
+    fn a_ledger_holds_what_it_measures_of_its_account() {
+        let account = MemoryBank::new(MIB).open(0);
+        let mut ledger = Ledger::new(account.grant());
+        let mut room = account.grant();
+        ledger
+            .keep(entries(1000, "abc"), Generation::default(), &mut room)
+            .unwrap();
+        assert_eq!(room.bytes(), 0, "what it took went to the ledger");
+        assert_eq!(ledger.held(), ledger.measured());
+        assert_eq!(account.held(), ledger.held());
+        let strings: usize = (0..1000).map(|i| format!("key-{i}").len() + 3).sum();
+        assert!(
+            ledger.held() >= strings + 1000 * SLOT,
+            "every key, entry and slot: {}",
+            ledger.held()
+        );
+    }
+
+    #[test]
+    fn a_stamp_tells_new_same_changed_and_again() {
+        let account = MemoryBank::new(MIB).open(0);
+        let mut ledger = Ledger::new(account.grant());
+        let first = Generation::default();
+        ledger.keep(entries(2, "a"), first, &mut account.grant()).unwrap();
+        let next = first.next();
+        assert_eq!(ledger.stamp("key-0", "a", next), Seen::Same);
+        assert_eq!(ledger.stamp("key-1", "b", next), Seen::Changed);
+        assert_eq!(ledger.stamp("key-2", "a", next), Seen::New);
+        assert_eq!(ledger.stamp("key-0", "a", next), Seen::Again);
+    }
+
+    #[test]
+    fn keys_a_generation_did_not_stamp_are_gone_and_give_their_bytes_back() {
+        let account = MemoryBank::new(MIB).open(0);
+        let mut ledger = Ledger::new(account.grant());
+        let first = Generation::default();
+        ledger.keep(entries(1000, "a"), first, &mut account.grant()).unwrap();
+        let full = ledger.held();
+        let next = first.next();
+        assert_eq!(ledger.stamp("key-7", "a", next), Seen::Same);
+        let mut gone = ledger.gone(next);
+        gone.sort();
+        let mut expected: Vec<String> = (0..1000).filter(|i| *i != 7).map(|i| format!("key-{i}")).collect();
+        expected.sort();
+        assert_eq!(gone, expected);
+        assert_eq!(
+            ledger.stamp("key-7", "a", next.next()),
+            Seen::Same,
+            "a stamped key stays"
+        );
+        assert!(ledger.held() < full, "{} of {full}", ledger.held());
+        assert_eq!(ledger.held(), ledger.measured());
+        assert_eq!(account.held(), ledger.held());
+    }
+
+    #[test]
+    fn a_removed_entry_gives_its_bytes_back() {
+        let account = MemoryBank::new(MIB).open(0);
+        let mut ledger = Ledger::new(account.grant());
+        ledger
+            .keep(
+                entries(1, &"e".repeat(1000)),
+                Generation::default(),
+                &mut account.grant(),
+            )
+            .unwrap();
+        let full = ledger.held();
+        ledger.remove("key-0");
+        ledger.remove("never kept");
+        assert!(
+            full - ledger.held() >= 1000 + "key-0".len(),
+            "{} of {full}",
+            ledger.held()
+        );
+        assert_eq!(account.held(), ledger.measured());
+    }
+
+    #[test]
+    fn a_replaced_entry_is_measured_at_its_new_size() {
+        let account = MemoryBank::new(MIB).open(0);
+        let mut ledger = Ledger::new(account.grant());
+        let first = Generation::default();
+        ledger
+            .keep(entries(1, &"e".repeat(1000)), first, &mut account.grant())
+            .unwrap();
+        let long = ledger.held();
+        ledger
+            .keep(entries(1, "e"), first.next(), &mut account.grant())
+            .unwrap();
+        assert_eq!(long - ledger.held(), 999);
+        assert_eq!(account.held(), ledger.measured());
+    }
+
+    #[test]
+    fn a_key_kept_twice_at_once_is_measured_once() {
+        let account = MemoryBank::new(MIB).open(0);
+        let mut ledger = Ledger::new(account.grant());
+        let mut twice = entries(1, "a");
+        twice.extend(entries(1, "b"));
+        ledger.keep(twice, Generation::default(), &mut account.grant()).unwrap();
+        assert_eq!(
+            ledger.stamp("key-0", "b", Generation::default().next()),
+            Seen::Same,
+            "the last one kept"
+        );
+        assert_eq!(account.held(), ledger.measured());
+    }
+
+    #[test]
+    fn a_ledger_that_could_never_be_held_keeps_nothing() {
+        let account = MemoryBank::new(64 * 1024).open(0);
+        let mut ledger = Ledger::new(account.grant());
+        let first = Generation::default();
+        ledger.keep(entries(10, "a"), first, &mut account.grant()).unwrap();
+        let before = ledger.held();
+        let mut room = account.grant();
+        assert!(ledger.keep(entries(10_000, "b"), first.next(), &mut room).is_err());
+        assert_eq!(room.bytes(), 0);
+        assert_eq!(ledger.held(), before);
+        assert_eq!(account.held(), before);
+        assert_eq!(
+            ledger.stamp("key-0", "a", first.next().next()),
+            Seen::Same,
+            "the entry kept before stays"
+        );
+        assert_eq!(ledger.stamp("key-11", "b", first.next().next()), Seen::New);
+    }
+}

@@ -6,6 +6,8 @@
 //! Its second half declares PostgreSQL, MySQL and MariaDB sources from any options a file can hold, sound or not: each loads or is
 //! refused, and none panics.
 
+use std::collections::HashMap;
+
 use crate::sync::Mutex;
 
 use super::*;

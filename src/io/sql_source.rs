@@ -16,7 +16,7 @@
 //! A statement runs on a thread of its own, which holds the driver until it answers, so a poll that outlasts the
 //! reader's timeout leaves the reader free and is picked up by a later one.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -24,6 +24,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use super::PAYLOAD_RESERVE;
+use super::ledger::{Generation, Ledger, Seen};
 use super::pacer::Pacer;
 use super::reads::Reads;
 use super::sql::{Bind, Dialect, Poll, Query, ReadFrom, Statement};
@@ -419,7 +420,9 @@ pub struct SqlSource<D: Driver> {
     /// The running statement finds where the source begins.
     finding_from: bool,
     /// What comparing values last saw: each key, and the hash of its row.
-    ledger: HashMap<String, String>,
+    ledger: Ledger,
+    /// The poll comparing values last ran.
+    generation: Generation,
     pending: Option<Pending>,
     /// Reads not yet committed whole, each carrying what it reached.
     reads: Reads<Reached>,
@@ -446,18 +449,20 @@ impl<D: Driver + 'static> SqlSource<D> {
             },
             Mode::Comparing { .. } | Mode::EveryPoll => (None, true),
         };
+        // A reserve fits in `usize` wherever a result of it could be held.
+        let account = sources.open(usize::try_from(PAYLOAD_RESERVE).unwrap_or(usize::MAX));
         SqlSource {
             driver: Some(driver),
             running: None,
-            // A reserve fits in `usize` wherever a result of it could be held.
-            account: sources.open(usize::try_from(PAYLOAD_RESERVE).unwrap_or(usize::MAX)),
+            ledger: Ledger::new(account.grant()),
+            generation: Generation::default(),
+            account,
             config,
             columns: None,
             cursor: None,
             from,
             from_known,
             finding_from: false,
-            ledger: HashMap::new(),
             pending: None,
             reads: Reads::in_order(),
             progress: None,
@@ -685,7 +690,8 @@ impl<D: Driver + 'static> SqlSource<D> {
                     .collect::<Result<_, _>>()
                     .map_err(|name| format!("the result has no column `{name}`, which is this source's key"))?;
                 let declared = self.columns.clone().expect("matched above");
-                let mut seen = HashSet::with_capacity(result.rows.len());
+                let generation = self.generation.next();
+                self.generation = generation;
                 for row in result.rows {
                     let item = stored_row(key.iter().map(|i| &row[*i]));
                     let item = String::from_utf8(item).expect("a stored value is UTF-8");
@@ -698,23 +704,35 @@ impl<D: Driver + 'static> SqlSource<D> {
                     // Only what the record carries: a column no field reads cannot make a row new.
                     let entry = hash(&declared.iter().map(|i| &row[*i]).collect::<Vec<_>>());
                     debug_assert!(entry.len() <= MAX_LEDGER_ENTRY);
-                    if !seen.insert(item.clone()) {
-                        return Err(format!("two rows have the key {item}; a key must be unique"));
-                    }
-                    if self.ledger.get(&item) != Some(&entry) {
-                        pending.entries.push_back(LedgerEntry { item, entry });
-                        pending.rows.push_back(row);
+                    match self.ledger.stamp(&item, &entry, generation) {
+                        Seen::Same => {}
+                        Seen::Again => return Err(twice(&item)),
+                        Seen::New | Seen::Changed => {
+                            pending.entries.push_back(LedgerEntry { item, entry });
+                            pending.rows.push_back(row);
+                        }
                     }
                 }
+                // A key the ledger lacks is stamped only once kept, so a new key twice is found among the new.
+                let sorting = pending.entries.len() * std::mem::size_of::<&str>();
+                pending.held.grow_blocking(sorting).map_err(|e| too_large(&e))?;
+                let mut new: Vec<&str> = pending.entries.iter().map(|e| e.item.as_str()).collect();
+                new.sort_unstable();
+                if let Some(pair) = new.windows(2).find(|pair| pair[0] == pair[1]) {
+                    return Err(twice(pair[0]));
+                }
+                drop(new);
+                drop(pending.held.split(sorting));
                 // The ledger changes only once nothing above can fail the poll, or a changed row would match it unsent.
-                for e in &pending.entries {
-                    self.ledger.insert(e.item.clone(), e.entry.clone());
-                }
-                let gone: Vec<String> = self.ledger.keys().filter(|k| !seen.contains(*k)).cloned().collect();
-                for item in &gone {
-                    self.ledger.remove(item);
-                }
-                pending.removed = gone;
+                let kept = pending
+                    .entries
+                    .iter()
+                    .map(|e| (e.item.clone(), e.entry.clone()))
+                    .collect();
+                self.ledger
+                    .keep(kept, generation, &mut pending.held)
+                    .map_err(|e| too_large(&e))?;
+                pending.removed = self.ledger.gone(generation);
             }
             Mode::EveryPoll => {
                 if result.rows.len() > self.config.batch as usize {
@@ -975,7 +993,7 @@ impl<D: Driver + 'static> Source for SqlSource<D> {
     }
 
     fn held_bytes(&self) -> Option<u64> {
-        Some(self.pending.as_ref().map_or(0, |p| p.held.bytes()) as u64)
+        Some((self.pending.as_ref().map_or(0, |p| p.held.bytes()) + self.ledger.held()) as u64)
     }
 
     fn take_progress(&mut self) -> Option<Progress> {
@@ -1009,11 +1027,17 @@ impl<D: Driver + 'static> Source for SqlSource<D> {
         for item in from.removed {
             self.ledger.remove(&item);
         }
-        for LedgerEntry { item, entry } in from.added {
-            self.ledger.insert(item, entry);
-        }
+        let added = from.added.into_iter().map(|e| (e.item, e.entry)).collect();
+        self.ledger
+            .keep(added, self.generation, &mut self.account.grant())
+            .map_err(|e| IoError::rejected(too_large(&e)))?;
         Ok(())
     }
+}
+
+/// Why a poll that found `key` on two rows failed.
+fn twice(key: &str) -> String {
+    format!("two rows have the key {key}; a key must be unique")
 }
 
 /// A cursor as it is stored: an object of each name's value, in the order given.
@@ -1571,6 +1595,79 @@ mod tests {
         let mut s = source(&driver, Mode::Comparing { key: vec!["id".into()] }, 100);
         assert!(poll(&mut s, 10).is_empty());
         assert!(s.connection_error().unwrap().contains("must be unique"));
+    }
+
+    #[test]
+    fn comparing_refuses_a_kept_key_two_rows_share() {
+        let driver = Scripted::default();
+        driver.answer(COLUMNS, vec![row(1, "a")]);
+        driver.answer(COLUMNS, vec![row(1, "a"), row(1, "b")]);
+        let mut s = source(&driver, Mode::Comparing { key: vec!["id".into()] }, 100);
+        let first = poll(&mut s, 10);
+        commit(&mut s, &first);
+        assert!(poll(&mut s, 10).is_empty());
+        assert!(s.connection_error().unwrap().contains("must be unique"));
+    }
+
+    #[test]
+    fn comparing_holds_its_ledger_of_the_sources_account() {
+        let driver = Scripted::default();
+        driver.answer(COLUMNS, vec![row(1, "a"), row(2, "b"), row(3, "c")]);
+        driver.answer(COLUMNS, vec![row(3, "c")]);
+        let mut s = source(&driver, Mode::Comparing { key: vec!["id".into()] }, 100);
+        let first = poll(&mut s, 10);
+        commit(&mut s, &first);
+        let three = s.ledger.held();
+        assert!(three > 0);
+        assert_eq!(
+            s.held_bytes(),
+            Some(three as u64),
+            "every row is handed out; the ledger stays"
+        );
+        assert_eq!(s.account.held(), three);
+        assert!(poll(&mut s, 10).is_empty());
+        assert!(s.ledger.held() < three, "the gone keys gave theirs back");
+        assert_eq!(s.account.held(), s.ledger.held());
+    }
+
+    #[test]
+    fn a_resumed_ledger_is_held_of_the_sources_account() {
+        let driver = Scripted::default();
+        let mut s = source(&driver, Mode::Comparing { key: vec!["id".into()] }, 100);
+        s.resume(Progress {
+            added: (0..100)
+                .map(|i| LedgerEntry {
+                    item: format!(r#"[{{"int":{i}}}]"#),
+                    entry: "e".repeat(64),
+                })
+                .collect(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(s.ledger.held() > 100 * (64 + 10));
+        assert_eq!(s.held_bytes(), Some(s.ledger.held() as u64));
+        assert_eq!(s.account.held(), s.ledger.held());
+    }
+
+    /// Rows whose result fits the source's reserve, and whose ledger, with them, does not.
+    const PAST_THE_RESERVE: i64 = 400_000;
+
+    #[test]
+    fn a_ledger_past_what_its_source_could_hold_fails_the_poll_and_keeps_nothing() {
+        let driver = Scripted::default();
+        driver.answer(COLUMNS, (0..PAST_THE_RESERVE).map(|i| row(i, "")).collect());
+        driver.answer(COLUMNS, vec![row(1, "a")]);
+        let mut s = source(&driver, Mode::Comparing { key: vec!["id".into()] }, 100);
+        assert!(poll(&mut s, 10).is_empty());
+        assert!(
+            s.connection_error().unwrap().contains("too large"),
+            "{:?}",
+            s.connection_error()
+        );
+        assert_eq!((s.ledger.held(), s.account.held()), (0, 0));
+        s.pacer.retry_now();
+        s.next_poll = Instant::now();
+        assert_eq!(ids(&poll(&mut s, 10)), [1], "a later poll that fits goes on");
     }
 
     #[test]
