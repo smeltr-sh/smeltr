@@ -86,7 +86,12 @@ fn random_settings(rng: &mut Rng, ipv6: bool) -> Settings {
 }
 
 /// The receivers `settings` names, each opened on the port in turn.
-fn open(settings: &Settings, pki: &Pki, limits: ConnectionLimits, after_delivery: bool) -> Vec<(Signal, Box<dyn Source>)> {
+fn open(
+    settings: &Settings,
+    pki: &Pki,
+    limits: ConnectionLimits,
+    after_delivery: bool,
+) -> Vec<(Signal, Box<dyn Source>)> {
     (settings.receivers.iter())
         .map(|taking| {
             let otlp = Receiver::Otlp(taking.signal);

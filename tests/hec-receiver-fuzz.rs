@@ -1120,10 +1120,11 @@ fn every_setting_answers_random_hec_requests_as_hec_does() {
         let senders_pki = pki.clone();
         let sender = std::thread::spawn(move || send_all(connect, tls, &senders_pki, &requests));
         let mut records = Vec::new();
-        let heard = receiver::take_while_sending(&mut source, sender, after_delivery, Duration::from_secs(60), |batch| {
-            records.extend(read_back(batch));
-            Ok(())
-        })?;
+        let heard =
+            receiver::take_while_sending(&mut source, sender, after_delivery, Duration::from_secs(60), |batch| {
+                records.extend(read_back(batch));
+                Ok(())
+            })?;
 
         let mut given: BTreeMap<String, Vec<u64>> = BTreeMap::new();
         let mut expected_records = Vec::new();

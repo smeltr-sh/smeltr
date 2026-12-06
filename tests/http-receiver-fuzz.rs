@@ -707,11 +707,12 @@ fn every_setting_answers_random_requests_and_cuts_their_records() {
         });
         let remote = settings.connect.ip().to_string();
         let mut records = Vec::new();
-        let answers = receiver::take_while_sending(&mut source, sender, after_delivery, Duration::from_secs(60), |batch| {
-            check_decoded(batch, &meta, settings.encoding)?;
-            records.extend(read_back(batch, &remote)?);
-            Ok(())
-        })?;
+        let answers =
+            receiver::take_while_sending(&mut source, sender, after_delivery, Duration::from_secs(60), |batch| {
+                check_decoded(batch, &meta, settings.encoding)?;
+                records.extend(read_back(batch, &remote)?);
+                Ok(())
+            })?;
 
         let mut expected_records = Vec::new();
         for (i, (sent, answer)) in sending.iter().zip(&answers).enumerate() {

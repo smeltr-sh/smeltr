@@ -1059,10 +1059,11 @@ fn every_setting_answers_random_bulk_requests_as_elasticsearch_does() {
         });
         let remote = settings.connect.ip().to_string();
         let mut records = Vec::new();
-        let answers = receiver::take_while_sending(&mut source, sender, after_delivery, Duration::from_secs(60), |batch| {
-            records.extend(read_back(batch, &remote)?);
-            Ok(())
-        })?;
+        let answers =
+            receiver::take_while_sending(&mut source, sender, after_delivery, Duration::from_secs(60), |batch| {
+                records.extend(read_back(batch, &remote)?);
+                Ok(())
+            })?;
 
         let mut made = BTreeSet::new();
         let mut expected_records = Vec::new();

@@ -1184,10 +1184,11 @@ fn every_setting_answers_random_requests_within_the_documented_set() {
                 .collect::<Vec<Answer>>()
         });
         let mut records = 0;
-        let answers = receiver::take_while_sending(&mut source, sender, after_delivery, Duration::from_secs(60), |batch| {
-            records += decoded(batch);
-            Ok(())
-        })?;
+        let answers =
+            receiver::take_while_sending(&mut source, sender, after_delivery, Duration::from_secs(60), |batch| {
+                records += decoded(batch);
+                Ok(())
+            })?;
 
         for (i, (sent, answer)) in sending.iter().zip(&answers).enumerate() {
             let what = format!(
