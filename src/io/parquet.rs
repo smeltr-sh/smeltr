@@ -8,9 +8,9 @@
 //! What a type is written as, where the engine and Parquet differ:
 //! - `datetime` is `Timestamp(µs, UTC)`; `duration` is `Int64` microseconds.
 //! - `bytes` is `Binary`, the bytes as they are.
-//! - A variant is `Utf8` holding the value as a string (`RowValue::write_string`): a string as itself, with no
-//!   quotes, any other value as its JSON. A chunk keeps each variant's own bytes beside it too, for a table that
-//!   holds a variant as Parquet's variant (`parquet_variant`).
+//! - A variant is `Utf8` holding the value as a string (`json::as_string`): a string as itself, with no quotes, any
+//!   other value as its JSON. A chunk keeps each variant's own bytes beside its string too, for a table that holds a
+//!   variant as Parquet's variant (`parquet_variant`).
 //! - An open struct has one more `Utf8` child, `__other_keys`: a JSON object of the keys its fields do not name,
 //!   null when there are none. A destination writes it as its other keys setting says (`OtherKeys`, `written_type`):
 //!   under the name the setting gives, or not at all.
@@ -50,7 +50,6 @@ use crate::core::column::{Column, DataType, Scalar, StrBuilder, VarType};
 use crate::core::variant::{self, Encoded, Value};
 use crate::format::json;
 use crate::format::record::{self, RecordView};
-use crate::format::row_value::RowValue;
 use crate::format::tag;
 use crate::io::settings::Compression;
 use crate::plan::config::OtherKeys;
@@ -717,7 +716,7 @@ fn expanded_fields(
                     _ => None,
                 };
                 out.push(json_text(values.iter(), |v, doc| {
-                    v.is_some_and(|v| variant_string(v, doc))
+                    v.is_some_and(|v| json::write_variant(v, doc))
                         || lacked.inspect(|d| doc.extend_from_slice(d.as_bytes())).is_some()
                 }));
                 let below: BinaryArray = values.iter().map(|v| v.map(|v| v.bytes())).collect();
@@ -801,11 +800,7 @@ impl RowKeys {
 /// column holds (`expanded`). None when `text` holds no object, or the object holds no member `key`.
 pub(crate) fn other_key(text: &str, key: &str) -> Option<ArrayRef> {
     let keys = RowKeys::parse(text)?;
-    Some(json_text([variant::member(keys.get(), key)?], variant_string))
-}
-
-fn variant_string(v: Encoded, doc: &mut Vec<u8>) -> bool {
-    RowValue::Variant(v).write_string(doc)
+    Some(json_text([variant::member(keys.get(), key)?], json::write_variant))
 }
 
 /// Each other key of `columns`' row, by the path of the open struct that holds it (`other_keys::Seen`): the members of
@@ -1700,17 +1695,10 @@ impl Cut<'_> {
                         .collect();
                     Arc::new(values)
                 }
-                // A declared object where the record holds a variant: written as a variant is, a string as itself and
-                // any other value as its JSON.
+                // An object where the column is a variant is written as any variant is (`json::as_string`).
                 (Some(record::Field::Object(child)), _) => {
-                    json_text(self.rows.iter().zip(below()), |(&row, inherited), doc| {
-                        RowValue::Object {
-                            object: child,
-                            inherited,
-                            leaves: &view.leaves,
-                            row: row as usize,
-                        }
-                        .write_string(doc)
+                    json_text(self.rows.iter().zip(below()), |(&row, below), doc| {
+                        json::write_object(child, below, &view.leaves, row as usize, doc)
                     })
                 }
                 // A field only this record names: what the row's unclaimed fields hold at its key, if anything.
@@ -1862,7 +1850,7 @@ fn direct(col: &Column, node: &Node, rows: &[u32]) -> ArrayRef {
         }
         Kind::Variant => {
             let v = col.variant().expect("a variant column");
-            json_text(rows, |r, doc| valid(r) && variant_string(v.get(*r as usize), doc))
+            json_text(rows, |r, doc| valid(r) && json::write_variant(v.get(*r as usize), doc))
         }
         Kind::VariantBytes => {
             let v = col.variant().expect("a variant column");
@@ -1974,14 +1962,15 @@ fn object_tag<'v>(o: &'v record::Object<'_>, inherited: Option<Encoded<'v>>, row
     Some(tag::Tag::Object(fields))
 }
 
-/// One string row per item: the JSON `write` writes for it, null where it writes nothing.
+/// One string row per item: the string (`json::as_string`) of the JSON `write` writes for it, null where it writes
+/// nothing.
 fn json_text<T>(items: impl IntoIterator<Item = T>, mut write: impl FnMut(T, &mut Vec<u8>) -> bool) -> ArrayRef {
     let mut text = StringBuilder::new();
     let mut doc = Vec::new();
     for item in items {
         doc.clear();
         match write(item, &mut doc) {
-            true => text.append_value(std::str::from_utf8(&doc).expect("JSON is UTF-8")),
+            true => text.append_value(json::as_string(&doc)),
             false => text.append_null(),
         }
     }
@@ -2008,7 +1997,7 @@ fn repeated(value: &Scalar, n: usize) -> ArrayRef {
         Scalar::F64(v) => Arc::new(Float64Array::from(vec![Some(*v).filter(|v| v.is_finite()); n])),
         Scalar::Str(v) => Arc::new(StringArray::from(vec![v.as_str(); n])),
         Scalar::Bytes(v) => Arc::new(BinaryArray::from(vec![v.as_slice(); n])),
-        Scalar::Variant(v) => json_text(0..n, |_, doc| variant_string(v.get(), doc)),
+        Scalar::Variant(v) => json_text(0..n, |_, doc| json::write_variant(v.get(), doc)),
     }
 }
 
@@ -2022,6 +2011,64 @@ mod tests {
 
     fn st(fields: &[(&str, DataType)], open: bool) -> DataType {
         DataType::Struct(fields.iter().map(|(n, t)| (n.to_string(), t.clone())).collect(), open)
+    }
+
+    /// A variant in a text column is written as a string: a string as itself, and any other value as its JSON.
+    #[test]
+    fn a_variant_is_written_as_a_string() {
+        use crate::format::tag::{self, Tag};
+        use arrow_array::cast::AsArray;
+        let schema = Schema::new(&st(&[("v", DataType::Variant)], false)).unwrap();
+        let mut pool = BufferPool::default();
+        let values = [
+            Some(Tag::Str("us".into())),
+            Some(Tag::Str("".into())),
+            Some(Tag::I64(5)),
+            None,
+        ];
+        let v = tag::encode_column(&values, &mut pool);
+        let view = RecordView::from_named([("v", &v)]);
+        let chunk = Arc::new(Chunk::cut(&schema, &[(&view, &[0, 1, 2, 3])], 0, &mut pool));
+        drop(view);
+        v.reclaim(&mut pool);
+        let written: Vec<Option<String>> = (0..4)
+            .map(|row| {
+                let batch = written_file(
+                    &schema,
+                    &Columns {
+                        chunk: chunk.clone(),
+                        row,
+                    },
+                );
+                let column = batch.column(0).as_string::<i32>();
+                column.is_valid(0).then(|| column.value(0).to_string())
+            })
+            .collect();
+        assert_eq!(
+            written,
+            [Some("us".into()), Some(String::new()), Some("5".into()), None]
+        );
+        // A key's own column takes the same text.
+        let key = other_key(r#"{"k":"us"}"#, "k").unwrap();
+        assert_eq!(key.as_string::<i32>().value(0), "us");
+        // The same where the view has an object `o` whose fields are all null and the unclaimed fields hold a string
+        // for `o`: the file holds that string.
+        let schema = Schema::new(&st(&[("o", DataType::Variant)], false)).unwrap();
+        let k = tag::encode_column(&[None], &mut pool);
+        let unclaimed = tag::encode_column(
+            &[Some(Tag::Object(vec![("o".into(), Tag::Str("us".into()))]))],
+            &mut pool,
+        );
+        let view = RecordView::from_places([
+            (crate::plan::tree::Place::Leaf("o.k".into()), &k),
+            (crate::plan::tree::Place::Unclaimed(String::new()), &unclaimed),
+        ]);
+        let chunk = Arc::new(Chunk::cut(&schema, &[(&view, &[0])], 0, &mut pool));
+        drop(view);
+        k.reclaim(&mut pool);
+        unclaimed.reclaim(&mut pool);
+        let batch = written_file(&schema, &Columns { chunk, row: 0 });
+        assert_eq!(batch.column(0).as_string::<i32>().value(0), "us");
     }
 
     #[test]
@@ -2942,64 +2989,6 @@ mod tests {
         for column in read[0].columns().iter().skip(1) {
             assert_eq!(column.null_count(), 2);
         }
-    }
-
-    /// A variant in a text column is written as a string: a string as itself, and any other value as its JSON.
-    #[test]
-    fn a_variant_is_written_as_a_string() {
-        use crate::format::tag::{self, Tag};
-        use arrow_array::cast::AsArray;
-        let schema = Schema::new(&st(&[("v", DataType::Variant)], false)).unwrap();
-        let mut pool = BufferPool::default();
-        let values = [
-            Some(Tag::Str("us".into())),
-            Some(Tag::Str("".into())),
-            Some(Tag::I64(5)),
-            None,
-        ];
-        let v = tag::encode_column(&values, &mut pool);
-        let view = RecordView::from_named([("v", &v)]);
-        let chunk = Arc::new(Chunk::cut(&schema, &[(&view, &[0, 1, 2, 3])], 0, &mut pool));
-        drop(view);
-        v.reclaim(&mut pool);
-        let written: Vec<Option<String>> = (0..4)
-            .map(|row| {
-                let batch = written_file(
-                    &schema,
-                    &Columns {
-                        chunk: chunk.clone(),
-                        row,
-                    },
-                );
-                let column = batch.column(0).as_string::<i32>();
-                column.is_valid(0).then(|| column.value(0).to_string())
-            })
-            .collect();
-        assert_eq!(
-            written,
-            [Some("us".into()), Some(String::new()), Some("5".into()), None]
-        );
-        // A key's own column takes the same text.
-        let key = other_key(r#"{"k":"us"}"#, "k").unwrap();
-        assert_eq!(key.as_string::<i32>().value(0), "us");
-        // The same where the view has an object `o` whose fields are all null and the unclaimed fields hold a string
-        // for `o`: the file holds that string.
-        let schema = Schema::new(&st(&[("o", DataType::Variant)], false)).unwrap();
-        let k = tag::encode_column(&[None], &mut pool);
-        let unclaimed = tag::encode_column(
-            &[Some(Tag::Object(vec![("o".into(), Tag::Str("us".into()))]))],
-            &mut pool,
-        );
-        let view = RecordView::from_places([
-            (crate::plan::tree::Place::Leaf("o.k".into()), &k),
-            (crate::plan::tree::Place::Unclaimed(String::new()), &unclaimed),
-        ]);
-        let chunk = Arc::new(Chunk::cut(&schema, &[(&view, &[0])], 0, &mut pool));
-        drop(view);
-        k.reclaim(&mut pool);
-        unclaimed.reclaim(&mut pool);
-        let batch = written_file(&schema, &Columns { chunk, row: 0 });
-        assert_eq!(batch.column(0).as_string::<i32>().value(0), "us");
     }
 
     #[test]

@@ -41,8 +41,8 @@ use super::*;
 use crate::core::buffer::BufferPool;
 use crate::core::column::{Column, StrBuilder, VarType};
 use crate::core::variant::{self, Value};
+use crate::format::json;
 use crate::format::record::RecordView;
-use crate::format::row_value::RowValue;
 use crate::format::tag::{self, Tag};
 use crate::fuzz::{self, Coverage, Rng};
 use crate::iceberg_read_back as read_back;
@@ -1087,8 +1087,8 @@ fn check_table(
                         _ => {
                             reached.push("variant written as text".into());
                             let mut doc = Vec::new();
-                            match RowValue::Variant(variant::Encoded::check(b)).write_string(&mut doc) {
-                                true => Val::Str(String::from_utf8(doc).unwrap()),
+                            match json::write_variant(variant::Encoded::check(b), &mut doc) {
+                                true => Val::Str(json::as_string(&doc).into_owned()),
                                 false => Val::Null,
                             }
                         }

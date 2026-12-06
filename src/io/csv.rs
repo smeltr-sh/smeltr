@@ -7,7 +7,7 @@
 //! leaf when it drops them. A cell is written:
 //! - `datetime` as ISO 8601 (`1970-01-01T00:00:00.000000Z`); `duration` as microseconds.
 //! - `bytes` as base64, as the JSON writer spells them.
-//! - A variant as a string (`RowValue::write_string`); an array and the other keys as their JSON text.
+//! - A variant as a string (`json::as_string`); an array and the other keys as their JSON text.
 //! - A null as nothing; an empty string as `""`, so the two differ.
 //!
 //! A value of another type than the record's is converted by the declared-type table, as a Parquet column converts it,
@@ -21,7 +21,7 @@ use super::other_keys::RowParts;
 use super::parquet::{at, written_type};
 use crate::core::column::DataType;
 use crate::core::time::DateTime;
-use crate::format::json::write_json_string;
+use crate::format::json::{self, write_json_string};
 use crate::format::row_value::{LeafValue, Read, RowValue};
 use crate::io::settings::Compression;
 use crate::plan::config::{OtherKeys, Payload};
@@ -202,32 +202,18 @@ fn leaf_cell(
 ) -> Result<(), String> {
     match ty {
         DataType::Null => {}
-        DataType::Array(_) => {
+        DataType::Variant | DataType::Array(_) => {
             let mut json = Vec::new();
             write_json(ty, value, path, now, other_keys, &mut json)?;
-            write_cell(&json, out);
-        }
-        DataType::Variant => {
-            let mut text = Vec::new();
-            value.write_string(&mut text);
-            match text.is_empty() {
-                // An empty string, which an empty cell would read as null.
-                true => out.extend_from_slice(b"\"\""),
-                false => write_cell(&text, out),
-            }
+            write_cell(json::as_string(&json).as_bytes(), out);
         }
         _ => match value.leaf(ty, path, now)? {
-            LeafValue::Str(text) if text.is_empty() => out.extend_from_slice(b"\"\""),
             LeafValue::Str(text) => write_cell(text.as_bytes(), out),
-            // A number, a time, `true` or base64 holds nothing a cell quotes, and a time or base64 sheds JSON's.
+            // A number, a time, `true` or base64 needs no quoting in a cell.
             leaf => {
                 let mut json = Vec::new();
                 leaf.write_json(&mut json);
-                let bare = json
-                    .strip_prefix(b"\"")
-                    .and_then(|j| j.strip_suffix(b"\""))
-                    .unwrap_or(&json);
-                out.extend_from_slice(bare);
+                out.extend_from_slice(json::as_string(&json).as_bytes());
             }
         },
     }
@@ -301,9 +287,10 @@ fn write_json(
     Ok(())
 }
 
-/// `text` as one cell: quoted, its quotes doubled, when it holds a comma, a quote or a line break.
+/// `text` as one cell: quoted, its quotes doubled, when it is empty, which an unquoted cell would read as null, or
+/// holds a comma, a quote or a line break.
 fn write_cell(text: &[u8], out: &mut Vec<u8>) {
-    if !text.iter().any(|b| matches!(b, b',' | b'"' | b'\n' | b'\r')) {
+    if !text.is_empty() && !text.iter().any(|b| matches!(b, b',' | b'"' | b'\n' | b'\r')) {
         out.extend_from_slice(text);
         return;
     }

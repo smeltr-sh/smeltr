@@ -43,7 +43,7 @@ pub(crate) struct Evolution {
 /// The schema a table of format `version` must have for `record` to be written to it, its other keys as `other_keys`
 /// says. With no `current` schema the table is new and ids start at 1; otherwise new columns take ids above
 /// `last_column_id`, the table's own. A variant is a new `variant` column where the version has the type, else a
-/// `string` holding the variant as `RowValue::write_string` writes it.
+/// `string` column holding the variant's string (`json::as_string`).
 ///
 /// Err names the field when the record is no struct, a column holds a type other than the record's, or a required
 /// column is one the record does not write.
