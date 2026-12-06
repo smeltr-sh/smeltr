@@ -597,6 +597,14 @@ cases! {
             (r#"{"c": "b", "x": 0, "y": 2}"#, None),
             (r#"{"c": "z", "x": 9, "y": 0}"#, None),
         ]);
+    a_switch_falls_into_default: r#"Object.assign($, json(_raw)) c: str = $.c; x: i64 = 0; y: i64 = 0; switch (c) { case "a": x = 1; default: y = 2; }"#,
+        [r#"{"c": "a"}"#, r#"{"c": "z"}"#],
+        Rows(&[(r#"{"c": "a", "x": 1, "y": 2}"#, None), (r#"{"c": "z", "x": 0, "y": 2}"#, None)]);
+    a_switch_takes_the_first_case_that_matches: r#"Object.assign($, json(_raw)) c: str = $.c; x: i64 = 0; switch (c) { case "a": x = 1; break; case "a": x = 2; break; }"#,
+        [r#"{"c": "a"}"#], Rows(&[(r#"{"c": "a", "x": 1}"#, None)]);
+    a_switch_where_every_case_returns_is_a_value: r#"Object.assign($, json(_raw)) c: str = $.c; function f(c: str): i64 { switch (c) { case "a": case "b": return 1; case "c": return 2; default: return 3; } } x = f(c);"#,
+        [r#"{"c": "b"}"#, r#"{"c": "c"}"#, r#"{"c": "z"}"#],
+        Rows(&[(r#"{"c": "b", "x": 1}"#, None), (r#"{"c": "c", "x": 2}"#, None), (r#"{"c": "z", "x": 3}"#, None)]);
     an_else_takes_one_statement_without_braces: r#"Object.assign($, json(_raw)) n: i64 = $.n; if (n > 1) x = "big"; else x = "small";"#,
         [r#"{"n": 2}"#, r#"{"n": 0}"#], Rows(&[(r#"{"n": 2, "x": "big"}"#, None), (r#"{"n": 0, "x": "small"}"#, None)]);
     kv_takes_its_separators: r#"Object.assign($, kv(_raw, {pairSep: ";", kvSep: ":"}))"#,

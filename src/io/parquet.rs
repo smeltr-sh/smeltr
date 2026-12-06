@@ -250,10 +250,7 @@ impl Schema {
 
     /// This schema, its files writing `record`, the route's own or widened by keys seen, as `other_keys` says.
     fn writing(self, record: &DataType, other_keys: &OtherKeys) -> Result<Schema, String> {
-        let written = match other_keys {
-            OtherKeys::Each => without_empty_structs(&written_type(record, other_keys)?),
-            _ => written_type(record, other_keys)?,
-        };
+        let written = without_empty_structs(&written_type(record, other_keys)?, other_keys);
         let own = match written {
             // Under `each`, before any key arrives: a record that writes nothing yet, and refuses every row
             // (`writes_nothing`).
@@ -1578,9 +1575,12 @@ pub(crate) fn written_type(record: &DataType, other_keys: &OtherKeys) -> Result<
     written(record, other_keys, "")
 }
 
-/// `ty` with each struct below its root that holds no field made `Null`: under `each`, an open struct no key has reached
-/// yet, which Parquet cannot write as a struct.
-fn without_empty_structs(ty: &DataType) -> DataType {
+/// Under `each`, `ty` with each struct below its root that holds no field made `Null`: an open struct no key has
+/// reached yet, which Parquet cannot write as a struct. Under any other `other_keys`, `ty` as it is.
+pub(crate) fn without_empty_structs(ty: &DataType, other_keys: &OtherKeys) -> DataType {
+    if !matches!(other_keys, OtherKeys::Each) {
+        return ty.clone();
+    }
     fn below(ty: &DataType) -> DataType {
         match ty {
             DataType::Struct(fields, _) if fields.is_empty() => DataType::Null,

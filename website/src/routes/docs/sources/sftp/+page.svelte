@@ -140,9 +140,12 @@
   </p>
   <h3>Start</h3>
   <p>
-    <code>start</code> <code>everything</code> reads every file the first listing finds.
-    <code>new</code> records what the first listing finds as read, and reads only what arrives or
-    changes after it. It needs <code>afterCommit</code> <code>keep</code>.
+    <code>start</code> says what the source reads first. <code>everything</code> reads every file
+    its first listing finds. <code>new</code> reads only files that arrive or change after the source
+    first starts. After a restart, it also reads those that arrived while it was stopped. It goes by each
+    file's modification time on the server. It skips a file whose time is before the source start time,
+    even a file that arrives later. Such a file is, for example, one copied in with its original time
+    kept.
   </p>
   <p>
     The source's progress belongs to its name and to its user, host, port, directory and prefix.
