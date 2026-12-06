@@ -125,8 +125,8 @@
   const AWS_AUTH_ENDPOINT = {
     key: 'authEndpoint',
     name: 'auth endpoint',
-    placeholder: "the region's own",
-    help: "Where the role is assumed: an STS or IAM Roles Anywhere address. Left empty, the region's own.",
+    placeholder: "AWS's own",
+    help: "Where the role is assumed: an STS or IAM Roles Anywhere address. Left empty, the region's STS, or IAM Roles Anywhere in the trust anchor's region.",
   };
   const AZURE_AUTH_ENDPOINT = {
     key: 'authEndpoint',
