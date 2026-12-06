@@ -229,7 +229,8 @@ pub fn run(
     run_on(fuzz::hardware_threads(), seeds, options, seed);
 }
 
-/// [`run`] on `threads` threads: more than the hardware has, for seeds that spend most of their time waiting.
+/// [`run`] on `threads` threads, which may be more than the hardware has: for seeds that spend most of their time
+/// waiting.
 pub fn run_on(
     threads: usize,
     seeds: Range<u64>,
@@ -409,7 +410,7 @@ pub fn deliver(d: &mut dyn Destination, rows: Vec<OwnedRecord>) -> Result<Vec<Re
 pub enum Undelivered {
     /// The write fails.
     Fails,
-    /// The row goes again at once, as egress sends it.
+    /// The row is sent again at once, as egress does.
     GoesAgain,
 }
 
@@ -424,8 +425,8 @@ pub fn write(
     write_again(d, batches, deadline, Undelivered::Fails).map(|(refused, _)| refused)
 }
 
-/// [`write`], with `undelivered` deciding what a row handed back for a reason other than a wait does. Answers too how
-/// many rows went again.
+/// [`write`], where `undelivered` decides what a row handed back for a reason other than a wait does, and the answer
+/// includes how many rows were sent again.
 pub fn write_again(
     d: &mut dyn Destination,
     batches: &[Vec<OwnedRecord>],
