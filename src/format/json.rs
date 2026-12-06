@@ -687,7 +687,7 @@ pub(crate) fn as_string(doc: &[u8]) -> Cow<'_, str> {
     let json = std::str::from_utf8(doc).expect("JSON is UTF-8");
     match json.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
         Some(text) if !text.contains('\\') => Cow::Borrowed(text),
-        Some(_) => Cow::Owned(serde_json::from_str(json).expect("a JSON string")),
+        Some(_) => (super::json_scan::Reader::of_str(json).string().ok().flatten()).expect("a JSON string"),
         None => Cow::Borrowed(json),
     }
 }
