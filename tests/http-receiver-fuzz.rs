@@ -24,9 +24,8 @@ use smeltr::plan::fields::SourceMeta;
 
 use crate::harness::check_decoded;
 use crate::harness::docker::{Container, Hook, Scratch, container_logs, share};
-use crate::harness::fake;
 use crate::harness::fuzz::{self, Coverage, Rng};
-use crate::harness::receiver::{self, Answer, Pki, Presents, Request, Tls, commit};
+use crate::harness::receiver::{self, Answer, Pki, Presents, Request, Tls};
 
 /// One receiver's settings, as an operator could save them.
 struct Settings {
@@ -83,7 +82,12 @@ fn random_settings(rng: &mut Rng, ipv6: bool) -> Settings {
 }
 
 /// Opens the receiver `settings` describe, and returns it with what its records carry.
-fn open(settings: &Settings, pki: &Pki, limits: ConnectionLimits) -> (Box<dyn Source>, SourceMeta) {
+fn open(
+    settings: &Settings,
+    pki: &Pki,
+    limits: ConnectionLimits,
+    after_delivery: bool,
+) -> (Box<dyn Source>, SourceMeta) {
     let http = Receiver::Http(HttpReceiverConfig {
         path: settings.path.0.to_string(),
         framing: settings.framing.clone(),
@@ -99,6 +103,7 @@ fn open(settings: &Settings, pki: &Pki, limits: ConnectionLimits) -> (Box<dyn So
         let (mut config, secrets) =
             receiver::configured(http, *listen, *tls, tokens, "sender", *max_request_bytes, pki);
         receiver::receiver_of(&mut config).connections = limits;
+        receiver::receiver_of(&mut config).answer_after_delivery = after_delivery;
         config.encoding = settings.encoding;
         let meta = config.meta();
         (receiver::opened(config, &secrets), meta)
@@ -663,7 +668,8 @@ fn every_setting_answers_random_requests_and_cuts_their_records() {
                 .chain(GZIPS.iter().map(|s| s.to_string())),
             )
             .chain(statuses.iter().map(|status| format!("answered {status}")))
-            .chain(receiver::CONNECTION_LIMITS.iter().map(|s| s.to_string())),
+            .chain(receiver::CONNECTION_LIMITS.iter().map(|s| s.to_string()))
+            .chain(receiver::ANSWERS.iter().map(|s| s.to_string())),
     );
     fuzz::run(1..201, |seed| {
         let mut rng = Rng::seeded(seed);
@@ -686,7 +692,9 @@ fn every_setting_answers_random_requests_and_cuts_their_records() {
         cov.reach(limit.1);
         let (limits, limited) = receiver::random_connection_limits(&mut rng);
         cov.reach(limited);
-        let (mut source, meta) = open(&settings, &pki, limits);
+        let (after_delivery, answered) = receiver::answer_of(seed);
+        cov.reach(answered);
+        let (mut source, meta) = open(&settings, &pki, limits, after_delivery);
         let sent: Vec<Sent> = (0..12).map(|_| random_request(&mut rng, &settings)).collect();
         let sending = Arc::new(sent);
         let (connect, tls) = (settings.connect, settings.tls);
@@ -697,24 +705,13 @@ fn every_setting_answers_random_requests_and_cuts_their_records() {
                 .map(|sent| exchange(connect, tls, &senders_pki, sent))
                 .collect::<Vec<_>>()
         });
-        // A request is answered once its records are committed, so they are taken as they arrive.
         let remote = settings.connect.ip().to_string();
-        let deadline = Instant::now() + Duration::from_secs(60);
         let mut records = Vec::new();
-        while !sender.is_finished() {
-            if Instant::now() > deadline {
-                return Err("the sender is still waiting".into());
-            }
-            let batch = fake::poll(source.as_mut(), 10_000, 1 << 26, Duration::from_millis(10)).unwrap();
-            commit(&mut source, &batch);
-            check_decoded(&batch, &meta, settings.encoding)?;
-            records.extend(read_back(&batch, &remote)?);
-        }
-        let answers = sender.join().unwrap();
-        let batch = fake::poll(source.as_mut(), 10_000, 1 << 26, Duration::from_millis(50)).unwrap();
-        commit(&mut source, &batch);
-        check_decoded(&batch, &meta, settings.encoding)?;
-        records.extend(read_back(&batch, &remote)?);
+        let answers = receiver::take_while_sending(&mut source, sender, after_delivery, Duration::from_secs(60), |batch| {
+            check_decoded(batch, &meta, settings.encoding)?;
+            records.extend(read_back(batch, &remote)?);
+            Ok(())
+        })?;
 
         let mut expected_records = Vec::new();
         for (i, (sent, answer)) in sending.iter().zip(&answers).enumerate() {
@@ -892,7 +889,7 @@ fn live_fluent_bit_delivers_every_line_once_under_random_configurations() {
             "Fluent Bit under {:?}, listening on {} at {:?} cutting {:?}, told {told:?}",
             settings.tls, settings.listen, settings.path.0, settings.framing
         );
-        let (mut source, meta) = open(&settings, &pki, ConnectionLimits::default());
+        let (mut source, meta) = open(&settings, &pki, ConnectionLimits::default(), true);
 
         let scratch = Scratch(std::env::temp_dir().join(format!("smeltr-http-fuzz-{}-{seed}", std::process::id())));
         let dir = &scratch.0;

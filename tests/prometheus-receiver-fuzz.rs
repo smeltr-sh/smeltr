@@ -850,7 +850,7 @@ fn random_settings(rng: &mut Rng, ipv6: bool) -> Settings {
     }
 }
 
-fn open(settings: &Settings, pki: &Pki, limits: ConnectionLimits) -> Box<dyn Source> {
+fn open(settings: &Settings, pki: &Pki, limits: ConnectionLimits, after_delivery: bool) -> Box<dyn Source> {
     let Settings {
         listen,
         tokens,
@@ -869,6 +869,7 @@ fn open(settings: &Settings, pki: &Pki, limits: ConnectionLimits) -> Box<dyn Sou
             pki,
         );
         receiver::receiver_of(&mut config).connections = limits;
+        receiver::receiver_of(&mut config).answer_after_delivery = after_delivery;
         receiver::opened(config, &secrets)
     }
 }
@@ -1152,7 +1153,8 @@ fn every_setting_answers_random_requests_within_the_documented_set() {
             .chain(CONTENT_TYPES.iter().map(|(t, _)| format!("Content-Type {t:?}")))
             .chain(ENCODINGS.iter().map(|(e, _)| format!("Content-Encoding {e:?}")))
             .chain(statuses.iter().map(|status| format!("answered {status}")))
-            .chain(receiver::CONNECTION_LIMITS.iter().map(|s| s.to_string())),
+            .chain(receiver::CONNECTION_LIMITS.iter().map(|s| s.to_string()))
+            .chain(receiver::ANSWERS.iter().map(|s| s.to_string())),
     );
     fuzz::run(1..61, |seed| {
         let mut rng = Rng::seeded(seed);
@@ -1168,7 +1170,9 @@ fn every_setting_answers_random_requests_within_the_documented_set() {
         cov.reach(limit.1);
         let (limits, limited) = receiver::random_connection_limits(&mut rng);
         cov.reach(limited);
-        let mut source = open(&settings, &pki, limits);
+        let (after_delivery, answered) = receiver::answer_of(seed);
+        cov.reach(answered);
+        let mut source = open(&settings, &pki, limits, after_delivery);
         let sent: Vec<Sent> = (0..10).map(|_| random_request(&mut rng, &settings, &mut cov)).collect();
         let expected_records: usize = sent.iter().map(|s| s.expected.records).sum();
         let sending = Arc::new(sent);
@@ -1179,19 +1183,11 @@ fn every_setting_answers_random_requests_within_the_documented_set() {
                 .map(|sent| exchange(connect, tls, &pki, sent))
                 .collect::<Vec<Answer>>()
         });
-        // A valid request is answered once its records are committed, so they are taken as they arrive.
-        let deadline = Instant::now() + Duration::from_secs(60);
         let mut records = 0;
-        while !sender.is_finished() {
-            if Instant::now() > deadline {
-                return Err("the sender is still waiting".into());
-            }
-            let batch = fake::poll(source.as_mut(), 10_000, 1 << 26, Duration::from_millis(10)).unwrap();
-            records += decoded(&batch);
-            commit(&mut source, &batch);
-        }
-        let answers = sender.join().unwrap();
-        records += decoded(&fake::poll(source.as_mut(), 10_000, 1 << 26, Duration::from_millis(10)).unwrap());
+        let answers = receiver::take_while_sending(&mut source, sender, after_delivery, Duration::from_secs(60), |batch| {
+            records += decoded(batch);
+            Ok(())
+        })?;
 
         for (i, (sent, answer)) in sending.iter().zip(&answers).enumerate() {
             let what = format!(
@@ -1439,7 +1435,7 @@ fn live_prometheus_remote_writes_under_random_configurations() {
             "{per_send} per send, limit {}, listening on {}",
             settings.max_request_bytes, settings.listen
         );
-        let mut source = open(&settings, &pki, ConnectionLimits::default());
+        let mut source = open(&settings, &pki, ConnectionLimits::default(), true);
         let config = format!(
             r#"global:
   scrape_interval: 1s
