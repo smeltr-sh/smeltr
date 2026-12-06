@@ -5,6 +5,7 @@ import { render } from 'svelte/server';
 import ListingFields, {
   listingModified,
   setAfterCommit,
+  readWhenOrder,
   setReadWhen,
   setStart,
 } from './ListingFields.svelte';
@@ -92,5 +93,26 @@ describe("each listing source's default read when", () => {
     expect(LISTED.gcsList.readWhen).toBe('immediately');
     expect(LISTED.azureBlobList.readWhen).toBe('unchanged');
     expect(LISTED.sftp.readWhen).toBe('unchanged');
+  });
+});
+
+describe('the read when choices', () => {
+  it("offer the kind's default first", () => {
+    expect(readWhenOrder('unchanged')).toEqual(['unchanged', 'immediately', 'settled']);
+    expect(readWhenOrder('immediately')).toEqual(['immediately', 'unchanged', 'settled']);
+    const { body } = render(ListingFields, {
+      props: {
+        value: {},
+        noun: 'file',
+        within: 'directory',
+        readWhen: 'unchanged',
+        show: 'advanced',
+      },
+    });
+    const options = [...body.matchAll(/<option value="(\w+)"/g)].map((m) => m[1]);
+    expect(options.slice(-3)).toEqual(['unchanged', 'immediately', 'settled']);
+    const help = body.replace(/<[^>]+>/g, '');
+    expect(help.indexOf('unchanged fits')).toBeLessThan(help.indexOf('immediately fits'));
+    expect(help).toMatch(/the same\.\s+immediately fits/);
   });
 });

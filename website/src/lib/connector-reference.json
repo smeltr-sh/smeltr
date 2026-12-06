@@ -1697,12 +1697,12 @@
             "what": "When the source reads a blob it lists. A blob read while it is still being written is read only in part. With `keep`, it is read again whole once it changes, so the records already read arrive twice. With `delete` or `move`, it is removed once what was read is committed, so the source never reads the rest.",
             "values": [
               {
-                "value": "immediately",
-                "what": "Reads it at once. For a writer that uploads whole blobs or renames them into place."
-              },
-              {
                 "value": "unchanged",
                 "what": "Reads it once two listings in a row find it the same."
+              },
+              {
+                "value": "immediately",
+                "what": "Reads it at once. For a writer that uploads whole blobs or renames them into place."
               },
               {
                 "value": "settled",
@@ -2026,12 +2026,12 @@
             "what": "When the source reads a file it lists. A file read while it is still being written is read only in part. With `keep`, it is read again whole once it changes, so the records already read arrive twice. With `delete` or `move`, it is removed once what was read is committed, so the source never reads the rest.",
             "values": [
               {
-                "value": "immediately",
-                "what": "Reads it at once. For a writer that uploads whole files or renames them into place."
-              },
-              {
                 "value": "unchanged",
                 "what": "Reads it once two listings in a row find it the same."
+              },
+              {
+                "value": "immediately",
+                "what": "Reads it at once. For a writer that uploads whole files or renames them into place."
               },
               {
                 "value": "settled",

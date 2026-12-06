@@ -37,6 +37,12 @@
     if (after !== 'move') delete d.movePrefix;
   }
 
+  /** Every `ReadWhen`, `byDefault` first, as the form offers them. */
+  export function readWhenOrder(byDefault: ReadWhen): ReadWhen[] {
+    const all: ReadWhen[] = ['immediately', 'unchanged', 'settled'];
+    return [byDefault, ...all.filter((w) => w !== byDefault)];
+  }
+
   /** Choosing `byDefault` writes nothing: absent is the kind's default. */
   export function setReadWhen(d: ListingSettings, when: ReadWhen, byDefault: ReadWhen) {
     if (when === byDefault) delete d.readWhen;
@@ -77,6 +83,7 @@
   } = $props();
 
   const optional = (v: string) => (v === '' ? undefined : v);
+  const article = $derived(noun === 'object' ? 'an' : 'a');
 </script>
 
 {#if show === 'main'}
@@ -157,24 +164,29 @@
   </Field>
   <Field field="readWhen" label="read when">
     {#snippet help()}
-      When the source reads {noun === 'object' ? 'an' : 'a'}
+      When the source reads {article}
       {noun} it lists. Pick by how {noun}s are written, so that none is read part-written.
-      <code>immediately</code> fits a writer that uploads each {noun} whole or renames it into place when
-      done. <code>unchanged</code> fits a writer that may still be writing: it reads {noun ===
-      'object'
-        ? 'an'
-        : 'a'}
-      {noun} once two listings in a row find it the same. <code>settled</code> fits many new {noun}s
-      at once: it keeps no list of those waiting, and reads {noun === 'object' ? 'an' : 'a'}
-      {noun} once a poll interval has passed since its last-modified time.
+      {#each readWhenOrder(readWhen) as when (when)}
+        {' '}{#if when === 'immediately'}
+          <code>immediately</code> fits a writer that uploads each {noun} whole or renames it into place
+          when done.
+        {:else if when === 'unchanged'}
+          <code>unchanged</code> fits a writer that may still be writing: it reads {article}
+          {noun} once two listings in a row find it the same.
+        {:else}
+          <code>settled</code> fits many new {noun}s at once: it keeps no list of those waiting, and
+          reads {article}
+          {noun} once a poll interval has passed since its last-modified time.
+        {/if}
+      {/each}
     {/snippet}
     <select
       value={value.readWhen ?? readWhen}
       onchange={(e) => setReadWhen(value, e.currentTarget.value as ReadWhen, readWhen)}
     >
-      <option value="immediately">immediately</option>
-      <option value="unchanged">unchanged</option>
-      <option value="settled">settled</option>
+      {#each readWhenOrder(readWhen) as when (when)}
+        <option value={when}>{when}</option>
+      {/each}
     </select>
   </Field>
 {/if}

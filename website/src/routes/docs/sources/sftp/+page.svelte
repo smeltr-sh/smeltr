@@ -178,14 +178,6 @@
     >
     <tbody>
       <tr
-        ><td><code>immediately</code></td><td
-          >The writer uploads each file whole, or writes it under another name and renames it into
-          place when done.</td
-        ><td>At the first listing that shows it.</td><td
-          >A file still being written is read only in part.</td
-        ></tr
-      >
-      <tr
         ><td><code>unchanged</code>, the default</td><td
           >The writer may still be writing when a listing runs.</td
         ><td
@@ -194,6 +186,14 @@
         ><td
           >Every new file waits for a second listing, even one written long ago. The source
           remembers at most 10,000 waiting files. More wait for later listings.</td
+        ></tr
+      >
+      <tr
+        ><td><code>immediately</code></td><td
+          >The writer uploads each file whole, or writes it under another name and renames it into
+          place when done.</td
+        ><td>At the first listing that shows it.</td><td
+          >A file still being written is read only in part.</td
         ></tr
       >
       <tr
@@ -206,8 +206,8 @@
           >A file still being written is read if the server's clock is a poll interval or more
           behind the worker's.</td
         ></tr
-      >
-    </tbody>
+      ></tbody
+    >
   </table>
   <p>
     With <code>unchanged</code> or <code>settled</code>, a writer that pauses in the middle of a
