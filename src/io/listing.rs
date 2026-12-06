@@ -408,7 +408,9 @@ impl Listing {
             if f.until > now {
                 // A listing that finds the object still in flight keeps it waiting with its current entry, so a read
                 // that lapses is offered again on the next listing.
-                if self.read_when == ReadWhen::Unchanged && state.waiting.len() < UNCHANGED_WAITING {
+                if self.read_when == ReadWhen::Unchanged
+                    && (state.waiting.len() < UNCHANGED_WAITING || state.waiting.contains_key(key))
+                {
                     state.waiting.insert(key.to_string(), (entry, generation));
                 }
                 return;
@@ -1343,6 +1345,12 @@ mod tests {
             "the one over the limit, recorded once room was made"
         );
         assert_eq!(read(&listing), 1);
+        assert_eq!(read(&listing), 0, "all in flight");
+        assert_eq!(
+            listing.state().waiting.len(),
+            UNCHANGED_WAITING,
+            "in flight and full, each still kept for a lapse"
+        );
     }
 
     #[test]
