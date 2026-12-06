@@ -2443,8 +2443,8 @@ mod tests {
     fn the_gui_offers_the_bounds_a_save_enforces() {
         use crate::config_file::dto::{
             BulkBytes as Bulk, FileInterval as File, HttpRequestBytes, InFlight, MaxDeliveries as Deliveries,
-            MaxRequestBytes as Receiver, ObjectBytes as Object, PollIntervalSecs, RequestBytes, StallAfter as Stall,
-            VisibilitySecs as Visibility,
+            MaxRequestBytes as Receiver, ObjectBytes as Object, PollIntervalSecs, RequestBytes, SqlBatch,
+            StallAfter as Stall, VisibilitySecs as Visibility,
         };
         use crate::io::settings::MAX_SENDERS;
         type Request = RequestBytes;
@@ -2522,6 +2522,7 @@ mod tests {
             ),
             // The loader refuses only 0.
             ("pollIntervalSecs", 1, None, PollIntervalSecs::DEFAULT),
+            ("sqlBatch", 1, Some(SqlBatch::MAX.into()), SqlBatch::DEFAULT.into()),
         ]
         .into_iter()
         .map(|(name, min, max, default)| (name, min, max, Some(default)))

@@ -1271,8 +1271,8 @@ impl Shared {
     }
 
     /// Takes `bytes` more, waiting on `runtime` until they fit: while its object is fetched ahead, in the room ahead;
-    /// once it is the one read, of its reserve and what the sources' bank lends. Err once its reader is gone, or when
-    /// the object being read needs more than its source could ever hold.
+    /// once it is the one read, of its reserve and what it may borrow from the sources' bank. Err once its reader is
+    /// gone, or when the object being read needs more than its source could ever hold.
     fn hold(&self, bytes: u64, runtime: &tokio::runtime::Runtime) -> Result<(), Stop> {
         let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
         loop {
@@ -1786,11 +1786,11 @@ mod tests {
         std::thread::sleep(SETTLE);
         assert!(!waiter.is_finished(), "the first object's read has the bank's turn");
         first.hold(50, &runtime).unwrap();
-        assert_eq!(bank.lent(), 100, "the first object grew into the whole bank");
+        assert_eq!(bank.borrowed(), 100, "the first object grew into the whole bank");
         first.release();
         waiter.join().unwrap().unwrap();
         second.release();
-        assert_eq!(bank.lent(), 0);
+        assert_eq!(bank.borrowed(), 0);
     }
 
     #[test]

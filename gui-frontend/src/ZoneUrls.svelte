@@ -17,7 +17,6 @@
     if (key.trim() === '' && url.trim() === '') return undefined;
     if (key.trim() === '') return 'Name the zone this URL is for.';
     if (url.trim() === '') return 'Give this zone a URL.';
-    if (shadowed(rows, i)) return 'This zone is listed twice; only the first row is saved.';
     return tlsRefusal(url, tls);
   }
 
@@ -71,6 +70,7 @@
   add="+ zone"
   blank={() => ({ key: '', url: '' })}
   {help}
+  noun="zone"
   refusal={(i) => zoneRefusal(rows, i, value)}
   onchange={sync}
 >

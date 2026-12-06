@@ -31,12 +31,14 @@
   import { ago } from './time';
   import StateMark from './StateMark.svelte';
   import { severityState } from './stateGlyphs';
+  import { Polled } from './poll.svelte';
 
   const POLL_MS = 2000;
 
-  let warnings: WarningDto[] = $state([]);
-  let loading = $state(true);
-  let loadFailed = $state(false);
+  const issues = new Polled(() => listWarnings({ info: true }), { every: POLL_MS });
+  let warnings: WarningDto[] = $derived(issues.value ?? []);
+  let loading = $derived(issues.value === undefined && issues.error === undefined);
+  let loadFailed = $derived(issues.error !== undefined);
   // Null is All.
   let severityFilter: WarningSeverity | null = $state(null);
   // A condition seen for the first time opens by default -- a fleet with a
@@ -44,20 +46,6 @@
   // can be folded by hand, and stays folded across polls since this only
   // ever adds keys, never resets one a reader already chose.
   let expanded: Partial<Record<WarningCondition, boolean>> = $state({});
-
-  function refresh() {
-    listWarnings({ info: true })
-      .then((w) => {
-        warnings = w;
-        loadFailed = false;
-      })
-      .catch((e) => {
-        loadFailed = true;
-      })
-      .finally(() => {
-        loading = false;
-      });
-  }
 
   /** Whether `w` is a source's rows against its normal that the reader may mark: an editor in its group. */
   const markable = (w: WarningDto) =>
@@ -85,7 +73,7 @@
   async function mark(call: () => Promise<unknown>) {
     await marking.run(async () => {
       await call();
-      refresh();
+      issues.now();
     });
   }
 
@@ -97,12 +85,6 @@
     });
     if (ok) await mark(() => resetSourceHistory(group, w.subjectId));
   }
-
-  $effect(() => {
-    refresh();
-    const id = setInterval(refresh, POLL_MS);
-    return () => clearInterval(id);
-  });
 
   let failedCount = $derived(warnings.filter((w) => w.severity === 'failed').length);
   let warningCount = $derived(warnings.filter((w) => w.severity === 'warning').length);

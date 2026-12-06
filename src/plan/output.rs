@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use crate::core::batch::Batch;
+use crate::core::batch::{Batch, SLOT_LIVE};
 use crate::core::bits;
 use crate::core::buffer::BufferPool;
 use crate::core::column::{Bits, Column, DataType, StrBuilder, VarType};
@@ -21,7 +21,7 @@ pub fn run_to_json<'a>(plan: &'a Plan, batch: &mut Batch, ctx: &mut Ctx<'a>) -> 
     // `peek`, not `get`: a source's metadata field is live whether or not an instruction reads it, and the runtime
     // builds a column only for one something reads (`Plan::reads_meta`).
     let serializer = RecordView::new(&plan.tree, |slot| batch.peek(slot));
-    let live = batch.peek(plan.live_slot).bool().unwrap();
+    let live = batch.peek(SLOT_LIVE).bool().unwrap();
 
     let mut out = Vec::new();
     for row in 0..batch.rows() {
@@ -45,13 +45,11 @@ pub fn run_to_payloads<'a>(
     let record = crate::plan::dictionary::record_type(plan, crate::plan::config::DEFAULT_TAG_FIELD);
     let schemas = crate::io::RowSchemas::of(&record, std::slice::from_ref(payload));
     let view = RecordView::new(&plan.tree, |slot| batch.peek(slot));
-    let live = batch.peek(plan.live_slot).bool().unwrap();
+    let mut forms = crate::io::forms::Forms::new(&view, batch.rows(), Some(&schemas), 0);
+    let live = batch.peek(SLOT_LIVE).bool().unwrap();
     (0..batch.rows())
         .filter(|&row| live.validity.is_valid(row) && bits::get_row(live.values, row))
-        .map(|row| {
-            (crate::io::encode_fields(payload, view.row_value(row), Some(&schemas), 0))
-                .expect("a format with its own fields")
-        })
+        .map(|row| forms.write(payload, row).expect("a payload a record is written as"))
         .collect()
 }
 
@@ -90,7 +88,7 @@ pub fn run_to_json_marked<'a>(
     // Same map `runtime` resolves `row_exceptions`' field names from.
     let slot_names = plan.slot_names();
 
-    let live = batch.peek(plan.live_slot).bool().unwrap();
+    let live = batch.peek(SLOT_LIVE).bool().unwrap();
     let (answers, raised) = answer_rows(
         ctx.errors.entries(),
         on_exception,

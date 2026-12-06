@@ -234,6 +234,8 @@ pub(crate) struct Parameter {
 /// A block a row can leave before its end. A row leaves every region from the innermost out to the one it leaves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Region {
+    /// The whole pipeline, whose mask is `core::batch::SLOT_LIVE`: `drop()` leaves it.
+    Pipeline,
     /// An `if` branch or a `catch`: no `Leave` names one, so a row leaves it only on its way out.
     Block,
     /// One trip of a loop: `continue` leaves it.

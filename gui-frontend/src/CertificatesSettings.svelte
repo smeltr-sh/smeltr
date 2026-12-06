@@ -64,6 +64,7 @@
     toLocalInput,
   } from './time';
   import { NOT_IN_DEMO } from './access';
+  import { Polled } from './poll.svelte';
 
   let certificates = $state<CertificatesDto | null>(null);
   let loadFailed = $state(false);
@@ -237,16 +238,12 @@
   /** Another entry is chosen, served or not: a start that cannot serve it presents the leader's own meanwhile. */
   const choseAnother = $derived(!!certificates?.entry && certificates.entry !== OWN_CERTIFICATE);
 
-  $effect(() => {
-    if (!rotationOpen) return;
-    const id = setInterval(() => {
-      getCertificates()
-        .then((c) => (certificates = c))
-        .catch(() => {
-          // Keep showing what the page last knew; the next tick tries again.
-        });
-    }, ROTATION_POLL_MS);
-    return () => clearInterval(id);
+  // A failed read keeps what the page last knew, and the next read follows as usual.
+  new Polled(getCertificates, {
+    every: ROTATION_POLL_MS,
+    repeat: () => rotationOpen,
+    wait: true,
+    apply: (c) => (certificates = c),
   });
   $effect(() => {
     if (!rotationOpen) return;
@@ -402,27 +399,28 @@
   // Follows a running order to its end, then shows what it left: the failure it recorded, or what is served.
   const ORDER_POLL_MS = 2000;
   const orderRunning = $derived(acme?.ordering != null);
-  $effect(() => {
-    if (!orderRunning) return;
-    const id = setInterval(() => {
-      getAcme()
-        .then(async (a) => {
-          if (a.ordering) {
-            acme = a;
-            return;
-          }
-          const c = await getCertificates();
-          message = a.lastError ? '' : switched(ISSUED)(c);
-          certificates = c;
-          chosen = c.entry ?? undefined;
-          showAcme(a);
-        })
-        .catch(() => {
-          // Keep showing what the page last knew; the next tick asks again.
-        });
-    }, ORDER_POLL_MS);
-    return () => clearInterval(id);
-  });
+  // A failed read keeps what the page last knew, and the next read follows as usual.
+  new Polled(
+    async () => {
+      const a = await getAcme();
+      return { a, c: a.ordering ? null : await getCertificates() };
+    },
+    {
+      every: ORDER_POLL_MS,
+      repeat: () => orderRunning,
+      wait: true,
+      apply: ({ a, c }) => {
+        if (!c) {
+          acme = a;
+          return;
+        }
+        message = a.lastError ? '' : switched(ISSUED)(c);
+        certificates = c;
+        chosen = c.entry ?? undefined;
+        showAcme(a);
+      },
+    },
+  );
 
   /** Saves the ACME form while ACME is in force. Other names or another directory no longer fit what is served,
    * so they are ordered at once, where the page shows how it went. */
