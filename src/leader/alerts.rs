@@ -828,7 +828,7 @@ pub(crate) async fn get_settings(State(state): State<AppState>) -> Envelope<Aler
 }
 
 /// `PUT /api/settings/alerts/mail`'s body: the mail server, and its password when it changes.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PutMail {
     #[serde(flatten)]
@@ -890,7 +890,7 @@ pub(crate) async fn put_mail(
 }
 
 /// One channel as the page saves it: the channel, and its secret when that changes.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PutChannel {
     #[serde(flatten)]
@@ -901,7 +901,7 @@ pub(crate) struct PutChannel {
     secret: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub(crate) struct PutChannels {
     channels: Vec<PutChannel>,
 }
