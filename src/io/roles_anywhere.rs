@@ -4,7 +4,7 @@
 //!
 //! The request is signed as Signature Version 4 is, but with an X.509 algorithm: the certificate travels in the
 //! request, its serial number stands where an access key's ID would, and the string to sign is signed with the
-//! certificate's key, always over SHA-256.
+//! certificate's key: over SHA-256 for an RSA or ECDSA key, and as ML-DSA signs for an ML-DSA one.
 
 use std::time::{Duration, SystemTime};
 
@@ -49,14 +49,17 @@ impl Certificate {
         let refused = |why: String| IoError::transient(format!("{of}: the certificate {name:?} {why}"));
         let key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&presented.key)
             .map_err(|e| refused(format!("has a key that cannot sign: {e}")))?;
-        // Roles Anywhere signs over SHA-256 whatever the key's type; of the keys rustls signs with, only an RSA or
-        // P-256 key can.
+        // The schemes Roles Anywhere names: RSA and ECDSA only over SHA-256, which leaves out every curve but P-256,
+        // and ML-DSA.
         let signer = key
             .choose_scheme(&[
                 SignatureScheme::RSA_PKCS1_SHA256,
                 SignatureScheme::ECDSA_NISTP256_SHA256,
+                SignatureScheme::ML_DSA_44,
+                SignatureScheme::ML_DSA_65,
+                SignatureScheme::ML_DSA_87,
             ])
-            .ok_or_else(|| refused("has a key that is neither RSA nor ECDSA P-256".to_string()))?;
+            .ok_or_else(|| refused("has a key that is not RSA, ECDSA P-256 or ML-DSA".to_string()))?;
         let (leaf, intermediates) = presented
             .chain
             .split_first()
@@ -81,7 +84,8 @@ impl Certificate {
     fn algorithm(&self) -> &'static str {
         match self.signer.scheme() {
             SignatureScheme::RSA_PKCS1_SHA256 => "AWS4-X509-RSA-SHA256",
-            _ => "AWS4-X509-ECDSA-SHA256",
+            SignatureScheme::ECDSA_NISTP256_SHA256 => "AWS4-X509-ECDSA-SHA256",
+            _ => "AWS4-X509-MLDSA",
         }
     }
 
@@ -221,6 +225,22 @@ mod tests {
         profile_arn: "arn:aws:rolesanywhere:eu-west-2:123456789012:profile/p-1",
     };
 
+    /// 2026-12-06T12:00:00Z.
+    fn noon() -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_796_558_400)
+    }
+
+    /// The body a session for `ROLE` is asked with.
+    fn session_body() -> String {
+        serde_json::json!({
+            "durationSeconds": 3600,
+            "profileArn": ROLE.profile_arn,
+            "roleArn": ROLE.role_arn,
+            "trustAnchorArn": ROLE.trust_anchor_arn,
+        })
+        .to_string()
+    }
+
     /// A self-signed certificate under a fresh `algorithm` key, with serial number `serial`, held as `acme`.
     fn holding(algorithm: &'static rcgen::SignatureAlgorithm, serial: u64) -> (HeldSecrets, Vec<u8>) {
         let key = rcgen::KeyPair::generate_for(algorithm).unwrap();
@@ -267,15 +287,8 @@ mod tests {
     /// names the certificate by its serial number in decimal.
     #[test]
     fn a_session_request_is_signed_with_the_certificate_s_key() {
-        // 2026-12-06T12:00:00Z
-        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_796_558_400);
-        let body = serde_json::json!({
-            "durationSeconds": 3600,
-            "profileArn": ROLE.profile_arn,
-            "roleArn": ROLE.role_arn,
-            "trustAnchorArn": ROLE.trust_anchor_arn,
-        })
-        .to_string();
+        let now = noon();
+        let body = session_body();
         for (algorithm, verify, named) in [
             (
                 &rcgen::PKCS_ECDSA_P256_SHA256,
@@ -308,11 +321,52 @@ mod tests {
         }
     }
 
+    /// An ML-DSA key signs the string to sign itself, under the one algorithm Roles Anywhere names for every
+    /// ML-DSA parameter set.
     #[test]
-    fn a_key_that_cannot_sign_over_sha_256_is_refused() {
+    fn an_ml_dsa_key_signs_the_string_to_sign() {
+        use aws_lc_rs::signature::{KeyPair, ML_DSA_65, ML_DSA_65_SIGNING, PqdsaKeyPair};
+
+        let pair = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).unwrap();
+        let pkcs8 = pair.to_pkcs8v1().unwrap().as_ref().to_vec();
+        // rcgen issues no certificate for an ML-DSA key without an unstable feature, so the key stands beside a
+        // P-256 certificate: what is signed and how depends on the key alone.
+        let leaf = rcgen::CertificateParams::new(vec!["worker-1".to_string()])
+            .map(|mut params| {
+                params.serial_number = Some(rcgen::SerialNumber::from(7u64));
+                params
+            })
+            .unwrap()
+            .self_signed(&rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap())
+            .unwrap();
+        let key_pem = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+            base64::engine::general_purpose::STANDARD.encode(&pkcs8)
+        );
+        let held = holding_certificate(leaf.pem(), key_pem);
+        let certificate = Certificate::held("source \"in\"", "acme", &held).unwrap();
+        let now = noon();
+        let request = certificate
+            .session_request("https://rolesanywhere.eu-west-2.amazonaws.com", "eu-west-2", &ROLE, now)
+            .unwrap();
+        let body = session_body();
+        assert!(
+            request.headers()["authorization"]
+                .to_str()
+                .unwrap()
+                .starts_with("AWS4-X509-MLDSA Credential=7/")
+        );
+        let (_, to_sign, signature) = signed_over(&request, &body);
+        UnparsedPublicKey::new(&ML_DSA_65, pair.public_key().as_ref())
+            .verify(to_sign.as_bytes(), &signature)
+            .expect("ML-DSA verifies");
+    }
+
+    #[test]
+    fn a_key_of_a_type_roles_anywhere_does_not_name_is_refused() {
         let (held, _) = holding(&rcgen::PKCS_ECDSA_P384_SHA384, 1);
         let e = Certificate::held("source \"in\"", "acme", &held).unwrap_err();
-        assert!(e.message.contains("neither RSA nor ECDSA P-256"), "{}", e.message);
+        assert!(e.message.contains("not RSA, ECDSA P-256 or ML-DSA"), "{}", e.message);
     }
 
     #[test]
