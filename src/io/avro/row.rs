@@ -35,6 +35,8 @@ impl RowSchema {
     /// not allow, or a record Parquet's columns cannot hold.
     pub(crate) fn of(record: &DataType, other_keys: &OtherKeys) -> Result<RowSchema, String> {
         let written = crate::io::parquet::Schema::route(record)?.with_other_keys(other_keys)?;
+        // Under `each` the schema's text holds a struct no key has reached as null, so the row writes it as null too.
+        let record = &crate::io::parquet::without_empty_structs(record, other_keys);
         Ok(RowSchema {
             text: super::schema_of(written.named())?,
             root: node(record, matches!(other_keys, OtherKeys::Column(_))),
@@ -171,7 +173,10 @@ mod tests {
         let reader = apache_avro::reader::datum::GenericDatumReader::builder(&parsed)
             .build()
             .unwrap();
-        Ok(reader.read_value(&mut bytes.as_slice()).unwrap())
+        let mut rest = bytes.as_slice();
+        let value = reader.read_value(&mut rest).unwrap();
+        assert!(rest.is_empty(), "{} bytes the schema does not read", rest.len());
+        Ok(value)
     }
 
     fn some(v: Avro) -> Avro {
@@ -326,6 +331,30 @@ mod tests {
         assert_eq!(
             RowSchema::of(&of(vec![("o", of(vec![], true))], false), &OtherKeys::Drop).unwrap_err(),
             "o is an open struct with no fields, and with its other keys dropped it writes nothing"
+        );
+    }
+
+    /// Under `each`, an open struct no key has reached yet is a field that is always null, as the schema's text
+    /// says, so it writes nothing and the fields after it read as written.
+    #[test]
+    fn under_each_a_struct_no_key_reached_writes_nothing() {
+        let ty = of(
+            vec![
+                ("a", DataType::Str),
+                ("o", of(vec![], true)),
+                ("l", DataType::Array(Box::new(of(vec![], true)))),
+                ("z", DataType::Str),
+            ],
+            false,
+        );
+        assert_eq!(
+            written_with(&ty, &OtherKeys::Each, r#"{"a":"b","l":[{},null],"z":"y"}"#).unwrap(),
+            record(vec![
+                ("a", some(Avro::String("b".into()))),
+                ("o", Avro::Null),
+                ("l", some(Avro::Array(vec![Avro::Null, Avro::Null]))),
+                ("z", some(Avro::String("y".into()))),
+            ])
         );
     }
 }
