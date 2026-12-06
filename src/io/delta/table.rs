@@ -366,7 +366,8 @@ impl Committer for DeltaCommitter {
                 }
                 self.lost.clear();
                 // After the commit is made, so the time a checkpoint takes counts against no retry of the commit. A
-                // checkpoint is upkeep: the log reads without it, so a checkpoint that fails fails no commit.
+                // checkpoint is upkeep: the log reads without it, so a checkpoint that fails fails no commit. It stays
+                // due, so each commit after tries again until one lands.
                 if checkpoint::due(&self.snapshot)
                     && let Err(why) = self.checkpoint()
                 {

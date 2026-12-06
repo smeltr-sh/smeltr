@@ -1,6 +1,6 @@
 //! Classic checkpoints: the table's state at one version, in one Parquet file.
 //!
-//! The writer whose commit is the first past a multiple of `delta.checkpointInterval` since the newest checkpoint
+//! Once a multiple of `delta.checkpointInterval` has passed since the newest checkpoint, whichever writer commits next
 //! checkpoints its version, from the newest checkpoint in the log before it:
 //!
 //! ```mermaid
