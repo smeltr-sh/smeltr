@@ -1,10 +1,11 @@
 <!--
   A number within a limit: a count, or with `bytes` a size (`64 MiB`, `4 GB`, or bare bytes) which it shows in the
-  form the bundle will carry. What is typed is written as it reads. Text that cannot be read as a number, a number
-  outside the limit, or a required field emptied stays in the field and is named under it, and the stored value does
-  not move until the text reads again. Emptied, an optional field puts the value back to absent, the default. An
-  absent value shows as an empty field with the default, or `placeholder`, as a hint in it. The hint is never text, so
-  a field left alone is never written.
+  form the bundle will carry. Every number typed is written, so the bundle holds what the field shows, even once the
+  fold holding it is closed. A number outside the limit is named under the field and holds back the page's Save and
+  Add while it is on screen; the leader refuses it on save. Text that cannot be read as a number, or a required field
+  emptied, is named and not written. Emptied, an optional field puts the value back to absent, the default, shown as
+  an empty field with the default, or `placeholder`, as a hint. The hint is never text, so a field left alone is never
+  written.
 -->
 <script lang="ts">
   import { untrack } from 'svelte';
@@ -99,7 +100,7 @@
   oninput={(e) => {
     garbled = e.currentTarget.validity.badInput;
     text = e.currentTarget.value;
-    if (refusal === undefined) onchange(n);
+    if (n !== undefined || (cleared && !required)) onchange(n);
   }}
 />
 {#if refusal}

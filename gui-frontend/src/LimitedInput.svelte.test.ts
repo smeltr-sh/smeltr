@@ -76,16 +76,12 @@ describe('a byte field', () => {
     expect(target.querySelector('.refused')).not.toBeNull();
   });
 
-  it('keeps a size outside its limit out of the store, saying the limit', () => {
+  it('stores a size outside its limit as shown, saying the limit', () => {
     const input = show({ min: 64 * 1024, max: 64 * MIB, default: 8 * MIB });
-    type(input, '16 MiB');
-    expect(held.value).toBe(16 * MIB);
     type(input, '10 KiB');
-    expect(held.value).toBe(16 * MIB);
+    expect(held.value).toBe(10 * 1024);
     expect(input.getAttribute('aria-invalid')).toBe('true');
     expect(target.querySelector('.refused')?.textContent).toBe('From 64 KiB to 64 MiB.');
-    type(input, '65 MiB');
-    expect(held.value).toBe(16 * MIB);
     type(input, '64 MiB');
     expect(held.value).toBe(64 * MIB);
     expect(target.querySelector('.refused')).toBeNull();
@@ -94,7 +90,6 @@ describe('a byte field', () => {
   it('says only the least where the limit has no most', () => {
     const input = show();
     type(input, '1 KiB');
-    expect(held.value).toBeUndefined();
     expect(target.querySelector('.refused')?.textContent).toBe('At least 2 KiB.');
   });
 
@@ -115,7 +110,7 @@ describe('a count field', () => {
   const ports = { min: 1, max: 65535, default: 22 };
   const refusal = () => target.querySelector('.refused')?.textContent;
 
-  it('keeps a count outside its limit, or a fraction, out of the store, saying why', () => {
+  it('stores a count outside its limit as shown, and keeps a fraction out, saying why', () => {
     const input = show(ports, { bytes: false });
     // A browser reads `1e20` as a number but happy-dom calls it bad input, so the test tells the input it is valid.
     Object.defineProperty(input, 'validity', { value: { badInput: false } });
@@ -123,11 +118,12 @@ describe('a count field', () => {
     expect(held.value).toBe(2222);
     type(input, '70000');
     expect(refusal()).toBe('From 1 to 65535.');
+    expect(held.value).toBe(70000);
     type(input, '1e20');
     expect(refusal()).toBe('From 1 to 65535.');
     type(input, '22.5');
     expect(refusal()).toBe('Not a whole number.');
-    expect(held.value).toBe(2222);
+    expect(held.value).toBe(1e20);
   });
 
   it('keeps typing past the default where the caller stores the default as absent', () => {

@@ -279,6 +279,15 @@ test('a number field marked wrong holds back Save and Add until it is fixed', as
   await stall.fill('120');
   await expect(save).toBeEnabled();
 
+  // Closed, the field keeps what it showed: Save sends it, and the leader's refusal opens the fold onto it.
+  await stall.fill('5000');
+  const fold = admin.getByRole('button', { name: /^Endpoint and delivery/i });
+  await fold.click();
+  await expect(stall).toBeHidden();
+  await save.click();
+  await expect(stall).toHaveValue('5000');
+  await expect(stall).toBeFocused();
+
   await goto(admin, leader, '#/build/sources');
   await admin.getByRole('button', { name: '+ Add source' }).click();
   await admin.getByRole('button', { name: /^Push, all workers/ }).click();
