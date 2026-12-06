@@ -4,6 +4,7 @@
   heartbeat.
 -->
 <script lang="ts">
+  import { Baseline } from './baseline.svelte';
   import { Busy } from './busy.svelte';
   import { reported } from './errors.svelte';
   import Panel from './Panel.svelte';
@@ -25,7 +26,7 @@
   /** What an override names, as one value a select can hold: `class:sources` or `service:kafka`. */
   type Named = string;
 
-  let saved = $state<LogLevelsDto | null>(null);
+  const form = new Baseline<LogLevelsDto>(show, () => same(shown));
   let labels = $state<string[]>([]);
   let classes = $state<string[]>([]);
   let services = $state<string[]>([]);
@@ -39,11 +40,10 @@
 
   function adopt(result: LogLevelsResult) {
     if (!result.levels) return;
-    saved = result.levels;
     labels = result.labels;
     classes = result.classes;
     services = result.services;
-    show(result.levels);
+    form.adopt(result.levels);
   }
 
   /** Put `levels` on the form. */
@@ -73,11 +73,10 @@
   /** Levels as one comparable text: the order overrides were added in is not a change. */
   const same = (l: LogLevelsDto) =>
     JSON.stringify([l.default, (l.overrides ?? []).map((o) => `${key(o)}=${o.level}`).sort()]);
-  const dirty = $derived(saved !== null && same(saved) !== same(shown));
 
   // A message about the last save says nothing once the form changes again.
   $effect(() => {
-    if (dirty) message = '';
+    if (form.isDirty) message = '';
   });
 
   $effect(() => {
@@ -97,7 +96,7 @@
   }
 </script>
 
-{#if saved}
+{#if form.value}
   <Panel title="Log levels" onsubmit={save}>
     <Field label="Default level">
       {#snippet help()}
@@ -197,10 +196,10 @@
       <p class="message" role="status">{message}</p>
     {/if}
     <InlineSaveBar
-      {dirty}
+      dirty={form.isDirty}
       label="Save log levels"
       disabled={busy.on ? BUSY : ''}
-      ondiscard={() => saved && show(saved)}
+      ondiscard={() => form.discard()}
     />
   </Panel>
 {/if}

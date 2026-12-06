@@ -27,6 +27,7 @@ import { hold, verdictFor } from './edits';
 import { saveArrayFromJson, type JsonSaveResult } from './page';
 import type { Validation } from './validation.svelte';
 import { errors, reported } from './errors.svelte';
+import { Baseline } from './baseline.svelte';
 
 export type SectionOptions<T> = {
   /** The value on screen: the page's own `$state`, read and written through these. */
@@ -56,21 +57,17 @@ export type SectionOptions<T> = {
   onDiscard?: () => void;
 };
 
-export class SectionEditor<T> {
+export class SectionEditor<T> extends Baseline<T> {
   readonly file: string;
   readonly #opts: SectionOptions<T>;
   readonly #text: (value: T) => string;
   readonly #parse: (text: string) => T;
 
-  loading = $state(true);
-  loadFailed = $state(false);
   /** Something else in the bundle does not validate. The file still loaded,
    * so this is a banner, not a reason to hide the page. */
   bundleProblems = $state<string[]>([]);
   saving = $state(false);
   conflict = $state<SaveConflict | null>(null);
-  /** The file as last read or saved, as `text` renders it. */
-  saved = $state('');
   /** The commit `saved` was read at. A save carries it rather than leaning on
    * the shared base, which any other page's read can move. */
   readAtCommit: string | null = $state(null);
@@ -80,13 +77,14 @@ export class SectionEditor<T> {
   moved: { value: string; rows: ChangeRow[] } | null = $state(null);
   /** The value on screen, as the baseline carries it. */
   text = $derived.by(() => this.#text(this.#opts.get()));
-  isDirty = $derived(!this.loading && !this.loadFailed && this.text !== this.saved);
 
   /** Made where a component is made: it holds the edit through an effect of that component's. */
   constructor(file: string, opts: SectionOptions<T>) {
+    const text = opts.text ?? ((value: T) => JSON.stringify(value));
+    super(opts.set, () => text(opts.get()));
     this.file = file;
     this.#opts = opts;
-    this.#text = opts.text ?? ((value) => JSON.stringify(value));
+    this.#text = text;
     this.#parse = opts.parse ?? ((text) => JSON.parse(text) as T);
 
     // The edit, held for the tab's life rather than this component's: leaving
@@ -126,7 +124,7 @@ export class SectionEditor<T> {
     this.bundleProblems = [];
     try {
       const res = await getConfig();
-      if (!(await this.adopt(res))) this.loadFailed = true;
+      if (!(await this.adoptRead(res))) this.loadFailed = true;
     } catch (e) {
       this.loadFailed = true;
       reported(e);
@@ -139,16 +137,13 @@ export class SectionEditor<T> {
    * page reads from it. False when the read carried no config. A page that
    * writes two files loads through one editor and adopts the same read into the
    * other from `onLoaded`. */
-  async adopt(res: GetConfigResult): Promise<boolean> {
+  async adoptRead(res: GetConfigResult): Promise<boolean> {
     if (!res.config) return false;
-    this.#opts.set(this.#opts.pick(res.config));
-    this.saved = this.text;
+    this.adopt(this.#opts.pick(res.config));
     this.readAtCommit = res.commit ?? null;
     this.adoptHeld();
     if (!res.ok) this.bundleProblems = res.errors.map((e) => e.message);
     await this.#opts.onLoaded?.(res.config, res);
-    // An editor filled from another's read has no `load` of its own to end.
-    this.loading = false;
     return true;
   }
 
@@ -232,8 +227,7 @@ export class SectionEditor<T> {
       this.#opts.what ?? this.file,
       (items) => this.#opts.put(items, this.readAtCommit),
       (items, res) => {
-        this.#opts.set(items);
-        this.saved = this.text;
+        this.adopt(items);
         this.readAtCommit = res.commit ?? null;
       },
     );
