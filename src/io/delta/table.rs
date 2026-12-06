@@ -2482,6 +2482,32 @@ mod tests {
     }
 
     #[test]
+    fn a_commit_the_destination_has_no_memory_for_is_tried_again() {
+        let table = Table::new();
+        let mut committer = table.open(&st(&[("a", DataType::Str)]), &[]).unwrap();
+        table.put(1, &other_writers_commit());
+        let files = [file(&committer, &[], &[], None)];
+        let none = crate::memory_bank::MemoryBank::new(0).open(0);
+        committer.log = Log::new(
+            table.store.clone(),
+            table.runtime.clone(),
+            Duration::from_secs(10),
+            "tbl",
+            none,
+        );
+
+        let Err(CommitError::Transient(why)) = committer.commit(&files) else {
+            panic!("a commit with no memory to read the commit it lost to is transient");
+        };
+
+        assert!(why.contains("this worker"), "{why}");
+        committer.log = table.log();
+        assert_eq!(committer.commit(&files), Err(CommitError::Conflict));
+        committer.commit(&files).unwrap();
+        assert_eq!(adds(&table.commit(2).unwrap()).len(), 1);
+    }
+
+    #[test]
     fn a_commit_whose_answer_is_lost_but_landed_is_found_and_not_made_twice() {
         let table = Table::new();
         let mut committer = table.open(&st(&[("a", DataType::Str)]), &[]).unwrap();
