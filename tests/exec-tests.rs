@@ -14,7 +14,7 @@
 //! `kv-parser-tests.rs`, `grok-parser-tests.rs`), so there's nothing left
 //! for this file to pin about `Parser` specifically.
 
-use smeltr::core::batch::Batch;
+use smeltr::core::batch::{Batch, SLOT_LIVE};
 use smeltr::core::column::DataType;
 use smeltr::core::id::SlotId;
 use smeltr::format::json::scalar_text;
@@ -30,9 +30,8 @@ fn drop_step(id: u32, cond: &str) -> Step {
 
 /// The slot a name resolves to *at the end of compilation*. SSA means every
 /// assignment appends a fresh `SlotOrigin` rather than overwriting one, so a
-/// name reassigned more than once (`__live` across multiple `Drop`s, say)
-/// appears several times in `provenance` — the last one is the current
-/// binding.
+/// name reassigned more than once appears several times in `provenance` — the
+/// last one is the current binding.
 fn slot_named(plan: &Plan, name: &str) -> SlotId {
     plan.provenance
         .iter()
@@ -85,8 +84,8 @@ fn drop_clears_live_for_matching_rows() {
     let mut b = Batch::new(&plan.slot_layout, 5, 0);
     env.exec(&plan, &mut b);
 
-    // `__live` starts all-true; Drop's condition is true for every row here.
-    let live = slot_named(&plan, "__live");
+    // The pipeline's mask starts all-true; Drop's condition is true for every row here.
+    let live = SLOT_LIVE;
     let l = b.get(live).bool().unwrap();
     for i in 0..5 {
         assert!(l.validity.is_valid(i), "row {i} should still be valid");
@@ -103,15 +102,15 @@ fn drop_with_an_unknown_condition_does_not_drop() {
     // A Drop condition that reads a null field (e.g. one nulled by an
     // upstream Unparsable) is neither definitely true nor definitely
     // false -- "unknown is not true", so the row
-    // must stay live. Before the fix, Kleene AND/NOT made the new `__live`
-    // binding itself invalid rather than `true`, and every `__live` reader
-    // treats an invalid row exactly like a dropped one.
+    // must stay live: a row whose condition is null does not leave the
+    // pipeline, since every reader of its mask treats an invalid row exactly
+    // like a dropped one.
     let plan = compile_ok(vec![code(0, "x: i64 = null;"), code(1, "if (x == 5) drop()")]);
     let mut env = Env::new();
     let mut b = Batch::new(&plan.slot_layout, 3, 0);
     env.exec(&plan, &mut b);
 
-    let live = slot_named(&plan, "__live");
+    let live = SLOT_LIVE;
     let l = b.get(live).bool().unwrap();
     for i in 0..3 {
         assert!(l.validity.is_valid(i), "row {i}'s liveness must be known");
@@ -133,7 +132,7 @@ fn drop_with_a_blank_condition_never_drops() {
     let mut b = Batch::new(&plan.slot_layout, 3, 0);
     env.exec(&plan, &mut b);
 
-    let live = slot_named(&plan, "__live");
+    let live = SLOT_LIVE;
     let l = b.get(live).bool().unwrap();
     for i in 0..3 {
         assert!(l.validity.is_valid(i));

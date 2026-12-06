@@ -64,6 +64,7 @@
     toLocalInput,
   } from './time';
   import { NOT_IN_DEMO } from './access';
+  import { Polled } from './poll.svelte';
 
   let certificates = $state<CertificatesDto | null>(null);
   let loadFailed = $state(false);
@@ -237,16 +238,12 @@
   /** Another entry is chosen, served or not: a start that cannot serve it presents the leader's own meanwhile. */
   const choseAnother = $derived(!!certificates?.entry && certificates.entry !== OWN_CERTIFICATE);
 
-  $effect(() => {
-    if (!rotationOpen) return;
-    const id = setInterval(() => {
-      getCertificates()
-        .then((c) => (certificates = c))
-        .catch(() => {
-          // Keep showing what the page last knew; the next tick tries again.
-        });
-    }, ROTATION_POLL_MS);
-    return () => clearInterval(id);
+  // A failed read keeps what the page last knew, and the next read follows as usual.
+  new Polled(getCertificates, {
+    every: ROTATION_POLL_MS,
+    repeat: () => rotationOpen,
+    wait: true,
+    apply: (c) => (certificates = c),
   });
   $effect(() => {
     if (!rotationOpen) return;
@@ -402,27 +399,28 @@
   // Follows a running order to its end, then shows what it left: the failure it recorded, or what is served.
   const ORDER_POLL_MS = 2000;
   const orderRunning = $derived(acme?.ordering != null);
-  $effect(() => {
-    if (!orderRunning) return;
-    const id = setInterval(() => {
-      getAcme()
-        .then(async (a) => {
-          if (a.ordering) {
-            acme = a;
-            return;
-          }
-          const c = await getCertificates();
-          message = a.lastError ? '' : switched(ISSUED)(c);
-          certificates = c;
-          chosen = c.entry ?? undefined;
-          showAcme(a);
-        })
-        .catch(() => {
-          // Keep showing what the page last knew; the next tick asks again.
-        });
-    }, ORDER_POLL_MS);
-    return () => clearInterval(id);
-  });
+  // A failed read keeps what the page last knew, and the next read follows as usual.
+  new Polled(
+    async () => {
+      const a = await getAcme();
+      return { a, c: a.ordering ? null : await getCertificates() };
+    },
+    {
+      every: ORDER_POLL_MS,
+      repeat: () => orderRunning,
+      wait: true,
+      apply: ({ a, c }) => {
+        if (!c) {
+          acme = a;
+          return;
+        }
+        message = a.lastError ? '' : switched(ISSUED)(c);
+        certificates = c;
+        chosen = c.entry ?? undefined;
+        showAcme(a);
+      },
+    },
+  );
 
   /** Saves the ACME form while ACME is in force. Other names or another directory no longer fit what is served,
    * so they are ordered at once, where the page shows how it went. */
@@ -487,7 +485,8 @@
     onsubmit={(e) => {
       e.preventDefault();
       const picked = fromLocalInput(cutOverBy);
-      if (picked !== undefined) rotationAct(() => setRotationDeadline(picked), '');
+      const incoming = rotation.incoming.fingerprint;
+      if (picked !== undefined) rotationAct(() => setRotationDeadline(incoming, picked), '');
     }}
   >
     <p class="deadline">
@@ -663,6 +662,8 @@
               type="button"
               disabled={rotationBusy ? BUSY : ''}
               onclick={async () => {
+                // Read when pressed: the rotation the administrator was looking at.
+                const incoming = switching.incoming.fingerprint;
                 const ok = await ask({
                   title: 'cut over',
                   body: 'A worker that does not hold the incoming authority can no longer connect.',
@@ -671,7 +672,7 @@
                 });
                 if (ok)
                   rotationAct(
-                    () => cutOverRotation(),
+                    () => cutOverRotation(incoming),
                     newRoot ? 'serving under the new root' : `switched to ${switchingTo}`,
                   );
               }}
@@ -682,13 +683,14 @@
               type="button"
               disabled={rotationBusy ? BUSY : ''}
               onclick={async () => {
+                const incoming = switching.incoming.fingerprint;
                 const ok = await ask({
                   title: 'abandon the switch',
                   body: 'This leader keeps serving the current certificate and drops the switch. To switch later, start it again.',
                   action: 'Abandon switch',
                   danger: true,
                 });
-                if (ok) rotationAct(() => abandonRotation(), 'switch abandoned');
+                if (ok) rotationAct(() => abandonRotation(incoming), 'switch abandoned');
               }}
             >
               Abandon switch
@@ -726,6 +728,7 @@
           </div>
         {/if}
         {#if certificates.rotation}
+          {@const rotation = certificates.rotation}
           <div class="setting">
             <h3>
               Authority rotation in progress
@@ -737,13 +740,10 @@
           </div>
 
           <div class="setting">
-            {@render who(
-              certificates.rotation.incoming,
-              `expires ${on(certificates.rotation.incoming.notAfterMillis)}`,
-            )}
+            {@render who(rotation.incoming, `expires ${on(rotation.incoming.notAfterMillis)}`)}
           </div>
 
-          {@render progress(certificates.rotation)}
+          {@render progress(rotation)}
 
           <div class="setting actions">
             <p class="critical">
@@ -756,6 +756,7 @@
                 type="button"
                 disabled={rotationBusy ? BUSY : ''}
                 onclick={async () => {
+                  const incoming = rotation.incoming.fingerprint;
                   const ok = await ask({
                     title: 'cut over',
                     body: 'A worker that does not hold the incoming authority can no longer connect.',
@@ -763,7 +764,10 @@
                     danger: true,
                   });
                   if (ok)
-                    rotationAct(() => cutOverRotation(), 'signing under the incoming authority');
+                    rotationAct(
+                      () => cutOverRotation(incoming),
+                      'signing under the incoming authority',
+                    );
                 }}
               >
                 Cut over now
@@ -772,13 +776,14 @@
                 type="button"
                 disabled={rotationBusy ? BUSY : ''}
                 onclick={async () => {
+                  const incoming = rotation.incoming.fingerprint;
                   const ok = await ask({
                     title: 'abandon the rotation',
                     body: 'This leader keeps signing under the current authority and deletes the incoming one. Rotating again makes a new authority, which every worker must be given again.',
                     action: 'Abandon rotation',
                     danger: true,
                   });
-                  if (ok) rotationAct(() => abandonRotation(), 'rotation abandoned');
+                  if (ok) rotationAct(() => abandonRotation(incoming), 'rotation abandoned');
                 }}
               >
                 Abandon rotation

@@ -12,6 +12,7 @@
   import Field from './Field.svelte';
   import { untrack } from 'svelte';
   import { freeName, idProblem } from './ids';
+  import { pageValidation } from './validation.svelte';
 
   let {
     open,
@@ -53,6 +54,7 @@
     oncancel: () => void;
   } = $props();
 
+  const validation = pageValidation();
   let kind: K | null = $state(null);
   let draft: O | null = $state(null);
   const busy = new Busy();
@@ -113,7 +115,8 @@
         class="primary"
         disabled={busy.on
           ? BUSY
-          : (idProblem(draft.id, unavailable) ?? (ready(draft) ? '' : INCOMPLETE))}>Add</Button
+          : (idProblem(draft.id, unavailable) ??
+            (ready(draft) && !validation?.marked ? '' : INCOMPLETE))}>Add</Button
       >
     {/if}
   {/snippet}

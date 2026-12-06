@@ -29,7 +29,7 @@
     listWorkers,
     liveGroups,
     type LogRowDto,
-    type WorkerCredentialDto,
+    type WorkerDto,
     type WorkerGroupDto,
   } from './api';
   import { clockTime } from './time';
@@ -76,11 +76,11 @@
    * so a free-text box could only ever be right by copying an id from
    * elsewhere. A worker is never deleted, only revoked, so every id a log
    * row could carry is here once it has loaded. */
-  let workers: WorkerCredentialDto[] = $state([]);
+  let workers: Pick<WorkerDto, 'workerId' | 'revoked'>[] = $state([]);
   let groups: WorkerGroupDto[] = $state([]);
   Promise.all([listWorkers(), liveGroups()])
     .then(([known, live]) => {
-      workers = known.toSorted((a, b) => a.workerId.localeCompare(b.workerId));
+      workers = known.workers.toSorted((a, b) => a.workerId.localeCompare(b.workerId));
       groups = live.toSorted((a, b) => a.name.localeCompare(b.name));
     })
     .catch(() => {

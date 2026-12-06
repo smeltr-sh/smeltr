@@ -1522,8 +1522,26 @@ fn an_agent_reads_back_only_its_own_conversation() {
     assert_eq!(status, 400);
     // Naming no turns, the GUI reads the conversation whole, as before.
     let (_, whole) = leader.get_as(&op.session, &format!("/api/agent/conversations/{id}"));
-    assert!(whole["conversation"].get("turns").is_none(), "{whole}");
     assert!(whole["conversation"]["items"][0].get("turn").is_none(), "{whole}");
+    // `since` reads only the turns after those the GUI holds, and says how many there are.
+    let (_, all) = leader.get_as(&op.session, &format!("/api/agent/conversations/{id}?since=0"));
+    assert_eq!(all["conversation"]["items"], whole["conversation"]["items"], "{all}");
+    let held = all["conversation"]["turns"].as_u64().unwrap();
+    let (_, none) = leader.get_as(&op.session, &format!("/api/agent/conversations/{id}?since={held}"));
+    assert_eq!(none["conversation"]["items"], serde_json::json!([]), "{none}");
+    assert_eq!(none["conversation"]["turns"], held, "{none}");
+    let (_, last) = leader.get_as(
+        &op.session,
+        &format!("/api/agent/conversations/{id}?since={}", held - 1),
+    );
+    let (items, newest) = (
+        whole["conversation"]["items"].as_array().unwrap(),
+        last["conversation"]["items"].as_array().unwrap(),
+    );
+    assert!(
+        !newest.is_empty() && newest.len() < items.len() && items.ends_with(newest),
+        "{last}"
+    );
 
     // Past its summary, the agent reads how the conversation started.
     let read = say(&id, "read back /api/agent/conversations/this?to=1");
@@ -1780,6 +1798,30 @@ fn account_changes_are_audited_without_their_passwords() {
         "a security event carried the bootstrap password"
     );
     assert!(!rendered.contains("argon2"), "a security event carried a verifier");
+}
+
+/// Starting and deleting a branch each say who did it, and a delete that was refused says nothing.
+#[test]
+fn a_branch_s_start_and_end_are_audited() {
+    let leader = start("branch-audit");
+    let op = operator(&leader);
+    assert_ne!(leader.delete_as(&op, "/api/branches/main"), 200);
+    let (status, _) = leader.post_as(&op, "/api/branches", serde_json::json!({ "name": "parked" }));
+    assert_eq!(status, 200);
+    assert_eq!(leader.delete_as(&op, "/api/branches/parked"), 200);
+
+    let events = leader.recorded(&op.session, |events| {
+        has(events, "branch-create") && has(events, "branch-delete")
+    });
+    let subjects = |action: &str| -> Vec<String> {
+        events
+            .iter()
+            .filter(|e| e.get("action").is_some_and(|a| a == action))
+            .filter_map(|e| e.get("subject").cloned())
+            .collect()
+    };
+    assert_eq!(subjects("branch-create"), ["parked"]);
+    assert_eq!(subjects("branch-delete"), ["parked"]);
 }
 
 /// A display name reaches a git author line, where a newline would end it and start whatever came next.

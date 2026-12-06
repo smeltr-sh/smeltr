@@ -77,8 +77,7 @@
   add="+ token"
   blank={() => ({ key: '', ref: undefined, ack: false })}
   {help}
-  refusal={(i) =>
-    shadowed(rows, i) ? 'Another token above has this name, so this one is not saved.' : undefined}
+  noun="token"
   onchange={sync}
 >
   {#snippet cells(row)}

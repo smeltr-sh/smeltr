@@ -5,7 +5,7 @@
 -->
 <script lang="ts" module>
   import { byteCount } from './bytes';
-  import { LIMITS, BUFFER_HELP, type Compression } from './api';
+  import { LIMITS, type Compression } from './api';
   import type { ByteCount } from './bytes';
 
   /** The settings the Delivery section holds, as every table destination names them. */
@@ -14,7 +14,6 @@
     compressionLevel?: number;
     inFlight?: number;
     maxObjectBytes?: ByteCount;
-    bufferBytes?: ByteCount;
     stallAfterSecs?: number;
     fileIntervalSecs?: number;
   };
@@ -27,8 +26,6 @@
       (d.inFlight ?? LIMITS.inFlight.default) !== LIMITS.inFlight.default ||
       byteCount(d.maxObjectBytes, LIMITS.maxObjectBytes.default) !==
         LIMITS.maxObjectBytes.default ||
-      byteCount(d.bufferBytes, LIMITS.objectBufferBytes.default) !==
-        LIMITS.objectBufferBytes.default ||
       (d.stallAfterSecs ?? LIMITS.stallAfterSecs.default) !== LIMITS.stallAfterSecs.default ||
       (d.fileIntervalSecs ?? LIMITS.fileIntervalSecs.default) !== LIMITS.fileIntervalSecs.default
     );
@@ -37,11 +34,10 @@
 
 <script lang="ts">
   import Advanced from './Advanced.svelte';
-  import BytesInput from './BytesInput.svelte';
+  import LimitedInput from './LimitedInput.svelte';
   import Field from './Field.svelte';
   import CompressionLevel from './CompressionLevel.svelte';
   import { exactBytes } from './bytes';
-  import { numberOrUnset } from './page';
   import { COMPRESSIONS } from './api';
 
   let {
@@ -81,45 +77,27 @@
     {#snippet help()}
       How many parts of one file upload at once.
     {/snippet}
-    <input
-      type="number"
-      min={LIMITS.inFlight.min}
-      max={LIMITS.inFlight.max}
-      value={d.inFlight ?? LIMITS.inFlight.default}
-      oninput={(e) => (d.inFlight = numberOrUnset(e.currentTarget))}
-    />
+    <LimitedInput value={d.inFlight} limit={LIMITS.inFlight} onchange={(n) => (d.inFlight = n)} />
   </Field>
   <Field optional field="maxObjectBytes" label="largest file">
     {#snippet help()}
       The largest data file it writes, compressed.
     {/snippet}
-    <BytesInput
+    <LimitedInput
+      bytes
       value={d.maxObjectBytes}
-      fallback={LIMITS.maxObjectBytes.default}
+      limit={LIMITS.maxObjectBytes}
       onchange={(n) => (d.maxObjectBytes = n)}
-    />
-  </Field>
-  <Field optional field="bufferBytes" label="buffer">
-    {#snippet help()}
-      {BUFFER_HELP}
-    {/snippet}
-    <BytesInput
-      value={d.bufferBytes}
-      fallback={LIMITS.objectBufferBytes.default}
-      auto
-      onchange={(n) => (d.bufferBytes = n)}
     />
   </Field>
   <Field optional field="stallAfterSecs" label="stall after (seconds)">
     {#snippet help()}
       How long one call to {calls}, or one commit, may take before it counts as stalled.
     {/snippet}
-    <input
-      type="number"
-      min={LIMITS.stallAfterSecs.min}
-      max={LIMITS.stallAfterSecs.max}
-      value={d.stallAfterSecs ?? LIMITS.stallAfterSecs.default}
-      oninput={(e) => (d.stallAfterSecs = numberOrUnset(e.currentTarget))}
+    <LimitedInput
+      value={d.stallAfterSecs}
+      limit={LIMITS.stallAfterSecs}
+      onchange={(n) => (d.stallAfterSecs = n)}
     />
   </Field>
   <Field optional field="fileIntervalSecs" label="file interval (seconds)">
@@ -129,18 +107,15 @@
       their records are committed, for up to this long. Between {LIMITS.fileIntervalSecs.min} and
       {LIMITS.fileIntervalSecs.max} seconds.
     {/snippet}
-    <input
-      type="number"
-      min={LIMITS.fileIntervalSecs.min}
-      max={LIMITS.fileIntervalSecs.max}
-      value={d.fileIntervalSecs ?? LIMITS.fileIntervalSecs.default}
-      oninput={(e) => (d.fileIntervalSecs = numberOrUnset(e.currentTarget))}
+    <LimitedInput
+      value={d.fileIntervalSecs}
+      limit={LIMITS.fileIntervalSecs}
+      onchange={(n) => (d.fileIntervalSecs = n)}
     />
   </Field>
 </Advanced>
 
 <style>
-  input,
   select {
     font-family: var(--mono);
   }

@@ -371,6 +371,13 @@
     "what": "Mean round trip to the brokers in seconds. Kafka only."
   },
   {
+    "group": "Destinations",
+    "name": "smeltr_destination_client_full_total",
+    "kind": "counter",
+    "labels": ["destination"],
+    "what": "Hand-overs the Kafka client's queue was too full to take, each sent again after a backoff. Stays 0 while the destination's queue holds no more than its share of the worker's memory. Kafka only."
+  },
+  {
     "group": "Memory",
     "name": "smeltr_memory_budget_bytes",
     "kind": "gauge",

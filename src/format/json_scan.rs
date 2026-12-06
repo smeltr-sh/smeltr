@@ -705,11 +705,6 @@ impl<'d> Reader<'d> {
         }
     }
 
-    /// The bytes read so far.
-    pub(crate) fn at(&self) -> usize {
-        self.s.i
-    }
-
     /// Whether nothing but whitespace is left.
     pub(crate) fn end(&mut self) -> bool {
         self.s.skip_ws();

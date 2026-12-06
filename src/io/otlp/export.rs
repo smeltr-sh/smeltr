@@ -32,10 +32,10 @@ use super::metrics::{self, PointRow};
 use super::traces::Span;
 use super::{InstrumentationScope, Resource, http_path, rows};
 use crate::format::row_value::RowValue;
-use crate::io::http::{Outcome, Protocol, Response, Unwritten};
+use crate::io::IoError;
+use crate::io::http::{Outcome, Protocol, Response, Sent, Unwritten};
 use crate::io::http_post::answered;
 use crate::io::settings::OtlpDestinationConfig;
-use crate::io::{IoError, OwnedRecord};
 use crate::plan::fields::Signal;
 
 /// The payload of the record `v` to a destination of `signal`: the record encoded, with what it came under, or why
@@ -175,7 +175,13 @@ impl Otlp {
 impl Protocol for Otlp {
     type Item = Item;
 
-    const COPIES: usize = 4;
+    const COPIES: usize = 3;
+
+    /// A decoded part holds about what it adds to a request, and shares its resource, scope and family with the
+    /// items before it.
+    fn item_heap(&self, item: &Item) -> usize {
+        self.size(item, None)
+    }
 
     fn name(&self) -> &'static str {
         "otlp"
@@ -185,9 +191,9 @@ impl Protocol for Otlp {
         http_path(self.signal)
     }
 
-    fn item(&self, row: &OwnedRecord) -> Result<Item, String> {
-        let part =
-            Part::decode(row.value.as_slice()).map_err(|_| "an OTLP destination's payload is no record it encoded")?;
+    /// Splits the part transform wrote into what a request shares between its records and the record itself.
+    fn item(&self, row: Sent<'_>) -> Result<Item, String> {
+        let part = Part::decode(row.payload).map_err(|_| "an OTLP destination's payload is no record it encoded")?;
         let mut last = self.last.lock();
         let scoped = Self::shared(
             &mut last.scoped,
@@ -426,6 +432,7 @@ fn field(tag: u32, len: usize, out: &mut Vec<u8>) {
 pub(crate) fn open(
     c: &OtlpDestinationConfig,
     d: &crate::io::settings::DestinationConfig,
+    account: &std::sync::Arc<crate::memory_bank::MemoryAccount>,
     metrics: crate::metrics::MetricsHandle,
     secrets: &crate::io::secrets::HeldSecrets,
 ) -> Result<Box<dyn crate::io::Destination>, IoError> {
@@ -435,7 +442,9 @@ pub(crate) fn open(
     let made = c.http.clone();
     let make = move || http_post::transport_as(&made, super::Encoding::Protobuf.content_type(), &credentials, &config);
     let protocol = Otlp::new(c).with_unwritten(Unwritten::new(metrics.clone(), d.id, &d.name));
-    Ok(Box::new(http_post::destination_of(protocol, &c.http, d, make, metrics)))
+    Ok(Box::new(http_post::destination_of(
+        protocol, &c.http, d, make, account, metrics,
+    )))
 }
 
 #[cfg(test)]
@@ -443,6 +452,7 @@ mod tests {
     use super::*;
     use crate::core::id::DestId;
     use crate::format::row_value::variant_of;
+    use crate::io::OwnedRecord;
     use crate::io::otlp::{Cell, Export};
     use crate::io::settings::HttpDestinationConfig;
     use crate::plan::config::Payload;
@@ -497,7 +507,7 @@ mod tests {
                     payload: Payload::Otlp { signal: otlp.signal },
                     ..OwnedRecord::default()
                 };
-                otlp.item(&row).unwrap()
+                otlp.item(Sent::of(&row)).unwrap()
             })
             .collect()
     }

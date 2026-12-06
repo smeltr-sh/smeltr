@@ -28,9 +28,10 @@ use std::collections::BTreeSet;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::config_file::{FetchBytes, LoadError, load_str};
+use crate::config_file::{LoadError, load_str};
 use crate::format::encoding::Encoding;
 use crate::fuzz::{self, Coverage, Rng};
+use crate::io::settings::{DEFAULT_FETCH_BYTES, LEAST_FETCH_BYTES, MOST_FETCH_BYTES};
 use crate::io::settings::{KafkaService, SourceKind, StopPosition};
 
 // -- the configuration --------------------------------------------------------
@@ -103,15 +104,11 @@ const CONFIG_OPTIONS: &[&str] = &[
     "start i64::MAX",
     "stop absent",
     "stop timestamp",
-    "fetchBytes absent",
-    "fetchBytes below MIN",
-    "fetchBytes MIN",
-    "fetchBytes MAX",
-    "fetchBytes above MAX",
-    "fetchBytes 0",
-    "fetchBytes u64::MAX",
-    "fetchBytes as text",
-    "fetchBytes negative",
+    "fetch size least",
+    "fetch size most",
+    "fetch size between",
+    "fetch size 0",
+    "fetch size usize::MAX",
     "encoding set",
     "encoding unknown",
     "property allowed",
@@ -135,8 +132,6 @@ struct Gen {
     field: &'static str,
     /// Something in it is wrong.
     invalid: bool,
-    /// Something in it does not parse, so the loader stops before it validates.
-    unparseable: bool,
     bad_patterns: Vec<String>,
     hub_patterns: Vec<String>,
     /// The group and brokers the load-time overlap check compares, and the topics it compares.
@@ -147,8 +142,8 @@ struct Gen {
     expect: KafkaSourceConfig,
     /// The text encoding it loads with.
     encoding: Encoding,
-    /// The `fetchBytes` it names, however far out of range, when it is a number of bytes.
-    raw_fetch: Option<usize>,
+    /// A fetch size its client's arithmetic is tried at, within what a worker gives it or far outside.
+    fetch: usize,
 }
 
 fn start(rng: &mut Rng, cov: &mut Coverage) -> (Option<Value>, StartPosition) {
@@ -199,25 +194,21 @@ fn stop(rng: &mut Rng, cov: &mut Coverage) -> (Option<Value>, Option<StopPositio
     }
 }
 
-/// A `fetchBytes`: its JSON, the bytes it names when it parses, and whether it is in range.
-fn fetch_bytes(rng: &mut Rng, cov: &mut Coverage) -> (Option<Value>, Option<usize>, bool) {
-    let (min, max) = (FetchBytes::MIN, FetchBytes::MAX);
-    let (name, json, bytes) = match rng.below(11) {
-        0 => ("fetchBytes absent", None, Some(FetchBytes::DEFAULT)),
-        1 => ("fetchBytes below MIN", Some(json!(min - 1)), Some(min - 1)),
-        2 => ("fetchBytes MIN", Some(json!(min)), Some(min)),
-        3 => ("fetchBytes MAX", Some(json!(max)), Some(max)),
-        4 => ("fetchBytes above MAX", Some(json!(max + 1)), Some(max + 1)),
-        5 => ("fetchBytes 0", Some(json!(0)), Some(0)),
-        6 => ("fetchBytes u64::MAX", Some(json!(u64::MAX)), Some(usize::MAX)),
-        7 => ("fetchBytes as text", Some(json!("4 MiB")), Some(min)),
-        8 => ("fetchBytes as text", Some(json!("512 MiB")), Some(max)),
-        9 => ("fetchBytes as text", Some(json!("1 TiB")), Some(1 << 40)),
-        _ => ("fetchBytes negative", Some(json!(-1)), None),
+/// A fetch size to try a client's arithmetic at: what a worker gives a source at least or at most, between, or far
+/// outside.
+fn fetch_bytes(rng: &mut Rng, cov: &mut Coverage) -> usize {
+    let (name, bytes) = match rng.below(5) {
+        0 => ("fetch size least", LEAST_FETCH_BYTES),
+        1 => ("fetch size most", MOST_FETCH_BYTES),
+        2 => (
+            "fetch size between",
+            LEAST_FETCH_BYTES + rng.below(MOST_FETCH_BYTES - LEAST_FETCH_BYTES),
+        ),
+        3 => ("fetch size 0", 0),
+        _ => ("fetch size usize::MAX", usize::MAX),
     };
     cov.reach(name);
-    let valid = bytes.is_some_and(|b| (min..=max).contains(&b));
-    (json, bytes, valid)
+    bytes
 }
 
 fn encoding(rng: &mut Rng, cov: &mut Coverage, json: &mut Value) -> (Encoding, bool) {
@@ -294,11 +285,7 @@ fn gen_kafka(rng: &mut Rng, cov: &mut Coverage, id: String) -> Gen {
     if let Some(s) = stop_json {
         json["stop"] = s;
     }
-    let (fetch_json, raw_fetch, fetch_valid) = fetch_bytes(rng, cov);
-    if let Some(f) = fetch_json {
-        json["fetchBytes"] = f;
-    }
-    invalid |= !fetch_valid;
+    let fetch = fetch_bytes(rng, cov);
     let (encoding, encoding_valid) = encoding(rng, cov, &mut json);
     invalid |= !encoding_valid;
     let mut literal = Vec::new();
@@ -328,14 +315,13 @@ fn gen_kafka(rng: &mut Rng, cov: &mut Coverage, id: String) -> Gen {
     Gen {
         field: "topics",
         invalid,
-        unparseable: raw_fetch.is_none(),
         bad_patterns,
         hub_patterns: Vec::new(),
         cluster: cluster_of(brokers),
         group: group.clone(),
         expect: KafkaSourceConfig {
             service: KafkaService::Kafka,
-            fetch_bytes: raw_fetch.unwrap_or_default(),
+            fetch_bytes: DEFAULT_FETCH_BYTES,
             brokers: brokers.to_string(),
             topics: topics.clone(),
             group_id: if group.is_empty() { "smeltr".to_string() } else { group },
@@ -351,7 +337,7 @@ fn gen_kafka(rng: &mut Rng, cov: &mut Coverage, id: String) -> Gen {
             avro: None,
         },
         topics,
-        raw_fetch,
+        fetch,
         encoding,
         id,
         json,
@@ -394,25 +380,20 @@ fn gen_event_hubs(rng: &mut Rng, cov: &mut Coverage, id: String) -> Gen {
     if let Some(s) = stop_json {
         json["stop"] = s;
     }
-    let (fetch_json, raw_fetch, fetch_valid) = fetch_bytes(rng, cov);
-    if let Some(f) = fetch_json {
-        json["fetchBytes"] = f;
-    }
-    invalid |= !fetch_valid;
+    let fetch = fetch_bytes(rng, cov);
     let (encoding, encoding_valid) = encoding(rng, cov, &mut json);
     invalid |= !encoding_valid;
     let brokers = brokers.unwrap_or_default();
     Gen {
         field: "eventHubs",
         invalid,
-        unparseable: raw_fetch.is_none(),
         bad_patterns: Vec::new(),
         hub_patterns,
         cluster: cluster_of(brokers),
         group: group.to_string(),
         expect: KafkaSourceConfig {
             service: KafkaService::EventHubs,
-            fetch_bytes: raw_fetch.unwrap_or_default(),
+            fetch_bytes: DEFAULT_FETCH_BYTES,
             brokers: brokers.to_string(),
             topics: hubs.clone(),
             group_id: group.to_string(),
@@ -425,7 +406,7 @@ fn gen_event_hubs(rng: &mut Rng, cov: &mut Coverage, id: String) -> Gen {
             avro: None,
         },
         topics: hubs,
-        raw_fetch,
+        fetch,
         encoding,
         id,
         json,
@@ -481,16 +462,14 @@ fn check_config(seed: u64, cov: &mut Coverage) -> Result<(), String> {
     let loaded = load_str(&text);
     let shown = || serde_json::to_string_pretty(&serde_json::from_str::<Value>(&text).unwrap()).unwrap();
 
-    // Out-of-range fetch sizes reach the client's own arithmetic too, as the loader would never pass them.
+    // Any fetch size reaches the client's own arithmetic, those a worker never gives included.
     for g in &gens {
-        if let Some(fetch_bytes) = g.raw_fetch {
-            let config = KafkaSourceConfig {
-                fetch_bytes,
-                ..g.expect.clone()
-            };
-            let _ = client_config(&config, None, &Default::default());
-            let _ = Slot::new(&config, 0);
-        }
+        let config = KafkaSourceConfig {
+            fetch_bytes: g.fetch,
+            ..g.expect.clone()
+        };
+        let _ = client_config(&config, None, &Default::default(), 1);
+        let _ = Slot::new(&config, 0, 1);
     }
 
     match (&loaded, valid) {
@@ -504,9 +483,7 @@ fn check_config(seed: u64, cov: &mut Coverage) -> Result<(), String> {
             ));
         }
     }
-    if let Err(e) = &loaded
-        && !gens.iter().any(|g| g.unparseable)
-    {
+    if let Err(e) = &loaded {
         let LoadError::Validation(errors) = e else {
             return Err(format!("refused, and not by validation: {e}\n{}", shown()));
         };
@@ -565,7 +542,7 @@ fn check_config(seed: u64, cov: &mut Coverage) -> Result<(), String> {
             return Err(format!("{:?} loads as\n{k:?}\nnot\n{e:?}\n{}", g.id, shown()));
         }
         if k.service == KafkaService::Kafka
-            && let Err(e) = client_config(k, loaded.tls.as_ref(), &Default::default())
+            && let Err(e) = client_config(k, loaded.tls.as_ref(), &Default::default(), 1)
         {
             return Err(format!("{:?} loads and its client cannot be configured: {e}", g.id));
         }
@@ -671,7 +648,7 @@ struct World {
 fn source_config(brokers: &str, group: &str, topics: &[String]) -> KafkaSourceConfig {
     KafkaSourceConfig {
         service: KafkaService::Kafka,
-        fetch_bytes: FetchBytes::DEFAULT,
+        fetch_bytes: DEFAULT_FETCH_BYTES,
         brokers: brokers.to_string(),
         topics: topics.to_vec(),
         group_id: group.to_string(),
@@ -829,7 +806,7 @@ impl World {
                 }
             },
             None => {
-                let slot = Arc::new(Slot::new(&config, self.seq));
+                let slot = Arc::new(Slot::new(&config, self.seq, 1));
                 self.seq += 1;
                 routes.attach(&slot);
                 slot
@@ -864,7 +841,7 @@ impl World {
 
     /// `attach` for a configuration that loaded, on bare routes.
     fn attach_bare(&mut self, n: usize, config: &KafkaSourceConfig) -> Result<(), String> {
-        let slot = Arc::new(Slot::new(config, self.seq));
+        let slot = Arc::new(Slot::new(config, self.seq, 1));
         self.seq += 1;
         self.nodes[n].routes.attach(&slot);
         self.sources.push(Source {

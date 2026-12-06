@@ -1,7 +1,6 @@
 //! The OTLP destination (`io::otlp::export` over `io::http`) between two of smeltr's own OTLP receivers: what one
 //! receiver takes, carried through a pipeline that keeps its resource and scope, arrives at the other as it was.
 
-use std::borrow::Cow;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
@@ -334,8 +333,8 @@ fn a_row_of_no_resource_lands_and_a_row_otlp_cannot_take_is_refused() {
         row(&format!(r#"{{"traceId":"{TRACE}","spanId":"short"}}"#)),
     ];
     let delivered = std::thread::spawn(move || {
-        let mut d = HttpDestinationBuilder::new(Otlp::new(&config)).with_senders(vec![transport], 1);
-        d.send(0, Cow::Owned(rows)).map(|(_, refused)| refused)
+        let d = HttpDestinationBuilder::new(Otlp::new(&config)).with_senders(vec![transport], 1);
+        d.send(0, &rows)
     });
     let arrived = read(Signal::Traces, &take(&mut second, Signal::Traces, 1));
     let refused = delivered.join().unwrap().expect("delivers");

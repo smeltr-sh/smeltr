@@ -113,7 +113,7 @@ pub const CATALOG: &[Route] = &[
         method: "PUT",
         path: "/api/areas/:area/lookups",
         what: "Replace the area's lookup tables on a branch; a CSV table may carry its file's new text. Query: branch.",
-        body: "({ id, type: 'csv', path, delimiter, headers? } | { id, type: 'inline', headers, rows } | { id, type: 'mmdb', path }) & { contents?: string }[]",
+        body: "({ id, type: 'csv', path, delimiter } | { id, type: 'inline', headers, rows } | { id, type: 'mmdb', path }) & { contents?: string }[]",
     },
     Route {
         method: "PUT",
@@ -400,6 +400,12 @@ pub const CATALOG: &[Route] = &[
         what: "What an MMDB lookup file says about itself, and the record for ip when given. Query: branch, path, ip, at.",
         body: "",
     },
+    Route {
+        method: "GET",
+        path: "/api/areas/:area/lookups/columns",
+        what: "The columns a lookup step can read from a lookup file: a CSV's header row, or the paths an MMDB file's records give a value at. Query: branch, path, type (csv | mmdb), delimiter (csv, default ','), at.",
+        body: "",
+    },
     // -- tests --
     Route {
         method: "GET",
@@ -508,7 +514,7 @@ pub const CATALOG: &[Route] = &[
     Route {
         method: "GET",
         path: "/api/health",
-        what: "Each worker thread's last heartbeat, as `threads`, in the groups the caller views, and `silentAfterMs`, how long a worker may go unheard before it is silent. No query.",
+        what: "Each worker thread's last heartbeat, as `threads`, in the groups the caller views, and `silentAfterMs`, how long a worker may go without a heartbeat before it is silent. No query.",
         body: "",
     },
     Route {
@@ -551,7 +557,7 @@ pub const CATALOG: &[Route] = &[
     Route {
         method: "GET",
         path: "/api/workers",
-        what: "The worker roster, as `workers`: every worker for an administrator, and for anyone else those heartbeating in a group they view. No query.",
+        what: "The worker roster, as `workers`, each with its `status` and its `threads`: every worker for an administrator, and for anyone else those heartbeating in a group they view; and `silentAfterMs`, how long a worker may go without a heartbeat before it is silent. No query.",
         body: "",
     },
     Route {
@@ -925,19 +931,19 @@ pub const CATALOG: &[Route] = &[
         method: "DELETE",
         path: "/api/settings/tls/rotation",
         what: "Abandon an open authority rotation. No query.",
-        body: "",
+        body: "{ incoming: string (the open rotation's incoming fingerprint, from /api/settings/tls) }",
     },
     Route {
         method: "POST",
         path: "/api/settings/tls/rotation/cutover",
         what: "Sign under the incoming authority now; workers without it stop verifying. No query.",
-        body: "",
+        body: "{ incoming: string (the open rotation's incoming fingerprint, from /api/settings/tls) }",
     },
     Route {
         method: "PUT",
         path: "/api/settings/tls/rotation/deadline",
         what: "Move when an open rotation cuts over without waiting for the fleet. No query.",
-        body: "{ deadlineMillis: number (after now, no later than the rotation can wait) }",
+        body: "{ incoming: string (as for cutover), deadlineMillis: number (after now, no later than the rotation can wait) }",
     },
     // -- secrets --
     Route {

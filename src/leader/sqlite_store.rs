@@ -2549,12 +2549,27 @@ impl Store {
             .optional()?)
     }
 
-    /// The turns of `conversation_id`, in the order said, as [`Store::append_turn`] was given them.
-    pub fn turns_of(&self, conversation_id: &str) -> Result<Vec<String>, StoreError> {
+    /// The turns of `conversation_id` from turn `from`, counted from 0, up to before turn `to`, or to the last turn
+    /// without `to`, in the order [`Store::append_turn`] was given them, and how many it holds in all. Only those
+    /// turns are read, so a caller that holds the earlier ones pays for the new ones alone.
+    pub fn turns_of(&self, id: &str, from: usize, to: Option<usize>) -> Result<(Vec<String>, usize), StoreError> {
         let conn = self.conn();
-        let mut stmt = conn.prepare("SELECT turn FROM agent_turns WHERE conversation_id = ?1 ORDER BY seq")?;
-        let rows = stmt.query_map((conversation_id,), |row| row.get(0))?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let held: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM agent_turns WHERE conversation_id = ?1",
+            (id,),
+            |r| r.get(0),
+        )?;
+        // A turn's `seq` is its place counted from 1: `append_turn` gives each the next, and nothing removes a turn
+        // alone, so `seq > from` skips exactly `from` turns.
+        let mut stmt = conn.prepare(
+            "SELECT turn FROM agent_turns WHERE conversation_id = ?1 AND seq > ?2 AND (?3 IS NULL OR seq <= ?3)
+             ORDER BY seq",
+        )?;
+        let place = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
+        let read = stmt
+            .query_map(rusqlite::params![id, place(from), to.map(place)], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        Ok((read, usize::try_from(held).unwrap_or(0)))
     }
 
     /// Add `turn` after the last of `conversation_id`'s, and mark it touched `at`. False when there is no such
@@ -5475,6 +5490,18 @@ mod tests {
             })
         };
         assert_eq!(turns.len(), 9);
+        let places: Vec<i64> = conn
+            .prepare("SELECT seq FROM agent_turns WHERE conversation_id = 'c' ORDER BY seq")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            places,
+            (1..=9).collect::<Vec<i64>>(),
+            "each turn's seq stays its place, counted from 1"
+        );
         let summaries: i64 = conn
             .query_row(
                 "SELECT count(*) FROM agent_turns WHERE json_type(turn, '$.Answered.summary') IS NOT NULL",
@@ -6070,7 +6097,12 @@ mod tests {
         assert!(s.append_turn("c_old", "first", 30).unwrap());
         assert!(s.append_turn("c_old", "second", 40).unwrap());
         assert!(!s.append_turn("c_gone", "x", 40).unwrap());
-        assert_eq!(s.turns_of("c_old").unwrap(), ["first", "second"]);
+        assert_eq!(s.turns_of("c_old", 0, None).unwrap().0, ["first", "second"]);
+        assert!(s.append_turn("c_old", "third", 50).unwrap());
+        let read = |from, to| s.turns_of("c_old", from, to).unwrap();
+        assert_eq!(read(1, None), (vec!["second".to_string(), "third".to_string()], 3));
+        assert_eq!(read(1, Some(2)).0, ["second"]);
+        assert_eq!(read(5, Some(9)), (vec![], 3), "a range past the last reads nothing");
         let listed: Vec<String> = s
             .conversations_of("u_admin")
             .unwrap()
@@ -6082,7 +6114,7 @@ mod tests {
         assert_eq!(s.delete_conversations_untouched_since(25).unwrap(), 1);
         assert!(s.conversation("c_new").unwrap().is_none());
         assert!(s.delete_conversation("c_old").unwrap());
-        assert!(s.turns_of("c_old").unwrap().is_empty());
+        assert!(s.turns_of("c_old", 0, None).unwrap().0.is_empty());
     }
 
     #[test]

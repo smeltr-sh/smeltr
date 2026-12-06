@@ -1039,7 +1039,7 @@ mod tests {
                         .unwrap();
                     took(&dir, &earlier, &issued, now()).unwrap();
                     // Rotated to, since the leader's own root was in force: cut over so it is served.
-                    tls::cut_over(&dir, names(), A_YEAR).unwrap();
+                    tls::cut_over(&dir, &tls::tests::open_incoming(&dir), names(), A_YEAR).unwrap();
                     assert_eq!(source(&dir).unwrap(), Source::Acme);
                     // The authority under test is that same one for a renewal, or another for a switch.
                     if rng.chance(2) {
@@ -1139,7 +1139,7 @@ mod tests {
             if renews(&state(&dir)?, now()) {
                 return Err("a renewal is due the moment a certificate is ordered".to_string());
             }
-            tls::cut_over(&dir, names(), A_YEAR)?;
+            tls::cut_over(&dir, &tls::tests::open_incoming(&dir), names(), A_YEAR)?;
             if source(&dir)? != Source::Acme {
                 return Err(format!("served, the certificate reads as {:?}", source(&dir)?));
             }
@@ -1309,7 +1309,7 @@ mod tests {
             .block_on(order(&dir, &ordered, &earlier, &proving, &names(), &[]))
             .unwrap();
         took(&dir, &ordered, &issued, now()).unwrap();
-        tls::cut_over(&dir, names(), A_YEAR).unwrap();
+        tls::cut_over(&dir, &tls::tests::open_incoming(&dir), names(), A_YEAR).unwrap();
         let served = issued.certificate;
         let renewal = order_and_abandon(&dir, &issuer("later", port), &proving);
         assert_eq!(renewal.not_after_millis, Some(served.not_after_millis));
@@ -1337,7 +1337,7 @@ mod tests {
             .block_on(order(&dir, &first, &earlier, &proving, &names(), &[]))
             .unwrap();
         took(&dir, &first, &issued, now()).unwrap();
-        tls::cut_over(&dir, names(), A_YEAR).unwrap();
+        tls::cut_over(&dir, &tls::tests::open_incoming(&dir), names(), A_YEAR).unwrap();
         open_rotation(&dir);
         let before = state(&dir).unwrap();
 
@@ -1374,7 +1374,7 @@ mod tests {
                 .unwrap();
             took(&dir, &ordered, &issued, now()).unwrap();
             if issued.rotates {
-                tls::cut_over(&dir, names(), A_YEAR).unwrap();
+                tls::cut_over(&dir, &tls::tests::open_incoming(&dir), names(), A_YEAR).unwrap();
             }
             let (_, chain, _) = crate::leader::newest_certificate(store.as_ref(), ENTRY)
                 .unwrap()

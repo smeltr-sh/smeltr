@@ -8,8 +8,8 @@
 //! request is checked for the principal, its secret and Azure Monitor's scope, and every ingestion request for its
 //! target, its body's type and encoding, a token the endpoint issued, and its body, decompressed, item for item. The
 //! service answers each ingestion request at random as Azure Monitor does: a 204 lands every row the request carried, a
-//! 429 or a 5xx is sent again whole, a 400 or a 413 is split until the row at fault is alone, and a 401, 403 or 404
-//! stalls the destination naming the status. Every row lands exactly once or comes back refused. One the save refuses
+//! 429 or a 5xx is sent again whole, a 400 or a 413 is split until the row at fault is alone, a 401, 403 or 404
+//! refuses every row naming the status, and a 501 stalls the destination naming it. Every row lands exactly once or comes back refused. One the save refuses
 //! is refused on the setting that was broken. Any other change to its JSON may be refused, and never panics.
 //!
 //! Live, the same draws, pointed at a real data collection rule and signed in as a real service principal
@@ -78,11 +78,9 @@ const OPTIONS: &[&str] = &[
     "tls.trustedAuthorities",
     "inFlight",
     "maxRequestBytes",
-    "bufferBytes",
     "stallAfterSecs",
     "batches.several",
     "requests.several",
-    "row.padded",
     "row.unfit",
     "token.renewed",
     "answer.204",
@@ -90,6 +88,8 @@ const OPTIONS: &[&str] = &[
     "answer.retryAfter",
     "answer.split",
     "answer.stall",
+    "answer.refusedWhole",
+    "answer.signInRefused",
     "broken.endpoint.blank",
     "broken.endpoint.path",
     "broken.ruleId",
@@ -101,7 +101,6 @@ const OPTIONS: &[&str] = &[
     "broken.certificate",
     "broken.inFlight",
     "broken.maxRequestBytes",
-    "broken.bufferBytes",
     "broken.stallAfterSecs",
     "mangled",
 ];
@@ -248,7 +247,7 @@ fn draw(rng: &mut Rng, cov: &mut Reached, target: Target, stored: &mut String) -
     draw
 }
 
-/// Request size, buffer and senders are drawn together.
+/// Request size and senders.
 fn draw_limits(rng: &mut Rng, cov: &mut Reached, d: &mut Map<String, Value>) {
     if rng.chance(2) {
         cov.reach("maxRequestBytes");
@@ -256,10 +255,6 @@ fn draw_limits(rng: &mut Rng, cov: &mut Reached, d: &mut Map<String, Value>) {
             "maxRequestBytes".into(),
             json!(rng.pick(&[4 * KIB, 16 * KIB, 256 * KIB, MIB])),
         );
-    }
-    if rng.chance(2) {
-        cov.reach("bufferBytes");
-        d.insert("bufferBytes".into(), json!(rng.pick(&[4 * MIB, 16 * MIB, 64 * MIB])));
     }
     if rng.chance(2) {
         cov.reach("inFlight");
@@ -282,7 +277,6 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> &'static str 
         "certificate",
         "inFlight",
         "maxRequestBytes",
-        "bufferBytes",
         "stallAfterSecs",
     ];
     if principal {
@@ -380,10 +374,6 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> &'static str 
                 json!(rng.pick(&[0, 4 * KIB - 1, MIB + 1, 5 * MIB])),
             );
             "maxRequestBytes"
-        }
-        "bufferBytes" => {
-            d.insert("bufferBytes".into(), json!(rng.pick(&[0, 4 * MIB - 1, 1024 * MIB + 1])));
-            "bufferBytes"
         }
         "stallAfterSecs" => {
             d.insert("stallAfterSecs".into(), json!(rng.pick(&[0, 3601, 86_400])));
@@ -540,8 +530,6 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) ->
     let size = |key: &str, default: usize| d.get(key).map_or(default, |v| v.as_u64().unwrap() as usize);
     let request = size("maxRequestBytes", MIB);
     expect("maxRequestBytes", request.to_string(), h.max_request_bytes.to_string());
-    let buffer = size("bufferBytes", 64 * MIB);
-    expect("bufferBytes", buffer.to_string(), loaded.buffer_bytes.to_string());
     expect("inFlight", size("inFlight", 4).to_string(), h.in_flight.to_string());
     expect(
         "stallAfterSecs",
@@ -574,7 +562,7 @@ fn text(rng: &mut Rng, len: usize, live: bool) -> String {
 }
 
 /// The row `id`, carrying its tag in `Tag`, a column a live table has.
-fn row(rng: &mut Rng, cov: &mut Reached, run: &str, id: Id, big: bool, live: bool) -> OwnedRecord {
+fn row(rng: &mut Rng, run: &str, id: Id, big: bool, live: bool) -> OwnedRecord {
     let tag = format!("{run}b{}r{}", id.0, id.1);
     let len = if big { 300 + rng.below(1200) } else { rng.below(24) };
     let body = serde_json::to_string(&json!({
@@ -583,18 +571,8 @@ fn row(rng: &mut Rng, cov: &mut Reached, run: &str, id: Id, big: bool, live: boo
         "Message": text(rng, len, live),
     }))
     .unwrap();
-    let value = if !live && rng.chance(4) {
-        cov.reach("row.padded");
-        format!(
-            "{}{body}{}",
-            rng.pick(&[" ", "\n", "\t "]),
-            rng.pick(&["\n", "\r\n", " "])
-        )
-    } else {
-        body
-    };
     OwnedRecord {
-        value: value.into_bytes(),
+        value: body.into_bytes(),
         payload: Payload::Record,
         ..OwnedRecord::default()
     }
@@ -620,14 +598,14 @@ fn batches_for(
             let rows = if big { 8 + rng.below(24) } else { 1 + rng.below(12) };
             (0..rows)
                 .map(|at| {
-                    let mut row = row(rng, cov, run, (batch, at), big, live);
+                    let mut row = row(rng, run, (batch, at), big, live);
                     if unfit && rng.chance(5) {
                         cov.reach("row.unfit");
                         row.unfit = Some("nested too deep".to_string());
                     }
                     let poison = poison && row.unfit.is_none() && rng.chance(5);
                     Sent {
-                        item: row.value.trim_ascii().to_vec(),
+                        item: row.value.clone(),
                         refused: row.unfit.clone(),
                         row,
                         poison,
@@ -652,8 +630,10 @@ struct Script {
     /// Whether some requests are asked for again, each body once.
     retry: bool,
     retried: BTreeSet<Vec<u8>>,
-    /// The status that stalls the destination, given to every ingestion request.
+    /// The status that stalls the destination, or with a 4xx refuses every row, given to every ingestion request, or
+    /// to every sign-in when `sign_in_refused`.
     stall: Option<u16>,
+    sign_in_refused: bool,
     /// The lifetime of each token the service issues: under a minute, each is renewed before its next use.
     expires_in: u64,
     /// Each token request's form.
@@ -668,6 +648,12 @@ impl Answers for Script {
         if seen.target.ends_with("/oauth2/v2.0/token") {
             self.token_requests
                 .push((seen.target.clone(), String::from_utf8_lossy(&seen.body).into_owned()));
+            if let Some(status) = self.stall.filter(|_| self.sign_in_refused) {
+                let body = json!({"error": "invalid_client", "error_description": format!("answered {status}")});
+                let headers = vec![("Content-Type".into(), "application/json".into())];
+                let body = body.to_string();
+                return Answer { status, headers, body };
+            }
             let token = format!("token-{}", self.token_requests.len());
             let body = json!({"token_type": "Bearer", "access_token": token, "expires_in": self.expires_in});
             return Answer {
@@ -724,7 +710,7 @@ impl Script {
 
 fn build(d: &DestinationConfig, secrets: &HeldSecrets) -> Result<Box<dyn Destination>, IoError> {
     let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
-    smeltr::io::build_destination(d, metrics, secrets, None)
+    smeltr::io::build_destination(d, &crate::harness::queue_account(), metrics, secrets, None)
 }
 
 /// The rows each request carried, by how many requests landed each, and how many requests carried each batch.
@@ -811,8 +797,8 @@ fn check_requests(
         }
     }
     // A token kept for its lifetime is asked for once; one renewed before each use, for every request. A token
-    // refused is asked for again.
-    if script.log.iter().any(|(_, _, status)| *status == 401) {
+    // refused, or a sign-in refused, is asked for again.
+    if script.sign_in_refused || script.log.iter().any(|(_, _, status)| *status == 401) {
         return Ok((landed, requests));
     }
     if script.expires_in > 60 && issued > 1 {
@@ -913,7 +899,8 @@ fn offline_seed(seed: u64, reached: &mut Reached) -> Result<(), String> {
     let poison = rng.chance(5);
     let unfit = rng.chance(5);
     let sent = batches_for(&mut rng, reached, c, &format!("s{seed}"), poison, unfit, false);
-    let stall = rng.chance(12).then(|| *rng.pick(&[401, 403, 404]));
+    let stall = rng.chance(12).then(|| *rng.pick(&[401, 403, 404, 501]));
+    let sign_in_refused = stall.is_some() && rng.chance(3);
     let renew = rng.chance(6);
     if renew {
         reached.reach("token.renewed");
@@ -933,9 +920,10 @@ fn offline_seed(seed: u64, reached: &mut Reached) -> Result<(), String> {
         seed,
         split: if poison { *rng.pick(&[400, 413]) } else { 0 },
         // Each costs a backoff, so they are kept rare.
-        retry: rng.chance(24),
+        retry: rng.chance(12),
         retried: BTreeSet::new(),
         stall,
+        sign_in_refused,
         expires_in: if renew { 30 } else { 3600 },
         token_requests: Vec::new(),
         log: Vec::new(),
@@ -955,16 +943,44 @@ fn offline_seed(seed: u64, reached: &mut Reached) -> Result<(), String> {
     let sends = sent.iter().flatten().any(|s| s.refused.is_none());
     if let Some(status) = stall.filter(|_| sends) {
         check_requests(c, &draw.destination, &secret, &sent, &script).map_err(context)?;
-        reached.reach("answer.stall");
-        let e = match delivered {
-            Ok(_) => return Err(context(format!("answered {status}, and did not stall"))),
-            Err(e) => e,
+        // A 4xx stays refused until someone changes the destination or the rule, so it refuses every row; any other
+        // status stalls the destination.
+        let refuses = (400..500).contains(&status);
+        let says = match sign_in_refused {
+            true => format!("refused the sign-in ({status})"),
+            false => format!("HTTP {status}"),
         };
-        if !e.contains(&format!("HTTP {status}")) {
-            return Err(context(format!("answered {status}, stalled saying {e:?}")));
+        let said = match delivered {
+            Ok(refused) if refuses => {
+                reached.reach(if sign_in_refused {
+                    "answer.signInRefused"
+                } else {
+                    "answer.refusedWhole"
+                });
+                if refused.iter().map(Vec::len).ne(sent.iter().map(Vec::len)) {
+                    return Err(context(format!("answered {status}, and refused only {refused:?}")));
+                }
+                let reasons: Vec<String> = refused.concat().into_iter().map(|r| r.reason).collect();
+                // A row refused before it went says why it was.
+                reasons.into_iter().filter(|r| r.contains(&says)).collect()
+            }
+            Err(e) if !refuses => {
+                reached.reach("answer.stall");
+                vec![e]
+            }
+            Ok(_) => return Err(context(format!("answered {status}, and did not stall"))),
+            Err(e) => return Err(context(format!("answered {status}, and stalled: {e}"))),
+        };
+        if said.is_empty() {
+            return Err(context(format!("answered {status}, and no row says so")));
         }
-        if e.contains(&secret) || e.contains("token-") {
-            return Err(context(format!("the stall shows a credential: {e}")));
+        for e in said {
+            if !e.contains(&says) {
+                return Err(context(format!("answered {status}, saying {e:?}")));
+            }
+            if e.contains(&secret) || e.contains("token-") {
+                return Err(context(format!("answered {status}, showing a credential: {e}")));
+            }
         }
         return Ok(());
     }
@@ -1003,7 +1019,6 @@ fn live_options() -> Vec<&'static str> {
                     "secret.workerLocal",
                     "secret.workerLocalUnset",
                     "signIn.authEndpointSlash",
-                    "row.padded",
                     "token.renewed",
                 ]
                 .contains(o))
@@ -1011,13 +1026,14 @@ fn live_options() -> Vec<&'static str> {
         .collect()
 }
 
-/// A name no earlier run used.
-fn unique() -> String {
+/// A name no earlier run used. The seed in the name keeps the names of two seeds that start within one tick of the
+/// clock apart.
+fn unique(seed: u64) -> String {
     let n = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    format!("sf{n:x}")
+    format!("sf{n:x}s{seed}")
 }
 
 /// Every `Message` the rule's table holds under a tag starting with `run`, by tag. Asked until each of `tags` is
@@ -1079,7 +1095,7 @@ fn live_log_analytics_fuzz() {
     };
     destination::run(0..LIVE_SEEDS, live_options(), |seed, reached| {
         let mut rng = Rng::seeded(seed);
-        let run = unique();
+        let run = unique(seed);
         let mut stored = String::new();
         let draw = draw(&mut rng, reached, Target::Live(&s), &mut stored);
         let json = bundle(&draw).to_string();

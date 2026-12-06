@@ -23,8 +23,15 @@
   import LineBreakerField from './LineBreakerField.svelte';
   import SqlSourceFields from './SqlSourceFields.svelte';
   import AvroRead from './AvroRead.svelte';
-  import BytesInput from './BytesInput.svelte';
-  import { headerValueRefusal, tlsSet } from './http';
+  import LimitedInput from './LimitedInput.svelte';
+  import {
+    headerRefusal,
+    headerValueRefusal,
+    httpSignIn,
+    tlsSet,
+    type HttpApiSource,
+    type HttpSignIn,
+  } from './http';
   import { validationContext } from './validation.svelte';
   import {
     currentScope,
@@ -40,8 +47,7 @@
   } from './api';
   import { brokersWarning, SECTION_PROPS } from './kafka';
   import { fromLocalInput, toLocalInput } from './time';
-  import { numberOrUnset } from './page';
-  import { byteCount, exactBytes } from './bytes';
+  import { exactBytes } from './bytes';
   import {
     DEFAULT_LEVEL,
     LEVELS,
@@ -101,7 +107,6 @@
       hasProps(s) ||
       (s.type === 'kafka' && (s.groupId ?? '') !== '') ||
       (s.type === 'eventHubs' && accessModified('eventHubs', s)) ||
-      byteCount(s.fetchBytes, LIMITS.fetchBytes.default) !== LIMITS.fetchBytes.default ||
       (s.encoding ?? 'auto') !== 'auto'
     );
   }
@@ -198,15 +203,6 @@
     }
   }
 
-  /** How an HTTP API source signs in: with only its headers, or as an OAuth app proven by a secret or a key. */
-  type HttpSignIn = 'none' | 'secret' | 'key';
-  type HttpApiSource = Extract<SourceDto, { type: 'httpApi' }>;
-  const httpSignIn = (s: HttpApiSource): HttpSignIn =>
-    s.privateKey !== undefined
-      ? 'key'
-      : s.clientId !== undefined || s.clientSecret !== undefined
-        ? 'secret'
-        : 'none';
   /** Switching keeps only what both ways take, so the load never sees a secret beside a key. */
   function setHttpSignIn(s: SourceDto, how: HttpSignIn) {
     if (s.type !== 'httpApi') return;
@@ -258,15 +254,6 @@
       (s.encoding ?? 'auto') !== 'auto' ||
       (s.visibilitySecs ?? LIMITS.visibilitySecs.default) !== LIMITS.visibilitySecs.default
     );
-  }
-
-  /** A whole number within `limit`'s bounds, or unset when the input is empty. */
-  function bounded(
-    input: HTMLInputElement,
-    limit: { min: number; max: number },
-  ): number | undefined {
-    const n = numberOrUnset(input);
-    return n === undefined ? undefined : Math.min(limit.max, Math.max(limit.min, Math.round(n)));
   }
 
   /** The consumer group a Kafka source with a blank group id reads as. */
@@ -374,15 +361,10 @@
         {#snippet help()}
           How many bytes of each message come before its length.
         {/snippet}
-        <input
-          type="number"
-          min="0"
-          placeholder="0"
-          value={prefix.offset ?? ''}
-          oninput={(e) => {
-            const n = numberOrUnset(e.currentTarget);
-            prefix.offset = n === undefined || n <= 0 ? undefined : Math.round(n);
-          }}
+        <LimitedInput
+          value={prefix.offset}
+          limit={{ min: 0, default: 0 }}
+          onchange={(n) => (prefix.offset = n)}
         />
       </Field>
       <Field field="lengthPrefix" label="byte order">
@@ -425,14 +407,11 @@
         {#snippet help()}
           How many bytes every record is.
         {/snippet}
-        <input
-          type="number"
-          min="1"
-          value={source.fixedBytes ?? ''}
-          oninput={(e) => {
-            const n = numberOrUnset(e.currentTarget);
-            source.fixedBytes = n !== undefined && n >= 1 ? Math.round(n) : undefined;
-          }}
+        <LimitedInput
+          required
+          value={source.fixedBytes}
+          limit={{ min: 1 }}
+          onchange={(n) => (source.fixedBytes = n)}
         />
       </Field>
     </Nested>
@@ -522,11 +501,10 @@
     {#snippet help()}
       Seconds from the start of one poll to the start of the next.
     {/snippet}
-    <input
-      type="number"
-      min={LIMITS.pollIntervalSecs.min}
-      value={source.pollIntervalSecs ?? LIMITS.pollIntervalSecs.default}
-      oninput={(e) => (source.pollIntervalSecs = bounded(e.currentTarget, LIMITS.pollIntervalSecs))}
+    <LimitedInput
+      value={source.pollIntervalSecs}
+      limit={LIMITS.pollIntervalSecs}
+      onchange={(n) => (source.pollIntervalSecs = n)}
     />
   </Field>
 {/snippet}
@@ -592,7 +570,8 @@
       credentialName: 'Authorization',
     }}
     {secrets}
-    refusal={(_key, _credential, val) => (val === undefined ? undefined : headerValueRefusal(val))}
+    refusal={(key, _credential, val) =>
+      headerRefusal(key, source) ?? (val === undefined ? undefined : headerValueRefusal(val))}
   >
     {#snippet literalHelp()}
       Sent with every request, by name and value, committed to the config repo.
@@ -673,15 +652,10 @@
           How far before the last poll's start the since parameter asks from, for an API that
           records events late. What falls in the overlap is read twice.
         {/snippet}
-        <input
-          type="number"
-          min="0"
-          value={source.sinceOverlapSecs ?? 0}
-          oninput={(e) => {
-            if (source.type !== 'httpApi') return;
-            const n = numberOrUnset(e.currentTarget);
-            source.sinceOverlapSecs = n === undefined || n <= 0 ? undefined : Math.round(n);
-          }}
+        <LimitedInput
+          value={source.sinceOverlapSecs}
+          limit={{ min: 0, default: 0 }}
+          onchange={(n) => source.type === 'httpApi' && (source.sinceOverlapSecs = n)}
         />
       </Field>
     {/if}
@@ -1002,15 +976,11 @@
       The port it listens on. Every worker of the group binds it, so no two receivers share one, but
       OTLP receivers of different signals may, and a UDP port is not the TCP port of that number.
     {/snippet}
-    <input
-      type="number"
-      min="1"
-      max="65535"
+    <LimitedInput
       value={source.port}
-      oninput={(e) => {
-        const n = bounded(e.currentTarget, { min: 1, max: 65535 });
-        if (n !== undefined) source.port = n;
-      }}
+      limit={{ min: 1, max: 65535 }}
+      required
+      onchange={(n) => (source.port = n)}
     />
   </Field>
   {#if source.type === 'otlpReceiver'}
@@ -1167,19 +1137,18 @@
     >
       {#snippet help()}
         {#if source.type === 's2sReceiver'}
-          The largest frame it reads, and the most one record holds, at most
-          {exactBytes(LIMITS.receiverRequestBytes.max)}.
+          The largest frame it reads, and the most one record holds.
         {:else if source.type === 'socketReceiver'}
-          The largest message it keeps, at most {exactBytes(LIMITS.receiverRequestBytes.max)}. A
-          larger one is cut to this size.
+          The largest message it keeps. A larger one is cut to this size.
         {:else}
-          The largest request body it reads, at most {exactBytes(LIMITS.receiverRequestBytes.max)}.
-          A larger one is refused, and a body sent as gzip is held to it as it inflates.
+          The largest request body it reads. A larger one is refused, and a body sent as gzip is
+          held to it as it inflates.
         {/if}
       {/snippet}
-      <BytesInput
+      <LimitedInput
+        bytes
         value={source.maxRequestBytes}
-        fallback={LIMITS.receiverRequestBytes.default}
+        limit={LIMITS.receiverRequestBytes}
         onchange={(n) => (source.maxRequestBytes = n)}
       />
     </Field>
@@ -1243,13 +1212,11 @@
       one is closed. Empty, it may hold as many as the worker's open-file limit leaves room for,
       shared with the worker's other receivers.
     {/snippet}
-    <input
-      type="number"
-      min={LIMITS.maxConnections.min}
-      max={LIMITS.maxConnections.max}
-      value={source.maxConnections ?? ''}
+    <LimitedInput
+      value={source.maxConnections}
+      limit={LIMITS.maxConnections}
       placeholder="as the worker allows"
-      oninput={(e) => (source.maxConnections = bounded(e.currentTarget, LIMITS.maxConnections))}
+      onchange={(n) => (source.maxConnections = n)}
     />
   </Field>
   <Field optional field="maxConnectionsPerSender" label="max connections per sender">
@@ -1260,17 +1227,11 @@
       comes from one address, so this limits them all together: set it only against a sender that
       takes the room others need.
     {/snippet}
-    <input
-      type="number"
-      min="1"
-      max={source.maxConnections ?? LIMITS.maxConnections.max}
-      value={source.maxConnectionsPerSender ?? ''}
+    <LimitedInput
+      value={source.maxConnectionsPerSender}
+      limit={{ min: 1, max: source.maxConnections ?? LIMITS.maxConnections.max }}
       placeholder="no limit"
-      oninput={(e) =>
-        (source.maxConnectionsPerSender = bounded(e.currentTarget, {
-          min: 1,
-          max: source.maxConnections ?? LIMITS.maxConnections.max,
-        }))}
+      onchange={(n) => (source.maxConnectionsPerSender = n)}
     />
   </Field>
   <Field optional field="idleTimeoutSecs" label="idle timeout seconds">
@@ -1279,16 +1240,11 @@
       idle connection stays open as long as there is room. Some senders lose the first message they
       write to a connection the receiver closed.
     {/snippet}
-    <input
-      type="number"
-      min="1"
-      value={source.idleTimeoutSecs ?? ''}
+    <LimitedInput
+      value={source.idleTimeoutSecs}
+      limit={{ min: 1 }}
       placeholder="none"
-      oninput={(e) =>
-        (source.idleTimeoutSecs = bounded(e.currentTarget, {
-          min: 1,
-          max: Number.MAX_SAFE_INTEGER,
-        }))}
+      onchange={(n) => (source.idleTimeoutSecs = n)}
     />
   </Field>
 {/snippet}
@@ -1320,20 +1276,6 @@
           <input type="text" bind:value={source.groupId} placeholder={defaultGroupId()} />
         </Field>
       {/if}
-      <Field optional field="fetchBytes" label="fetch buffer">
-        {#snippet help()}
-          The most fetched but not yet processed data this source holds on a worker, across all its
-          partitions. Left empty, the worker sizes it from its memory.
-        {/snippet}
-        <BytesInput
-          value={source.fetchBytes}
-          fallback={LIMITS.fetchBytes.default}
-          auto
-          onchange={(n) => {
-            if (isStream(source)) source.fetchBytes = n;
-          }}
-        />
-      </Field>
       {@render encodingField(source)}
       {#if source.type === 'kafka'}
         <KafkaPropsEditor value={source} {secrets} {kafka} hasTls={tlsSet(source)} />
@@ -1412,12 +1354,10 @@
           How long a received message stays hidden from every other worker. A worker that dies
           holding one hands it on after this long. At most {limit.max}.
         {/snippet}
-        <input
-          type="number"
-          min={limit.min}
-          max={limit.max}
-          value={source.visibilitySecs ?? limit.default}
-          oninput={(e) => (source.visibilitySecs = bounded(e.currentTarget, limit))}
+        <LimitedInput
+          value={source.visibilitySecs}
+          {limit}
+          onchange={(n) => (source.visibilitySecs = n)}
         />
       </Field>
       {#if source.type === 'azureBlobQueue'}
@@ -1426,15 +1366,10 @@
             Times a message is received before it is moved to the queue named after this one with
             <code>-poison</code> added.
           {/snippet}
-          <input
-            type="number"
-            min={LIMITS.maxDeliveries.min}
-            max={LIMITS.maxDeliveries.max}
-            value={source.maxDeliveries ?? LIMITS.maxDeliveries.default}
-            oninput={(e) => {
-              if (source.type === 'azureBlobQueue')
-                source.maxDeliveries = bounded(e.currentTarget, LIMITS.maxDeliveries);
-            }}
+          <LimitedInput
+            value={source.maxDeliveries}
+            limit={LIMITS.maxDeliveries}
+            onchange={(n) => source.type === 'azureBlobQueue' && (source.maxDeliveries = n)}
           />
         </Field>
       {/if}
@@ -1454,7 +1389,12 @@
       {#snippet help()}
         How many seconds of each worker's own metrics go into one row.
       {/snippet}
-      <input type="number" min="1" bind:value={source.bucketSeconds} />
+      <LimitedInput
+        value={source.bucketSeconds}
+        required
+        limit={{ min: 1 }}
+        onchange={(n) => source.type === 'metrics' && (source.bucketSeconds = n)}
+      />
     </Field>
   {:else}
     <Field field="minLevel" label="min level">

@@ -300,15 +300,13 @@ fn random_system(rng: &mut Rng, authority: &str) -> (String, Vec<String>, Option
         };
         d.insert("inFlight".into(), in_flight);
     }
-    for field in ["maxRequestBytes", "bufferBytes"] {
-        if rng.chance(2) {
-            let size = if loose(rng) {
-                size(rng)
-            } else {
-                any(rng, vec![json!(4096), json!("256 KiB"), json!("4 MiB"), json!(4 << 20)])
-            };
-            d.insert(field.into(), size);
-        }
+    if rng.chance(2) {
+        let size = if loose(rng) {
+            size(rng)
+        } else {
+            any(rng, vec![json!(4096), json!("256 KiB"), json!("4 MiB"), json!(4 << 20)])
+        };
+        d.insert("maxRequestBytes".into(), size);
     }
     if rng.chance(2) {
         let stall = if loose(rng) {
@@ -460,7 +458,7 @@ impl Transport for Takes {
 }
 
 /// Every setting of an OTLP destination, as a bundle names it.
-const SETTINGS: [&str; 14] = [
+const SETTINGS: [&str; 13] = [
     "url",
     "zoneUrls",
     "signal",
@@ -473,7 +471,6 @@ const SETTINGS: [&str; 14] = [
     "trustPublic",
     "inFlight",
     "maxRequestBytes",
-    "bufferBytes",
     "stallAfterSecs",
 ];
 
@@ -768,8 +765,15 @@ fn mutated(rng: &mut Rng, signal: Signal, value: &[u8]) -> Vec<u8> {
 /// another length than OTLP's.
 const REFUSALS: &[&str] = &["a span needs a traceId and a spanId", "hex digits"];
 
-/// What the service said, as a refusal of the destination names it.
-const SERVICE_REFUSALS: &[&str] = &["refused it: HTTP 400", "refused it: HTTP 413", "refused it: HTTP 422"];
+/// What the service said, as a refusal of the destination names it: of a row a split left alone, or of every row of a
+/// request any other 4xx answered.
+const SERVICE_REFUSALS: &[&str] = &[
+    "refused it: HTTP 400",
+    "refused it: HTTP 413",
+    "refused it: HTTP 422",
+    "the service answered HTTP 4",
+    "the service refused this destination's credentials: HTTP 4",
+];
 
 /// The two receivers of a signal: the first takes the exports, the second what the destination sends.
 struct Ends {
@@ -958,7 +962,7 @@ fn fuzz_one(seed: u64, receivers: &mut [Ends], coverage: &mut Coverage) -> Resul
             // A service asking for less: the rows go back to egress, with the wait it asked for.
             Err(e) if e.throttled_wait().is_some() => coverage.reach("a batch throttled"),
             // The service's own answer, or the stall threshold passed: an error the destination names.
-            Err(e) if e.message.starts_with("the service ") => coverage.reach("a batch failed by the service"),
+            Err(e) if e.message.starts_with("otlp: the service ") => coverage.reach("a batch failed by the service"),
             Err(e) if e.message.contains("still undelivered after") => coverage.reach("a batch stalled"),
             Err(e) => return Err(format!("failed a batch for another reason: {e:?}")),
         }
@@ -1135,7 +1139,6 @@ fn live_a_collector_passes_on_what_the_fuzzed_destination_sends() {
                     "no compression",
                     "a bearer token",
                     "no token",
-                    "bufferBytes",
                     "requests split",
                     "rows arrived as they were given",
                 ]
@@ -1160,10 +1163,6 @@ fn live_a_collector_passes_on_what_the_fuzzed_destination_sends() {
         settings.insert("maxRequestBytes".into(), json!(max_request_bytes));
         settings.insert("inFlight".into(), json!(in_flight));
         settings.insert("stallAfterSecs".into(), json!(*g.rng.pick(&[10, 30])));
-        let buffered = g.rng.chance(2);
-        if buffered {
-            settings.insert("bufferBytes".into(), json!(4 * max_request_bytes.max(1 << 20)));
-        }
         if token {
             settings.insert(
                 "credentials".into(),
@@ -1184,9 +1183,6 @@ fn live_a_collector_passes_on_what_the_fuzzed_destination_sends() {
             (if gzip { "gzip" } else { "no compression" }).to_string(),
             (if token { "a bearer token" } else { "no token" }).to_string(),
         ];
-        if buffered {
-            reached.push("bufferBytes".into());
-        }
 
         let (from, to) = (free_loopback(), free_loopback());
         let (mut first, mut second) = (receiver(from, signal), receiver(to, signal));
@@ -1240,8 +1236,14 @@ fn live_a_collector_passes_on_what_the_fuzzed_destination_sends() {
         );
         let system = smeltr::config_file::load_str(&json).map_err(|e| format!("does not load: {e}\n{json}"))?;
         let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "otlp-live");
-        let mut d = smeltr::io::build_destination(&system.topology.destinations[0], metrics, &secrets, None)
-            .map_err(|e| format!("does not build: {e}\n{json}"))?;
+        let mut d = smeltr::io::build_destination(
+            &system.topology.destinations[0],
+            &crate::harness::queue_account(),
+            metrics,
+            &secrets,
+            None,
+        )
+        .map_err(|e| format!("does not build: {e}\n{json}"))?;
         let rows = given.clone();
         // The collector answers each request once the receiver has committed what it passed on, so the receiver is
         // polled while the destination delivers.

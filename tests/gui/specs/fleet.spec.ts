@@ -424,7 +424,10 @@ test("exceptions are counted from the leader's series over the range their own c
     });
   });
 
+  // Signing in opens Status, which read its series before this test's route was set and reads them
+  // again only once a point has passed, so the test reloads the page.
   await goto(admin, leader, '#/status');
+  await admin.reload();
   const errors = admin.locator('section.exceptions');
   await expect(errors.getByText('600 exceptions.')).toBeVisible();
   await expect(errors.getByRole('row', { name: /orders\s+3\s+Conversion\s+600/ })).toBeVisible();
@@ -1156,8 +1159,8 @@ test("a worker's memory by part reads what an API source holds", async ({
   await expect(parts).toBeVisible({ timeout: 30_000 });
   await parts.locator('summary').click();
   await parts.getByRole('button', { name: 'Expand runtime' }).click();
-  const answer = parts.getByRole('row').filter({ hasText: /^\s*answer\s*source poll/ });
-  await expect(answer.getByRole('cell').nth(1)).toHaveText(/\d/, { timeout: 30_000 });
+  const reserve = parts.getByRole('row').filter({ hasText: /^\s*reserve\s*source poll/ });
+  await expect(reserve.getByRole('cell').nth(1)).toHaveText(/\d/, { timeout: 30_000 });
 });
 
 /** A UDP port nothing on this host holds now. */

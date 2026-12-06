@@ -375,15 +375,13 @@ fn random_system(rng: &mut Rng, authority: &str) -> (String, Vec<String>, Option
         };
         d.insert("inFlight".into(), in_flight);
     }
-    for field in ["maxRequestBytes", "bufferBytes"] {
-        if rng.chance(2) {
-            let size = if loose(rng) {
-                size(rng)
-            } else {
-                any(rng, vec![json!(4096), json!("256 KiB"), json!("4 MiB"), json!(4 << 20)])
-            };
-            d.insert(field.into(), size);
-        }
+    if rng.chance(2) {
+        let size = if loose(rng) {
+            size(rng)
+        } else {
+            any(rng, vec![json!(4096), json!("256 KiB"), json!("4 MiB"), json!(4 << 20)])
+        };
+        d.insert("maxRequestBytes".into(), size);
     }
     if rng.chance(2) {
         let stall = if loose(rng) {
@@ -470,7 +468,7 @@ fn settle(json: &str, secrets: &HeldSecrets, taken: Option<&Taken>) -> Result<Re
     let mut d = HttpDestinationBuilder::new(RemoteWrite::new(c))
         .with_max_request_bytes(c.max_request_bytes)
         .with_stall_after(destination.stall_after)
-        .with_senders_from(store, c.in_flight);
+        .with_senders_from(store, c.in_flight, &crate::harness::queue_account());
     let sample = br#"{"time":"2026-10-11T18:00:00Z","name":"up","value":1,"attributes":{"job":"api"}}"#;
     let refused = deliver(&mut d, vec![row(sample.to_vec())]).map_err(|e| format!("delivering a sample: {e}"))?;
     if !refused.is_empty() {
@@ -507,7 +505,7 @@ fn deliver<T: Transport>(
 }
 
 /// Every setting of a Prometheus destination, as a bundle names it.
-const SETTINGS: [&str; 12] = [
+const SETTINGS: [&str; 11] = [
     "url",
     "zoneUrls",
     "version",
@@ -518,7 +516,6 @@ const SETTINGS: [&str; 12] = [
     "trustPublic",
     "inFlight",
     "maxRequestBytes",
-    "bufferBytes",
     "stallAfterSecs",
 ];
 
@@ -1204,7 +1201,9 @@ fn fuzz_one(seed: u64, coverage: &mut Coverage) -> Result<(), String> {
             // A store asking for less: the rows go back to egress, with the wait it asked for.
             Ok(Err(e)) if e.throttled_wait().is_some() => coverage.reach("a batch throttled"),
             // The store's own answer, or the stall threshold passed: an error the destination names.
-            Ok(Err(e)) if e.message.starts_with("the store ") => coverage.reach("a batch failed by the store"),
+            Ok(Err(e)) if e.message.starts_with("prometheus: the store ") => {
+                coverage.reach("a batch failed by the store")
+            }
             Ok(Err(e)) if e.message.contains("still undelivered after") => coverage.reach("a batch stalled"),
             Ok(Err(e)) => return Err(format!("failed a batch for another reason: {e:?}")),
         }

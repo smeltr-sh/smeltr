@@ -72,10 +72,7 @@
   add="+ sourcetype"
   blank={() => ({ key: '', lineBreaker: '' })}
   {help}
-  refusal={(i) =>
-    shadowed(rows, i)
-      ? 'Another sourcetype above has this name, so this one is not saved.'
-      : undefined}
+  noun="sourcetype"
   onchange={sync}
 >
   {#snippet cells(row)}

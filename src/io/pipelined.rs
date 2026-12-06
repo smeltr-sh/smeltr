@@ -1,20 +1,23 @@
 //! Turning a blocking one-shot delivery into a pipelined one: a destination implements one blocking
-//! [`Sender::send_one`] and [`Pool`] supplies `send`/`poll_completions` around it.
+//! [`Sender::send_one`] and [`Pool`] supplies `submit`/`poll` around it. Any thread may submit, and a submit never
+//! waits.
 //!
 //! A pool, not one background thread: a single thread makes the call non-blocking but still serializes the round trips,
 //! so throughput stays at `1/round-trip`. Overlapping round trips is what moves it.
 //!
-//! The pool sets no limit of its own. What is in flight is bounded by the egress queue in front of it, which holds the
-//! pacing window (`runtime::egress::pacing`) until each batch is acknowledged; the pool sends every request it is
+//! The pool sets no limit of its own. What is in flight is bounded by its destination's budget, the pacing window
+//! (`runtime::egress::pacing`), which holds each batch until it is acknowledged; the pool sends every request it is
 //! handed, a batch's side by side, and reports the batch once its last request is answered. It spawns a sender when
 //! every one it has is busy, up to the sender count; the configured figure is how many it starts with. A request the
 //! destination asks to be sent less (429) is answered at once with its rows undelivered and the wait the destination
 //! asked for, so egress sends them again after it and the model counts them lost within the round trip that drew it.
 //! Not for Kafka: librdkafka pipelines on its own threads.
 
+use crate::memory_bank::{MemoryAccount, MemoryGrant};
 use crate::sync::{Condvar, Mutex};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -92,9 +95,37 @@ impl<J> Jobs<J> {
     }
 }
 
-/// Runs several [`Sender`]s concurrently, keyed by batch.
+/// Runs several [`Sender`]s concurrently, keyed by batch. Any thread may submit to it.
 pub struct Pool<S: Sender> {
     jobs: Arc<Jobs<S::Job>>,
+    state: Mutex<PoolState<S>>,
+    /// What the senders spawned past those spawned at the start hold of the account they are charged to.
+    senders_held: Arc<AtomicUsize>,
+}
+
+/// Where a sender spawned past those spawned at the start takes its memory: `bytes` of `account`, held for as long as
+/// the pool lives.
+struct Charge {
+    account: Arc<MemoryAccount>,
+    bytes: usize,
+    held: MemoryGrant,
+    senders_held: Arc<AtomicUsize>,
+}
+
+impl Charge {
+    /// Takes what one more sender holds, if the account has room for it now.
+    fn take(&mut self) -> bool {
+        let Ok(Some(grant)) = self.account.try_take(self.bytes) else {
+            return false;
+        };
+        self.held.join(grant);
+        self.senders_held.store(self.held.bytes(), Ordering::Relaxed);
+        true
+    }
+}
+
+/// What submitting and polling change.
+struct PoolState<S: Sender> {
     done: Receiver<(BatchId, Delivered)>,
     /// What a sender spawned later reports on. Dropped once every sender is spawned, so the channel closes when they
     /// have all stopped.
@@ -104,17 +135,17 @@ pub struct Pool<S: Sender> {
     make: Box<dyn FnMut() -> S + Send>,
     /// Senders not yet made: the senders spawned have not all been busy at once.
     unspawned: usize,
-    /// What the pool asks before it makes a sender past those spawned at the start. A refusal leaves that sender
-    /// unspawned, and a batch waits for a spawned sender to come free. `None` spawns freely.
-    lend: Option<std::sync::Arc<dyn crate::io::Lender>>,
+    /// What a sender past those spawned at the start takes before it is made. A refusal leaves that sender unspawned,
+    /// and a batch waits for a spawned sender to come free. `None` spawns freely.
+    charge: Option<Charge>,
     /// Senders spawned at the start, which nothing is asked for.
     started: usize,
-    /// Requests handed to a sender and not yet answered: never more than the senders spawned.
+    /// Requests submitted and not yet answered, waiting for a sender or with one.
     outstanding: usize,
     /// Each batch with a request not yet answered: what its answered requests said so far.
     batches: HashMap<BatchId, Answers>,
-    /// Completions collected while `submit` was waiting for room, held for the next `poll`.
-    stashed: Vec<BatchCompletion>,
+    /// Batches answered, held for the next `poll`.
+    answered: Vec<BatchCompletion>,
 }
 
 impl<S: Sender> Pool<S> {
@@ -144,43 +175,104 @@ impl<S: Sender> Pool<S> {
             arrived: Condvar::new(),
         });
         let (done_tx, done_rx) = sync_channel(most * 4);
-        let mut pool = Pool {
-            jobs,
+        let mut pool = PoolState {
             done: done_rx,
             done_tx: Some(done_tx),
             handles: Vec::new(),
             make: Box::new(make),
             unspawned: most,
-            lend: None,
+            charge: None,
             started: 0,
             outstanding: 0,
             batches: HashMap::new(),
-            stashed: Vec::new(),
+            answered: Vec::new(),
         };
         for _ in 0..start.max(1) {
-            pool.spawn_one();
+            pool.spawn_one(&jobs);
         }
         pool.started = pool.handles.len();
-        pool
+        Pool {
+            jobs,
+            state: Mutex::new(pool),
+            senders_held: Arc::default(),
+        }
     }
 
-    /// Ask `lend` before each sender spawned past those spawned at the start.
-    pub fn lend_senders(&mut self, lend: std::sync::Arc<dyn crate::io::Lender>) {
-        self.lend = Some(lend);
+    /// The pool, each sender it spawns past those spawned at the start taking `bytes` of `account` first.
+    pub fn charging(self, account: Arc<MemoryAccount>, bytes: usize) -> Pool<S> {
+        let senders_held = self.senders_held.clone();
+        let held = account.grant();
+        self.state.lock().charge = Some(Charge {
+            account,
+            bytes,
+            held,
+            senders_held,
+        });
+        self
     }
 
-    /// Make one more sender and give it its thread, if the pool has room for one and, past those spawned at the start,
-    /// `lend` allows it.
-    fn spawn_one(&mut self) {
+    /// What the senders spawned past those spawned at the start hold of the account they are charged to.
+    pub fn senders_held(&self) -> usize {
+        self.senders_held.load(Ordering::Relaxed)
+    }
+
+    /// Senders given a thread so far.
+    pub fn spawned(&self) -> usize {
+        self.state.lock().handles.len()
+    }
+
+    /// Hand `jobs` over as `batch`, each to a sender of its own, without waiting: a sender is spawned for each request
+    /// beyond those the spawned senders have, while the pool may spawn one, and the rest wait for a sender to come free.
+    /// The batch completes once, when the last of them is answered: with every refusal they report, and the rows of
+    /// any that failed as undelivered. `jobs` is never empty: no answer would complete a batch of none.
+    pub fn submit(&self, batch: BatchId, jobs: Vec<S::Job>) {
+        debug_assert!(!jobs.is_empty(), "a batch of no requests is never answered");
+        let mut pool = self.state.lock();
+        // Counted before any is sent: an answer that comes while a later one is pushed must not complete it.
+        pool.batches.entry(batch).or_default().open += jobs.len();
+        for job in jobs {
+            if pool.outstanding >= pool.handles.len() {
+                // A sender whose answer has arrived is free: spawn only when none is.
+                pool.take_arrived();
+            }
+            if pool.outstanding >= pool.handles.len() {
+                pool.spawn_one(&self.jobs);
+            }
+            // Senders that have all stopped are found out when their completions channel closes.
+            self.jobs.push((batch, job));
+            pool.outstanding += 1;
+        }
+    }
+
+    /// Completions that have arrived, without waiting. `Err` only once every sender has stopped: a failed request is
+    /// its batch's completion, naming what did not land.
+    pub fn poll(&self) -> Result<Vec<BatchCompletion>, IoError> {
+        let mut pool = self.state.lock();
+        if !pool.take_arrived() {
+            return Err(IoError::transient("every destination sender thread has stopped"));
+        }
+        Ok(std::mem::take(&mut pool.answered))
+    }
+
+    /// Requests submitted and not yet answered.
+    pub fn outstanding(&self) -> usize {
+        self.state.lock().outstanding
+    }
+}
+
+impl<S: Sender> PoolState<S> {
+    /// Makes one more sender and gives it its thread, taking from `jobs`, if the pool has room for one and, past those
+    /// spawned at the start, its charge is taken.
+    fn spawn_one(&mut self, jobs: &Arc<Jobs<S::Job>>) {
         if self.unspawned == 0
-            || (self.handles.len() >= self.started && self.lend.as_ref().is_some_and(|lend| !lend.take_sender()))
+            || (self.handles.len() >= self.started && self.charge.as_mut().is_some_and(|c| !c.take()))
         {
             return;
         }
         if let Some(done_tx) = self.done_tx.clone() {
             self.unspawned -= 1;
             let mut s = (self.make)();
-            let jobs = self.jobs.clone();
+            let jobs = jobs.clone();
             self.handles.push(
                 crate::sync::spawn("smeltr-destination-sender", move || {
                     while let Some((batch, job)) = jobs.take() {
@@ -198,58 +290,7 @@ impl<S: Sender> Pool<S> {
         }
     }
 
-    /// Senders given a thread so far.
-    pub fn spawned(&self) -> usize {
-        self.handles.len()
-    }
-
-    /// Take one completion off the channel, blocking.
-    fn recv_one(&mut self) -> Result<(), IoError> {
-        match self.done.recv() {
-            Ok((batch, outcome)) => {
-                self.answered(batch, outcome);
-                Ok(())
-            }
-            Err(_) => Err(IoError::transient("every destination sender thread has stopped")),
-        }
-    }
-
-    /// Hand `jobs` over as `batch`, each to a sender of its own. The batch completes once, when the last of them is
-    /// answered: with every refusal they report, and the rows of any that failed as undelivered. Blocks while every
-    /// sender is busy and no more may be spawned. `jobs` is never empty: no answer would complete a batch of none.
-    pub fn submit(&mut self, batch: BatchId, jobs: Vec<S::Job>) -> Result<(), IoError> {
-        debug_assert!(!jobs.is_empty(), "a batch of no requests is never answered");
-        // Counted before any is sent: an answer that comes while a later one waits for a sender must not complete it.
-        let count = jobs.len();
-        self.batches.entry(batch).or_default().open += count;
-        for (sent, job) in jobs.into_iter().enumerate() {
-            if self.outstanding >= self.handles.len() {
-                // A sender whose answer has arrived is free: spawn only when none is.
-                self.take_arrived();
-            }
-            if self.outstanding >= self.handles.len() {
-                self.spawn_one();
-            }
-            while self.outstanding >= self.handles.len() {
-                if let Err(e) = self.recv_one() {
-                    // The rest are dropped: the batch completes on those already sent, or is forgotten if none was.
-                    if let Some(answers) = self.batches.get_mut(&batch) {
-                        answers.open -= count - sent;
-                        if answers.open == 0 {
-                            self.batches.remove(&batch);
-                        }
-                    }
-                    return Err(e);
-                }
-            }
-            // Senders that have all stopped are found out when their completions channel closes.
-            self.jobs.push((batch, job));
-            self.outstanding += 1;
-        }
-        Ok(())
-    }
-
-    /// One request of `batch` answered. Its batch completes into `stashed` once none is left open.
+    /// One request of `batch` answered. Its batch completes into `answered` once none is left open.
     fn answered(&mut self, batch: BatchId, outcome: Delivered) {
         self.outstanding -= 1;
         let answers = self.batches.entry(batch).or_default();
@@ -272,7 +313,7 @@ impl<S: Sender> Pool<S> {
             return;
         }
         let answers = self.batches.remove(&batch).unwrap_or_default();
-        self.stashed.push(BatchCompletion {
+        self.answered.push(BatchCompletion {
             batch,
             rejections: answers.rejections,
             throttled: answers.throttled,
@@ -280,19 +321,7 @@ impl<S: Sender> Pool<S> {
         });
     }
 
-    /// Completions that have arrived, without waiting. `Err` only once every sender has stopped: a failed request is
-    /// its batch's completion, naming what did not land.
-    pub fn poll(&mut self) -> Result<Vec<BatchCompletion>, IoError> {
-        let open = self.take_arrived();
-        let out = std::mem::take(&mut self.stashed);
-        if !open {
-            self.stashed = out;
-            return Err(IoError::transient("every destination sender thread has stopped"));
-        }
-        Ok(out)
-    }
-
-    /// Take every answer that has arrived, without waiting, into `stashed`. False once every sender has stopped.
+    /// Take every answer that has arrived, without waiting, into `answered`. False once every sender has stopped.
     fn take_arrived(&mut self) -> bool {
         loop {
             match self.done.try_recv() {
@@ -301,10 +330,6 @@ impl<S: Sender> Pool<S> {
                 Err(TryRecvError::Disconnected) => return false,
             }
         }
-    }
-
-    pub fn outstanding(&self) -> usize {
-        self.outstanding
     }
 }
 
@@ -322,7 +347,7 @@ impl<S: Sender> Drop for Pool<S> {
     fn drop(&mut self) {
         // Closing the job queue ends the sender loops.
         self.jobs.close();
-        for h in self.handles.drain(..) {
+        for h in self.state.lock().handles.drain(..) {
             let _ = h.join();
         }
     }

@@ -90,6 +90,7 @@ impl Target {
                 destination,
                 STALL_AFTER,
                 QUEUE_BYTES,
+                crate::harness::account(QUEUE_BYTES),
                 metrics,
             ));
         }
@@ -124,7 +125,7 @@ pub fn queue_bytes(registry: &smeltr::metrics::Metrics) -> usize {
 
 /// The stall a [`Target::new`] egress thread reports after.
 pub const STALL_AFTER: Duration = Duration::from_secs(5);
-/// The queue a [`Target::new`] egress thread holds: what a destination's `bufferBytes` would state.
+/// The queue a [`Target::new`] egress thread holds: a destination's egress queue budget.
 pub const QUEUE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Everything a deployment knows before it starts a source: the topology and the destinations it delivers to. Kept
@@ -136,6 +137,8 @@ struct Plan {
     destinations: Vec<DestinationTarget>,
     egress: Vec<Egress>,
     memory: MemoryBudget,
+    /// The most bytes a filled batch takes past its first record.
+    fill_bytes: usize,
 }
 
 /// The reader and the transform thread over its one lane.
@@ -180,6 +183,7 @@ impl TickDriver {
                 destinations: Vec::new(),
                 egress: Vec::new(),
                 memory,
+                fill_bytes: 0,
             }),
             built: None,
             metrics,
@@ -207,6 +211,11 @@ impl TickDriver {
     /// The topology, to change before the first turn.
     pub fn topology(&mut self) -> &mut CompiledTopology {
         &mut self.plan().topology
+    }
+
+    /// Fill batches of up to `bytes` past their first record, in place of one record each. Only before the first turn.
+    pub fn set_fill_bytes(&mut self, bytes: usize) {
+        self.plan().fill_bytes = bytes;
     }
 
     /// Run batches through the pipelines `bytes` at a time.
@@ -237,7 +246,7 @@ impl TickDriver {
             // One turn of each half in turn, so no transform thread works on the lane while the reader polls.
             let depth = Depth {
                 lane: 0,
-                batch_bytes: 0,
+                batch_bytes: plan.fill_bytes,
                 ack: 0,
             };
             let of = LaneSource {
@@ -252,7 +261,6 @@ impl TickDriver {
             let mut transform = Transform::new(
                 vec![lane],
                 ready,
-                0,
                 Arc::new(plan.topology),
                 plan.destinations,
                 plan.memory,
@@ -376,7 +384,10 @@ impl TickDriver {
             if done(reader) {
                 return Some(());
             }
-            transform.answer_returned();
+            if let Err(e) = transform.step(Duration::ZERO) {
+                failed = Some(e);
+                return Some(());
+            }
             reader.apply(acks.drain());
             match reader.retire_and_commit() {
                 Ok(()) => done(reader).then_some(()),
