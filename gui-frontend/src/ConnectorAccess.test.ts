@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { render } from 'svelte/server';
 import type { SourceDto } from './api';
 import {
   accessModified,
@@ -7,6 +8,7 @@ import {
   setField,
   shown,
 } from './ConnectorAccess.svelte';
+import ConnectorAccess from './ConnectorAccess.svelte';
 
 const azure = () => ({ id: 'a', type: 'azureBlob', account: 'acct', container: 'logs' });
 const sqs = (): Extract<SourceDto, { type: 's3Sqs' }> => ({
@@ -124,6 +126,18 @@ describe('IAM Roles Anywhere', () => {
   it('is the credential once its certificate, trust anchor and profile are named', () => {
     expect(credentialOf('s3', { ...sqs(), roleArn: role, ...anywhere })).toBe('rolesAnywhere');
     expect(credentialOf('iceberg', { roleArn: role, ...anywhere })).toBe('rolesAnywhere');
+  });
+
+  it('marks the certificate required, as the ARNs are', () => {
+    const body = render(ConnectorAccess, {
+      props: { store: 's3', value: { ...sqs(), roleArn: role, ...anywhere }, show: 'credential' },
+    }).body;
+    for (const label of ['certificate', 'trust anchor ARN', 'profile ARN', 'role ARN'])
+      expect(body).toMatch(
+        new RegExp(
+          `class="name[^"]*\\brequired\\b[^"]*">(?:<!--[^>]*-->)*<span id="[^"]*">${label}<`,
+        ),
+      );
   });
 
   it('keeps the role across a switch from an IAM role, and drops its own fields for an access key', () => {

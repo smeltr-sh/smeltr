@@ -19,6 +19,7 @@
     field,
     warning = null,
     optional = false,
+    required = false,
     usableAs,
   }: {
     value: string | undefined;
@@ -32,6 +33,8 @@
     warning?: string | null;
     /** Offers "none", for a choice that may present nothing. */
     optional?: boolean;
+    /** Marks a choice the save refuses empty (`Field`). */
+    required?: boolean;
     /** The side it is presented from: only a certificate usable from it is offered, since a worker refuses any
      * other. */
     usableAs: 'server' | 'client';
@@ -60,7 +63,7 @@
   <a href="#/admin/certificates/new">add a certificate</a>
 {/snippet}
 
-<Field {label} {help} {field} {optional} {warning} note={shownNote}>
+<Field {label} {help} {field} {optional} {required} {warning} note={shownNote}>
   <select bind:value>
     {#if optional}
       <option value={undefined}>none</option>

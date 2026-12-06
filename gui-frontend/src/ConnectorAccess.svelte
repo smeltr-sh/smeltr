@@ -432,6 +432,7 @@
             }
             label={f.name}
             usableAs="client"
+            required={!f.optional}
             field={f.key}
             help={about}
           />
