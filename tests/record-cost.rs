@@ -101,10 +101,6 @@ impl Source for Rows {
     fn commit(&mut self, _done: &[BatchId]) -> Result<(), IoError> {
         Ok(())
     }
-
-    fn is_exhausted(&self) -> bool {
-        self.0.lock().1 >= ROWS
-    }
 }
 
 /// docs/s for `bundle`'s pipeline over `source`, with the source's record declared as `meta` says.

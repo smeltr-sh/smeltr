@@ -960,12 +960,6 @@ pub trait Source: Send {
         Ok(())
     }
 
-    /// `true` once this source will never produce another record: every partition it reads is at its stop. A source
-    /// with no stop never is. Read by one-shot drivers, not by the runtime.
-    fn is_exhausted(&self) -> bool {
-        false
-    }
-
     /// Every `(topic, partition)` this source owns, for the heartbeat.
     fn assigned_partitions(&self) -> Vec<(String, i32)> {
         Vec::new()

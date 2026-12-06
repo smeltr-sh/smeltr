@@ -11,9 +11,11 @@
 //! `SMELTR_LIVE_TESTS=required` a missing one fails rather than skips --
 //! see `tests/live/mod.rs`.
 
+use crate::harness::{fake, wait_until};
 use crate::live;
 
-use smeltr::io::kafka::{KafkaSource, total_partitions};
+use smeltr::io::Source;
+use smeltr::io::kafka::KafkaSource;
 use smeltr::io::settings::{KafkaProps, KafkaSourceConfig, StartPosition};
 
 use rdkafka::config::ClientConfig;
@@ -36,13 +38,9 @@ fn gssapi_props(keytab: &str) -> KafkaProps {
     }
 }
 
-/// Through smeltr's own path, not a hand-built client: `KafkaSource::new`
-/// and `total_partitions` each apply `props` themselves, and a regression
-/// that dropped a `sasl.*` key there would authenticate as nobody while a
-/// test that assembled its own `ClientConfig` still passed.
-///
-/// `total_partitions` decides how many readers a source gets, so a
-/// Kerberized source it cannot count is one the deployment mis-sizes.
+/// Through smeltr's own path, not a hand-built client: a regression that
+/// dropped a `sasl.*` key from the source's client would authenticate as
+/// nobody while a test that assembled its own `ClientConfig` still passed.
 #[test]
 fn a_gssapi_source_authenticates_through_the_paths_deploy_uses() {
     let name = "a_gssapi_source_authenticates_through_the_paths_deploy_uses";
@@ -74,15 +72,17 @@ fn a_gssapi_source_authenticates_through_the_paths_deploy_uses() {
         avro: None,
     };
 
-    // `up.sh` gave the topic two partitions: an unauthenticated request
-    // returns `Some(0)` rather than an error, so a count is what tells a
-    // real answer from a refused one.
-    assert_eq!(
-        total_partitions(&config, None, &Default::default()),
-        Some(2),
-        "counting partitions needs an authenticated metadata request"
+    let mut source = KafkaSource::new(&config, None, &Default::default()).expect("open a Kerberized source");
+    // `up.sh` gave the topic two partitions: being assigned both needs an
+    // authenticated session with the broker.
+    wait_until(
+        "the source to be assigned the topic's two partitions",
+        Duration::from_secs(60),
+        || {
+            fake::poll(&mut source, 1, 1 << 20, Duration::from_millis(100)).unwrap();
+            source.assigned_partitions().len() == 2
+        },
     );
-    KafkaSource::new(&config, None, &Default::default()).expect("open a Kerberized source");
 
     // `just check-kerberos` puts a `kinit` that records it ran first on PATH, and starts the cache empty: the image
     // has no `kinit` and no shell, so the ticket must be smeltr's own.

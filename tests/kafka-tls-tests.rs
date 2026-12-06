@@ -9,20 +9,26 @@
 //! `tests/tls/up.sh` provides the broker. Under `SMELTR_LIVE_TESTS=required` a missing one fails rather than skips
 //! -- see `tests/live/mod.rs`.
 
+use crate::harness::{fake, wait_for, wait_until};
 use crate::live;
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use smeltr::io::kafka::{KafkaSource, total_partitions};
+use smeltr::io::kafka::KafkaSource;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
     DestinationConfig, DestinationKind, KafkaDestinationConfig, KafkaProps, KafkaSourceConfig, StartPosition, Tls,
 };
-use smeltr::io::{Destination, OutgoingRecord, OwnedRecord};
+use smeltr::io::{Destination, OutgoingRecord, OwnedRecord, Source};
 
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, Consumer, DefaultConsumerContext};
+
+/// How long a source may take to be assigned its partitions, or refused.
+const ASSIGNED_WITHIN: Duration = Duration::from_secs(60);
+/// How long one poll of a source waits for records.
+const POLL: Duration = Duration::from_millis(100);
 
 /// Hand `rows` to `dest` as one batch.
 fn hand(dest: &mut dyn Destination, rows: &[OutgoingRecord<'_>]) {
@@ -98,12 +104,8 @@ fn source(brokers: &str) -> KafkaSourceConfig {
     }
 }
 
-/// Through smeltr's own path, not a hand-built client: `KafkaSource::new` and `total_partitions` each configure
-/// their own client, and a regression that dropped the TLS settings from one of them would connect as nobody while a
-/// test that assembled its own `ClientConfig` still passed.
-///
-/// `total_partitions` decides how many readers a source gets, so a source it cannot count is one the deployment
-/// mis-sizes.
+/// Through smeltr's own path, not a hand-built client: a regression that dropped the TLS settings from the source's
+/// client would connect as nobody while a test that assembled its own `ClientConfig` still passed.
 #[test]
 fn a_source_under_a_certificate_connects_through_the_paths_deploy_uses() {
     let name = "a_source_under_a_certificate_connects_through_the_paths_deploy_uses";
@@ -112,14 +114,17 @@ fn a_source_under_a_certificate_connects_through_the_paths_deploy_uses() {
     };
     let config = source(&brokers);
 
-    // `up.sh` gave the topic two partitions: a refused connection returns `None`, and an auto-created topic would
-    // have one, so the count is what tells a real answer from either.
-    assert_eq!(
-        total_partitions(&config, Some(&tls), &secrets),
-        Some(2),
-        "counting partitions needs a completed mutual-TLS handshake"
+    let mut source = KafkaSource::new(&config, Some(&tls), &secrets).expect("open a source under a certificate");
+    // `up.sh` gave the topic two partitions, and an auto-created topic would have one: being assigned both needs a
+    // completed mutual-TLS handshake.
+    wait_until(
+        "the source to be assigned the topic's two partitions",
+        ASSIGNED_WITHIN,
+        || {
+            fake::poll(&mut source, 1, 1 << 20, POLL).unwrap();
+            source.assigned_partitions().len() == 2
+        },
     );
-    KafkaSource::new(&config, Some(&tls), &secrets).expect("open a source under a certificate");
 }
 
 /// The producer is the other call site that configures a client, and the reason both go through one function. A
@@ -203,9 +208,15 @@ fn trust_alone_is_refused_by_a_broker_that_demands_a_certificate() {
         senders: Default::default(),
     };
 
-    assert_eq!(
-        total_partitions(&source(&brokers), Some(&trust_only), &HeldSecrets::default()),
-        None,
-        "a client presenting no certificate counted partitions on a broker that demands one"
+    let mut source =
+        KafkaSource::new(&source(&brokers), Some(&trust_only), &HeldSecrets::default()).expect("open the source");
+    let refused = wait_for("the broker to refuse the source", ASSIGNED_WITHIN, || {
+        let _ = fake::poll(&mut source, 1, 1 << 20, POLL);
+        source.connection_error()
+    })
+    .unwrap();
+    assert!(
+        source.assigned_partitions().is_empty(),
+        "a client presenting no certificate was assigned partitions on a broker that demands one: {refused}"
     );
 }
