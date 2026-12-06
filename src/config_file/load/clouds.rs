@@ -40,6 +40,10 @@ pub(super) trait AccessDto {
         self.urls().into_iter().map(|(_, url)| url.to_string()).collect()
     }
     fn secrets(&self) -> Vec<(&'static str, &SecretRefDto)>;
+    /// Every certificate from Admin -> Certificates it signs in with, by the field naming it.
+    fn certificates(&self) -> Vec<(&'static str, &str)> {
+        Vec::new()
+    }
     /// `secrets`, for the leader to move one onto a new version.
     fn secrets_mut(&mut self) -> Vec<&mut SecretRefDto>;
     /// The store named `name`, for a listing source.

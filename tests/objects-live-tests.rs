@@ -24,8 +24,8 @@ use smeltr::core::column::DataType;
 use smeltr::io::parquet::Columns;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
-    AccessKey, AssumedRole, AzureAccess, AzureCredential, AzureStore, Cloud, Compression, DestinationKind, GcsAccess,
-    GcsStore, ObjectFormat, ObjectsDestinationConfig, S3Access, S3Store, SecretRef,
+    AccessKey, AssumedBy, AssumedRole, AwsSignIn, AzureAccess, AzureCredential, AzureStore, Cloud, Compression,
+    DestinationKind, GcsAccess, GcsStore, ObjectFormat, ObjectsDestinationConfig, S3Access, S3Store, SecretRef,
 };
 use smeltr::io::{Destination, OwnedRecord};
 
@@ -64,11 +64,10 @@ fn config(endpoint: &str, bucket: &str) -> ObjectsDestinationConfig {
             region: Some("us-east-1".to_string()),
             endpoint: Some(endpoint.to_string()),
             auth_endpoint: Some(endpoint.to_string()),
-            access_key: Some(AccessKey {
+            sign_in: AwsSignIn::Key(AccessKey {
                 id: stored("key-id"),
                 secret: stored("key"),
             }),
-            role: None,
         },
     }))
 }
@@ -370,9 +369,12 @@ fn live_an_assumed_role_writes() {
     make_bucket(&endpoint, &bucket);
     let mut c = config(&endpoint, &bucket);
     let Cloud::S3(s3) = &mut c.cloud else { unreachable!() };
-    s3.access.role = Some(AssumedRole {
+    s3.access.sign_in = AwsSignIn::Role(AssumedRole {
         arn: "arn:aws:iam::000000000000:role/writer".to_string(),
-        external_id: Some("smeltr-live".to_string()),
+        by: AssumedBy::Sts {
+            key: s3.access.access_key().cloned(),
+            external_id: Some("smeltr-live".to_string()),
+        },
     });
     let mut d = open(c);
 
@@ -545,11 +547,10 @@ fn live_an_announced_object_is_read_and_its_message_deleted() {
                 region: Some("us-east-1".to_string()),
                 endpoint: Some(endpoint.clone()),
                 auth_endpoint: None,
-                access_key: Some(AccessKey {
+                sign_in: AwsSignIn::Key(AccessKey {
                     id: stored("key-id"),
                     secret: stored("key"),
                 }),
-                role: None,
             },
         },
         framing: smeltr::io::framing::Framing::Lines,
@@ -629,11 +630,10 @@ fn live_a_listed_object_is_read_and_deleted_once_committed() {
                     region: Some("us-east-1".to_string()),
                     endpoint: Some(endpoint.clone()),
                     auth_endpoint: None,
-                    access_key: Some(AccessKey {
+                    sign_in: AwsSignIn::Key(AccessKey {
                         id: stored("key-id"),
                         secret: stored("key"),
                     }),
-                    role: None,
                 },
             },
             prefix: "in/2024".to_string(),

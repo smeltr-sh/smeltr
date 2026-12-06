@@ -133,6 +133,9 @@ describe('a Unity Catalog Delta destination', () => {
       roleArn: 'arn:aws:iam::1:role/w',
       externalId: 'x',
       authEndpoint: 'https://sts.example.com',
+      rolesAnywhereCertificate: 'worker-1',
+      trustAnchorArn: 'arn:aws:rolesanywhere:us-west-2:1:trust-anchor/t',
+      profileArn: 'arn:aws:rolesanywhere:us-west-2:1:profile/p',
       endpoint: 'https://minio.example.com',
       region: 'us-west-2',
     };

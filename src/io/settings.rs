@@ -880,12 +880,42 @@ pub struct S3Access {
     pub region: Option<String>,
     /// An S3-compatible service's address. `None` is AWS.
     pub endpoint: Option<String>,
-    /// Where credentials are obtained: STS, for assuming a role. `None` is the region's own.
+    /// Where a role is assumed: STS, or IAM Roles Anywhere. `None` means the region's STS, or Roles Anywhere in the
+    /// trust anchor's region.
     pub auth_endpoint: Option<String>,
-    /// `None` takes the host's credentials: its environment, a web identity, the container's or the instance's.
-    pub access_key: Option<AccessKey>,
-    /// A role to assume with the credentials above, for a bucket in another account.
-    pub role: Option<AssumedRole>,
+    pub sign_in: AwsSignIn,
+}
+
+impl S3Access {
+    /// The access key the requests are signed with, or with which the role is assumed through STS.
+    pub fn access_key(&self) -> Option<&AccessKey> {
+        match &self.sign_in {
+            AwsSignIn::Key(key) => Some(key),
+            AwsSignIn::Role(AssumedRole {
+                by: AssumedBy::Sts { key, .. },
+                ..
+            }) => key.as_ref(),
+            AwsSignIn::Host | AwsSignIn::Role(_) => None,
+        }
+    }
+
+    /// The role assumed, if the sign-in names one.
+    pub fn role(&self) -> Option<&AssumedRole> {
+        match &self.sign_in {
+            AwsSignIn::Role(role) => Some(role),
+            AwsSignIn::Host | AwsSignIn::Key(_) => None,
+        }
+    }
+}
+
+/// What AWS requests are signed with.
+#[derive(Clone, Debug, Default)]
+pub enum AwsSignIn {
+    /// The host's credentials: its environment, a web identity, the container's or the instance's.
+    #[default]
+    Host,
+    Key(AccessKey),
+    Role(AssumedRole),
 }
 
 /// A receiver: a source the sender connects to. Every worker of the group listens on `listen`, and the sender, or a
@@ -1380,12 +1410,41 @@ pub struct AccessKey {
     pub secret: SecretRef,
 }
 
-/// A role in another account, assumed through STS.
+/// A role whose credentials sign every request.
 #[derive(Clone, Debug)]
 pub struct AssumedRole {
     pub arn: String,
-    /// What the role's trust policy asks the caller to quote.
-    pub external_id: Option<String>,
+    pub by: AssumedBy,
+}
+
+impl AssumedRole {
+    /// What STS is asked to quote. None through Roles Anywhere, which quotes none.
+    pub fn external_id(&self) -> Option<&str> {
+        match &self.by {
+            AssumedBy::Sts { external_id, .. } => external_id.as_deref(),
+            AssumedBy::RolesAnywhere { .. } => None,
+        }
+    }
+}
+
+/// How a role is assumed.
+#[derive(Clone, Debug)]
+pub enum AssumedBy {
+    /// Through STS, with the access key or the host's credentials.
+    Sts {
+        /// `None` assumes the role with the host's credentials.
+        key: Option<AccessKey>,
+        /// What the role's trust policy asks the caller to quote.
+        external_id: Option<String>,
+    },
+    /// Through IAM Roles Anywhere, with a certificate from Admin -> Certificates, so a host with no AWS identity
+    /// needs no long-term key.
+    RolesAnywhere {
+        /// The certificate's name.
+        certificate: String,
+        trust_anchor_arn: String,
+        profile_arn: String,
+    },
 }
 
 /// What an object holds.

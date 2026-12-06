@@ -53,13 +53,19 @@
     }
   }
 
-  /** One field a credential is made of: a secret reference, or a plain name, with what to know about it wherever
-   * it is drawn. An optional one does not name the credential: two can share it. */
+  /** One field a credential is made of: a secret reference, a certificate from Admin -> Certificates whose key may
+   * sign, or plain text, with what the form needs to draw it. An optional one does not tell which credential is
+   * chosen, since another credential can hold the same field. */
   export type CredentialField = {
     key: string;
     name: string;
-    secret: boolean;
+    /** What the field holds: a secret reference or a certificate's name. Left out, it holds text. */
+    kind?: 'secret' | 'certificate';
+    placeholder?: string;
     help?: string;
+    /** A link to the cloud's own page on the field, AWS's or Azure's: `text` is the link's words, shown after the
+     * field's help. */
+    docs?: { href: string; text: string };
     optional?: boolean;
   };
 
@@ -73,7 +79,6 @@
       {
         key: 'managedIdentityClientId',
         name: 'client id',
-        secret: false,
         help: "The client id of the managed identity to sign in as. Pick this when the worker's host has more than one managed identity.",
       },
     ],
@@ -81,18 +86,17 @@
   const AZURE_SERVICE_PRINCIPAL: Credential = {
     label: 'a service principal',
     fields: [
-      { key: 'tenantId', name: 'tenant id', secret: false },
-      { key: 'clientId', name: 'client id', secret: false },
-      { key: 'clientSecret', name: 'client secret', secret: true },
+      { key: 'tenantId', name: 'tenant id' },
+      { key: 'clientId', name: 'client id' },
+      { key: 'clientSecret', name: 'client secret', kind: 'secret' },
     ],
   };
   /** An AWS role to assume, and the external ID its trust policy may require. */
   const awsRole = (help: string, optional = false): CredentialField[] => [
-    { key: 'roleArn', name: 'role ARN', secret: false, optional, help },
+    { key: 'roleArn', name: 'role ARN', optional, help },
     {
       key: 'externalId',
       name: 'external ID',
-      secret: false,
       optional: true,
       help: "The external ID the role's trust policy requires, if it has one.",
     },
@@ -100,26 +104,67 @@
   const AWS_ACCESS_KEY: Credential = {
     label: 'an access key',
     fields: [
-      { key: 'accessKeyId', name: 'access key ID', secret: true },
-      { key: 'secretAccessKey', name: 'secret access key', secret: true },
+      { key: 'accessKeyId', name: 'access key ID', kind: 'secret' },
+      { key: 'secretAccessKey', name: 'secret access key', kind: 'secret' },
       ...awsRole('A role to assume with the key, for resources in another account.', true),
     ],
   };
+  const AWS_ROLES_ANYWHERE: Credential = {
+    label: 'IAM Roles Anywhere',
+    fields: [
+      {
+        key: 'rolesAnywhereCertificate',
+        name: 'certificate',
+        kind: 'certificate',
+        help: 'The certificate each worker signs in with. It must chain to the trust anchor.',
+      },
+      {
+        key: 'trustAnchorArn',
+        name: 'trust anchor ARN',
+        placeholder: 'arn:aws:rolesanywhere:region:account:trust-anchor/id',
+        help: 'The trust anchor for the certificate authority that issued the certificate.',
+        docs: {
+          href: 'https://docs.aws.amazon.com/rolesanywhere/latest/userguide/trust-model.html',
+          text: "AWS's IAM Roles Anywhere trust model",
+        },
+      },
+      {
+        key: 'profileArn',
+        name: 'profile ARN',
+        placeholder: 'arn:aws:rolesanywhere:region:account:profile/id',
+        help: "The profile that lists the role. The profile's session policies can limit what a session may do.",
+        docs: {
+          href: 'https://docs.aws.amazon.com/rolesanywhere/latest/userguide/introduction.html',
+          text: "AWS's introduction to IAM Roles Anywhere",
+        },
+      },
+      {
+        key: 'roleArn',
+        name: 'role ARN',
+        help: "The role each worker signs in as: the worker gets its permissions. The role's trust policy must trust IAM Roles Anywhere.",
+        docs: {
+          href: 'https://docs.aws.amazon.com/rolesanywhere/latest/userguide/trust-model.html',
+          text: "AWS's IAM Roles Anywhere trust model",
+        },
+      },
+    ],
+  };
   /** An AWS store's credential choices: `unnamed`, the choice for a config that names no credential, then an IAM
-   * role, whose help is `roleHelp`, and an access key. */
+   * role (its help is `roleHelp`), IAM Roles Anywhere and an access key. */
   const awsCredentials = (
     unnamed: Record<string, Credential>,
     roleHelp: string,
   ): Record<string, Credential> => ({
     ...unnamed,
     role: { label: 'an IAM role', fields: awsRole(roleHelp) },
+    rolesAnywhere: AWS_ROLES_ANYWHERE,
     accessKey: AWS_ACCESS_KEY,
   });
   const AWS_AUTH_ENDPOINT = {
     key: 'authEndpoint',
     name: 'auth endpoint',
-    placeholder: "the region's STS",
-    help: "Where the role is assumed: an STS address. Left empty, the region's own.",
+    placeholder: "AWS's own",
+    help: "Where the role is assumed: an STS or IAM Roles Anywhere address. Left empty, a role is assumed at the region's STS, and with IAM Roles Anywhere at that service in the trust anchor's region.",
   };
   const AZURE_AUTH_ENDPOINT = {
     key: 'authEndpoint',
@@ -141,7 +186,7 @@
       host: { label: "each worker's Application Default Credentials", fields: [] },
       serviceAccountKey: {
         label: 'a service account key',
-        fields: [{ key: 'serviceAccountKey', name: 'service account key', secret: true }],
+        fields: [{ key: 'serviceAccountKey', name: 'service account key', kind: 'secret' }],
       },
     },
     azureBlob: {
@@ -149,35 +194,35 @@
       managedIdentity: AZURE_MANAGED_IDENTITY,
       accessKey: {
         label: 'an account access key',
-        fields: [{ key: 'accessKey', name: 'account key', secret: true }],
+        fields: [{ key: 'accessKey', name: 'account key', kind: 'secret' }],
       },
       sasToken: {
         label: 'a SAS token',
-        fields: [{ key: 'sasToken', name: 'SAS token', secret: true }],
+        fields: [{ key: 'sasToken', name: 'SAS token', kind: 'secret' }],
       },
       servicePrincipal: AZURE_SERVICE_PRINCIPAL,
     },
     sftp: {
       password: {
         label: 'a password',
-        fields: [{ key: 'password', name: 'password', secret: true }],
+        fields: [{ key: 'password', name: 'password', kind: 'secret' }],
       },
       privateKey: {
         label: 'a private key',
-        fields: [{ key: 'privateKey', name: 'private key', secret: true }],
+        fields: [{ key: 'privateKey', name: 'private key', kind: 'secret' }],
       },
     },
     elasticsearch: {
       none: { label: 'none', fields: [] },
       apiKey: {
         label: 'an API key',
-        fields: [{ key: 'auth', name: 'API key', secret: true }],
+        fields: [{ key: 'auth', name: 'API key', kind: 'secret' }],
       },
       basic: {
         label: 'a username and password',
         fields: [
-          { key: 'username', name: 'username', secret: false },
-          { key: 'password', name: 'password', secret: true },
+          { key: 'username', name: 'username' },
+          { key: 'password', name: 'password', kind: 'secret' },
         ],
       },
     },
@@ -186,7 +231,7 @@
       managedIdentity: AZURE_MANAGED_IDENTITY,
       connectionString: {
         label: 'a connection string',
-        fields: [{ key: 'connectionString', name: 'connection string', secret: true }],
+        fields: [{ key: 'connectionString', name: 'connection string', kind: 'secret' }],
       },
       servicePrincipal: AZURE_SERVICE_PRINCIPAL,
     },
@@ -290,6 +335,7 @@
 </script>
 
 <script lang="ts">
+  import CertificatePicker from './CertificatePicker.svelte';
   import Field from './Field.svelte';
   import Nested from './Nested.svelte';
   import UrlField from './UrlField.svelte';
@@ -368,7 +414,8 @@
       {:else if store === 's3'}
         How each worker signs in to AWS. Where each worker has AWS credentials (an EC2, ECS or EKS
         role, or environment variables), keep each worker's credentials and name nothing. Pick an
-        IAM role to assume a role with them, or an access key where a worker has none.
+        IAM role to assume a role with them. Where a worker has none, pick IAM Roles Anywhere to
+        sign in with a certificate, or an access key.
       {:else}
         What each worker signs in with. Its own credentials need nothing named here.
         {#if store === 'logAnalytics'}See Microsoft's <a
@@ -390,35 +437,53 @@
       {#each credentialFields.filter((f) => shown(store, value, f.key)) as f (f.key)}
         {@const v = fields(value)[f.key]}
         {@const about = help[f.key] ?? f.help}
-        {#snippet fieldHelp()}{about}{/snippet}
-        <Field
-          required={!f.optional}
-          optional={f.optional}
-          field={f.key}
-          label={f.name}
-          help={about ? fieldHelp : undefined}
-        >
-          {#if f.secret}
-            <SecretRefInput
-              value={v as SecretRef | undefined}
-              {secrets}
-              label={f.name}
-              onchange={(r) => setField(store, value, f.key, r ?? '')}
-            />
-          {:else}
-            <input
-              type="text"
-              value={(v as string | undefined) ?? ''}
-              oninput={(e) =>
-                setField(
-                  store,
-                  value,
-                  f.key,
-                  f.optional ? optional(e.currentTarget.value) : e.currentTarget.value,
-                )}
-            />
-          {/if}
-        </Field>
+        {#snippet fieldHelp()}{about}{#if f.docs}{' '}See
+            <a class="link" href={f.docs.href} target="_blank" rel="noreferrer">{f.docs.text}</a
+            >.{/if}{/snippet}
+        {#if f.kind === 'certificate'}
+          <!-- The field holds '' until a certificate is chosen, so the form still shows this credential. -->
+          <CertificatePicker
+            bind:value={
+              () => (v as string | undefined) || undefined,
+              (n) => setField(store, value, f.key, n ?? '')
+            }
+            label={f.name}
+            usableAs="signing"
+            required={!f.optional}
+            field={f.key}
+            help={about ? fieldHelp : undefined}
+          />
+        {:else}
+          <Field
+            required={!f.optional}
+            optional={f.optional}
+            field={f.key}
+            label={f.name}
+            help={about ? fieldHelp : undefined}
+          >
+            {#if f.kind === 'secret'}
+              <SecretRefInput
+                value={v as SecretRef | undefined}
+                {secrets}
+                label={f.name}
+                onchange={(r) => setField(store, value, f.key, r ?? '')}
+              />
+            {:else}
+              <input
+                type="text"
+                value={(v as string | undefined) ?? ''}
+                oninput={(e) =>
+                  setField(
+                    store,
+                    value,
+                    f.key,
+                    f.optional ? optional(e.currentTarget.value) : e.currentTarget.value,
+                  )}
+                placeholder={f.placeholder}
+              />
+            {/if}
+          </Field>
+        {/if}
       {/each}
     </Nested>
   {/if}

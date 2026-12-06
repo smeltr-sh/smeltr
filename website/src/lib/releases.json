@@ -241,6 +241,10 @@
             "prs": [1296]
           },
           {
+            "text": "S3, SQS/S3, Iceberg and Delta sources and destinations can sign in to AWS through IAM Roles Anywhere, with a certificate from Admin → Certificates. A worker with no AWS credentials of its own, such as one on premises, needs no access key.",
+            "prs": [1314]
+          },
+          {
             "text": "A source's or destination's client certificate and trusted authorities are now under Advanced TLS. The framing of an S3 listing, GCS listing, Azure Blob listing, SFTP, S3 via SQS, GCS via Pub/Sub or Azure Blob via Storage queue source is now under Advanced.",
             "prs": [1296]
           },
