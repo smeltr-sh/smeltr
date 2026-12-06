@@ -591,14 +591,18 @@ impl<'s> Parser<'s> {
         r
     }
 
-    /// How deep the expression read so far reaches once a fold or a wrap puts it one level down, under a new node. Err
-    /// when that would pass `MAX_DEPTH`.
-    fn lower(&self) -> Result<Depth, ParseError> {
-        self.reached.deeper(1).ok_or_else(|| self.error(too_deep_message()))
+    /// Puts the expression read so far `levels` down, under the nodes a fold or a wrap makes above it. Err when that
+    /// would pass `MAX_DEPTH`.
+    fn lower(&mut self, levels: u32) -> Result<(), ParseError> {
+        self.reached = self
+            .reached
+            .deeper(levels)
+            .ok_or_else(|| self.error(too_deep_message()))?;
+        Ok(())
     }
 
-    /// Refuses when `levels` more would be past `MAX_DEPTH`, for a loop that builds levels of tree without recursing (a
-    /// fold, a wrap, template pieces).
+    /// Refuses when `levels` more would be past `MAX_DEPTH`, for a loop that builds levels of tree without recursing
+    /// (template pieces, a switch label).
     fn fits(&self, levels: u32) -> Result<Depth, ParseError> {
         self.depth.deeper(levels).ok_or_else(|| self.error(too_deep_message()))
     }
@@ -1536,7 +1540,7 @@ impl<'s> Parser<'s> {
 
         loop {
             if AS_BP >= min_bp && self.peek() == &Token::Keyword(Keyword::As) {
-                self.reached = self.lower()?;
+                self.lower(1)?;
                 self.advance();
                 let ty = self.type_expr()?;
                 let span = lhs.span.join(self.last_span());
@@ -1557,7 +1561,7 @@ impl<'s> Parser<'s> {
                     _ => break,
                 }
             };
-            self.reached = self.lower()?;
+            self.lower(1)?;
             self.advance();
             lhs = match infix {
                 Some(op) => {
@@ -1645,7 +1649,7 @@ impl<'s> Parser<'s> {
                 self.peek(),
                 Token::Punct(Punct::Dot) | Token::Punct(Punct::LParen) | Token::Punct(Punct::LBracket)
             ) {
-                self.reached = self.lower()?;
+                self.lower(1)?;
             }
             // A dot here follows an expression, never a bare identifier chain (the lexer collapsed those).
             if self.peek() == &Token::Punct(Punct::Dot) {
@@ -1655,6 +1659,8 @@ impl<'s> Parser<'s> {
                 // `tags[0]["geo"]["city"]`.
                 if self.peek() != &Token::Punct(Punct::LParen) {
                     let span = e.span.join(name_span);
+                    // The wrap above counted the first segment.
+                    self.lower(u32::try_from(name.split('.').count() - 1).unwrap_or(u32::MAX))?;
                     for segment in name.split('.') {
                         let index = Expr::new(name_span, ExprKind::Literal(Value::Str(segment.to_string())));
                         e = index_of(e, index, span);
@@ -1845,6 +1851,7 @@ impl<'s> Parser<'s> {
                 }
                 self.advance();
                 let inner = self.expr_bp(0)?;
+                self.reached = self.reached.shallower();
                 self.expect_punct(Punct::RParen, "`)`")?;
                 Ok(inner)
             }
@@ -2989,6 +2996,7 @@ mod tests {
     #[test]
     fn a_chain_over_a_deep_operand_counts_the_operand() {
         let unary = |n: usize, folds: usize| format!("{}1{}", "- ".repeat(n), " + 1".repeat(folds));
+        let dotted = |n: usize| format!("f(x){}", ".a".repeat(n));
         let wraps = |n: usize, wraps: usize| format!("{}x{}{}", "(".repeat(n), ")".repeat(n), "[0]".repeat(wraps));
         let nested =
             |n: usize, folds: usize| (0..n).fold("1".to_string(), |e, _| format!("1{} + ({e})", " + 1".repeat(folds)));
@@ -2996,7 +3004,10 @@ mod tests {
             (unary(60, 60), true),
             (unary(70, 70), false),
             (wraps(60, 60), true),
-            (wraps(70, 70), false),
+            (wraps(70, 70), true),
+            (wraps(60, 130), false),
+            (dotted(100), true),
+            (dotted(130), false),
             // The last operand of a chain stands directly under the chain's top node, so its depth adds nothing to the
             // folds' count.
             (nested(30, 60), true),
