@@ -61,7 +61,7 @@ pub struct Listing {
     runtime: Arc<tokio::runtime::Runtime>,
     /// [`PAGE_TIMEOUT`] but in tests.
     page_timeout: Duration,
-    /// An object is read only once two listings in a row find it the same: what a file server shows may be an upload
+    /// An object is read only once it has gone unwritten for a poll interval: what a file server shows may be an upload
     /// under way.
     steady: bool,
     state: Mutex<State>,
@@ -85,9 +85,6 @@ struct State {
     unreadable: HashMap<String, Read>,
     /// The source is closing: no listing goes on, and an object shown again has not lapsed.
     stopping: bool,
-    /// For a listing read [`Listing::when_steady`], what each key held at the last listing that found it new or
-    /// changed, and that listing's number.
-    unsteady: HashMap<String, (String, u64)>,
     /// The pages of the listing under way, or `None` when none is.
     pages: Option<BoxStream<'static, object_store::Result<ObjectMeta>>>,
     /// The number of the last listing started.
@@ -222,7 +219,7 @@ impl Listing {
         })
     }
 
-    /// Reads an object only once two listings in a row find it the same.
+    /// Reads an object only once it has gone unwritten for a poll interval.
     pub fn when_steady(mut self) -> Listing {
         self.steady = true;
         self
@@ -384,16 +381,10 @@ impl Listing {
         // An empty object holds no record, and a folder marker (`logs/`) is listed as a key with its `/` gone, which
         // no GET finds. Neither is read; delete and move still take an empty object, so the bucket drains, once it is
         // steady where the listing waits for that: a file just created is empty until it is written.
+        let unsettled = self.steady && SystemTime::now() < SystemTime::from(meta.last_modified) + self.poll_interval;
         if meta.size == 0 {
-            if self.after_commit != AfterCommit::Keep {
-                let mut state = self.state();
-                if self.steady {
-                    let seen = state.unsteady.insert(key.to_string(), (entry.clone(), generation));
-                    if seen.is_none_or(|(before, _)| before != entry) {
-                        return;
-                    }
-                }
-                state.empty.push((key.to_string(), meta.e_tag.clone()));
+            if self.after_commit != AfterCommit::Keep && !unsettled {
+                self.state().empty.push((key.to_string(), meta.e_tag.clone()));
             }
             return;
         }
@@ -408,10 +399,6 @@ impl Listing {
         if let Some(f) = state.in_flight.get_mut(key) {
             f.generation = generation;
             if f.until > now {
-                // Still steady should the read lapse: it is offered again without waiting a listing more.
-                if self.steady {
-                    state.unsteady.insert(key.to_string(), (entry, generation));
-                }
                 return;
             }
         }
@@ -421,14 +408,8 @@ impl Listing {
                 return;
             }
         }
-        if state.committed.contains_key(key) {
+        if state.committed.contains_key(key) || unsettled {
             return;
-        }
-        if self.steady {
-            let seen = state.unsteady.insert(key.to_string(), (entry.clone(), generation));
-            if seen.is_none_or(|(before, _)| before != entry) {
-                return;
-            }
         }
         state.found.push_back(Found {
             key: key.to_string(),
@@ -459,7 +440,6 @@ impl Listing {
         // A listing that started after a delete no longer sees what it deleted.
         state.committed.retain(|_, c| c.generation >= generation);
         state.unreadable.retain(|_, r| r.generation == generation);
-        state.unsteady.retain(|_, (_, seen)| *seen == generation);
         // One lapsed and gone is never offered again.
         state
             .in_flight
@@ -1208,38 +1188,59 @@ mod tests {
         assert!(receive(&listing).is_empty());
     }
 
-    #[test]
-    fn a_steady_listing_reads_an_object_once_two_listings_find_it_the_same() {
-        let s = Setup::new();
-        s.put("a", "1");
-        let listing = s.listing("", ListStart::Everything, AfterCommit::Keep).when_steady();
-        assert!(receive(&listing).is_empty(), "seen once");
-        s.put("a", "12");
-        assert!(receive(&listing).is_empty(), "changed since");
-        assert_eq!(receive(&listing), ["a"], "the same twice");
+    /// The poll interval of a steady listing in these tests, which is also how long an object must go unwritten.
+    const SETTLE: Duration = Duration::from_millis(300);
+
+    fn steady(s: &Setup, after_commit: AfterCommit) -> Listing {
+        Listing::new(
+            s.store.clone(),
+            "logs",
+            "",
+            SETTLE,
+            ListStart::Everything,
+            after_commit,
+            s.runtime.clone(),
+        )
+        .unwrap()
+        .when_steady()
     }
 
     #[test]
-    fn a_steady_listing_deletes_an_empty_object_once_two_listings_find_it_the_same() {
+    fn a_steady_listing_reads_an_object_once_unwritten_for_a_poll_interval() {
+        let s = Setup::new();
+        s.put("a", "1");
+        let listing = steady(&s, AfterCommit::Keep);
+        assert!(receive(&listing).is_empty(), "just written");
+        std::thread::sleep(SETTLE);
+        s.put("a", "12");
+        assert!(receive(&listing).is_empty(), "written again");
+        std::thread::sleep(SETTLE);
+        assert_eq!(receive(&listing), ["a"], "unwritten for a poll interval");
+        assert!(listing.state().found.is_empty());
+    }
+
+    #[test]
+    fn a_steady_listing_deletes_an_empty_object_once_unwritten_for_a_poll_interval() {
         let s = Setup::new();
         s.put("a", "");
-        let listing = s.listing("", ListStart::Everything, AfterCommit::Delete).when_steady();
+        let listing = steady(&s, AfterCommit::Delete);
         assert!(receive(&listing).is_empty());
-        assert!(s.exists("a"), "seen once");
+        assert!(s.exists("a"), "just written");
+        std::thread::sleep(SETTLE);
         assert!(receive(&listing).is_empty());
-        assert!(!s.exists("a"), "the same twice");
+        assert!(!s.exists("a"), "unwritten for a poll interval");
     }
 
     #[test]
     fn a_steady_object_whose_read_lapses_is_offered_on_the_next_listing() {
         let s = Setup::new();
         s.put("a", "1");
-        let listing = s.listing("", ListStart::Everything, AfterCommit::Delete).when_steady();
-        assert!(receive(&listing).is_empty(), "seen once");
+        let listing = steady(&s, AfterCommit::Delete);
+        std::thread::sleep(SETTLE);
         assert_eq!(receive(&listing), ["a"]);
-        assert!(receive(&listing).is_empty(), "in flight");
         listing.extend(&handles(&["a"]), Duration::ZERO);
-        assert_eq!(receive(&listing), ["a"], "still steady");
+        std::thread::sleep(SETTLE);
+        assert_eq!(receive(&listing), ["a"], "still unwritten");
     }
 
     #[test]
