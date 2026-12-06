@@ -60,16 +60,21 @@ const TERNARY_BP: u8 = 2;
 /// but each wrap deepens the tree that type checking, lowering, evaluation and `Drop` all walk, so `postfix` counts
 /// its wraps against the same budget, and so do the folds of a left-associative chain (`a + b + c + ...`) and the
 /// pieces of a template, which fold the same way.
-const MAX_DEPTH: u32 = 128;
+pub(crate) const MAX_DEPTH: u32 = 128;
 
 /// How deep in the tree a node stands, never past `MAX_DEPTH`.
 #[derive(Clone, Copy, Default)]
-struct Depth(u32);
+pub(crate) struct Depth(u32);
 
 impl Depth {
     /// This depth `levels` deeper, or `None` when that is past `MAX_DEPTH`.
-    fn deeper(self, levels: u32) -> Option<Depth> {
+    pub(crate) fn deeper(self, levels: u32) -> Option<Depth> {
         self.0.checked_add(levels).filter(|&d| d <= MAX_DEPTH).map(Depth)
+    }
+
+    /// One level up, toward the root.
+    pub(crate) fn shallower(self) -> Depth {
+        Depth(self.0.saturating_sub(1))
     }
 }
 
@@ -196,6 +201,10 @@ fn ends_the_row(body: &[Stmt]) -> bool {
         Some(Stmt::If { then, else_, .. }) => ends_the_row(then) && ends_the_row(else_),
         _ => false,
     }
+}
+
+pub(crate) fn too_deep_message() -> String {
+    format!("code nests more than {MAX_DEPTH} levels deep: flatten it")
 }
 
 /// A `switch` case as read: its labels, `None` for `default`, its statements, and whether they end in `break`.
@@ -471,14 +480,17 @@ impl<'s> Parser<'s> {
             return Ok(Expr::new(sp, ExprKind::Literal(Value::Str(String::new()))));
         }
         // The pieces fold into a left-nested `+` chain, one level per piece.
-        self.fits(u32::try_from(parts.len()).unwrap_or(u32::MAX))?;
+        // The first piece stands under every `+` of the chain, and each piece after it under one fewer.
+        let mut chain = u32::try_from(parts.len()).unwrap_or(u32::MAX);
+        self.fits(chain)?;
 
         let mut acc: Option<Expr> = None;
         for part in parts {
+            chain -= u32::from(acc.is_some());
             let piece = match part {
                 TemplatePart::Lit(text) => Expr::new(sp, ExprKind::Literal(Value::Str(text))),
                 TemplatePart::Hole { src, offset } => {
-                    let mut e = parse_expr_within(&src, self.fits(HOLE_DEPTH)?).map_err(|mut e| {
+                    let mut e = parse_expr_within(&src, self.fits(chain + HOLE_DEPTH)?).map_err(|mut e| {
                         e.span = shift_span(e.span, offset);
                         e
                     })?;
@@ -565,8 +577,7 @@ impl<'s> Parser<'s> {
     /// Refuses when `levels` more would be past `MAX_DEPTH`, for a loop that builds levels of tree without recursing (a
     /// fold, a wrap, template pieces).
     fn fits(&self, levels: u32) -> Result<Depth, ParseError> {
-        let message = || self.error(format!("code nests more than {MAX_DEPTH} levels deep: flatten it"));
-        self.depth.deeper(levels).ok_or_else(message)
+        self.depth.deeper(levels).ok_or_else(|| self.error(too_deep_message()))
     }
 
     /// `try` and `switch` are contextual keywords: a name spelled so starts the statement only where the token after
@@ -2916,6 +2927,17 @@ mod tests {
             let err = parse_block(&src).expect_err("should be rejected");
             assert!(err.message.contains("nests more than"), "{:?}", err.message);
         }
+    }
+
+    /// A template's first piece stands under every `+` of its chain, so a hole there has fewer levels left than one
+    /// at the end.
+    #[test]
+    fn a_template_hole_counts_the_chain_above_it() {
+        let hole = format!("${{{}x{}}}", "(".repeat(60), ")".repeat(60));
+        let rest = "${y}".repeat(70);
+        assert!(parse_expr(&format!("`{rest}{hole}`")).is_ok());
+        let err = parse_expr(&format!("`{hole}{rest}`")).expect_err("a hole past the bound");
+        assert!(err.message.contains("nests more than"), "{:?}", err.message);
     }
 
     /// A value wrapped by a type check or a compound assignment stands one level deeper than the same value alone, so
