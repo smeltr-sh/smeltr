@@ -404,8 +404,7 @@ mod tests {
     #[test]
     fn a_file_larger_than_a_pointer_is_refused_unread() {
         use crate::leader::git;
-        let dir = std::env::temp_dir().join(format!("smeltr-pointer-at-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = repo("pointer-at");
         let repo = git::repo_path(&dir);
         git::init_bare_repo(&repo).unwrap();
         let pointer = Pointer {
