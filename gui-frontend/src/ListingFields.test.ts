@@ -1,12 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { ListingSettings } from './api';
 import { render } from 'svelte/server';
-import ListingFields, {
-  canStartNew,
-  listingModified,
-  setAfterCommit,
-  setStart,
-} from './ListingFields.svelte';
+import ListingFields, { listingModified, setAfterCommit, setStart } from './ListingFields.svelte';
 
 describe('what a listing source does after commit', () => {
   it('writes nothing for keep, the default', () => {
@@ -21,13 +16,15 @@ describe('what a listing source does after commit', () => {
     expect(d).toEqual({ afterCommit: 'delete' });
   });
 
-  it('drops a start at new objects with anything but keep, which alone records the first listing', () => {
+  it('keeps a start at new objects whatever happens after commit', () => {
     const d: ListingSettings = {};
     setStart(d, 'new');
-    expect(canStartNew(d)).toBe(true);
-    setAfterCommit(d, 'move');
-    expect(d).toEqual({ afterCommit: 'move' });
-    expect(canStartNew(d)).toBe(false);
+    setAfterCommit(d, 'delete');
+    expect(d).toEqual({ start: 'new', afterCommit: 'delete' });
+    const { body } = render(ListingFields, {
+      props: { value: d, noun: 'object', within: 'bucket', show: 'main' },
+    });
+    expect(body).not.toMatch(/<option value="new" disabled/);
   });
 
   it('offers move only beside a prefix, since every key is under an empty one', () => {

@@ -1369,8 +1369,7 @@ pub(crate) enum ListStartDto {
     /// Every object its first listing finds.
     #[default]
     Everything,
-    /// Only objects that arrive after its first listing. Needs `afterCommit` `"keep"`: the ledger is what records
-    /// the first listing as read.
+    /// Only objects modified after the source first lists.
     New,
 }
 

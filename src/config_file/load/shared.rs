@@ -577,21 +577,14 @@ pub(super) fn check_listing(listing: &ListingDto, what: &str, errors: &mut ItemE
     let ListingDto {
         prefix,
         poll_interval_secs: poll_interval,
-        start,
+        start: _,
         after_commit,
         move_prefix,
     } = listing;
-    let (poll_interval, start, after_commit) = (*poll_interval, *start, *after_commit);
+    let (poll_interval, after_commit) = (*poll_interval, *after_commit);
     if poll_interval.0 == 0 {
         errors.at("pollIntervalSecs").push(format!(
             "{what} lists its bucket every 0 seconds; pollIntervalSecs is at least 1"
-        ));
-    }
-    if start == ListStartDto::New && after_commit != AfterCommitDto::Keep {
-        errors.at("start").push(format!(
-            "{what} starts at new objects and does not keep what it reads. Only the ledger that afterCommit \
-             \"keep\" writes records the first listing as read; with no ledger every object it found would be read \
-             again"
         ));
     }
     let prefix = listed_prefix(prefix);
