@@ -2,8 +2,9 @@
 //! `Plan` type.
 //!
 //! Conditionals are predication, not control flow. A guard is a Bool column; an `Eval` of `x` under it compiles to `x'
-//! = guard ? f(y) : x`, a `drop()` to a `Leave` of the rows `c && guard` selects, and a `Parser`'s declared fields the same way an
-//! `Eval` assignment's are -- parsed unconditionally into fresh slots, then blended into each name's prior value.
+//! = guard ? f(y) : x`, a `drop()` to a `Leave` of the rows where `c && guard` holds, and a `Parser`'s declared fields
+//! the same way an `Eval` assignment's are -- parsed unconditionally into fresh slots, then blended into each name's
+//! prior value.
 //! `Unroll` is a compile error inside a conditional: it changes how many rows there are, and a row the guard does not
 //! take has no element.
 

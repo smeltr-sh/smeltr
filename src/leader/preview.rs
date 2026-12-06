@@ -1881,7 +1881,7 @@ mod tests {
     }
 
     /// A pipeline's own `__live` is compared with what it held before, as any field is, and never with the pipeline's
-    /// mask: writing `true` changes it on a row still in the pipeline.
+    /// mask, which is true on a row still in the pipeline: writing `true` still counts as a change.
     #[test]
     fn a_pipelines_own_live_is_attributed_like_any_field() {
         let steps = r#"{"id":"a","type":"code","body":"if (_raw == \"a\") drop();"},

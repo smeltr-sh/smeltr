@@ -106,8 +106,8 @@ impl TopologyConfig {
 
 /// A `RouteConfig` with its condition (if any) resolved to `Ir` — compiled against a minimal, ingest-fields-only
 /// `SymbolTable` (`plan::ingest_fields()` gives exactly the pipeline's mask, `__source.offset` and `_raw`), not any
-/// target pipeline's declared fields. Routing has to decide which pipeline (and therefore which parser, which declared fields)
-/// applies before any of that exists.
+/// target pipeline's declared fields. Routing has to decide which pipeline (and therefore which parser, which declared
+/// fields) applies before any of that exists.
 #[derive(Clone, Debug)]
 pub struct CompiledRoute {
     /// `RouteConfig::id`, carried through compiling so a caller holding only the compiled form can still name the

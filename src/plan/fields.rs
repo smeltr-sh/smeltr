@@ -577,8 +577,9 @@ impl SourceMeta {
         self
     }
 
-    /// `declaring`, allowing a field under an internal key where `internal`. A field declared as an object is
-    /// its leaves, each a field of the record, and the object's unclaimed fields where it is open (Language).
+    /// `declaring`, allowing a field under an internal key (one starting with `__`) when `internal` is true. A field
+    /// declared as an object is its leaves, each a field of the record, and the object's unclaimed fields where it is
+    /// open (Language).
     pub(crate) fn declare(self, record: Vec<(String, DataType)>, internal: bool) -> Result<SourceMeta, String> {
         use crate::plan::tree;
         let mut fields: Vec<(Entry, DataType)> = Vec::with_capacity(record.len());

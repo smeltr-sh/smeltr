@@ -183,9 +183,9 @@ fn written_fields(record: &DataType) -> Vec<(Entry, DataType)> {
     written
 }
 
-/// Every `__` field a pipeline's plan holds at its end, as a column with the slot that holds it: its `__source` fields
-/// and any `__destination` field it set. Not a name in `DESTINATION_COLUMNS`, which a destination capture fills with
-/// what the row was actually given.
+/// Every `__` field a pipeline's plan holds at its end, as a column with the slot that holds it: its `__source` fields,
+/// and any it wrote itself, a `__destination` field included. Not a name in `DESTINATION_COLUMNS`, which a destination
+/// capture fills with what the row was actually given.
 fn internal_columns(plan: &crate::plan::compile::Plan) -> Vec<(CaptureColumn, crate::core::id::SlotId)> {
     plan.tree
         .leaves()

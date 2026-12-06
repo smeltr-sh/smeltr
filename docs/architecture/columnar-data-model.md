@@ -120,8 +120,9 @@ guard is a mask of the rows still in it; the pipeline's is the liveness
 mask, which no name in a pipeline reaches. Leaving clears a row's bit in
 every region from the innermost out to the one it leaves: `drop()` the
 pipeline, `continue` the trip, `break` the loop, `return` the body, and a
-failure the nearest `try` with a `catch`, or with none the outermost `try`. A row that left blends its prior
-value for every later write, as a row the guard never took does. A
+failure the nearest `try` with a `catch`, or with none the outermost
+`try`. A row that left blends its prior value for every later write, as a
+row the guard never took does. A
 `finally` runs on every row that entered its `try`. A `while` tests its
 condition before the loop and at the end of each trip, outside the trip, so
 a row the test fails takes no further trip and a `continue` still reaches
