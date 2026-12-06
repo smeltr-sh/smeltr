@@ -1865,9 +1865,7 @@ fn a_worker_pulls_and_is_pushed_to_dual_stack() {
         bind: "::",
         worker: Some("[::1]"),
         test: "127.0.0.1",
-        receivers: None,
-        in_file: false,
-        proxy: None,
+        ..Reach::LOOPBACK
     };
     a_worker_pulls_and_is_pushed_to("dual", &reach, "::1", "127.0.0.1", &["127.0.0.1", "::1"]);
 }
