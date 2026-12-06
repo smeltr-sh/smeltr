@@ -3743,13 +3743,27 @@ mod tests {
     }
 
     /// A handle holds `OBJECTS` only if `open` opened it, so a handle opened any other way would let a repack remove
-    /// what its save is about to name. Only `open` and `repack` itself call `gix::open`.
+    /// what its save is about to name. In the leader's code, only `open` and `repack` itself call `gix::open`.
     #[test]
     fn every_handle_opens_through_one_place() {
-        let source = include_str!("git.rs");
-        let code = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
         let call = concat!("gix::", "open(");
-        assert_eq!(code.matches(call).count(), 2, "only open and repack call {call}");
+        let (mut calls, mut dirs) = (
+            0,
+            vec![PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src/leader"))],
+        );
+        while let Some(dir) = dirs.pop() {
+            for path in std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()) {
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|x| x == "rs") {
+                    let source = std::fs::read_to_string(&path).unwrap();
+                    calls += source[..source.find("#[cfg(test)]").unwrap_or(source.len())]
+                        .matches(call)
+                        .count();
+                }
+            }
+        }
+        assert_eq!(calls, 2, "only open and repack call {call}");
     }
 
     use super::*;
@@ -3874,7 +3888,7 @@ mod tests {
     }
 
     /// A repack that finds a handle open for the whole of its wait removes nothing; what it left is there for the next
-    /// repack.
+    /// repack. The test waits out the whole of [`OBJECTS_WAIT_AT_MOST`]: that wait is the case under test.
     #[test]
     fn a_repack_removes_nothing_when_a_handle_stays_open() {
         let data = temp_dir("pack-blocked");
