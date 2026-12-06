@@ -1158,7 +1158,8 @@ fn decimal_fuzz() {
             Ok(_) if precision > MAX_PRECISION => return Err(format!("{text} read past the most digits")),
             Ok(parsed) => parsed,
         };
-        // The record's id, 7, then the decimal: bytes after their length, fixed as they are.
+        // The record's id, 7, then for an optional decimal the union's branch 1 (0x02), then the decimal: bytes after
+        // their length, fixed as they are.
         let mut payload = vec![0x0e];
         if optional {
             payload.push(0x02);
