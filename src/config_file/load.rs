@@ -18,7 +18,8 @@ use crate::io::settings::{DestinationConfig, KafkaSourceConfig, SourceConfig, So
 use crate::ops::timeparse;
 use crate::plan::config::{
     Answer, CsvConfig, DeclaredField, FunctionConfig, FunctionKind, GrokConfig, KvConfig, LookupAt, LookupFile,
-    LookupOutput, LookupSource, MatchKind, Multiplicity, OnException, ParserKind, PipelineConfig, Step, TimeSource,
+    LookupSource, LookupStep, LookupTable, MatchKind, Multiplicity, OnException, ParserKind, PipelineConfig, Step,
+    TimeSource,
 };
 use crate::plan::parse_call::split_dots_default;
 use crate::schema::Schema;
@@ -107,7 +108,7 @@ struct IdMaps {
     pipelines: HashMap<String, usize>,
     /// Raw DTOs, each with where the bundle that declared it was read from: resolving one can fail, and that error
     /// belongs to the step that referenced it.
-    lookup_tables: HashMap<String, (LookupSourceDto, Option<BundleAt>)>,
+    lookup_tables: HashMap<String, (LookupTableDto, Option<BundleAt>)>,
     /// Raw DTOs, so `expand_calls` can inline a `Call` target.
     pipeline_dtos: HashMap<String, PipelineDto>,
     grok_patterns: crate::plan::config::GrokPatterns,
@@ -184,7 +185,7 @@ pub(crate) fn from_file_config_at(
             let mut map = HashMap::new();
             for t in &file.lookup_tables {
                 let at = declared_at.get(&t.id).cloned();
-                if map.insert(t.id.clone(), (t.source.clone(), at)).is_some() {
+                if map.insert(t.id.clone(), (t.clone(), at)).is_some() {
                     id_errors.push(format!("duplicate lookup table id {:?}", t.id));
                 }
             }
@@ -493,13 +494,15 @@ fn check_unique_ids<'a>(ids: impl Iterator<Item = &'a String>, kind: &str, error
     }
 }
 
-/// A single ASCII byte, written as a 1-character JSON string.
-pub fn to_byte(s: &str, field: &str) -> Result<u8, String> {
+/// A single ASCII byte, written as a 1-character JSON string. `label` names the setting as its form does.
+pub fn to_byte(s: &str, label: &str) -> Result<u8, String> {
     let bytes = s.as_bytes();
     if bytes.len() == 1 {
         Ok(bytes[0])
     } else {
-        Err(format!("{field} must be exactly one ASCII character, got {s:?}"))
+        Err(format!(
+            "`{label}` must be exactly one ASCII character, and {s:?} is not"
+        ))
     }
 }
 
@@ -582,38 +585,6 @@ fn to_declared_fields(fields: &[FieldDto]) -> Result<Vec<DeclaredField>, String>
             build().map_err(|e| format!("field {:?}: {e}", f.name))
         })
         .collect()
-}
-
-/// A lookup output's type is a scalar or a top-level `datetime`, spelled as a declared field's is; absent is `str`.
-/// Array and struct are refused: a table cell is one value. The default, when there is one, must fit the type, so a
-/// miss cannot write what the field cannot hold.
-fn to_lookup_output(o: &LookupOutputDto) -> Result<LookupOutput, String> {
-    let build = || -> Result<LookupOutput, String> {
-        let (ty, time_source) = match &o.ty {
-            None => (DataType::Str, None),
-            Some(DataTypeDto::Scalar(s)) if s == "skip" => {
-                return Err("\"skip\" is not a type: leave the column out of the outputs instead".to_string());
-            }
-            Some(DataTypeDto::Compound(c)) if !matches!(c, CompoundTypeDto::DateTime { .. }) => {
-                return Err("a lookup output is one value: bool, i64, f64, str or datetime".to_string());
-            }
-            Some(other) => to_timed_type(other)?,
-        };
-        let default = o.default.clone().filter(|d| !d.is_empty());
-        if let Some(d) = &default
-            && !crate::lookup::fits(d, &ty, time_source.as_ref())
-        {
-            return Err(format!("its default {d:?} does not fit {ty}"));
-        }
-        Ok(LookupOutput {
-            source: o.source.clone(),
-            field: o.field.clone(),
-            default,
-            ty,
-            time_source,
-        })
-    };
-    build().map_err(|e| format!("output {:?}: {e}", o.field))
 }
 
 /// A CSV step's `declared` list is its column table: entry `i` describes column `i`, left to right. An entry typed
@@ -851,7 +822,7 @@ fn to_parser_kind(dto: &ParserKindDto, declared: &[FieldDto]) -> Result<(ParserK
             let (headers, kept) = to_csv_columns(declared)?;
             let config = CsvConfig {
                 split_dots: split_dots.unwrap_or(split_dots_default("csv")),
-                delimiter: to_byte(delimiter, "csv delimiter")?,
+                delimiter: to_byte(delimiter, "delimiter")?,
                 headers,
                 rebuild: *rebuild,
                 ..CsvConfig::default()
@@ -870,9 +841,9 @@ fn to_parser_kind(dto: &ParserKindDto, declared: &[FieldDto]) -> Result<(ParserK
             let config = KvConfig {
                 split_dots: split_dots.unwrap_or(split_dots_default("kv")),
                 next_key: next_key.unwrap_or(KvConfig::default().next_key),
-                pair_sep: to_byte(pair_sep, "keyValue pairSep")?,
-                kv_sep: to_byte(kv_sep, "keyValue kvSep")?,
-                quote: quote.as_deref().map(|q| to_byte(q, "keyValue quote")).transpose()?,
+                pair_sep: to_byte(pair_sep, "pair separator")?,
+                kv_sep: to_byte(kv_sep, "key/value separator")?,
+                quote: quote.as_deref().map(|q| to_byte(q, "quote char")).transpose()?,
                 skip: skip.into_iter().map(|f| f.name.clone()).collect(),
                 rebuild: *rebuild,
                 ..KvConfig::default()
@@ -911,11 +882,18 @@ fn resolve_lookup_file(path: &Option<LookupPath>, at: Option<&BundleAt>, what: &
     at.lookup(path).map_err(|e| format!("{what}: {e}"))
 }
 
+fn to_lookup_table(dto: &LookupTableDto, at: Option<&BundleAt>) -> Result<LookupTable, String> {
+    Ok(LookupTable {
+        source: to_lookup_source(&dto.source, at)?,
+        fields: to_declared_fields(&dto.fields)?,
+    })
+}
+
 fn to_lookup_source(dto: &LookupSourceDto, at: Option<&BundleAt>) -> Result<LookupSource, String> {
     Ok(match dto {
         LookupSourceDto::Csv { path, delimiter } => LookupSource::Csv {
             file: resolve_lookup_file(path, at, "lookup csv source")?,
-            delimiter: to_byte(delimiter, "lookup csv delimiter")?,
+            delimiter: to_byte(delimiter, "delimiter")?,
         },
         LookupSourceDto::Inline { headers, rows } => LookupSource::Inline {
             headers: headers.clone(),
@@ -969,7 +947,7 @@ fn to_pipeline(
         lookup_tables: maps
             .lookup_tables
             .iter()
-            .map(|(table, (source, at))| (table.clone(), to_lookup_source(source, at.as_ref())))
+            .map(|(table, (dto, at))| (table.clone(), to_lookup_table(dto, at.as_ref())))
             .collect(),
         grok_patterns: maps.grok_patterns.clone(),
         produces: produces.to_vec(),
@@ -1278,27 +1256,25 @@ fn to_step(
             match_kind,
             multiplicity,
             key_column,
+            into,
             outputs,
         } => {
             if !maps.lookup_tables.contains_key(table) {
                 return Err(format!("step {id:?} references unknown lookup table {table:?}"));
             }
-            let outputs = outputs
-                .iter()
-                .map(|o| to_lookup_output(o).map_err(|e| format!("step {id:?}: {e}")))
-                .collect::<Result<Vec<_>, _>>()?;
             (
                 id,
                 filter.clone(),
                 *disabled,
-                FunctionKind::Lookup {
+                FunctionKind::Lookup(LookupStep {
                     input: input.clone(),
+                    into: into.clone(),
                     table: table.clone(),
                     match_kind: to_match_kind(*match_kind),
                     multiplicity: to_multiplicity(*multiplicity),
                     key_column: key_column.clone(),
-                    outputs,
-                },
+                    outputs: outputs.clone(),
+                }),
             )
         }
         StepDto::Unroll {
@@ -1465,7 +1441,7 @@ mod tests {
                 "certificate",
                 "turns it off",
             ),
-            (r#","host":" ""#, "host", "names no host"),
+            (r#","host":" ""#, "host", "names no `host`"),
         ] {
             for kind in ["postgres", "mysql"] {
                 let json =
@@ -1872,13 +1848,13 @@ mod tests {
                 "id": "l1", "type": "lookup",
                 "input": "src_ip", "table": "geo", "matchKind": "exact",
                 "keyColumn": "ip",
-                "outputs": [{ "source": "city", "field": "src_city" }]
+                "into": "src", "outputs": ["city"]
               },
               {
                 "id": "l2", "type": "lookup",
                 "input": "dst_ip", "table": "geo", "matchKind": "exact",
                 "keyColumn": "ip",
-                "outputs": [{ "source": "city", "field": "dst_city" }]
+                "into": "dst", "outputs": ["city"]
               }
             ]
           }]
@@ -1889,61 +1865,44 @@ mod tests {
             let Step::Function(f) = step else { panic!() };
             assert!(matches!(
                 &f.kind,
-                FunctionKind::Lookup { table, .. } if table == "geo"
+                FunctionKind::Lookup(l) if l.table == "geo"
             ));
         }
     }
 
     #[test]
-    fn a_lookup_output_type_loads_and_a_default_that_does_not_fit_it_is_refused() {
-        let json = |default: &str, ty: &str| {
-            format!(
-                r#"{{
-              "version": 1,
-              "sources": [], "destinations": [], "routes": [],
-              "lookupTables": [
-                {{ "id": "apps", "type": "inline", "headers": ["name", "risk"], "rows": [] }}
-              ],
-              "pipelines": [{{
-                "id": "p", "name": "p",
-                "steps": [{{
-                  "id": "l", "type": "lookup",
-                  "input": "app", "table": "apps", "matchKind": "exact", "keyColumn": "name",
-                  "outputs": [{{ "source": "risk", "field": "risk", "default": "{default}", "type": {ty} }}]
-                }}]
-              }}]
-            }}"#
-            )
+    fn a_lookup_tables_field_types_load() {
+        let json = r#"{
+          "version": 1,
+          "lookupTables": [{
+            "id": "apps", "type": "inline", "headers": ["name", "risk", "seen"], "rows": [],
+            "fields": [
+              { "name": "risk", "type": "i64" },
+              { "name": "seen", "type": { "type": "datetime", "format": "%Y-%m-%d" } }
+            ]
+          }],
+          "pipelines": [{ "id": "p", "name": "p", "steps": [] }]
+        }"#;
+        let system = load_str(json).unwrap();
+        let Ok(table) = &system.pipelines[0].lookup_tables["apps"] else {
+            panic!("the table loads")
         };
-        let system = load_str(&json("0", "\"i64\"")).unwrap();
-        let Step::Function(f) = &system.pipelines[0].body[0] else {
-            panic!()
-        };
-        let FunctionKind::Lookup { outputs, .. } = &f.kind else {
-            panic!()
-        };
-        assert_eq!(outputs[0].ty, DataType::I64);
-        assert_eq!(outputs[0].time_source, None);
-
-        let system = load_str(&json("", "{ \"type\": \"datetime\", \"format\": \"%Y-%m-%d\" }")).unwrap();
-        let Step::Function(f) = &system.pipelines[0].body[0] else {
-            panic!()
-        };
-        let FunctionKind::Lookup { outputs, .. } = &f.kind else {
-            panic!()
-        };
-        assert_eq!(outputs[0].ty, DataType::DateTime);
-        assert_eq!(outputs[0].time_source, Some(TimeSource::Format("%Y-%m-%d".into())));
-
-        let err = load_str(&json("none", "\"i64\"")).expect_err("a default that is not an i64");
-        let text = format!("{err:?}");
-        assert!(
-            text.contains(r#"output \"risk\": its default \"none\" does not fit i64"#),
-            "{text}"
+        let typed: Vec<_> = table
+            .fields
+            .iter()
+            .map(|f| (f.name.as_str(), &f.ty, &f.time_source))
+            .collect();
+        assert_eq!(
+            typed,
+            [
+                ("risk", &DataType::I64, &None),
+                (
+                    "seen",
+                    &DataType::DateTime,
+                    &Some(TimeSource::Format("%Y-%m-%d".into()))
+                )
+            ]
         );
-
-        let err = load_str(&json("", "{ \"type\": \"array\", \"of\": \"str\" }")).expect_err("an array");
-        assert!(format!("{err:?}").contains("one value"), "{err:?}");
     }
 
     #[test]
@@ -1980,39 +1939,6 @@ mod tests {
         let json = example_json().replacen("\"type\": \"eval\"", "\"type\": \"eval2\"", 1);
         let err = load_str(&json).unwrap_err();
         assert!(matches!(err, LoadError::Json(_)));
-    }
-
-    #[test]
-    fn a_lookup_outputs_empty_string_default_loads_as_null_not_empty_string() {
-        let json = r#"{
-          "version": 1,
-          "lookupTables": [
-            { "id": "t", "type": "inline", "headers": ["ip", "city"], "rows": [] }
-          ],
-          "pipelines": [{
-            "id": "p", "name": "p",
-            "steps": [{
-              "id": "l", "type": "lookup",
-              "input": "ip",
-              "table": "t",
-              "matchKind": "exact",
-              "keyColumn": "ip",
-              "outputs": [
-                { "source": "city", "field": "geo.city", "default": "" },
-                { "source": "city", "field": "geo.city2", "default": "unknown" }
-              ]
-            }]
-          }]
-        }"#;
-        let system = load_str(json).unwrap();
-        let Step::Function(f) = &system.pipelines[0].body[0] else {
-            unreachable!()
-        };
-        let FunctionKind::Lookup { outputs, .. } = &f.kind else {
-            unreachable!()
-        };
-        assert_eq!(outputs[0].default, None, "an empty string loads as null");
-        assert_eq!(outputs[1].default, Some("unknown".to_string()));
     }
 
     #[test]
@@ -2542,23 +2468,6 @@ mod tests {
         assert_eq!(offered, want);
     }
 
-    /// The GUI's Kafka form (`gui-frontend/src/kafka.ts`, `FIELD_LABELS`) shows each reason with its label for every
-    /// field the reason names in backticks; one it has no label for would show as the JSON key.
-    #[test]
-    fn the_gui_labels_every_field_a_reserved_reason_names() {
-        let source = include_str!("../../gui-frontend/src/kafka.ts");
-        let labels = &source[source.find("const FIELD_LABELS").expect("FIELD_LABELS")..];
-        let labels = &labels[..labels.find("]);").expect("the end of FIELD_LABELS")];
-        for (key, why) in RESERVED_KAFKA_PROPS {
-            for field in why.split('`').skip(1).step_by(2) {
-                assert!(
-                    labels.contains(&format!("['{field}', '")),
-                    "{key} names `{field}`, which the form has no label for"
-                );
-            }
-        }
-    }
-
     /// Every property smeltr sets on a client is reserved.
     #[test]
     fn properties_smeltr_sets_itself_are_reserved() {
@@ -2957,7 +2866,10 @@ mod tests {
             for (zone_urls, expect) in [
                 (r#"{" ": "https://es-a:9200"}"#, "names a zone by a blank name"),
                 (r#"{"us-east-1a": " "}"#, "has no URL for the zone"),
-                (r#"{"us-east-1a": "ftp://es-a"}"#, "has zoneUrls \"ftp://es-a\""),
+                (
+                    r#"{"us-east-1a": "ftp://es-a"}"#,
+                    "has \"ftp://es-a\", which is not a whole",
+                ),
             ] {
                 let mut file: FileConfig = serde_json::from_str(example_json()).unwrap();
                 let d = zoned_destination(kind, &format!(r#""zoneUrls": {zone_urls}"#));
@@ -2983,7 +2895,7 @@ mod tests {
                 errors
                     .iter()
                     .any(|e| e.contains(&format!("ending in {}", path.trim_end_matches('/')))
-                        && e.contains("has zoneUrls")),
+                        && e.contains("the `zone URL`")),
                 "{d}: {errors:?}"
             );
         }
@@ -3255,7 +3167,7 @@ mod tests {
         let json = example_json().replacen(r#""brokers": "b1:9092""#, r#""brokers": """#, 1);
         let file: FileConfig = serde_json::from_str(&json).unwrap();
         let errors = validation_errors(file);
-        assert!(errors.iter().any(|e| e.contains("has no brokers")), "{errors:?}");
+        assert!(errors.iter().any(|e| e.contains("has no `brokers`")), "{errors:?}");
     }
 
     /// The fixture's Kafka source, again under `id`, with `edit` applied to the copy's JSON.
@@ -3296,7 +3208,7 @@ mod tests {
         let json = example_json().replacen(r#""brokers": "b1:9092,b2:9092""#, r#""brokers": " ""#, 1);
         let file: FileConfig = serde_json::from_str(&json).unwrap();
         let errors = validation_errors(file);
-        assert!(errors.iter().any(|e| e.contains("has no brokers")), "{errors:?}");
+        assert!(errors.iter().any(|e| e.contains("has no `brokers`")), "{errors:?}");
     }
 
     #[test]
@@ -3593,7 +3505,7 @@ mod tests {
             "region",
         );
         assert!(
-            refused.iter().any(|m| m.contains("name the bucket's region")),
+            refused.iter().any(|m| m.contains("name the bucket's `region`")),
             "{refused:?}"
         );
     }
@@ -3614,23 +3526,36 @@ mod tests {
             serde_json::json!({ "unityCatalog": unity_catalog(serde_json::json!({ "clientId": " " })) }),
             "unityCatalog.clientId",
         );
-        assert!(blank_id.iter().any(|m| m.contains("names no clientId")), "{blank_id:?}");
+        assert!(
+            blank_id.iter().any(|m| m.contains("names no `client id`")),
+            "{blank_id:?}"
+        );
     }
 
     /// Unity Catalog vends the storage credentials, so an access key or role beside it would go unused. Where the
     /// bucket is stays the operator's to say.
     #[test]
+    fn a_separator_longer_than_one_character_is_refused_by_its_label() {
+        assert_eq!(
+            to_byte("ab", "pair separator").unwrap_err(),
+            r#"`pair separator` must be exactly one ASCII character, and "ab" is not"#
+        );
+    }
+
+    #[test]
     fn storage_credentials_beside_a_unity_catalog_table_are_refused() {
         let uc = unity_catalog(serde_json::json!({}));
-        for (field, value) in [
-            ("accessKeyId", "AWS_ACCESS_KEY_ID"),
-            ("secretAccessKey", "AWS_SECRET_ACCESS_KEY"),
-            ("roleArn", "arn:aws:iam::111122223333:role/smeltr"),
-            ("authEndpoint", "https://sts.us-west-2.amazonaws.com"),
+        for (field, value, label) in [
+            ("accessKeyId", "AWS_ACCESS_KEY_ID", "access key ID"),
+            ("secretAccessKey", "AWS_SECRET_ACCESS_KEY", "secret access key"),
+            ("roleArn", "arn:aws:iam::111122223333:role/smeltr", "role ARN"),
+            ("authEndpoint", "https://sts.us-west-2.amazonaws.com", "auth endpoint"),
         ] {
             let refused = delta_refusals(serde_json::json!({ "unityCatalog": uc, field: value }), field);
             assert!(
-                refused.iter().any(|m| m.contains("beside a unityCatalog table")),
+                refused
+                    .iter()
+                    .any(|m| m.contains(&format!("sets `{label}` beside a Unity Catalog table"))),
                 "{field}: {refused:?}"
             );
         }

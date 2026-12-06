@@ -769,7 +769,7 @@ mod tests {
                 "lookupTables": [{"id": "users", "type": "csv", "path": path, "delimiter": ","}],
                 "pipelines": [{"id": "p", "name": "p", "steps": [{
                     "id": "l", "type": "lookup", "input": "_raw", "table": "users", "matchKind": "exact",
-                    "keyColumn": "user", "outputs": [{"source": "dept", "field": "dept"}]
+                    "keyColumn": "user", "outputs": ["dept"]
                 }]}]
             }
         })

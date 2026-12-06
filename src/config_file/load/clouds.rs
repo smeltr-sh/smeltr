@@ -81,10 +81,10 @@ pub(super) fn check_store_name<Access: AccessDto>(store: &Access::Store, what: &
     let NameRule { noun, scheme, fits } = Access::NAME;
     let name = store.name();
     if name.is_empty() {
-        errors.at(noun).push(format!("{what} names no {noun}"));
+        errors.at(noun).push(format!("{what} names no `{noun}`"));
     } else if !fits(name) {
         errors.at(noun).push(format!(
-            "{what} has the {noun} {name:?}, which is not a valid {noun} name; name the {noun} alone, with no {scheme} \
+            "{what} has the `{noun}` {name:?}, which is not a valid {noun} name; name the {noun} alone, with no {scheme} \
              or path"
         ));
     }

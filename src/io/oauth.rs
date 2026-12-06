@@ -219,7 +219,7 @@ impl SignIn {
                 let why = match text("error") {
                     "invalid_client" => format!(
                         "{why}. Check that the app holds this key's public half and that it is active; an app with \
-                         several active keys needs keyId"
+                         several active keys needs a `key id`"
                     ),
                     _ => why,
                 };

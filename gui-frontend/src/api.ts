@@ -1133,7 +1133,9 @@ export interface PipelineDto {
  * which is what the upload hands back), so the same commit resolves on the
  * leader and on every worker. An absolute path is for a file a deployment
  * mounts rather than commits. */
-export type LookupTableDto =
+/** A lookup table, and the type of each column or MMDB path it names in `fields`: one it does not name reads as a
+ * `variant`. A type is in a declared field's spelling. */
+export type LookupTableDto = { fields?: { name: string; type: unknown }[] } & (
   | {
       id: string;
       type: 'csv';
@@ -1144,7 +1146,8 @@ export type LookupTableDto =
       contents?: string;
     }
   | { id: string; type: 'inline'; headers: string[]; rows: string[][] }
-  | { id: string; type: 'mmdb'; path: string };
+  | { id: string; type: 'mmdb'; path: string }
+);
 
 /** A named grok pattern, declared once for a bundle and named as `%{id}` from any grok in its group. */
 export interface GrokPatternDto {
