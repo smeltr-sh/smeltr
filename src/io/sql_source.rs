@@ -1038,14 +1038,14 @@ impl<D: Driver + 'static> Source for SqlSource<D> {
     }
 }
 
-/// Why a source comparing values cannot go on with `rows` rows: holding them and what it remembers of them is
-/// [`TooLarge`].
+/// Why a source comparing values cannot hold `rows` rows and what it remembers of them: the memory bank refused them as
+/// [`TooLarge`]. `rows` is the rows a poll read, or on resume the rows its ledger remembered.
 fn too_many(rows: usize, e: &TooLarge) -> String {
     format!(
         "Comparing values reads and remembers every row the query returns, and its {} rows need {}, more than the {} \
          this worker can hold for this source, so none are sent until it fits. Select fewer rows in the query, give the \
          worker more memory, or choose By an incrementing column or By updated at.",
-        // A count of rows is far inside the integers an f64 holds exactly.
+        // A row count is below 2^53, which an f64 holds exactly.
         crate::leader::throughput::grouped(rows as f64),
         crate::worker::memory::mib(e.bytes as u64),
         crate::worker::memory::mib(e.most as u64),
