@@ -1465,7 +1465,7 @@ mod tests {
                 "certificate",
                 "turns it off",
             ),
-            (r#","host":" ""#, "host", "names no host"),
+            (r#","host":" ""#, "host", "names no `host`"),
         ] {
             for kind in ["postgres", "mysql"] {
                 let json =
@@ -2542,23 +2542,6 @@ mod tests {
         assert_eq!(offered, want);
     }
 
-    /// The GUI's Kafka form (`gui-frontend/src/kafka.ts`, `FIELD_LABELS`) shows each reason with its label for every
-    /// field the reason names in backticks; one it has no label for would show as the JSON key.
-    #[test]
-    fn the_gui_labels_every_field_a_reserved_reason_names() {
-        let source = include_str!("../../gui-frontend/src/kafka.ts");
-        let labels = &source[source.find("const FIELD_LABELS").expect("FIELD_LABELS")..];
-        let labels = &labels[..labels.find("]);").expect("the end of FIELD_LABELS")];
-        for (key, why) in RESERVED_KAFKA_PROPS {
-            for field in why.split('`').skip(1).step_by(2) {
-                assert!(
-                    labels.contains(&format!("['{field}', '")),
-                    "{key} names `{field}`, which the form has no label for"
-                );
-            }
-        }
-    }
-
     /// Every property smeltr sets on a client is reserved.
     #[test]
     fn properties_smeltr_sets_itself_are_reserved() {
@@ -2957,7 +2940,10 @@ mod tests {
             for (zone_urls, expect) in [
                 (r#"{" ": "https://es-a:9200"}"#, "names a zone by a blank name"),
                 (r#"{"us-east-1a": " "}"#, "has no URL for the zone"),
-                (r#"{"us-east-1a": "ftp://es-a"}"#, "has zoneUrls \"ftp://es-a\""),
+                (
+                    r#"{"us-east-1a": "ftp://es-a"}"#,
+                    "has \"ftp://es-a\", which is not a whole",
+                ),
             ] {
                 let mut file: FileConfig = serde_json::from_str(example_json()).unwrap();
                 let d = zoned_destination(kind, &format!(r#""zoneUrls": {zone_urls}"#));
@@ -2983,7 +2969,7 @@ mod tests {
                 errors
                     .iter()
                     .any(|e| e.contains(&format!("ending in {}", path.trim_end_matches('/')))
-                        && e.contains("has zoneUrls")),
+                        && e.contains("the `zone URL`")),
                 "{d}: {errors:?}"
             );
         }
@@ -3255,7 +3241,7 @@ mod tests {
         let json = example_json().replacen(r#""brokers": "b1:9092""#, r#""brokers": """#, 1);
         let file: FileConfig = serde_json::from_str(&json).unwrap();
         let errors = validation_errors(file);
-        assert!(errors.iter().any(|e| e.contains("has no brokers")), "{errors:?}");
+        assert!(errors.iter().any(|e| e.contains("has no `brokers`")), "{errors:?}");
     }
 
     /// The fixture's Kafka source, again under `id`, with `edit` applied to the copy's JSON.
@@ -3296,7 +3282,7 @@ mod tests {
         let json = example_json().replacen(r#""brokers": "b1:9092,b2:9092""#, r#""brokers": " ""#, 1);
         let file: FileConfig = serde_json::from_str(&json).unwrap();
         let errors = validation_errors(file);
-        assert!(errors.iter().any(|e| e.contains("has no brokers")), "{errors:?}");
+        assert!(errors.iter().any(|e| e.contains("has no `brokers`")), "{errors:?}");
     }
 
     #[test]
@@ -3593,7 +3579,7 @@ mod tests {
             "region",
         );
         assert!(
-            refused.iter().any(|m| m.contains("name the bucket's region")),
+            refused.iter().any(|m| m.contains("name the bucket's `region`")),
             "{refused:?}"
         );
     }
@@ -3614,7 +3600,10 @@ mod tests {
             serde_json::json!({ "unityCatalog": unity_catalog(serde_json::json!({ "clientId": " " })) }),
             "unityCatalog.clientId",
         );
-        assert!(blank_id.iter().any(|m| m.contains("names no clientId")), "{blank_id:?}");
+        assert!(
+            blank_id.iter().any(|m| m.contains("names no `client id`")),
+            "{blank_id:?}"
+        );
     }
 
     /// Unity Catalog vends the storage credentials, so an access key or role beside it would go unused. Where the

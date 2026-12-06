@@ -1569,7 +1569,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
                 // Refused for what was drawn, and not for anything else that went wrong.
                 let (why, named) = match evolution_refused {
                     Some(column) => ("evolution refused", e.message.contains(column)),
-                    None => ("partitioning refused", e.message.contains("partitionBy")),
+                    None => ("partitioning refused", e.message.contains("`partition by`")),
                 };
                 if !named {
                     return Err(format!("expected {why}, and the writer was refused for: {e:?}"));

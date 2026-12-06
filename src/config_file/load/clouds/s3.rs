@@ -21,7 +21,7 @@ impl EncryptionDto for KmsKeyDto {
         if self.kms_key_id.as_deref().is_some_and(blank) {
             errors
                 .at("kmsKeyId")
-                .push(format!("{what} has an empty kmsKeyId; name one, or leave it out"));
+                .push(format!("{what} has an empty `KMS key id`; name one, or leave it out"));
         }
     }
 }
@@ -60,26 +60,26 @@ impl AccessDto for S3AccessDto {
                 "secretAccessKey"
             };
             errors.at(missing).push(format!(
-                "{what} names half an access key. Name both accessKeyId and secretAccessKey, or neither to use the \
+                "{what} names half an access key. Name both `access key ID` and `secret access key`, or neither to use the \
                  host's credentials"
             ));
         }
         if (self.external_id.is_some() || self.auth_endpoint.is_some()) && self.role_arn.is_none() {
             errors.at("roleArn").push(format!(
-                "{what} has an externalId or authEndpoint and no roleArn; both serve assuming a role"
+                "{what} has an `external ID` or `auth endpoint` and no `role ARN`; both serve assuming a role"
             ));
         }
-        for (field, value) in [
-            ("region", &self.region),
-            ("endpoint", &self.endpoint),
-            ("authEndpoint", &self.auth_endpoint),
-            ("roleArn", &self.role_arn),
-            ("externalId", &self.external_id),
+        for (field, label, value) in [
+            ("region", "region", &self.region),
+            ("endpoint", "endpoint", &self.endpoint),
+            ("authEndpoint", "auth endpoint", &self.auth_endpoint),
+            ("roleArn", "role ARN", &self.role_arn),
+            ("externalId", "external ID", &self.external_id),
         ] {
             if value.as_deref().is_some_and(|v| v.trim().is_empty()) {
                 errors
                     .at(field)
-                    .push(format!("{what} has an empty {field}; name one, or leave it out"));
+                    .push(format!("{what} has an empty `{label}`; name one, or leave it out"));
             }
         }
     }
