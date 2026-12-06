@@ -277,12 +277,18 @@ pub(super) fn delivered_to(layer: &Option<OnExceptionDto>) -> impl Iterator<Item
         })
 }
 
-/// Every table a `lookup("<id>", …)` in `code` names. A lookup names its table as a string literal, so a search of the
-/// text finds it; one in a comment or a string is found too.
-fn lookup_tables(code: &str) -> impl Iterator<Item = String> + '_ {
+/// Every table a `lookup("<id>", …)` in `code` names.
+pub(super) fn lookup_tables(code: &str) -> impl Iterator<Item = String> + '_ {
+    lookup_table_spans(code).map(|span| code[span].to_string())
+}
+
+/// Where each table a `lookup("<id>", …)` in `code` names sits, as a byte range. A lookup names its table as a string
+/// literal, so a search of the text finds it; one in a comment or a string is found too.
+pub(super) fn lookup_table_spans(code: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
     code.match_indices("lookup(").filter_map(|(i, call)| {
         let id = code[i + call.len()..].trim_start().strip_prefix('"')?;
-        Some(id[..id.find('"')?].to_string())
+        let start = code.len() - id.len();
+        Some(start..start + id.find('"')?)
     })
 }
 
