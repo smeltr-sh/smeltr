@@ -83,9 +83,11 @@ export type Model = {
   saved: StepModel[];
   /** Whether each step's card is open, by id, as the editor remembers it. An if card is always open. */
   open: Map<string, boolean>;
-  /** The steps whose card a compile error may have opened since it was shown: the editor keeps it open, whatever it
-   * remembers, until the card is shown anew. */
+  /** The steps whose card a compile error opened: the editor keeps it open, whatever it remembers, until the card is
+   * shown anew or shut. */
   erred: Set<string>;
+  /** The steps a refused save named, whose errors the editor shows in place of the preview's until the next save. */
+  refused: string[] | null;
   /** For values nothing has used yet. */
   made: number;
   /** A sample is chosen, so the editor previews the steps on it. */
@@ -110,6 +112,7 @@ export function newModel(): Model {
     saved: [],
     open: new Map(),
     erred: new Set(),
+    refused: null,
     made: 0,
     sampled: false,
     paused: null,
@@ -177,6 +180,7 @@ async function control(
 
 /** Opens a closed card, by the start of its head: on a narrow page the controls cover its middle. */
 async function openCard(j: Journey, card: Locator, step: StepModel) {
+  // Read from the card, since one a compile error opened is open whatever the model remembers.
   const expander = card.locator(':scope > .card-head > .expander');
   if (step.type === 'if' || (await expander.getAttribute('aria-expanded')) === 'true') return;
   await expander.click({ position: { x: 8, y: 8 } });
@@ -476,7 +480,8 @@ const drag: Move = {
     await gap.evaluate((el) => el.scrollIntoView({ block: 'center', behavior: 'instant' }));
     // Over it again until it holds still: the gap that opens under the pointer can move the rest of the list.
     let aimed: string | undefined;
-    for (;;) {
+    for (let tries = 0; ; tries++) {
+      if (tries === 10) throw new Error('the gap never held still');
       const box = (await gap.boundingBox())!;
       const y = index < target.steps.length ? box.y + 3 : box.y + box.height / 2;
       if (aimed === `${box.x},${y}`) break;
@@ -577,10 +582,12 @@ const save: Move = {
       await expect(alert).toBeVisible();
       await alert.locator('..').getByRole('button', { name: 'Dismiss' }).click();
       await expect.poll(() => savedSteps(j.api)).toEqual(model.saved);
+      model.refused = brokenSteps(model);
       return `save, refused for ${broken}, which does not compile`;
     }
     await expect(page.getByText('Saved.')).toBeVisible();
     model.saved = clone(model.editing);
+    model.refused = null;
     await expect.poll(() => savedSteps(j.api)).toEqual(model.saved);
     return 'save';
   },
@@ -609,6 +616,7 @@ const reload: Move = {
     j.model.editing = clone(j.model.saved);
     j.model.paused = null;
     j.model.erred.clear();
+    j.model.refused = null;
     return 'reload';
   },
 };
@@ -623,6 +631,7 @@ const leaveAndReturn: Move = {
     // The editor mounts anew, on the sample it last ran over, and its pause was its own.
     j.model.paused = null;
     j.model.erred.clear();
+    j.model.refused = null;
     return 'leave the editor and come back';
   },
 };
@@ -797,8 +806,7 @@ export type Shown =
       id: string;
       summary: string;
       disabled: boolean;
-      // Expected, either, where the model cannot tell.
-      open: boolean | ReturnType<typeof expect.any>;
+      open: boolean;
       paused: boolean;
     };
 
@@ -822,15 +830,16 @@ function ranBy(steps: StepModel[], id: string, including: boolean): Set<string> 
   return null;
 }
 
-/** The first step that does not compile, by id:
+/** The steps that do not compile, by id, in the editor's order:
  * - a Remove or a Rename that names a field nothing before it makes. The fields it can name are `_raw` and those a
  *   Call before it makes, unless a Rename since has taken them; the model counts none of an Eval's, a Rename's or a
  *   Lookup's, because `pickFields` never names one;
  * - an Unroll inside an if, which compiles only at the top, or one whose array no Call at the top has made since the
  *   last Unroll of it, which leaves an element there. */
-function brokenStep(model: Model): string | null {
+function brokenSteps(model: Model): string[] {
   const all = flat(model.editing);
   const top = new Set(model.editing.map((s) => s.id));
+  const yes: string[] = [];
   for (const s of all) {
     if (!(s.type === 'remove' || s.type === 'unroll' || s.type === 'rename') || s.disabled)
       continue;
@@ -840,7 +849,7 @@ function brokenStep(model: Model): string | null {
       const last = before.findLast(
         (c) => (c.type === 'call' && c.pipeline === ARRAY_CALLEE) || c.type === 'unroll',
       );
-      if (!top.has(s.id) || last?.type !== 'call' || !top.has(last.id)) return s.id;
+      if (!top.has(s.id) || last?.type !== 'call' || !top.has(last.id)) yes.push(s.id);
       continue;
     }
     const made = (f: string) => {
@@ -851,18 +860,23 @@ function brokenStep(model: Model): string | null {
       );
       return f === '_raw' || last?.type === 'call';
     };
-    if (!(s.type === 'rename' ? made(s.from) : s.fields.every(made))) return s.id;
+    if (!(s.type === 'rename' ? made(s.from) : s.fields.every(made))) yes.push(s.id);
   }
-  return null;
+  return yes;
 }
 
-/** Notes the steps whose card a compile error may open now: the first that does not compile, and every step after
- * it, whose errors the model does not follow. */
-export function noteErrors(model: Model) {
-  const broken = brokenStep(model);
-  if (!broken) return;
-  const all = flat(model.editing);
-  for (const s of all.slice(all.findIndex((s) => s.id === broken))) model.erred.add(s.id);
+const brokenStep = (model: Model): string | null => brokenSteps(model)[0] ?? null;
+
+/** The moves that bring the steps' errors anew without changing the steps. */
+const RERUN = new Set(['save', 'discard', 'reload', 'leave-and-return', 'choose-sample']);
+
+/** Notes the cards errors open: each step a standing refused save named, or else each that does not compile, whose
+ * error opens its card again each time the errors come anew. They come after a move that changed the steps, from
+ * `before`, and after one that brings the preview's answer anew, which a refused save's stand in for. */
+export function noteErrors(model: Model, move: string, before: string) {
+  const changed = JSON.stringify(model.editing) !== before;
+  if (!changed && !(RERUN.has(move) && (move === 'save' || !model.refused))) return;
+  for (const id of model.refused ?? brokenSteps(model)) model.erred.add(id);
 }
 
 /** The step the records are paused after: the one ◎ chose, unless a step that does not compile runs by then, and
@@ -918,8 +932,7 @@ export function expected(model: Model, steps = model.editing): Shown[] {
       id: s.id,
       summary,
       disabled: 'disabled' in s && s.disabled,
-      // A card a compile error opened may be open or shut, so either is expected.
-      open: model.erred.has(s.id) ? expect.any(Boolean) : !!model.open.get(s.id),
+      open: model.erred.has(s.id) || !!model.open.get(s.id),
       paused,
     };
   });

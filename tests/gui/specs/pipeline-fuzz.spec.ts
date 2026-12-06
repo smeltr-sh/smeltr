@@ -84,8 +84,9 @@ for (const seed of seeds(PIPELINE_SEEDS)) {
         const move = nextMove(rng, model);
         // Named before it runs, so a move that fails is the last one a replay lists.
         steps.push(move.name);
+        const before = JSON.stringify(model.editing);
         steps[steps.length - 1] = await move.run(journey);
-        noteErrors(model);
+        noteErrors(model, move.name, before);
         made.add(move.name);
         // Each type a step is added as is reached too.
         const added = /^add (\w+) /.exec(steps[steps.length - 1]);
