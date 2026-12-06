@@ -33,6 +33,7 @@ use axum::response::{IntoResponse, Response};
 use smeltr::leader::access::{Role, given_by};
 use smeltr::leader::envelope::{Envelope, Refusal};
 use smeltr::leader::oidc::{self, Jwks, Provider, RefreshFailure};
+use smeltr::leader::secrets::Secret;
 use smeltr::leader::sessions::{Due, Grant};
 use smeltr::leader::store::{Actor, OidcSignIn, SecretSave, Store, StoreError};
 use smeltr::leader::{accounts, blocking};
@@ -72,12 +73,12 @@ const PROVIDER_LIFE: Duration = Duration::from_secs(60 * 60);
 const FAILURE_LIFE: Duration = Duration::from_secs(10);
 
 /// The provider this leader is configured for.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Settings {
     pub enabled: bool,
     pub issuer: String,
     pub client_id: String,
-    pub client_secret: Option<String>,
+    pub client_secret: Option<Secret>,
     pub groups_claim: String,
 }
 
@@ -87,7 +88,10 @@ impl Settings {
             enabled: store.setting(ENABLED_KEY)?.as_deref() == Some("true"),
             issuer: store.setting(ISSUER_KEY)?.unwrap_or_default(),
             client_id: store.setting(CLIENT_ID_KEY)?.unwrap_or_default(),
-            client_secret: store.opened_setting(SECRET_KEY)?.filter(|s| !s.is_empty()),
+            client_secret: store
+                .opened_setting(SECRET_KEY)?
+                .filter(|s| !s.is_empty())
+                .map(Secret::from),
             groups_claim: store
                 .setting(GROUPS_CLAIM_KEY)?
                 .filter(|claim| !claim.is_empty())
@@ -372,16 +376,29 @@ fn append_cookie(response: &mut Response, cookie: &str) {
     }
 }
 
+/// The settings a sign-in or a refresh uses: OIDC turned on, with an issuer, a client id and a client secret.
+struct Usable {
+    issuer: String,
+    client_id: String,
+    client_secret: Secret,
+    groups_claim: String,
+}
+
 /// The settings, read where a sign-in may start: enabled and complete. `None` otherwise.
-async fn usable(auth: &Auth) -> Result<Option<Settings>, StoreError> {
+async fn usable(auth: &Auth) -> Result<Option<Usable>, StoreError> {
     let store = auth.store.clone();
     blocking(move || {
         let settings = Settings::read(store.as_ref())?;
-        let complete = settings.enabled
-            && !settings.issuer.is_empty()
-            && !settings.client_id.is_empty()
-            && settings.client_secret.is_some();
-        Ok(complete.then_some(settings))
+        let Some(client_secret) = settings.client_secret else {
+            return Ok(None);
+        };
+        let complete = settings.enabled && !settings.issuer.is_empty() && !settings.client_id.is_empty();
+        Ok(complete.then_some(Usable {
+            issuer: settings.issuer,
+            client_id: settings.client_id,
+            client_secret,
+            groups_claim: settings.groups_claim,
+        }))
     })
     .await
 }
@@ -509,9 +526,6 @@ pub async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query)
             return back_to_gui(&auth, Ended::Unavailable, Some(state));
         }
     };
-    let Some(secret) = settings.client_secret.as_deref() else {
-        return back_to_gui(&auth, Ended::Unavailable, Some(state));
-    };
     let known = match auth.oidc.provider(&settings.issuer).await {
         Ok(known) => known,
         Err(e) => {
@@ -523,7 +537,7 @@ pub async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query)
         &known.client,
         &known.provider,
         &settings.client_id,
-        secret,
+        settings.client_secret.expose(),
         &redirect_uri(&auth),
         &code,
         &flow.verifier,
@@ -612,7 +626,7 @@ pub async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query)
     };
     if let Some(refresh_token) = refresh_token {
         let grant = Grant {
-            refresh_token,
+            refresh_token: Secret::from(refresh_token),
             nonce: flow.nonce.clone(),
             issuer: settings.issuer.clone(),
             client_id: settings.client_id.clone(),
@@ -675,9 +689,6 @@ pub async fn refresh_due(auth: &Auth, every: Duration) {
     if due.is_empty() {
         return;
     }
-    let Some(secret) = settings.client_secret.clone() else {
-        return retry_all(due);
-    };
     let known = match auth.oidc.provider(&settings.issuer).await {
         Ok(known) => known,
         Err(e) => {
@@ -699,8 +710,8 @@ pub async fn refresh_due(auth: &Auth, every: Duration) {
             &known.client,
             &known.provider,
             &settings.client_id,
-            &secret,
-            &d.grant.refresh_token,
+            settings.client_secret.expose(),
+            d.grant.refresh_token.expose(),
         )
         .await;
         match refreshed {
@@ -719,7 +730,7 @@ pub async fn refresh_due(auth: &Auth, every: Duration) {
 /// Believe what a refresh answered for `d`'s session, or end it.
 async fn refreshed_one(
     auth: &Auth,
-    settings: &Settings,
+    settings: &Usable,
     roles: &[Role],
     known: &Known,
     d: Due,
@@ -950,7 +961,8 @@ async fn write_settings(auth: &Auth, actor: Actor, request: PutSettings) -> Enve
         request.client_secret,
         issuer != was.issuer || client_id != was.client_id,
     );
-    let will_hold_secret = secret.held(was.client_secret.as_deref()).is_some();
+    let was_secret = was.client_secret.as_ref().map(Secret::expose);
+    let will_hold_secret = secret.held(was_secret).is_some();
     if request.enabled {
         if issuer.is_empty() || client_id.is_empty() || !will_hold_secret {
             return answer(
@@ -976,7 +988,7 @@ async fn write_settings(auth: &Auth, actor: Actor, request: PutSettings) -> Enve
         "" => DEFAULT_GROUPS_CLAIM,
         claim => claim,
     };
-    let secret_moved = secret.held(was.client_secret.as_deref()) != was.client_secret.as_deref();
+    let secret_moved = secret.held(was_secret) != was_secret;
     let what = accounts::changed(&[
         (request.enabled && !was.enabled, "turned on"),
         (!request.enabled && was.enabled, "turned off"),
