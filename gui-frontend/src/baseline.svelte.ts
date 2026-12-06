@@ -1,0 +1,55 @@
+import { reported } from './errors.svelte';
+
+/** Holds a form against the value it was last loaded or saved as. The form is dirty when `text()` differs from what
+ * it returned when that value went on screen; `discard` puts that value back. "Dirty" is the GUI's word for a form
+ * with unsaved changes (`InlineSaveBar`'s `dirty`). */
+export class Baseline<T> {
+  readonly #show: (value: T) => void;
+  readonly #text: () => string;
+
+  /** The value last loaded or saved: null until a load succeeds. */
+  value = $state.raw<T | null>(null);
+  /** True until a value is on the form, and while a load is under way. */
+  loading = $state(true);
+  /** Whether the last load failed. */
+  loadFailed = $state(false);
+  /** What `text` rendered when `value` went on screen. */
+  saved = $state('');
+  /** Whether the form is dirty: never while loading or after a failed load. */
+  isDirty = $derived.by(() => !this.loading && !this.loadFailed && this.#text() !== this.saved);
+
+  /** `show` puts a value on the form; `text` renders the form as it would be saved. */
+  constructor(show: (value: T) => void, text: () => string) {
+    this.#show = show;
+    this.#text = text;
+  }
+
+  /** Puts `value` on the form as what is saved. */
+  adopt(value: T): void {
+    this.#show(value);
+    this.value = value;
+    this.saved = this.#text();
+    this.loading = false;
+  }
+
+  /** Puts the saved value back on the form; does nothing before a value is loaded. */
+  discard(): void {
+    if (this.value !== null) this.#show(this.value);
+  }
+
+  /** A read that throws, or answers nothing, fails the load. */
+  async load(read: () => Promise<T | null | undefined>): Promise<void> {
+    this.loading = true;
+    this.loadFailed = false;
+    try {
+      const value = await read();
+      if (value) this.adopt(value);
+      else this.loadFailed = true;
+    } catch (e) {
+      this.loadFailed = true;
+      reported(e);
+    } finally {
+      this.loading = false;
+    }
+  }
+}

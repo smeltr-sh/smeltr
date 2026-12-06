@@ -5,6 +5,7 @@
 -->
 
 <script lang="ts">
+  import { Baseline } from './baseline.svelte';
   import { Busy } from './busy.svelte';
   import Button, { BUSY, INCOMPLETE } from './Button.svelte';
   import WorkerGroupIcon from './WorkerGroupIcon.svelte';
@@ -77,7 +78,6 @@
   let sharedHue: number | null = $state(null);
   let workerRows: WorkerRow[] = $state([]);
   let codes = $state<EnrollmentCodeDto[]>([]);
-  let workerSettings = $state<WorkerSettingsDto | null>(null);
   let loading = $state(true);
 
   /** The groups, the workers and their threads: what a worker's state is drawn from. */
@@ -99,7 +99,7 @@
       ]);
       adoptRoster(roster);
       codes = outstanding.codes;
-      if (settings.settings) adoptWorkerSettings(settings.settings);
+      if (settings.settings) forgetForm.adopt(settings.settings);
     } catch (e) {
       reported(e);
     } finally {
@@ -502,10 +502,11 @@
   const forgetSaving = new Busy();
   let forgetSaved = $state(false);
 
-  function adoptWorkerSettings(next: WorkerSettingsDto) {
-    workerSettings = next;
-    forgetMinutes = next.ephemeralForgetAfterSeconds / 60;
-  }
+  const forgetForm = new Baseline<WorkerSettingsDto>(
+    (next) => (forgetMinutes = next.ephemeralForgetAfterSeconds / 60),
+    () => String(forgetSeconds),
+  );
+  const workerSettings = $derived(forgetForm.value);
 
   const forgetSeconds = $derived(Math.round(forgetMinutes * 60));
   const forgetReady = $derived(
@@ -513,7 +514,7 @@
       Number.isFinite(forgetMinutes) &&
       forgetSeconds >= workerSettings.minSeconds &&
       forgetSeconds <= workerSettings.maxSeconds &&
-      forgetSeconds !== workerSettings.ephemeralForgetAfterSeconds,
+      forgetForm.isDirty,
   );
 
   async function saveForgetAfter(event: SubmitEvent) {
@@ -523,7 +524,7 @@
     await forgetSaving.run(async () => {
       const result = await putWorkerSettings(forgetSeconds);
       if (!result.ok || !result.settings) return;
-      adoptWorkerSettings(result.settings);
+      forgetForm.adopt(result.settings);
       forgetSaved = true;
     });
   }
