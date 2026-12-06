@@ -88,9 +88,10 @@
   <p>
     Every <code>pollIntervalSecs</code>, counted from the start of the last listing, the source
     lists the objects whose names start with <code>prefix</code>. It reads each object the listing
-    finds new, or changed since it last read it, and reads a changed object again whole. An empty
-    object holds no record, and the source does not read it. The source decompresses a gzip, zstd,
-    framed snappy or framed lz4 object first and reads any other as it is.
+    finds new, or changed since it last read it, and reads a changed object again whole. Unless
+    <code>readWhen</code> says to wait, it reads an object as soon as a listing shows it. An empty object
+    holds no record, and the source does not read it. The source decompresses a gzip, zstd, framed snappy
+    or framed lz4 object first and reads any other as it is.
   </p>
   <p>
     One worker of the group holds the source and reads it; every other worker running it reads

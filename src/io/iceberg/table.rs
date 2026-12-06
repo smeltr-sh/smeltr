@@ -46,7 +46,9 @@ use crate::io::files::{
 use crate::io::objects::{self, RENEW_BEFORE, Signing};
 use crate::io::parquet;
 use crate::io::secrets::HeldSecrets;
-use crate::io::settings::{CatalogSignIn, Compression, DestinationConfig, IcebergDestinationConfig, Records, S3Access};
+use crate::io::settings::{
+    AwsSignIn, CatalogSignIn, Compression, DestinationConfig, IcebergDestinationConfig, Records, S3Access,
+};
 use crate::io::table::{ROW_GROUP_BYTES, one_record};
 use crate::io::vended::Vended;
 use crate::plan::config::OtherKeys;
@@ -525,8 +527,7 @@ fn storage(
         region: None,
         endpoint: None,
         auth_endpoint: None,
-        access_key: None,
-        role: None,
+        sign_in: AwsSignIn::Host,
     });
     if access.endpoint.is_none()
         && let Some(endpoint) = table_config.get("s3.endpoint")
@@ -546,7 +547,7 @@ fn storage(
             .find_map(|k| table_config.get(*k).cloned())
             .or_else(|| signing_region(&config.catalog));
     }
-    if access.access_key.is_some() || access.role.is_some() {
+    if !matches!(access.sign_in, AwsSignIn::Host) {
         return Ok((access, None));
     }
     let (data, meta) = (data.uri(""), meta.uri(""));
@@ -2072,7 +2073,7 @@ mod tests {
             },
             storage: Some(S3Access {
                 region: Some("us-gov-west-1".into()),
-                access_key: Some(AccessKey {
+                sign_in: AwsSignIn::Key(AccessKey {
                     id: key("id"),
                     secret: key("secret"),
                 }),
@@ -2130,13 +2131,15 @@ mod tests {
             storage: Some(S3Access {
                 region: Some("us-east-1".into()),
                 auth_endpoint: Some(format!("http://{}", sts.local_addr().unwrap())),
-                access_key: Some(AccessKey {
-                    id: key("id"),
-                    secret: key("secret"),
-                }),
-                role: Some(crate::io::settings::AssumedRole {
+                sign_in: AwsSignIn::Role(crate::io::settings::AssumedRole {
                     arn: "arn:aws:iam::123456789012:role/writer".into(),
-                    external_id: None,
+                    by: crate::io::settings::AssumedBy::Sts {
+                        key: Some(AccessKey {
+                            id: key("id"),
+                            secret: key("secret"),
+                        }),
+                        external_id: None,
+                    },
                 }),
                 ..S3Access::default()
             }),
@@ -2210,7 +2213,7 @@ mod tests {
         // Credentials the destination names are used whatever the catalog vends.
         let config = IcebergDestinationConfig {
             storage: Some(S3Access {
-                access_key: Some(AccessKey {
+                sign_in: AwsSignIn::Key(AccessKey {
                     id: SecretRef::WorkerLocal("AWS_ACCESS_KEY_ID".into()),
                     secret: SecretRef::WorkerLocal("AWS_SECRET_ACCESS_KEY".into()),
                 }),

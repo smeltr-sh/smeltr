@@ -68,6 +68,14 @@
       <a href="/docs/secrets">credentials</a>.
     </li>
     <li>
+      Where a worker has no AWS credentials of its own, such as one on premises, choose IAM Roles
+      Anywhere instead of an access key. Each worker signs in with a
+      <a href="/docs/certificates">certificate</a> and assumes the role in <code>roleArn</code>. See
+      <a href="https://docs.aws.amazon.com/rolesanywhere/latest/userguide/introduction.html"
+        >IAM Roles Anywhere</a
+      >.
+    </li>
+    <li>
       For a bucket in another account, give a role to assume in <code>roleArn</code>, and its
       external id if it requires one. See
       <a

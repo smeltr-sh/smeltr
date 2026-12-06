@@ -17,8 +17,6 @@
 //! each side's own driver, so a change to the engine's internals does not
 //! stop the reference from building.
 
-#![allow(dead_code)]
-
 pub mod asa;
 pub mod auth;
 pub mod cloudtrail;

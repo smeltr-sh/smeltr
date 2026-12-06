@@ -54,7 +54,7 @@ use crate::core::column::DataType;
 use crate::format::json_scan::{Next, Reader};
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{
-    AssumedRole, AzureAccess, AzureCredential, AzureStore, Cloud, Compression, DestinationConfig, GcsAccess, GcsStore,
+    AssumedBy, AzureAccess, AzureCredential, AzureStore, Cloud, Compression, DestinationConfig, GcsAccess, GcsStore,
     ObjectFormat, ObjectsDestinationConfig, RecordOf, Records, S3Access, S3Store, Tls,
 };
 use crate::plan::config::OtherKeys;
@@ -534,7 +534,7 @@ impl Aws {
     ) -> Result<Aws, IoError> {
         // With no access key named, the host's settings, credentials among them, and then what the bundle says over
         // them. With one, nothing of the host's but its region: a host's session token belongs to the host's key.
-        let host = match &access.access_key {
+        let host = match access.access_key() {
             None => AmazonS3Builder::from_env(),
             Some(_) => match ["AWS_REGION", "AWS_DEFAULT_REGION"]
                 .iter()
@@ -576,7 +576,7 @@ impl Aws {
                 .with_endpoint(&endpoint)
                 .with_config(AmazonS3ConfigKey::S3Endpoint, endpoint);
         }
-        if let Some(key) = &access.access_key {
+        if let Some(key) = access.access_key() {
             builder = builder
                 .with_access_key_id(super::held(secrets, &key.id, "the destination", "access key id")?)
                 .with_secret_access_key(super::held(
@@ -594,25 +594,58 @@ impl Aws {
             .map_err(|e| IoError::transient(format!("s3: {e}")))?
             .credentials()
             .clone();
-        let credentials: AwsCredentialProvider = match &access.role {
+        let credentials: AwsCredentialProvider = match access.role() {
             None => found,
             Some(role) => {
-                // The base credentials sign the AssumeRole call; everything else is signed with what it returns.
-                // The bundle's, else the host's, else the partition's, as set on the builder above.
-                let endpoint = access
-                    .auth_endpoint
-                    .clone()
-                    .or_else(|| builder.get_config_value(&AmazonS3ConfigKey::StsEndpoint))
-                    .unwrap_or(sts);
+                // The endpoint is the bundle's, else the host's for STS, else the region's own, as set on the builder
+                // above.
+                let (grant, endpoint, signing_region) = match &role.by {
+                    // The base credentials sign the AssumeRole call; everything else is signed with what it returns.
+                    AssumedBy::Sts { external_id, .. } => (
+                        Grant::Sts {
+                            base: found,
+                            external_id: external_id.clone(),
+                        },
+                        access
+                            .auth_endpoint
+                            .clone()
+                            .or_else(|| builder.get_config_value(&AmazonS3ConfigKey::StsEndpoint))
+                            .unwrap_or(sts),
+                        region.clone(),
+                    ),
+                    AssumedBy::RolesAnywhere {
+                        certificate,
+                        trust_anchor_arn,
+                        profile_arn,
+                    } => {
+                        // Sessions are asked for in the trust anchor's region, which may not be the bucket's.
+                        let anchored = super::roles_anywhere::region_of(
+                            trust_anchor_arn,
+                            super::roles_anywhere::Resource::TrustAnchor,
+                        )
+                        .ok_or_else(|| IoError::transient(format!("s3: {trust_anchor_arn} is no trust anchor")))?;
+                        let endpoint = access
+                            .auth_endpoint
+                            .clone()
+                            .unwrap_or_else(|| format!("https://rolesanywhere.{anchored}.{}", aws_domain(anchored)));
+                        let certificate = super::roles_anywhere::Certificate::held("s3", certificate, secrets)?;
+                        let grant = Grant::RolesAnywhere {
+                            certificate,
+                            trust_anchor_arn: trust_anchor_arn.clone(),
+                            profile_arn: profile_arn.clone(),
+                        };
+                        (grant, endpoint, anchored.to_string())
+                    }
+                };
                 let client = connector
                     .connect(&ClientOptions::new().with_allow_http(plain(&access.auth_endpoint)))
                     .map_err(|e| IoError::transient(format!("s3: {e}")))?;
                 Arc::new(AssumeRole {
-                    base: found,
+                    grant,
                     client,
                     endpoint,
-                    region: region.clone(),
-                    role: role.clone(),
+                    region: signing_region,
+                    arn: role.arn.clone(),
                     cached: tokio::sync::Mutex::new(None),
                 })
             }
@@ -1066,13 +1099,16 @@ impl Signing for Azure {
     }
 }
 
-/// The DNS domain of the AWS partition `region` is in. Any other name, such as an S3-compatible store's own region, is
-/// taken as commercial AWS's, and needs its endpoint named.
 /// The address and the region of the S3 access point `arn`, `arn:{partition}:s3:{region}:{account}:accesspoint/{name}`.
 fn access_point_address(arn: &str) -> Result<(String, String), String> {
     let refused = || format!("{arn:?} is not an S3 access point's ARN");
-    let parts: Vec<&str> = arn.splitn(6, ':').collect();
-    let [_, _, "s3", region, account, resource] = parts[..] else {
+    let Some(super::arn::Arn {
+        service: "s3",
+        region,
+        account,
+        resource,
+    }) = super::arn::Arn::read(arn)
+    else {
         return Err(refused());
     };
     let name = resource
@@ -1085,7 +1121,7 @@ fn access_point_address(arn: &str) -> Result<(String, String), String> {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     };
     let account_ok = account.len() == 12 && account.bytes().all(|b| b.is_ascii_digit());
-    if parts[0] != "arn" || !account_ok {
+    if !account_ok {
         return Err(refused());
     }
     if region.is_empty() {
@@ -1104,6 +1140,8 @@ fn access_point_address(arn: &str) -> Result<(String, String), String> {
     ))
 }
 
+/// The DNS domain of the AWS partition `region` is in. Any other name, such as an S3-compatible store's own region, is
+/// taken as commercial AWS's, and needs its endpoint named.
 fn aws_domain(region: &str) -> &'static str {
     const PARTITIONS: &[(&str, &str)] = &[
         ("cn-", "amazonaws.com.cn"),
@@ -1164,15 +1202,17 @@ pub(crate) fn client_config(tls: Option<&Tls>, secrets: &HeldSecrets) -> Result<
 /// put signed just before expiry must still be valid when it lands, retries included.
 pub(crate) const RENEW_BEFORE: Duration = Duration::from_secs(5 * 60);
 
-/// Credentials for a role, assumed through STS with the base credentials and kept until shortly before they expire.
+/// Credentials for a role, assumed as `grant` says and kept until shortly before they expire.
 #[derive(Debug)]
 struct AssumeRole {
-    base: AwsCredentialProvider,
+    grant: Grant,
     client: HttpClient,
-    /// STS's address.
+    /// STS's address, or Roles Anywhere's.
     endpoint: String,
+    /// The region the endpoint signs for.
     region: String,
-    role: AssumedRole,
+    /// The role's ARN.
+    arn: String,
     cached: tokio::sync::Mutex<Option<(Arc<AwsCredential>, SystemTime)>>,
 }
 
@@ -1189,7 +1229,7 @@ impl CredentialProvider for AssumeRole {
         }
         let (credential, expires) = self.assume().await.map_err(|why| object_store::Error::Generic {
             store: "S3",
-            source: format!("assuming {}: {why}", self.role.arn).into(),
+            source: format!("assuming {}: {why}", self.arn).into(),
         })?;
         let credential = Arc::new(credential);
         *cached = Some((credential.clone(), expires));
@@ -1197,34 +1237,77 @@ impl CredentialProvider for AssumeRole {
     }
 }
 
+/// What a role is assumed with.
+#[derive(Debug)]
+enum Grant {
+    /// STS's AssumeRole, signed with these base credentials.
+    Sts {
+        base: AwsCredentialProvider,
+        /// What the role's trust policy asks the caller to quote.
+        external_id: Option<String>,
+    },
+    /// Roles Anywhere's CreateSession, signed with this certificate's key.
+    RolesAnywhere {
+        certificate: super::roles_anywhere::Certificate,
+        trust_anchor_arn: String,
+        profile_arn: String,
+    },
+}
+
 impl AssumeRole {
     async fn assume(&self) -> Result<(AwsCredential, SystemTime), String> {
-        let mut form = format!(
-            "Action=AssumeRole&Version=2011-06-15&RoleSessionName=smeltr&DurationSeconds=3600&RoleArn={}",
-            percent_encode(&self.role.arn)
-        );
-        if let Some(external_id) = &self.role.external_id {
-            form.push_str(&format!("&ExternalId={}", percent_encode(external_id)));
-        }
-        let mut request = http::Request::builder()
-            .method(http::Method::POST)
-            .uri(&self.endpoint)
-            .header(http::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(HttpRequestBody::from(form))
-            .map_err(|e| e.to_string())?;
-        let base = self.base.get_credential().await.map_err(|e| e.to_string())?;
-        AwsAuthorizer::new(&base, "sts", &self.region)
-            .try_authorize(&mut request, None)
-            .map_err(|e| e.to_string())?;
+        let request = match &self.grant {
+            Grant::Sts { base, external_id } => {
+                let mut form = format!(
+                    "Action=AssumeRole&Version=2011-06-15&RoleSessionName=smeltr&DurationSeconds=3600&RoleArn={}",
+                    percent_encode(&self.arn)
+                );
+                if let Some(external_id) = external_id {
+                    form.push_str(&format!("&ExternalId={}", percent_encode(external_id)));
+                }
+                let mut request = http::Request::builder()
+                    .method(http::Method::POST)
+                    .uri(&self.endpoint)
+                    .header(http::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(HttpRequestBody::from(form))
+                    .map_err(|e| e.to_string())?;
+                let base = base.get_credential().await.map_err(|e| e.to_string())?;
+                AwsAuthorizer::new(&base, "sts", &self.region)
+                    .try_authorize(&mut request, None)
+                    .map_err(|e| e.to_string())?;
+                request
+            }
+            Grant::RolesAnywhere {
+                certificate,
+                trust_anchor_arn,
+                profile_arn,
+            } => certificate.session_request(
+                &self.endpoint,
+                &self.region,
+                &super::roles_anywhere::SessionFor {
+                    role_arn: &self.arn,
+                    trust_anchor_arn,
+                    profile_arn,
+                },
+                SystemTime::now(),
+            )?,
+        };
         let response = self.client.execute(request).await.map_err(|e| e.to_string())?;
         let status = response.status();
         let body = response.into_body().bytes().await.map_err(|e| e.to_string())?;
         let body = String::from_utf8_lossy(&body);
+        let service = match self.grant {
+            Grant::Sts { .. } => "STS",
+            Grant::RolesAnywhere { .. } => "Roles Anywhere",
+        };
         if !status.is_success() {
             let start: String = body.chars().take(400).collect();
-            return Err(format!("STS answered {status}: {start}"));
+            return Err(format!("{service} answered {status}: {start}"));
         }
-        read_assumed(&body)
+        match self.grant {
+            Grant::Sts { .. } => read_assumed(&body),
+            Grant::RolesAnywhere { .. } => super::roles_anywhere::read_session(&body),
+        }
     }
 }
 
@@ -1260,7 +1343,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::io::settings::SecretRef;
+    use crate::io::settings::{AwsSignIn, SecretRef};
 
     #[test]
     fn a_prefix_fills_its_placeholders_from_the_write_time() {
@@ -1436,6 +1519,71 @@ mod tests {
         assert_eq!(
             gcp(Some("s3nsapis.fr"), Some("https://gcs.example"), None).1,
             Some("https://gcs.example".to_string())
+        );
+    }
+
+    /// With Roles Anywhere, a worker with no AWS credentials of its own asks for a session with its certificate,
+    /// signs with what comes back, and asks again only once that nears its expiry.
+    #[test]
+    fn a_role_is_assumed_through_roles_anywhere_with_a_certificate() {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(vec!["worker-1".to_string()]).unwrap();
+        let chain = params.self_signed(&key).unwrap().pem();
+        let secrets = crate::io::secrets::tests::holding_certificate(chain, key.serialize_pem());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let (asked, requests) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut request = [0; 8192];
+                let n = std::io::Read::read(&mut stream, &mut request).unwrap();
+                let _ = asked.send(String::from_utf8_lossy(&request[..n]).to_string());
+                let body = json!({"credentialSet": [{"credentials": {
+                    "accessKeyId": "ASIAROLE", "secretAccessKey": "s", "sessionToken": "t",
+                    "expiration": "2999-01-01T00:00:00Z"}}]})
+                .to_string();
+                let answer = format!("HTTP/1.1 201 Created\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                std::io::Write::write_all(&mut stream, answer.as_bytes()).unwrap();
+            }
+        });
+        let access = S3Access {
+            region: Some("us-east-1".to_string()),
+            auth_endpoint: Some(address),
+            sign_in: AwsSignIn::Role(crate::io::settings::AssumedRole {
+                arn: "arn:aws:iam::123456789012:role/writer".to_string(),
+                by: AssumedBy::RolesAnywhere {
+                    certificate: "acme".to_string(),
+                    trust_anchor_arn: "arn:aws:rolesanywhere:eu-west-2:123456789012:trust-anchor/ta".to_string(),
+                    profile_arn: "arn:aws:rolesanywhere:eu-west-2:123456789012:profile/p".to_string(),
+                },
+            }),
+            ..S3Access::default()
+        };
+        let runtime = runtime().unwrap();
+        let aws = Aws::new(&access, None, &secrets, &runtime).unwrap();
+        for _ in 0..2 {
+            let credential = runtime.block_on(aws.credentials.get_credential()).unwrap();
+            assert_eq!(credential.key_id, "ASIAROLE");
+        }
+        let request = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(request.starts_with("POST /sessions "), "{request}");
+        assert_eq!(
+            request.to_lowercase().matches("\r\nhost: ").count(),
+            1,
+            "expected one Host header, the one signed, in {request}"
+        );
+        assert!(
+            request.contains("AWS4-X509-ECDSA-SHA256 Credential=") && request.contains("/eu-west-2/rolesanywhere/"),
+            "signed for the trust anchor's region: {request}"
+        );
+        assert!(
+            request.contains(r#""roleArn":"arn:aws:iam::123456789012:role/writer""#),
+            "{request}"
+        );
+        assert!(
+            requests.try_recv().is_err(),
+            "the session is kept until it nears expiry"
         );
     }
 
