@@ -175,6 +175,8 @@ impl Log {
                     "_delta_log/{name} has a line longer than {MAX_JSON_BYTES} bytes"
                 ));
             }
+            // Counted after the chunk is read, not before: its size is known only once it has arrived, so a chunk is
+            // held a moment before it is counted.
             held.resize(line.capacity() + chunk.len()).map_err(reading)?;
         }
         take(&mut line)?;

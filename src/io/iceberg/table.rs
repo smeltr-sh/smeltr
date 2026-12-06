@@ -1085,8 +1085,8 @@ impl IcebergCommitter {
         let (mut entries, mut held) = (Vec::new(), self.objects.memory.grant());
         for &i in group {
             let read = manifest::read_manifest(&self.get(&list[i].manifest_path, &mut held)?, &list[i])?;
-            // The entries' own size, besides the strings they took from the manifest's bytes, which `held` already
-            // counts.
+            // The entries' own size. The manifest's bytes, still counted after they are let go, stand in for the
+            // strings the entries copied from them.
             held.resize(held.bytes() + size_of_val(read.as_slice()))?;
             entries.extend(read);
         }
