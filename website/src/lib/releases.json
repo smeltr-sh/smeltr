@@ -7,6 +7,10 @@
         "title": "Before you upgrade",
         "items": [
           {
+            "text": "Avro decimals of precision over 1,000: 1.4.0 refuses a schema that has one. A Kafka source's record framed with that schema gets an `Unparsable` exception, and an object source does not read a file whose header holds it. Give the decimal a precision of 1,000 or less.",
+            "prs": [1278]
+          },
+          {
             "text": "Lookup tables whose path was written by hand: if the path names a file outside the configuration's `lookups/` folder, or contains `./`, `//`, a trailing `/` or a `\\`, the table loses its file when the configuration loads, and each pipeline that uses the table reports that no file is uploaded for it. Before you upgrade, upload the table's file again.",
             "prs": [1272]
           },
@@ -322,6 +326,10 @@
       {
         "title": "Sources and destinations",
         "items": [
+          {
+            "text": "A Kafka source or object source reading Avro holds each decimal field to its schema's [precision](https://avro.apache.org/docs/1.12.0/specification/#decimal). A decimal with more digits gets an `UnparsableField` exception, and Routes → Exceptions → `UnparsableField` decides what happens to it. Before, it was read, and a decimal of 100 KB took 80 s.",
+            "prs": [1278]
+          },
           {
             "text": "The source and destination forms mark a value that saving would refuse, beside the field that holds it. Before, only the save refused it, often naming a field that was no longer on screen. The forms also drop a setting that another choice leaves unused.",
             "prs": [1275]

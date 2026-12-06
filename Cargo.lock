@@ -6542,6 +6542,7 @@ dependencies = [
  "memmap2",
  "mimalloc",
  "mysql_async",
+ "num-bigint 0.4.8",
  "object_store",
  "openssl-sys",
  "parquet 60.2.0",
