@@ -547,8 +547,8 @@ pub(crate) mod tests {
         deployment
     }
 
-    /// What starts group `west` of a new repository: `sources` routed by `routes` through an empty pipeline `p` to a
-    /// Kafka destination `d` nobody answers for.
+    /// What starts group `west` of a new repository `name`: `sources` routed by `routes` through an empty pipeline `p`
+    /// to a Kafka destination `d` nobody answers for.
     pub(crate) fn unanswered(name: &str, sources: &str, routes: &str) -> child::StartSpec {
         let dir = repo(name);
         write(&dir, "groups/west/system.json", r#"{"version":1}"#);
