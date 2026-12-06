@@ -11,7 +11,8 @@
   import { slugify } from './slugify';
   import { bareError, errors, reported, unreported } from './errors.svelte';
   import InlineError from './InlineError.svelte';
-  import { onDestroy, untrack } from 'svelte';
+  import { untrack } from 'svelte';
+  import { Polled } from './poll.svelte';
   import SectionShell from './SectionShell.svelte';
   import PageHeader from './PageHeader.svelte';
   import Help from './Help.svelte';
@@ -42,7 +43,6 @@
     removeWorker,
     getWorkerSettings,
     putWorkerSettings,
-    getHealth,
     currentBranch,
     leaveScope,
     errorText,
@@ -54,10 +54,9 @@
     type WorkerKind,
     type WorkerSettingsDto,
     type WorkerGroupDto,
-    type WorkerCredentialDto,
-    type ThreadHealth,
+    type WorkerStatus,
   } from './api';
-  import { canAsk, canRemove, rollupWorkers, type WorkerStatus } from './workers';
+  import { canAsk, canRemove, rowsOf, type WorkerRow } from './workers';
   import { ago, expiry } from './time';
   import { WORKERS_TABS, type WorkersSection } from './nav';
   import SecondaryTabs from './SecondaryTabs.svelte';
@@ -76,28 +75,29 @@
    * and then fail to run. Minting stops at the same line the worker's own validation would. */
   let mintableGroups = $derived(groups.filter((g) => g.deployed));
   let sharedHue: number | null = $state(null);
-  let credentials: WorkerCredentialDto[] = $state([]);
+  let workerRows: WorkerRow[] = $state([]);
   let codes = $state<EnrollmentCodeDto[]>([]);
-  let threads: ThreadHealth[] = $state([]);
-  let silentAfterMs = $state(0);
   let workerSettings = $state<WorkerSettingsDto | null>(null);
   let loading = $state(true);
+
+  /** The groups, the workers and their threads: what a worker's state is drawn from. */
+  const readRoster = () => Promise.all([listWorkerGroups(true), listWorkers()]);
+
+  function adoptRoster([g, roster]: Awaited<ReturnType<typeof readRoster>>) {
+    groups = g.groups;
+    sharedHue = g.ok ? (g.sharedHue ?? null) : null;
+    workerRows = rowsOf(roster.workers);
+  }
 
   async function load() {
     loading = true;
     try {
-      const [g, c, health, outstanding, settings] = await Promise.all([
-        listWorkerGroups(true),
-        listWorkers(),
-        getHealth(),
+      const [roster, outstanding, settings] = await Promise.all([
+        readRoster(),
         listEnrollmentCodes(),
         getWorkerSettings(),
       ]);
-      groups = g.groups;
-      sharedHue = g.ok ? (g.sharedHue ?? null) : null;
-      credentials = c;
-      threads = health.threads;
-      silentAfterMs = health.silentAfterMs;
+      adoptRoster(roster);
       codes = outstanding.codes;
       if (settings.settings) adoptWorkerSettings(settings.settings);
     } catch (e) {
@@ -111,8 +111,6 @@
     void section;
     untrack(load);
   });
-
-  let workerRows = $derived.by(() => rollupWorkers(credentials, threads, silentAfterMs));
 
   /** Only a worker currently reporting a group counts toward it -- group
    * membership isn't stored, so a silent worker's group is unknown. */
@@ -537,7 +535,6 @@
   let workerActionsFor: string | null = $state(null);
   let actingOn = $state('');
   let workerError = $state('');
-  let lookingAgain: ReturnType<typeof setTimeout> | undefined;
 
   const ASKED_LABEL = { restart: 'Restarting…', shutdown: 'Shutting down…' } as const;
 
@@ -558,8 +555,8 @@
           errorText(res.errors) || `could not ${question.action.toLowerCase()} the worker`;
         return;
       }
-      await load();
-      lookAgainWhileAsked(20);
+      looksLeft = 20;
+      adoptRoster(await readRoster());
     } catch (e) {
       workerError = unreported(e);
     } finally {
@@ -567,15 +564,22 @@
     }
   }
 
-  function lookAgainWhileAsked(tries: number) {
-    clearTimeout(lookingAgain);
-    if (tries <= 0 || !workerRows.some((w) => w.asked)) return;
-    lookingAgain = setTimeout(async () => {
-      await load();
-      lookAgainWhileAsked(tries - 1);
-    }, 2000);
-  }
-  onDestroy(() => clearTimeout(lookingAgain));
+  /** Reads the roster every 2 s, up to 20 times, while a worker has been asked to act and has not yet. Only
+   * the roster: the page around the table, and a form being typed in, stay as they are. */
+  let looksLeft = 0;
+  new Polled(
+    () => {
+      looksLeft--;
+      return readRoster();
+    },
+    {
+      every: 2000,
+      // The rows first: a roster that says a worker was asked is what starts it again.
+      repeat: () => workerRows.some((w) => w.asked) && looksLeft > 0,
+      wait: true,
+      apply: adoptRoster,
+    },
+  );
 
   const restart = (id: string) =>
     act(id, { title: 'restart worker', body: `Restart ${id}?`, action: 'Restart' }, restartWorker);
