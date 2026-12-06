@@ -300,10 +300,10 @@ mod tests {
         );
         assert_eq!(scalar(Scalar::Duration(1_500)), of(Any::Int(1_500)));
         assert_eq!(scalar(Scalar::Bytes(vec![0, 0xff])), of(Any::Bytes(vec![0, 0xff])));
-        let nan = f64::from_bits(0x7ff0_0000_0000_0002);
+        let stale = crate::io::prometheus::STALE;
         assert!(matches!(
-            scalar(Scalar::F64(nan)).value,
-            Some(Any::Double(d)) if d.to_bits() == nan.to_bits()
+            scalar(Scalar::F64(stale)).value,
+            Some(Any::Double(d)) if d.to_bits() == stale.to_bits()
         ));
         assert!(matches!(
             scalar(Scalar::F64(f64::NEG_INFINITY)).value,

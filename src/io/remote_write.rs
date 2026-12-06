@@ -1627,8 +1627,7 @@ mod tests {
     /// A NaN or an infinity is sent as it is, and a staleness marker keeps its bits, as Prometheus reads it by them.
     #[test]
     fn a_staleness_marker_and_an_infinity_are_sent_as_they_are() {
-        let stale = f64::from_bits(0x7ff0_0000_0000_0002);
-        for value in [stale, f64::INFINITY] {
+        for value in [crate::io::prometheus::STALE, f64::INFINITY] {
             let row = read_with(&format!(r#"{{"name":"up",{T},"value":"$0"}}"#), &[value]).unwrap();
             let sent = match row.points[0].point {
                 Some(Point::Sample(sent)) => sent,

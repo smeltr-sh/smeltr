@@ -1834,7 +1834,7 @@ mod tests {
     fn a_nan_or_an_infinity_is_sent_as_it_is() {
         use crate::core::column::Scalar;
         use crate::core::variant::Encoded;
-        let stale = f64::from_bits(0x7ff0_0000_0000_0002);
+        let stale = crate::io::prometheus::STALE;
         let (nan, inf, time) = (Scalar::F64(stale), Scalar::F64(f64::NEG_INFINITY), Scalar::DateTime(1));
         let name = Scalar::Str("m".into());
         let is_stale = |d: f64| d.to_bits() == stale.to_bits();
