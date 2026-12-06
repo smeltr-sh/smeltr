@@ -26,7 +26,8 @@ export type Polling<T> = {
 /** Where a poll stands, which is all that decides its next read. `out`: a read has begun and not yet answered or
  * failed. `live`: what `repeat` says now. `at`: when the poll last held a current answer (a read's answer or failure,
  * or with `wait` the moment the page held one), or `null` with nothing current: it has not read yet, what it asks
- * for changed, or `now()` was called. */
+ * for changed, or `now()` was called. `shown`: the tab is shown. `every`: milliseconds an answer stays current.
+ * `now`: the time, from `Date.now()`, as `at` is. */
 export type PollState = Record<'shown' | 'out' | 'live', boolean> &
   Record<'every' | 'now', number> & { at: number | null };
 
