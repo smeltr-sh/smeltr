@@ -489,6 +489,10 @@
         "title": "Security",
         "items": [
           {
+            "text": "Turning off single sign-on, or changing its issuer or client ID, signs out everyone who signed in through it. Each is signed out at the next check of their session, every 5 minutes by default. Before, they stayed signed in until their session's idle or maximum age, up to 30 days, with the roles their groups gave them at the last check.",
+            "prs": [1308]
+          },
+          {
             "text": "An import refuses a lookup table whose file is outside the export's `lookups/` folder, even when no pipeline uses the table. Before, an editor's import could copy any file the leader can read into the area.",
             "prs": [1272]
           },
