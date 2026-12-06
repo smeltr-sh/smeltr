@@ -7,6 +7,10 @@
         "title": "Before you upgrade",
         "items": [
           {
+            "text": "Lookup tables whose path was written by hand: if the path names a file outside the configuration's `lookups/` folder, or contains `./`, `//`, a trailing `/` or a `\\`, the table loses its file when the configuration loads, and each pipeline that uses the table reports that no file is uploaded for it. Before you upgrade, upload the table's file again.",
+            "prs": [1272]
+          },
+          {
             "text": "Pipelines that read or write `__live`: writing it no longer drops rows, and reading it before writing it no longer compiles. It is now a field like any other. Like every field whose name starts with `__`, it is left out of the records smeltr sends. To drop rows, use a Drop step.",
             "prs": [1279]
           },
@@ -101,6 +105,10 @@
           {
             "text": "Scripts that cut over, abandon or move the cutover of an authority rotation through the leader's API: a request without `incoming` is refused, with 415 when it has no body and 422 when its body lacks `incoming`. Send `incoming`, the open rotation's incoming fingerprint, as `/api/settings/tls` shows it. A request that names a rotation that is no longer open is refused with 409.",
             "prs": [1216]
+          },
+          {
+            "text": "An Unroll step with `keepParentFields` off: a later step that reads one of the parent's fields no longer compiles, because the field has left the record. Before, it read null. Turn `keepParentFields` on, or remove the read.",
+            "prs": [1192]
           }
         ]
       },
@@ -401,12 +409,28 @@
           {
             "text": "A worker decoding records holds less memory between batches. Decoding a 4,000-log OTLP JSON export, it held 33.7% less between batches and 15.1% less at its peak.",
             "prs": [1219]
+          },
+          {
+            "text": "OTLP and Prometheus remote_write destinations send a NaN or an infinite value as it is, so a Prometheus staleness marker or a summary's NaN quantile arrives as it was received. Before, the OTLP destination sent a NaN quantile or summary sum as 0, and a NaN gauge or sum point with no value. The Prometheus remote_write destination refused the record.",
+            "prs": [1186]
+          },
+          {
+            "text": "A Prometheus remote_write destination refuses a delta sum, as it already refuses a delta histogram. Routes → Exceptions → `Refused` decides what happens to it. Before, it sent each interval's change as the series' value.",
+            "prs": [1186]
+          },
+          {
+            "text": "A Prometheus remote_write destination refuses a histogram with no time. Routes → Exceptions → `Refused` decides what happens to it. Before, it sent only the histogram's metadata and dropped its counts.",
+            "prs": [1186]
           }
         ]
       },
       {
         "title": "Build pipelines",
         "items": [
+          {
+            "text": "In a Code step, `$ = …` now replaces a field that has the same name as a `let` in the same block, as it replaces every other field. Before, that field came back when the block ended.",
+            "prs": [1301]
+          },
           {
             "text": "When several workers fill a capture, it keeps the records that arrive first. Before, it filled its last places with records from the worker whose id sorted first.",
             "prs": [1252]
@@ -428,6 +452,10 @@
             "prs": [954]
           },
           {
+            "text": "Inside `try`, a parse function that fails on a record leaves the record as it was. Before, it could overwrite a field it declares with what it had parsed, or add some of the keys it had parsed.",
+            "prs": [1191]
+          },
+          {
             "text": "On the Map, Escape in an open dialog closes only the dialog.",
             "prs": [1060]
           },
@@ -438,6 +466,10 @@
           {
             "text": "A CSV lookup table's cell can hold a line break inside quotes. Before, the file was refused as malformed.",
             "prs": [1239]
+          },
+          {
+            "text": "After an Unroll step with `keepParentFields` off, a later step can use a parent field's name again, at any type.",
+            "prs": [1192]
           },
           {
             "text": "Reading a schema from a JSON Schema file or an OCSF class is refused when its fields would take more than 1 GiB of the leader's memory. The 10,000-field limit on OCSF classes is gone. Before, a small JSON Schema file whose definitions each named another twice could take all of the leader's memory.",
@@ -456,6 +488,14 @@
       {
         "title": "Security",
         "items": [
+          {
+            "text": "Turning off single sign-on, or changing its issuer or client ID, signs out everyone who signed in through it. Each is signed out at the next check of their session, every 5 minutes by default. Before, they stayed signed in until their session's idle or maximum age, up to 30 days, with the roles their groups gave them at the last check.",
+            "prs": [1308]
+          },
+          {
+            "text": "An import refuses a lookup table whose file is outside the export's `lookups/` folder, even when no pipeline uses the table. Before, an editor's import could copy any file the leader can read into the area.",
+            "prs": [1272]
+          },
           {
             "text": "A display name, a key's label or a role's name is refused when it holds a character that shows nothing on screen, such as a right-to-left override. Such a character could make the roster show a name other than the one saved. Names saved before stay as they are.",
             "prs": [1116]
