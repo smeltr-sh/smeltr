@@ -779,7 +779,7 @@ fn deliver(d: &mut dyn Destination, batches: &[Vec<Sent>]) -> Result<(Vec<Vec<Re
     Ok((refused, pending))
 }
 
-/// The rows of each batch, as they are handed over.
+/// The rows of each of `batches`, as the destination was handed them.
 fn rows_of(batches: &[Vec<Sent>]) -> Vec<Vec<OwnedRecord>> {
     batches
         .iter()
