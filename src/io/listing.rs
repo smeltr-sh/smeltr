@@ -507,8 +507,8 @@ impl Listing {
         Ok(Change::Done)
     }
 
-    /// Deletes or moves each of `objects`, a key and the ETag read, as [`Listing::after_commit`] does,
-    /// [`CHANGES_AT_ONCE`] at a time, and answers what each did, in order.
+    /// Deletes or moves each of `objects`, each a key and the ETag read, as [`Listing::after_commit`] does,
+    /// [`CHANGES_AT_ONCE`] at a time. Answers what each did, in the order given.
     fn change(&self, objects: &[(String, Option<String>)]) -> Vec<Result<Change, String>> {
         let changes = objects
             .iter()
@@ -956,7 +956,7 @@ mod tests {
     /// How long each delete takes in [`a_commit_deletes_its_objects_side_by_side`].
     const SLOW_DELETE: Duration = Duration::from_millis(500);
 
-    /// A commit of many objects deletes them [`CHANGES_AT_ONCE`] at a time: one after another, they would take
+    /// A commit of [`CHANGES_AT_ONCE`] objects deletes them side by side: one after another, they would take
     /// [`SLOW_DELETE`] each.
     #[test]
     fn a_commit_deletes_its_objects_side_by_side() {
@@ -985,7 +985,7 @@ mod tests {
         assert!(listing.delete(&keys).is_empty());
         let took = started.elapsed();
         assert!(keys.iter().all(|k| !s.exists(k)));
-        // Two deletes' time: one after another takes CHANGES_AT_ONCE of them.
+        // Under twice one delete's time: one after another would take `CHANGES_AT_ONCE` times it.
         assert!(took < SLOW_DELETE * 2, "{took:?} for {} deletes", keys.len());
     }
 
