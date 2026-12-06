@@ -221,11 +221,11 @@ impl Known {
         if self.0.contains(&id) {
             return None;
         }
-        match writers.held.read().by_id.get(&id).map(Result::is_ok) {
-            None => return Some(id),
-            Some(schema) => schema && self.0.insert(id),
-        };
-        None
+        let held = writers.held.read().by_id.get(&id).map(Result::is_ok);
+        if held == Some(true) {
+            self.0.insert(id);
+        }
+        held.is_none().then_some(id)
     }
 }
 
