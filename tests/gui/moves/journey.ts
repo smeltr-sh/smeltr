@@ -15,7 +15,7 @@ import {
   type Leader,
   withKey,
 } from '../fleet';
-import type { Rng } from '../fuzz';
+import type { Nothing, Rng } from '../fuzz';
 import { MODEL_CONTEXT, MODEL_KEY, request, say, type FakeModel } from '../model';
 import { CLIENT_ID, CLIENT_SECRET, type Provider } from '../oidc';
 import type { FakeElasticsearch } from '../sinks';
@@ -196,8 +196,8 @@ export type Move = {
   weight: (w: World) => number;
   /** The moves it makes possible. */
   leadsTo?: readonly string[];
-  /** Does it through the GUI and checks it. Answers what it drew. */
-  run: (j: Journey) => Promise<string>;
+  /** Does it through the GUI and checks it. Answers what it drew, or why there was nothing to do. */
+  run: (j: Journey) => Promise<string | Nothing>;
 };
 
 /** A rate the GUI prints that is above zero. */
@@ -290,6 +290,24 @@ async function editingIsSaved(j: Journey) {
   expect(sorted(on), `branch ${j.world.branch} holds what was saved`).toEqual(
     sorted(j.world.editing),
   );
+}
+
+/** What `area` holds on `branch`, by default the branch being edited, or main before there is one. */
+async function areaConfig(j: Journey, area: string, branch = j.world.branch ?? 'main') {
+  return (await (await j.truth()).get(`/api/areas/${area}?branch=${encodeURIComponent(branch)}`))
+    .config;
+}
+
+type Kind = 'sources' | 'destinations' | 'lookupTables' | 'schemas';
+
+/** The `id` of `kind` that `shared` holds on the branch being edited. */
+async function savedOn(j: Journey, kind: Kind, id: string) {
+  return (await areaConfig(j, 'shared'))[kind].find((x: { id: string }) => x.id === id);
+}
+
+/** Expects the `id` of `kind` that the branch being edited holds to have `fields`, as the move drew and typed them. */
+async function savedWith(j: Journey, kind: Kind, id: string, fields: Record<string, unknown>) {
+  expect(await savedOn(j, kind, id), `${id} holds what was typed`).toMatchObject(fields);
 }
 
 /** Answers the GUI's ask for a branch, if it asks: an edit made on main names a new one. */
@@ -524,6 +542,7 @@ const addSource: Move = {
     await save(j, unsaved(page));
     world.editing.sources.push(id);
     await editingIsSaved(j);
+    await savedWith(j, 'sources', id, { bucketSeconds: seconds });
     return `add source ${id}, every ${seconds}s`;
   },
 };
@@ -746,9 +765,7 @@ const fillAvro: Move = {
     await save(j, unsaved(page));
     world.editing.sources.push(id);
     await editingIsSaved(j);
-    const on = encodeURIComponent(world.branch!);
-    const res = await (await j.truth()).get(`/api/areas/shared?branch=${on}`);
-    const saved = res.config.sources.find((s: { id: string }) => s.id === id);
+    const saved = await savedOn(j, 'sources', id);
     expect(saved.fields, `${id} declares the file's fields`).toEqual(fields);
     return `add Avro source ${id}, its fields filled from a message${typed ? ', total typed str first' : ''}`;
   },
@@ -833,6 +850,7 @@ const addDestination: Move = {
     await save(j, unsaved(page));
     world.editing.destinations.push(id);
     await editingIsSaved(j);
+    await savedWith(j, 'destinations', id, { url: j.sink.url, defaultIndex: index });
     return `add destination ${id}, index ${index}`;
   },
 };
@@ -917,10 +935,7 @@ const moveSource: Move = {
   weight: (w) => (w.password && w.editing.sources.length ? 1 : 0),
   run: async (j) => {
     const { rng, world } = j;
-    const truth = await j.truth();
-    const config = async (area: string) =>
-      (await truth.get(`/api/areas/${area}?branch=${encodeURIComponent(world.branch ?? 'main')}`))
-        .config;
+    const config = (area: string) => areaConfig(j, area);
     const startingAt = (c: { routes: { id: string; source: string }[] }, source: string) =>
       c.routes
         .filter((r) => r.source === source)
@@ -930,7 +945,7 @@ const moveSource: Move = {
     const declared = world.editing.sources.filter((s) =>
       shared.sources.some((x: { id: string }) => x.id === s),
     );
-    if (!declared.length) return 'no source in shared to move';
+    if (!declared.length) return { nothing: 'no source in shared to move' };
     const source = rng.pick(declared);
     const routes = startingAt(shared, source);
     const holds = async (area: string) => {
@@ -952,10 +967,7 @@ const moveDestination: Move = {
   weight: (w) => (w.password && w.editing.destinations.length ? 1 : 0),
   run: async (j) => {
     const { rng, world } = j;
-    const truth = await j.truth();
-    const config = async (area: string) =>
-      (await truth.get(`/api/areas/${area}?branch=${encodeURIComponent(world.branch ?? 'main')}`))
-        .config;
+    const config = (area: string) => areaConfig(j, area);
     const shared = await config('shared');
     const delivered = new Set<string>();
     for (const area of ['shared', 'default', ...world.editing.groups])
@@ -964,7 +976,7 @@ const moveDestination: Move = {
     const free = world.editing.destinations.filter(
       (d) => !delivered.has(d) && shared.destinations.some((x: { id: string }) => x.id === d),
     );
-    if (!free.length) return 'no destination in shared that no route delivers to';
+    if (!free.length) return { nothing: 'no destination in shared that no route delivers to' };
     const destination = rng.pick(free);
     const routes = async () =>
       [(await config('shared')).routes, (await config('default')).routes].map(
@@ -1276,8 +1288,16 @@ const rowsArrive: Move = {
   weight: (w) => (flowing(w).length && heartbeating(w, 'default').length ? 6 : 0),
   run: async (j) => {
     const { page, leader, sink, world } = j;
-    const before = sink.indexed;
     const route = flowing(world)[0];
+    // The destination's own index takes the rows, since no move's pipeline names another. A destination keeps the
+    // index it was added with, so main's copy of it, wherever it is now, has it.
+    let index: string | undefined;
+    for (const area of ['shared', 'default', ...world.editing.groups])
+      index ??= (await areaConfig(j, area, 'main')).destinations.find(
+        (d: { id: string }) => d.id === route.to,
+      )?.defaultIndex;
+    if (index === undefined) throw new Error(`main holds no Elasticsearch destination ${route.to}`);
+    const before = sink.byIndex.get(index) ?? 0;
     await goto(page, leader, '#/map');
     const band = page.getByRole('region', { name: 'default', exact: true });
     await expect(band.getByRole('link', { name: new RegExp(`^${route.source} `) })).toContainText(
@@ -1286,8 +1306,10 @@ const rowsArrive: Move = {
         timeout: 60_000,
       },
     );
-    await expect.poll(() => sink.indexed, { timeout: 60_000 }).toBeGreaterThan(before);
-    return `rows flow from ${route.source} to ${route.to}`;
+    await expect
+      .poll(() => sink.byIndex.get(index) ?? 0, { timeout: 60_000 })
+      .toBeGreaterThan(before);
+    return `rows flow from ${route.source} to ${route.to}, index ${index}`;
   },
 };
 
@@ -1649,7 +1671,8 @@ const declareFromProduction: Move = {
       .filter({ has: page.getByRole('button', { name: 'Add', exact: true }) })
       .filter({ hasNotText: 'not in production' });
     const rows = await offered.count();
-    if (rows === 0) return `nothing production read of "${pipeline}" is left to declare`;
+    if (rows === 0)
+      return { nothing: `nothing production read of "${pipeline}" is left to declare` };
     const row = offered.nth(rng.below(rows));
     const field = await row.getByRole('textbox').inputValue();
     const type = await row.getByRole('combobox').inputValue();
@@ -1749,6 +1772,7 @@ const addReceiver: Move = {
     await save(j, unsaved(page));
     world.editing.sources.push(id);
     await editingIsSaved(j);
+    await savedWith(j, 'sources', id, { port, allowFrom: ['127.0.0.0/8'] });
     return `add syslog receiver ${id} on port ${port}`;
   },
 };
@@ -1785,11 +1809,7 @@ const admitSenders: Move = {
     await page.keyboard.press('Enter');
     await save(j, unsaved(page));
     await editingIsSaved(j);
-    const on = encodeURIComponent(world.branch!);
-    const sources: { id: string; certificate?: string; senderFingerprints?: string[] }[] = (
-      await (await j.truth()).get(`/api/areas/shared?branch=${on}`)
-    ).config.sources;
-    const saved = sources.find((s) => s.id === id)!;
+    const saved = await savedOn(j, 'sources', id);
     expect(saved.certificate, `${id} serves the leader's certificate`).toBe('leader');
     expect(saved.senderFingerprints, `${id} admits ${fingerprint}`).toContain(fingerprint);
     return `${id} admits a sender by its fingerprint`;
@@ -1809,13 +1829,14 @@ const addOtherDestination: Move = {
     await page.getByRole('button', { name: kind, exact: true }).click();
     const form = page.getByRole('dialog', { name: new RegExp(`new ${kind} destination`) });
     await form.getByRole('textbox', { name: /^id/ }).fill(id);
-    if (kind === 'HTTP')
-      await form.getByRole('textbox', { name: /^url/ }).fill(`http://127.0.0.1:9/${id}`);
-    else await form.getByRole('textbox', { name: /^bucket/ }).fill(`bucket-${id}`);
+    const [field, value] =
+      kind === 'HTTP' ? ['url', `http://127.0.0.1:9/${id}`] : ['bucket', `bucket-${id}`];
+    await form.getByRole('textbox', { name: new RegExp(`^${field}`) }).fill(value);
     await form.getByRole('button', { name: 'Add', exact: true }).click();
     await save(j, unsaved(page));
     world.editing.destinations.push(id);
     await editingIsSaved(j);
+    await savedWith(j, 'destinations', id, { [field]: value });
     return `add ${kind} destination ${id}`;
   },
 };
@@ -1843,9 +1864,9 @@ const addLookup: Move = {
     await save(j, unsaved(page));
     world.editing.lookups.push(id);
     await editingIsSaved(j);
-    const res = await (await j.truth()).get(`/api/areas/shared?branch=${world.branch}`);
-    const table = res.config.lookupTables.find((t: { id: string }) => t.id === id);
-    expect(table.rows).toHaveLength(rows);
+    await savedWith(j, 'lookupTables', id, {
+      rows: Array.from({ length: rows }, (_, r) => [`k${r + 1}`, `v${r + 1}`]),
+    });
     return `add lookup table ${id} of ${rows} row(s)`;
   },
 };
@@ -2060,8 +2081,7 @@ const addSchema: Move = {
     world.editing.schemas.push(id);
     if (fields.length) world.fielded.push(id);
     await editingIsSaved(j);
-    const res = await (await j.truth()).get(`/api/areas/shared?branch=${world.branch}`);
-    const saved = res.config.schemas.find((s: { id: string }) => s.id === id);
+    const saved = await savedOn(j, 'schemas', id);
     expect(saved.fields, `${id} from ${format}`).toEqual(fields);
     return `add schema ${id} from ${format}, of ${fields.length} field(s)`;
   },
@@ -2117,8 +2137,7 @@ const addBuiltInSchema: Move = {
     await save(j, unsaved(page));
     world.editing.schemas.push(id);
     await editingIsSaved(j);
-    const res = await truth.get(`/api/areas/shared?branch=${world.branch}`);
-    const saved = res.config.schemas.find((s: { id: string }) => s.id === id);
+    const saved = await savedOn(j, 'schemas', id);
     const read = await truth.post('/api/preview/schema-read', {
       id,
       format,
@@ -2152,7 +2171,7 @@ const mapSchemaField: Move = {
     for (let i = 0; i < (await selects.count()); i++) {
       if ((await selects.nth(i).locator('option').count()) > 1) choices.push(i);
     }
-    if (!choices.length) return `map nothing: every field of ${id} maps one way only`;
+    if (!choices.length) return { nothing: `map nothing: every field of ${id} maps one way only` };
     const select = selects.nth(rng.pick(choices));
     const field = (await select.getAttribute('aria-label'))!.replace('Elasticsearch type of ', '');
     // Another than it shows, so the choice is an edit. The first is its type's own, which saves no mapping.
@@ -2164,9 +2183,7 @@ const mapSchemaField: Move = {
     await select.selectOption(type);
     await save(j, unsaved(page));
     await editingIsSaved(j);
-    const truth = await j.truth();
-    const res = await truth.get(`/api/areas/shared?branch=${world.branch}`);
-    const schema = res.config.schemas.find((s: { id: string }) => s.id === id);
+    const schema = await savedOn(j, 'schemas', id);
     const saved = schema.fields.find((f: { field: string }) => f.field === field);
     // An integer's date in seconds is a date its format reads as seconds.
     const mapping =
@@ -2177,6 +2194,7 @@ const mapSchemaField: Move = {
       type === offered[0] ? undefined : mapping,
     );
     // The export maps it as chosen, or, a variant that says nothing, as the first type it allows.
+    const truth = await j.truth();
     const exported = await truth.post('/api/preview/schema-export', {
       schema,
       format: 'elasticsearch',
@@ -2271,8 +2289,7 @@ const makeSchemaInPlace: Move = {
     await newSchemaFrom(j, 'Add a schema it accepts', id, accepts ?? []);
     await save(j, unsaved(page));
     await editingIsSaved(j);
-    const res = await (await j.truth()).get(`/api/areas/shared?branch=${world.branch}`);
-    const saved = res.config.destinations.find((d: { id: string }) => d.id === destination);
+    const saved = await savedOn(j, 'destinations', destination);
     expect(saved.accepts, `${destination} accepts the schema made from it`).toContain(id);
     return `make schema ${id} from what ${destination} accepts`;
   },
@@ -2331,7 +2348,8 @@ const fixSchemaType: Move = {
       .flatMap((s) => (s.type === 'parser' ? s.declared! : []))
       .map((d) => d.name);
     const typed = schemaTyped(config.schemas, produces).filter((f) => !declared.includes(f.field));
-    if (!typed.length) return `nothing "${pipeline}" produces types a field other than str`;
+    if (!typed.length)
+      return { nothing: `nothing "${pipeline}" produces types a field other than str` };
     const { field, type } = rng.pick(typed);
     await goto(page, leader, '#/build/pipelines');
     await page.getByRole('link', { name: pipeline, exact: true }).click();
@@ -3396,6 +3414,8 @@ const restartConversation: Move = {
     const title = rng.pick(world.conversations.filter((t) => !world.restarted.includes(t)));
     await openAgent(page);
     await conversationLink(page, title).click();
+    // The conversation, once read, lays its composer out anew, and the gauge with it.
+    await settled(page);
     const summarize = rng.chance(2);
     const summary = `Summary ${world.made++}`;
     if (summarize) model.answer([say(summary)]);
@@ -3852,7 +3872,7 @@ const bringCurrent: Move = {
   },
 };
 
-/** Seeds a run takes when nothing asks for more: one long journey, which makes every move. */
+/** Seeds a run takes when nothing asks for more: one long journey, which makes only some of the moves. */
 export const JOURNEY_SEEDS = 1;
 
 /** Every move. */

@@ -248,9 +248,9 @@ async fn put_settings(
         directory != was.directory || eab_key_id != was.eab_key_id,
     );
     let token = SecretSave::sent(request.cloudflare_token, dns_provider != was.dns_provider);
-    let key_moved = hmac.held(was.eab_hmac.as_deref()) != was.eab_hmac.as_deref();
-    let token_moved = token.held(was.cloudflare_token.as_deref()) != was.cloudflare_token.as_deref();
-    let token_held = token.held(was.cloudflare_token.as_deref()).is_some();
+    let key_moved = hmac.changes(was.eab_hmac.as_ref());
+    let token_moved = token.changes(was.cloudflare_token.as_ref());
+    let token_held = token.held(was.cloudflare_token.as_ref()).is_some();
     if request.enabled
         && request.challenge == acme::Challenge::Dns01
         && dns_provider == acme_dns::Kind::Cloudflare

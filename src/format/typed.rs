@@ -1,9 +1,9 @@
-//! `TypedBuilder`: a declared type's column, written a row at a time as each value arrives, by the one table a
-//! declared type means everywhere: at a parser's declared field, and at a declaration downstream of one
-//! (`tag::decode_column`).
+//! `TypedBuilder` writes a declared type's column a row at a time, as each value arrives, converting by the one table a
+//! declared type means everywhere: at a parser's declared field, at a declaration downstream of one
+//! (`tag::decode_column`), and at a source's declared field where the source reads typed values (`io::values`).
 //!
-//! A scalar is coerced as it is written, by the one table (`ops::convert`): lossy
-//! narrowing (`1.9` under `i64`) is never a coercion, and widening (`i64` under `f64`) always is. An array's elements
+//! A scalar is converted as it is written, by the table `as` converts by (`ops::convert`): `1.9` under `i64` is `2`,
+//! and an `i64` under `f64` is the nearest `f64`. An array's elements
 //! are written into a child builder as the array arrives, and an object's declared fields into one builder each, its
 //! other keys into its unclaimed fields. Nothing is staged as a variant and narrowed afterward.
 

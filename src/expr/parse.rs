@@ -60,7 +60,23 @@ const TERNARY_BP: u8 = 2;
 /// but each wrap deepens the tree that type checking, lowering, evaluation and `Drop` all walk, so `postfix` counts
 /// its wraps against the same budget, and so do the folds of a left-associative chain (`a + b + c + ...`) and the
 /// pieces of a template, which fold the same way.
-const MAX_DEPTH: u32 = 128;
+pub(crate) const MAX_DEPTH: u32 = 128;
+
+/// How deep in the tree a node stands, never past `MAX_DEPTH`.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Depth(u32);
+
+impl Depth {
+    /// This depth `levels` deeper, or `None` when that is past `MAX_DEPTH`.
+    pub(crate) fn deeper(self, levels: u32) -> Option<Depth> {
+        self.0.checked_add(levels).filter(|&d| d <= MAX_DEPTH).map(Depth)
+    }
+
+    /// One level up, toward the root.
+    pub(crate) fn shallower(self) -> Depth {
+        Depth(self.0.saturating_sub(1))
+    }
+}
 
 /// The head of the name of the temporary `move(from, to)` desugars through: `let #move1 = from; delete(from);
 /// to = #move1;`. Code cannot spell it.
@@ -84,16 +100,10 @@ impl AssignTarget {
     /// language is pure, so this costs work rather than changing meaning.
     fn read(&self, span: Span) -> Expr {
         match self {
-            AssignTarget::Field(name) => Expr {
-                kind: ExprKind::Field(name.clone()),
-                span,
-            },
+            AssignTarget::Field(name) => Expr::new(span, ExprKind::Field(name.clone())),
             AssignTarget::Index { target, index } => Expr {
                 kind: ExprKind::Index {
-                    base: Box::new(Expr {
-                        kind: ExprKind::Field(target.clone()),
-                        span,
-                    }),
+                    base: Box::new(Expr::new(span, ExprKind::Field(target.clone()))),
                     index: Box::new(index.clone()),
                 },
                 span,
@@ -193,13 +203,23 @@ fn ends_the_row(body: &[Stmt]) -> bool {
     }
 }
 
+pub(crate) fn too_deep_message() -> String {
+    format!("code nests more than {MAX_DEPTH} levels deep: flatten it")
+}
+
+/// A `switch` case as read: its labels, `None` for `default`, its statements, and whether they end in `break`.
+struct Case {
+    labels: Option<Vec<Expr>>,
+    body: Vec<Stmt>,
+    breaks: bool,
+}
+
 struct Parser<'s> {
     /// The text the tokens came from, so an error can quote what it refuses.
     src: &'s str,
     tokens: Vec<Spanned>,
     pos: usize,
-    /// Current nesting depth, bounded by `MAX_DEPTH`.
-    depth: u32,
+    depth: Depth,
     /// How many temporaries this parser has made: the `n` of the next one's name, `#move{n}` or `#switch{n}`.
     temps: usize,
     /// Expression statements that end a block or a branch, with a `}` or an `else` straight after them: the value of a
@@ -232,7 +252,7 @@ fn shift_expr_spans(e: &mut Expr, offset: usize) {
 
 /// Parse one expression; the whole input must be consumed.
 pub(crate) fn parse_expr(src: &str) -> Result<Expr, ParseError> {
-    parse_expr_within(src, 0)
+    parse_expr_within(src, Depth::default())
 }
 
 /// `parse_expr`, with the text's [`Shape`].
@@ -251,7 +271,7 @@ const HOLE_DEPTH: u32 = 16;
 /// `parse_expr` for a fragment already `depth` levels into another expression: a template hole. The hole's tree
 /// hangs off the template's, so its nesting counts against the same `MAX_DEPTH`; a parser starting at 0 would let
 /// templates nested in templates grow the tree, and the stack under it, without bound.
-fn parse_expr_within(src: &str, depth: u32) -> Result<Expr, ParseError> {
+fn parse_expr_within(src: &str, depth: Depth) -> Result<Expr, ParseError> {
     let mut p = Parser::new(src)?;
     p.depth = depth;
     let e = p.expr_bp(0)?;
@@ -328,7 +348,7 @@ impl<'s> Parser<'s> {
             src,
             tokens,
             pos: 0,
-            depth: 0,
+            depth: Depth::default(),
             temps: 0,
             open_tails: Vec::new(),
             catches: Vec::new(),
@@ -432,6 +452,19 @@ impl<'s> Parser<'s> {
         }
     }
 
+    fn expect_name(&mut self, what: &str) -> Result<(String, Span), ParseError> {
+        match self.advance() {
+            Spanned {
+                token: Token::Ident(n),
+                span,
+            } => Ok((n, span)),
+            s => Err(ParseError {
+                span: s.span,
+                message: format!("expected {what}"),
+            }),
+        }
+    }
+
     fn expect_eof(&self) -> Result<(), ParseError> {
         if self.at_eof() {
             Ok(())
@@ -460,19 +493,17 @@ impl<'s> Parser<'s> {
             return Ok(Expr::new(sp, ExprKind::Literal(Value::Str(String::new()))));
         }
         // The pieces fold into a left-nested `+` chain, one level per piece.
-        if self.depth + parts.len() as u32 > MAX_DEPTH {
-            return Err(self.too_deep());
-        }
+        // The first piece stands under every `+` of the chain, and each piece after it under one fewer.
+        let mut chain = u32::try_from(parts.len()).unwrap_or(u32::MAX);
+        self.fits(chain)?;
 
         let mut acc: Option<Expr> = None;
         for part in parts {
+            chain -= u32::from(acc.is_some());
             let piece = match part {
                 TemplatePart::Lit(text) => Expr::new(sp, ExprKind::Literal(Value::Str(text))),
                 TemplatePart::Hole { src, offset } => {
-                    if self.depth + HOLE_DEPTH > MAX_DEPTH {
-                        return Err(self.too_deep());
-                    }
-                    let mut e = parse_expr_within(&src, self.depth + HOLE_DEPTH).map_err(|mut e| {
+                    let mut e = parse_expr_within(&src, self.fits(chain + HOLE_DEPTH)?).map_err(|mut e| {
                         e.span = shift_span(e.span, offset);
                         e
                     })?;
@@ -488,14 +519,7 @@ impl<'s> Parser<'s> {
             };
             acc = Some(match acc {
                 None => piece,
-                Some(lhs) => Expr::new(
-                    sp,
-                    ExprKind::Binary {
-                        op: BinOp::Add,
-                        lhs: Box::new(lhs),
-                        rhs: Box::new(piece),
-                    },
-                ),
+                Some(lhs) => Expr::binary(sp, BinOp::Add, lhs, piece),
             });
         }
         Ok(acc.expect("parts is non-empty"))
@@ -536,15 +560,9 @@ impl<'s> Parser<'s> {
     /// One statement, pushed onto `out`. Most statements are one `Stmt`; `move()` and `switch` desugar to several,
     /// or to none.
     fn stmt(&mut self, out: &mut Vec<Stmt>) -> Result<(), ParseError> {
-        self.depth += 1;
-        if self.depth > MAX_DEPTH {
-            self.depth -= 1;
-            return Err(self.too_deep());
-        }
         let tails = self.open_tails.len();
         let from = out.len();
-        let r = self.stmt_inner(out);
-        self.depth -= 1;
+        let r = self.deeper_by(1, |p| p.stmt_inner(out));
         if r.is_ok() {
             self.shape.after(out, from);
             let last = self.last_span();
@@ -556,11 +574,23 @@ impl<'s> Parser<'s> {
         r
     }
 
-    fn too_deep(&self) -> ParseError {
-        ParseError {
-            span: self.peek_span(),
-            message: format!("expression nests more than {MAX_DEPTH} levels deep"),
-        }
+    /// Runs `f` `levels` deeper in the tree, or refuses when that is past `MAX_DEPTH`.
+    fn deeper_by<T>(
+        &mut self,
+        levels: u32,
+        f: impl FnOnce(&mut Self) -> Result<T, ParseError>,
+    ) -> Result<T, ParseError> {
+        let inner = self.fits(levels)?;
+        let at = std::mem::replace(&mut self.depth, inner);
+        let r = f(self);
+        self.depth = at;
+        r
+    }
+
+    /// Refuses when `levels` more would be past `MAX_DEPTH`, for a loop that builds levels of tree without recursing (a
+    /// fold, a wrap, template pieces).
+    fn fits(&self, levels: u32) -> Result<Depth, ParseError> {
+        self.depth.deeper(levels).ok_or_else(|| self.error(too_deep_message()))
     }
 
     /// `try` and `switch` are contextual keywords: a name spelled so starts the statement only where the token after
@@ -601,18 +631,7 @@ impl<'s> Parser<'s> {
 
     fn let_stmt(&mut self) -> Result<Stmt, ParseError> {
         self.advance(); // `let`
-        let (name, name_span) = match self.advance() {
-            Spanned {
-                token: Token::Ident(n),
-                span,
-            } => (n, span),
-            s => {
-                return Err(ParseError {
-                    span: s.span,
-                    message: "expected a name after `let`".into(),
-                });
-            }
-        };
+        let (name, name_span) = self.expect_name("a name after `let`")?;
         if name.contains('.') {
             return Err(self.error(format!("a local's name cannot be dotted: `{name}`")));
         }
@@ -622,7 +641,7 @@ impl<'s> Parser<'s> {
             None
         };
         self.expect_punct(Punct::Assign, "`=` after `let` binding")?;
-        let value = self.expr_bp(0)?;
+        let value = self.deeper_by(u32::from(ty.is_some()), |p| p.expr_bp(0))?;
         let value = declared(&name, ty, value);
         Ok(Stmt::Let { name, name_span, value })
     }
@@ -660,7 +679,7 @@ impl<'s> Parser<'s> {
             let ExprKind::Field(name) = e.kind else { unreachable!() };
             let ty = self.type_expr()?;
             if self.eat_punct(Punct::Assign) {
-                let value = declared(&name, Some(ty), self.expr_bp(0)?);
+                let value = declared(&name, Some(ty), self.deeper_by(1, |p| p.expr_bp(0))?);
                 return Ok(Stmt::Assign {
                     target: name,
                     target_span: e.span,
@@ -679,17 +698,8 @@ impl<'s> Parser<'s> {
         if let Some(op) = self.eat_incdec() {
             let span = e.span;
             let (target, target_span) = self.assign_target(e, start, "`++`/`--`")?;
-            let value = Expr {
-                kind: ExprKind::Binary {
-                    op,
-                    lhs: Box::new(target.read(span)),
-                    rhs: Box::new(Expr {
-                        kind: ExprKind::Literal(Value::I64(1)),
-                        span,
-                    }),
-                },
-                span,
-            };
+            let one = Expr::new(span, ExprKind::Literal(Value::I64(1)));
+            let value = Expr::binary(span, op, target.read(span), one);
             return Ok(target.assign(target_span, value));
         }
 
@@ -697,15 +707,8 @@ impl<'s> Parser<'s> {
         if let Some(op) = self.eat_assign_op() {
             let span = e.span;
             let (target, target_span) = self.assign_target(e, start, "a compound assignment")?;
-            let rhs = self.expr_bp(0)?;
-            let value = Expr {
-                kind: ExprKind::Binary {
-                    op,
-                    lhs: Box::new(target.read(span)),
-                    rhs: Box::new(rhs),
-                },
-                span,
-            };
+            let rhs = self.deeper_by(1, |p| p.expr_bp(0))?;
+            let value = Expr::binary(span, op, target.read(span), rhs);
             return Ok(target.assign(target_span, value));
         }
 
@@ -977,18 +980,13 @@ impl<'s> Parser<'s> {
     }
 
     /// `switch (e) { case v: ... default: ... }`, read as TypeScript reads it and desugared to an `if`/`else if`/`else`
-    /// chain over `e == v`, `e` repeated in each test. A case whose statements do not end in `break` falls through: its
-    /// branch is its own statements and then the next case's, up to the first case that ends in `break`. Labels with
-    /// no statements between them share the next case's branch. `default`, at most one and last, is the final `else`.
-    /// The `break`s are spent here: one left in the output would end an enclosing loop.
+    /// chain. The cases that fall into one another up to a `break` are a run, and each run is one link of the chain, so
+    /// the chain is as deep as there are runs. The labels are tested first, in order, each only on rows no label before
+    /// it took, and the number of the case a row takes goes into a temporary. A run's link takes the rows whose case is
+    /// in it, and each of its statements runs on the rows whose case is at or before its own. Each statement is
+    /// written once. `default`, at most one and last, takes the rows no label took. The `break`s are spent here: one
+    /// left in the output would end an enclosing loop.
     fn switch_stmt(&mut self, out: &mut Vec<Stmt>) -> Result<(), ParseError> {
-        struct Case {
-            /// The labels whose rows take this case's branch; `None` for `default`.
-            labels: Option<Vec<Expr>>,
-            body: Vec<Stmt>,
-            breaks: bool,
-        }
-
         self.advance(); // `switch`
         self.expect_punct(Punct::LParen, "`(` after `switch`")?;
         let mut subject = self.expr_bp(0)?;
@@ -1004,8 +1002,82 @@ impl<'s> Parser<'s> {
             ));
         }
         let open = self.expect_punct(Punct::LBrace, "`{` to open the `switch` body")?;
+        let cases = self.switch_cases()?;
+        self.shape.blocks.push((open.start, self.last_span().start));
+        // Labels still waiting at the end fall through to nothing, as a row no case takes does.
+        if cases.is_empty() {
+            return Ok(());
+        }
 
+        self.temps += 1;
+        let taken = format!("#case{}", self.temps);
+        let span = subject.span;
+        let number = |n: i64| Expr::new(span, ExprKind::Literal(Value::I64(n)));
+        let binary = |op, lhs, rhs| Expr::binary(span, op, lhs, rhs);
+        let taken_is = |op, n| binary(op, Expr::new(span, ExprKind::Field(taken.clone())), number(n));
+        let when = |cond, then| Stmt::If {
+            cond,
+            then,
+            else_: Vec::new(),
+        };
+
+        if cases.iter().any(|case| case.labels.is_some()) {
+            out.push(Stmt::local(taken.clone(), number(0)));
+            let mut first = true;
+            for (n, case) in (1..).zip(&cases) {
+                let take = vec![Stmt::write(taken.clone(), number(n))];
+                let Some(labels) = &case.labels else {
+                    out.push(when(taken_is(BinOp::Eq, 0), take));
+                    continue;
+                };
+                for label in labels {
+                    let test = when(binary(BinOp::Eq, subject.clone(), label.clone()), take.clone());
+                    out.push(if first {
+                        test
+                    } else {
+                        when(taken_is(BinOp::Eq, 0), vec![test])
+                    });
+                    first = false;
+                }
+            }
+        }
+
+        let mut links: Vec<(Option<Expr>, Vec<Stmt>)> = Vec::new();
+        let mut from = 1;
+        let mut run: Vec<Stmt> = Vec::new();
+        let mut cases = cases.into_iter().peekable();
+        for n in 1.. {
+            let Some(case) = cases.next() else { break };
+            if case.breaks || cases.peek().is_none() {
+                run.extend(case.body);
+                let cond = case.labels.as_ref().map(|_| match n == from {
+                    true => taken_is(BinOp::Eq, n),
+                    false => binary(BinOp::And, taken_is(BinOp::Ge, from), taken_is(BinOp::Le, n)),
+                });
+                links.push((cond, std::mem::take(&mut run)));
+                from = n + 1;
+            } else if !case.body.is_empty() {
+                run.push(when(taken_is(BinOp::Le, n), case.body));
+            }
+        }
+        out.extend(
+            links
+                .into_iter()
+                .rev()
+                .fold(Vec::new(), |else_, (cond, then)| match cond {
+                    Some(cond) => vec![Stmt::If { cond, then, else_ }],
+                    None => then,
+                }),
+        );
+        Ok(())
+    }
+
+    /// The cases of a `switch`, its `{` read, up to and with its `}`. Each run of cases reads one level deeper than the
+    /// run before, as its link of the chain will stand.
+    fn switch_cases(&mut self) -> Result<Vec<Case>, ParseError> {
         let mut cases: Vec<Case> = Vec::new();
+        // The first run's link and the guard inside it.
+        let mut levels = 1;
         // Labels with no statements of their own, waiting for the case they share.
         let mut pending: Vec<Expr> = Vec::new();
         let mut seen_default = false;
@@ -1026,7 +1098,7 @@ impl<'s> Parser<'s> {
             }
             let label = if self.at_case_label() {
                 self.advance(); // `case`
-                Some(self.expr_bp(0)?)
+                Some(self.deeper_by(2, |p| p.expr_bp(0))?)
             } else if self.at_default_label() {
                 self.advance(); // `default`
                 seen_default = true;
@@ -1040,7 +1112,7 @@ impl<'s> Parser<'s> {
             let colon = self.expect_punct(Punct::Colon, "`:` after the case label")?;
             // A label ends like a statement does, without a `;`.
             self.shape.statements.push((colon.end, false));
-            let (body, breaks) = self.case_body()?;
+            let (body, breaks) = self.deeper_by(levels, Self::case_body)?;
             if !body.is_empty() && !breaks && !ends_the_row(&body) {
                 running_on = Some(Span::new(label_span.start as usize, colon.start as usize));
             }
@@ -1064,59 +1136,13 @@ impl<'s> Parser<'s> {
                     });
                 }
             }
+            // The link's test stands two levels below the link for a run of several cases
+            // (`#case >= from && #case <= n`) and one level for a run of one (`#case == n`); the check counts the
+            // greater.
+            self.fits(levels + 2)?;
+            levels += u32::from(breaks);
         }
-        self.shape.blocks.push((open.start, self.last_span().start));
-        // Labels still waiting at the end fall through to nothing, as a row no case takes does.
-
-        let branches: Vec<Vec<Stmt>> = (0..cases.len())
-            .map(|i| {
-                let mut branch = Vec::new();
-                for case in &cases[i..] {
-                    branch.extend(case.body.iter().cloned());
-                    if case.breaks {
-                        break;
-                    }
-                }
-                branch
-            })
-            .collect();
-        let mut chain: Vec<Stmt> = Vec::new();
-        for (case, branch) in cases.into_iter().zip(branches).rev() {
-            let Some(labels) = case.labels else {
-                chain = branch;
-                continue;
-            };
-            let cond = labels
-                .into_iter()
-                .map(|label| {
-                    Expr::new(
-                        label.span,
-                        ExprKind::Binary {
-                            op: BinOp::Eq,
-                            lhs: Box::new(subject.clone()),
-                            rhs: Box::new(label),
-                        },
-                    )
-                })
-                .reduce(|lhs, rhs| {
-                    Expr::new(
-                        lhs.span.join(rhs.span),
-                        ExprKind::Binary {
-                            op: BinOp::Or,
-                            lhs: Box::new(lhs),
-                            rhs: Box::new(rhs),
-                        },
-                    )
-                })
-                .expect("a case has its own label");
-            chain = vec![Stmt::If {
-                cond,
-                then: branch,
-                else_: chain,
-            }];
-        }
-        out.extend(chain);
-        Ok(())
+        Ok(cases)
     }
 
     /// `case` starting a label: the name, unless what follows it writes to a field named `case`.
@@ -1171,18 +1197,7 @@ impl<'s> Parser<'s> {
     /// that type, and every `return` coerces to it.
     fn function_decl(&mut self) -> Result<Stmt, ParseError> {
         self.advance(); // `function`
-        let (name, name_span) = match self.advance() {
-            Spanned {
-                token: Token::Ident(n),
-                span,
-            } => (n, span),
-            s => {
-                return Err(ParseError {
-                    span: s.span,
-                    message: "expected a name after `function`".into(),
-                });
-            }
-        };
+        let (name, name_span) = self.expect_name("a name after `function`")?;
         if name.contains('.') {
             return Err(self.error("a function name cannot be dotted"));
         }
@@ -1262,7 +1277,6 @@ impl<'s> Parser<'s> {
         let Some(last) = body.last_mut() else { return };
         match last {
             Stmt::Expr(e) => {
-                // A `switch` copies a case's body into each case that falls into it, so one tail can be met twice.
                 if let Some(tail) = self.open_tails.iter_mut().find(|(span, _)| *span == e.span) {
                     tail.1 = None;
                     *last = Stmt::Return(e.clone());
@@ -1278,16 +1292,10 @@ impl<'s> Parser<'s> {
 
     /// A type exception: one of the engine's types by name, `array<T>`, or `{name: T}`, open where it ends in `...`.
     fn type_expr(&mut self) -> Result<DataType, ParseError> {
-        self.depth += 1;
-        if self.depth > MAX_DEPTH {
-            self.depth -= 1;
-            return Err(self.error(format!("a type nests more than {MAX_DEPTH} levels deep")));
-        }
         let start = self.peek_span().start;
         self.in_type += 1;
-        let r = self.type_expr_inner();
+        let r = self.deeper_by(1, Self::type_expr_inner);
         self.in_type -= 1;
-        self.depth -= 1;
         if r.is_ok() && self.in_type == 0 {
             // A `>` `close_angle` took off a glued token ends the type inside that token.
             let last = self.last_span().end;
@@ -1343,7 +1351,7 @@ impl<'s> Parser<'s> {
                         token: Token::Ident(n),
                         span,
                     } if span.slice(p.src) == n && n.split('.').all(tree::is_plain) => {
-                        (span, n.split('.').map(String::from).collect())
+                        (span, tree::segments(&n).map(|key| key.into_owned()).collect())
                     }
                     Spanned {
                         token: Token::Str(n),
@@ -1359,7 +1367,8 @@ impl<'s> Parser<'s> {
                     }
                 };
                 p.expect_punct(Punct::Colon, "`:` after the field name")?;
-                let ty = p.type_expr()?;
+                let keys = u32::try_from(path.len() - 1).expect("tree::segments yields at most MAX_NESTING keys");
+                let ty = p.deeper_by(keys, Self::type_expr)?;
                 entries.push((span, path, ty));
                 Ok(())
             })?;
@@ -1415,9 +1424,9 @@ impl<'s> Parser<'s> {
         }
         let else_ = if self.peek() == &Token::Keyword(Keyword::Else) {
             self.advance();
-            // Not through `branch`: an `else if` chain is a list, and only its tree nests.
+            // Not through `branch`: an `else if` chain is a list, and only its tree nests, one level for each `if`.
             if self.peek() == &Token::Keyword(Keyword::If) {
-                vec![self.if_stmt()?]
+                vec![self.deeper_by(1, Self::if_stmt)?]
             } else {
                 self.branch()?
             }
@@ -1460,18 +1469,7 @@ impl<'s> Parser<'s> {
             return Err(self.error("expected `let` after `for (`"));
         }
         self.advance();
-        let (var, var_span) = match self.advance() {
-            Spanned {
-                token: Token::Ident(n),
-                span,
-            } => (n, span),
-            s => {
-                return Err(ParseError {
-                    span: s.span,
-                    message: "expected a loop variable name after `let`".into(),
-                });
-            }
-        };
+        let (var, var_span) = self.expect_name("a loop variable name after `let`")?;
         if var.contains('.') {
             return Err(self.error(format!("a loop variable's name cannot be dotted: `{var}`")));
         }
@@ -1519,14 +1517,7 @@ impl<'s> Parser<'s> {
     /// recursion funnels through here, so the depth guard covers all of them; left- associative chains fold in the loop
     /// and instead of recursing.
     fn expr_bp(&mut self, min_bp: u8) -> Result<Expr, ParseError> {
-        self.depth += 1;
-        if self.depth > MAX_DEPTH {
-            self.depth -= 1;
-            return Err(self.too_deep());
-        }
-        let r = self.expr_bp_inner(min_bp);
-        self.depth -= 1;
-        r
+        self.deeper_by(1, |p| p.expr_bp_inner(min_bp))
     }
 
     fn expr_bp_inner(&mut self, min_bp: u8) -> Result<Expr, ParseError> {
@@ -1536,9 +1527,7 @@ impl<'s> Parser<'s> {
         loop {
             if AS_BP >= min_bp && self.peek() == &Token::Keyword(Keyword::As) {
                 folds += 1;
-                if self.depth + folds > MAX_DEPTH {
-                    return Err(self.too_deep());
-                }
+                self.fits(folds)?;
                 self.advance();
                 let ty = self.type_expr()?;
                 let span = lhs.span.join(self.last_span());
@@ -1560,22 +1549,12 @@ impl<'s> Parser<'s> {
                 }
             };
             folds += 1;
-            if self.depth + folds > MAX_DEPTH {
-                return Err(self.too_deep());
-            }
+            self.fits(folds)?;
             self.advance();
             lhs = match infix {
                 Some(op) => {
                     let rhs = self.expr_bp(infix_bp(op).1)?;
-                    let span = lhs.span.join(rhs.span);
-                    Expr::new(
-                        span,
-                        ExprKind::Binary {
-                            op,
-                            lhs: Box::new(lhs),
-                            rhs: Box::new(rhs),
-                        },
-                    )
+                    Expr::binary(lhs.span.join(rhs.span), op, lhs, rhs)
                 }
                 None => {
                     let then = self.expr_bp(0)?;
@@ -1641,13 +1620,7 @@ impl<'s> Parser<'s> {
                 self.advance();
                 let operand = self.expr_bp(UNARY_BP)?;
                 let span = start.join(operand.span);
-                return Ok(Expr::new(
-                    span,
-                    ExprKind::Unary {
-                        op,
-                        operand: Box::new(operand),
-                    },
-                ));
+                return Ok(Expr::unary(span, op, operand));
             }
         }
 
@@ -1665,25 +1638,12 @@ impl<'s> Parser<'s> {
                 Token::Punct(Punct::Dot) | Token::Punct(Punct::LParen) | Token::Punct(Punct::LBracket)
             ) {
                 wraps += 1;
-                if self.depth + wraps > MAX_DEPTH {
-                    return Err(self.too_deep());
-                }
+                self.fits(wraps)?;
             }
             // A dot here follows an expression, never a bare identifier chain (the lexer collapsed those).
             if self.peek() == &Token::Punct(Punct::Dot) {
                 self.advance();
-                let (name, name_span) = match self.advance() {
-                    Spanned {
-                        token: Token::Ident(n),
-                        span,
-                    } => (n, span),
-                    s => {
-                        return Err(ParseError {
-                            span: s.span,
-                            message: "expected a field or method name after `.`".into(),
-                        });
-                    }
-                };
+                let (name, name_span) = self.expect_name("a field or method name after `.`")?;
                 // Member access desugars to the bracket form, one level per segment: `tags[0].geo.city` is
                 // `tags[0]["geo"]["city"]`.
                 if self.peek() != &Token::Punct(Punct::LParen) {
@@ -2610,22 +2570,27 @@ mod tests {
         );
     }
 
-    /// A `switch` is an `if` chain over `e == v`. A case falls through into the next one until a `break`, labels with
-    /// no statements share the next case's, and `default` is the final `else`. No `break` is left behind.
+    /// A `switch` is an `if` chain, one link for each run of cases up to a `break`. The labels are tested first, each
+    /// on the rows no label before it took; labels with no statements share the next case's. Each statement is written
+    /// once, and `default` is the final `else`. No `break` is left behind.
     #[test]
     fn a_switch_is_an_if_chain_with_fallthrough() {
         assert_eq!(
             block(r#"switch (k) { case "a": x = 1; case "b": y = 2; break; default: z = 3; }"#),
-            "if (k == \"a\")\n  x = 1\n  y = 2\nelse\n  if (k == \"b\")\n    y = 2\n  else\n    z = 3\n"
+            "let #case1 = 0\nif (k == \"a\")\n  #case1 = 1\nif (#case1 == 0)\n  if (k == \"b\")\n    #case1 = 2\n\
+             if (#case1 == 0)\n  #case1 = 3\nif ((#case1 >= 1) && (#case1 <= 2))\n\
+             \x20 if (#case1 <= 1)\n    x = 1\n  y = 2\nelse\n  z = 3\n"
         );
         assert_eq!(
             block(r#"switch (k) { case "a": case "b": x = 1; break; case "c": break; }"#),
-            "if ((k == \"a\") || (k == \"b\"))\n  x = 1\nelse\n  if (k == \"c\")\n"
+            "let #case1 = 0\nif (k == \"a\")\n  #case1 = 1\nif (#case1 == 0)\n  if (k == \"b\")\n    #case1 = 1\n\
+             if (#case1 == 0)\n  if (k == \"c\")\n    #case1 = 2\nif (#case1 == 1)\n  x = 1\nelse\n  if (#case1 == 2)\n"
         );
         // The last case falls through into `default`; a case with no `break` at the end runs to the end.
         assert_eq!(
             block(r#"switch (k) { case 1: x = 1; default: z = 3; }"#),
-            "if (k == 1)\n  x = 1\n  z = 3\nelse\n  z = 3\n"
+            "let #case1 = 0\nif (k == 1)\n  #case1 = 1\nif (#case1 == 0)\n  #case1 = 2\n\
+             if (#case1 <= 1)\n  x = 1\nz = 3\n"
         );
         assert_eq!(block("switch (k) { default: z = 3; break; }"), "z = 3\n");
         assert_eq!(block("switch (k) { }"), "");
@@ -2633,7 +2598,7 @@ mod tests {
         // A `break` in a loop inside a case is the loop's.
         assert_eq!(
             block("switch (k) { case 1: while (c) { c = false; break; } }"),
-            "if (k == 1)\n  while c\n    c = false\n    break\n"
+            "let #case1 = 0\nif (k == 1)\n  #case1 = 1\nif (#case1 == 1)\n  while c\n    c = false\n    break\n"
         );
         assert!(
             !format!(
@@ -2642,6 +2607,28 @@ mod tests {
             )
             .contains("Leave")
         );
+    }
+
+    /// A `switch`'s output grows in proportion to its text: many cases falling through, or many labels on one case,
+    /// are each written once and nest no deeper. Its runs nest, and are bounded as nesting is.
+    #[test]
+    fn a_switch_grows_with_its_text() {
+        let n = 20_000;
+        let falling: String = (0..n).map(|i| format!("case {i}: y = {i}; ")).collect();
+        let shared = (0..n).map(|i| format!("case {i}: ")).collect::<String>() + "y = 1;";
+        for cases in [falling, shared] {
+            let lines = block(&format!("switch (k) {{ {cases} }}")).lines().count();
+            assert!(lines < 8 * n, "{lines} lines for {n} cases");
+        }
+        let runs = |n: usize| {
+            format!(
+                "switch (k) {{ {} }}",
+                (0..n).map(|i| format!("case {i}: y = 1; break; ")).collect::<String>()
+            )
+        };
+        assert!(parse_block(&runs(100)).is_ok());
+        let err = parse_block(&runs(MAX_DEPTH as usize)).expect_err("runs past the bound");
+        assert!(err.message.contains("nests more than"), "{:?}", err.message);
     }
 
     #[test]
@@ -2912,6 +2899,65 @@ mod tests {
         }
     }
 
+    /// A template's first piece stands under every `+` of its chain, so a hole there has fewer levels left than one
+    /// at the end.
+    #[test]
+    fn a_template_hole_counts_the_chain_above_it() {
+        let hole = format!("${{{}x{}}}", "(".repeat(60), ")".repeat(60));
+        let rest = "${y}".repeat(70);
+        assert!(parse_expr(&format!("`{rest}{hole}`")).is_ok());
+        let err = parse_expr(&format!("`{hole}{rest}`")).expect_err("a hole past the bound");
+        assert!(err.message.contains("nests more than"), "{:?}", err.message);
+    }
+
+    /// A value wrapped by a type check or a compound assignment stands one level deeper than the same value alone, so
+    /// the limit counts its wrapper.
+    #[test]
+    fn a_wrapped_value_counts_its_wrapper() {
+        let at = |prefix: &str, n: usize| format!("{prefix}{}1;", "- ".repeat(n));
+        for prefix in ["let x: i64 = ", "x: i64 = ", "x += "] {
+            assert!(parse_block(&at(prefix, 125)).is_ok(), "{prefix}");
+            let err = parse_block(&at(prefix, 126)).expect_err(prefix);
+            assert!(err.message.contains("nests more than"), "{:?}", err.message);
+        }
+    }
+
+    /// Each run of cases up to a `break` is one link of the chain, and its test stands up to two levels below it, so a
+    /// long switch is refused as a long `else if` chain is, empty cases among them.
+    #[test]
+    fn a_switch_is_bounded_by_its_runs() {
+        let cases = |n: usize| {
+            format!(
+                "switch (k) {{ {} }}",
+                (0..n).map(|i| format!("case {i}: break; ")).collect::<String>()
+            )
+        };
+        assert!(parse_block(&cases(125)).is_ok());
+        let deep_label = cases(120).replace(" }", &format!("case {}1: break; }}", "- ".repeat(6)));
+        assert!(
+            parse_block(&deep_label).is_ok(),
+            "a label's depth does not grow with the runs before it"
+        );
+        let err = parse_block(&cases(126)).expect_err("a switch past the bound");
+        assert!(err.message.contains("nests more than"), "{:?}", err.message);
+    }
+
+    #[test]
+    fn a_depth_stops_at_the_bound() {
+        assert_eq!(Depth::default().deeper(MAX_DEPTH).map(|d| d.0), Some(MAX_DEPTH));
+        assert!(Depth(MAX_DEPTH).deeper(1).is_none());
+        assert!(Depth(1).deeper(u32::MAX).is_none());
+    }
+
+    /// Each `else if` nests its `if` one level deeper, so a long chain is refused as deep nesting is.
+    #[test]
+    fn an_else_if_chain_is_bounded() {
+        let chain = |arms: usize| format!("{}x=1;", "if (a) x=1; else ".repeat(arms));
+        assert!(parse_block(&chain(100)).is_ok());
+        let err = parse_block(&chain(MAX_DEPTH as usize)).expect_err("a chain past the bound");
+        assert!(err.message.contains("nests more than"), "{:?}", err.message);
+    }
+
     #[test]
     fn a_left_associative_chain_folds_left_and_is_bounded() {
         let at = format!("1{}", " + 1".repeat(MAX_DEPTH as usize - 1));
@@ -3055,6 +3101,23 @@ mod tests {
             let e = parse_block(src).unwrap_err();
             assert_eq!(e.message, message, "{src}");
         }
+        // A path splits into keys as a name does: past the nesting bound, the rest is one key. Each key after the first
+        // nests the field's type one level deeper, so paths written inside one another count toward the bound together.
+        let path = |keys: usize| vec!["a"; keys].join(".");
+        let mut ty = open(&format!("x: {{{}: i64}};", path(20_000)));
+        let mut keys = Vec::new();
+        while let DataType::Struct(fields, _) = ty {
+            let [(key, inner)] = <[_; 1]>::try_from(fields).expect("one field");
+            keys.push(key);
+            ty = inner;
+        }
+        assert_eq!(keys.len(), crate::format::json::MAX_NESTING);
+        assert_eq!(keys.last(), Some(&path(20_000 - keys.len() + 1)));
+        let sixty = path(60);
+        assert!(parse_block(&format!("x: {{{sixty}: {{{sixty}: i64}}}};")).is_ok());
+        let err =
+            parse_block(&format!("x: {{{sixty}: {{{sixty}: {{{sixty}: i64}}}}}};")).expect_err("paths past the bound");
+        assert!(err.message.contains("nests more than"), "{:?}", err.message);
         // A `>` the lexer glued to the next token still closes a type argument.
         let nested = |depth: usize| {
             let mut t = DataType::I64;
@@ -3087,7 +3150,7 @@ mod tests {
             "> ".repeat(MAX_DEPTH as usize + 1)
         );
         let e = parse_block(&deep).unwrap_err();
-        assert!(e.message.contains("a type nests more than"), "{}", e.message);
+        assert!(e.message.contains("nests more than"), "{}", e.message);
         // `variant` is a type a declaration names.
         let s = parse_block("o: variant; let x: variant = 1;").unwrap();
         assert!(matches!(&s[0], Stmt::Declare { name, ty, .. } if name == "o" && *ty == DataType::Variant));
