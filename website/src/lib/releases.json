@@ -307,7 +307,7 @@
         "title": "Sources and destinations",
         "items": [
           {
-            "text": "A Kafka source or object source reading Avro now reads a long decimal faster. A decimal of 100 KB takes 29 ms. Before, it took 80 s. A decimal with more digits than its schema's [precision](https://avro.apache.org/docs/1.12.0/specification/#decimal) gets an `UnparsableField` exception, and Routes → Exceptions → `UnparsableField` decides what happens to it.",
+            "text": "A Kafka source or object source reading Avro holds each decimal field to its schema's [precision](https://avro.apache.org/docs/1.12.0/specification/#decimal). A decimal with more digits gets an `UnparsableField` exception, and Routes → Exceptions → `UnparsableField` decides what happens to it. Before, it was read, and a decimal of 100 KB took 80 s.",
             "prs": [1278]
           },
           {

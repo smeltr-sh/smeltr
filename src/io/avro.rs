@@ -356,8 +356,9 @@ pub(crate) fn decode<'p>(
     }
 }
 
-/// The record's fields of one payload, in their order, and the id of the schema it was read with. Err is a field
-/// that sits under a value that is no object, with that value as JSON text.
+/// The record's fields of one payload, in their order, and the id of the schema it was read with. A field that is
+/// itself a decimal is held to its precision; a decimal nested in an object, to `MAX_PRECISION`. Err is a field that
+/// sits under a value that is no object, with that value as JSON text.
 fn read_one<'s>(
     fields: &[Field],
     schemas: &'s HashMap<SchemaId, Result<Arc<Parsed>, String>>,
@@ -395,7 +396,12 @@ fn read_one<'s>(
         match field.unclaimed {
             true => unclaimed(fields, &field.keys, held, names),
             false => match held {
-                Ok(Some((value, schema))) => to_value(value, schema, names),
+                Ok(Some((value, schema))) => match unwrapped(value, schema, names) {
+                    (Avro::Decimal(d), Schema::Decimal(s)) => {
+                        decimal(d.clone().into(), s.precision, s.scale).map(Value::Str)
+                    }
+                    _ => to_value(value, schema, names),
+                },
                 Ok(None) => Ok(Value::Null),
                 Err((below, value, schema)) => {
                     values::at(&to_value(value, schema, names)?, below).map_err(values::spell)
@@ -495,7 +501,7 @@ fn resolve<'s>(schema: &'s Schema, names: &NamesRef<'s>) -> &'s Schema {
 }
 
 /// An Avro value as a source's value: a record or a map is an object, a union the value it holds. Err is the text of
-/// a decimal with more digits than its precision, or says how many bits a decimal too long to spell has.
+/// a decimal with more than `MAX_PRECISION` digits, or says how many bits a decimal too long to spell has.
 fn to_value(value: &Avro, schema: &Schema, names: &NamesRef<'_>) -> Result<Value, String> {
     let schema = resolve(schema, names);
     Ok(match value {
@@ -528,10 +534,10 @@ fn to_value(value: &Avro, schema: &Schema, names: &NamesRef<'_>) -> Result<Value
         Avro::Bytes(b) | Avro::Fixed(_, b) => Value::Bytes(b.clone()),
         Avro::String(s) | Avro::Enum(_, s) => Value::Str(s.clone()),
         Avro::Uuid(u) => Value::Str(u.as_hyphenated().to_string()),
-        Avro::Decimal(d) => match schema {
-            Schema::Decimal(s) => Value::Str(decimal(d.clone().into(), s.precision, s.scale)?),
-            _ => Value::Str(decimal(d.clone().into(), MAX_PRECISION, 0)?),
-        },
+        Avro::Decimal(d) => {
+            let scale = if let Schema::Decimal(s) = schema { s.scale } else { 0 };
+            Value::Str(decimal(d.clone().into(), MAX_PRECISION, scale)?)
+        }
         Avro::BigDecimal(d) => Value::Str(d.to_string()),
         Avro::Date(days) => Value::Time(*days as i64 * MICROS_PER_DAY),
         Avro::TimeMillis(ms) => Value::Duration(*ms as i64 * 1000),
@@ -773,13 +779,12 @@ fn decimal(unscaled: num_bigint::BigInt, precision: usize, scale: usize) -> Resu
     if unscaled.bits() > 4 * precision as u64 {
         return Err(format!("a decimal of {} bits", unscaled.bits()));
     }
-    let magnitude = unscaled.magnitude().to_string();
-    let digits = format!("{magnitude:0>width$}", width = scale + 1);
+    let digits = format!("{:0>width$}", unscaled.magnitude(), width = scale + 1);
     let (whole, fraction) = digits.split_at(digits.len() - scale);
     let negative = unscaled.sign() == num_bigint::Sign::Minus;
     let (sign, point) = (if negative { "-" } else { "" }, if scale == 0 { "" } else { "." });
     let text = format!("{sign}{whole}{point}{fraction}");
-    match magnitude.len() > precision {
+    match digits.trim_start_matches('0').len() > precision {
         true => Err(text),
         false => Ok(text),
     }

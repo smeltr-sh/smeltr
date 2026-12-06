@@ -110,13 +110,15 @@ fn a_decimal_reads_exactly() {
     assert_eq!(text(&[0xff], 3, 3).unwrap(), "-0.001");
     assert_eq!(text(&[], 1, 0).unwrap(), "0");
     assert_eq!(text(&[0x00], 2, 2).unwrap(), "0.00");
+    assert_eq!(text(&[0x05], 1, 3).unwrap(), "0.005");
+    assert_eq!(text(&[0x30, 0x39], 5, 5).unwrap(), "0.12345");
     // 2^64, past any machine integer.
     let two_to_the_64 = [0x01, 0, 0, 0, 0, 0, 0, 0, 0];
     assert_eq!(text(&two_to_the_64, 20, 1).unwrap(), "1844674407370955161.6");
 }
 
 /// A decimal of more digits than its precision is refused as its digits, and one too long to spell is refused as its
-/// size without spelling it: a megabyte of it takes 0.7 s to spell in a release build.
+/// size without spelling it.
 #[test]
 fn a_decimal_past_its_precision_is_refused() {
     assert_eq!(text(&[0x30, 0x39], 4, 2).unwrap_err(), "123.45");
@@ -1043,4 +1045,155 @@ fn decoding_is_held_to_the_budget() {
         decoded(crate::core::buffer::MemoryBudget::new(1 << 30)).is_ok(),
         "within it"
     );
+}
+
+/// A decimal's text from its parts: `digits`, the unscaled magnitude's, over ten to the `scale`.
+fn spelled_decimal(negative: bool, digits: &str, scale: usize) -> String {
+    let padded = format!("{digits:0>width$}", width = scale + 1);
+    let (whole, fraction) = padded.split_at(padded.len() - scale);
+    let sign = if negative { "-" } else { "" };
+    match scale {
+        0 => format!("{sign}{whole}"),
+        _ => format!("{sign}{whole}.{fraction}"),
+    }
+}
+
+/// Decimals of each precision up to one past `MAX_PRECISION`, as bytes or as fixed, a field's own or nested in an
+/// object, with values within, just past and far past their precision. A field's own decimal reads as its text within
+/// its precision and fails past it. A nested one reads while it has at most `MAX_PRECISION` digits. One whose size
+/// shows it far past fails its field with its size. A schema past `MAX_PRECISION` is refused.
+#[test]
+fn decimal_fuzz() {
+    let mut cov = crate::fuzz::Coverage::new([
+        "bytes",
+        "fixed",
+        "own",
+        "nested",
+        "within",
+        "past",
+        "farPast",
+        "negative",
+        "zero",
+        "scale0",
+        "scalePast",
+        "schemaPast",
+    ]);
+    crate::fuzz::run(1..401, |seed| {
+        let mut rng = crate::fuzz::Rng::seeded(seed);
+        let precision = match rng.below(4) {
+            0 => {
+                cov.reach("schemaPast");
+                MAX_PRECISION + 1 + rng.below(100)
+            }
+            1 => MAX_PRECISION - rng.below(3),
+            _ => 1 + rng.below(40),
+        };
+        let scale = rng.below(precision.min(50) + 1);
+        if scale == 0 {
+            cov.reach("scale0");
+        }
+        // How many digits the value has: within, just past or far past its precision.
+        let (count, case) = match rng.below(5) {
+            0 => (precision + 1 + rng.below(3), "past"),
+            1 => (4 * precision + 10, "farPast"),
+            _ => (rng.below(precision + 1), "within"),
+        };
+        cov.reach(case);
+        let digits: String = match count {
+            0 => {
+                cov.reach("zero");
+                "0".into()
+            }
+            // No leading zero: the first digit is 1 to 9.
+            n => (0..n)
+                .map(|i| if i == 0 { 1 + rng.below(9) } else { rng.below(10) })
+                .map(|d| char::from(b'0' + d as u8))
+                .collect(),
+        };
+        if digits.len() <= scale && digits != "0" {
+            cov.reach("scalePast");
+        }
+        let negative = digits != "0" && rng.chance(2);
+        if negative {
+            cov.reach("negative");
+        }
+        let unscaled: num_bigint::BigInt = format!("{}{digits}", if negative { "-" } else { "" }).parse().unwrap();
+        let mut bytes = unscaled.to_signed_bytes_be();
+        let fixed = rng.chance(2);
+        let inner = if fixed {
+            cov.reach("fixed");
+            let size = bytes.len() + rng.below(3);
+            let fill = if negative { 0xff } else { 0 };
+            bytes.splice(0..0, std::iter::repeat_n(fill, size - bytes.len()));
+            format!(
+                r#"{{"type":"fixed","name":"F","size":{size},"logicalType":"decimal","precision":{precision},"scale":{scale}}}"#
+            )
+        } else {
+            cov.reach("bytes");
+            format!(r#"{{"type":"bytes","logicalType":"decimal","precision":{precision},"scale":{scale}}}"#)
+        };
+        let nested = rng.chance(2);
+        cov.reach(if nested { "nested" } else { "own" });
+        let price = match nested {
+            true => format!(r#"{{"type":"record","name":"O","fields":[{{"name":"price","type":{inner}}}]}}"#),
+            false => inner,
+        };
+        let text = format!(
+            r#"{{"type":"record","name":"R","fields":[{{"name":"id","type":"long"}},{{"name":"p","type":{price}}}]}}"#
+        );
+        let parsed = match Parsed::new(&text, &[]) {
+            Err(why) if precision > MAX_PRECISION && why.contains("precision") => return Ok(()),
+            Err(why) => return Err(format!("{text} refused: {why}")),
+            Ok(_) if precision > MAX_PRECISION => return Err(format!("{text} read past the most digits")),
+            Ok(parsed) => parsed,
+        };
+        // The record's id, 7, then the decimal: bytes after their length, fixed as they are.
+        let mut payload = vec![0x0e];
+        if !fixed {
+            super::container::put_long(&mut payload, i64::try_from(bytes.len()).unwrap());
+        }
+        payload.extend_from_slice(&bytes);
+        let id = SchemaId::new(1);
+        let ty = if nested { DataType::Variant } else { DataType::Str };
+        let meta = SourceMeta::KAFKA
+            .declaring(vec![("id".into(), DataType::I64), ("p".into(), ty)])
+            .unwrap();
+        let mut pool = crate::core::buffer::BufferPool::new();
+        let framed = frame(id, &payload);
+        let read = decode(
+            meta.record(),
+            &Writers::default(),
+            std::iter::once((id, Arc::new(parsed))),
+            std::iter::once(framed.as_slice()),
+            &mut pool,
+        );
+        if !read.unread.is_empty() {
+            return Err(format!("{text}: did not read: {:?}", read.unread));
+        }
+        let spelled = spelled_decimal(negative, &digits, scale);
+        let bits = unscaled.bits();
+        // A field's own decimal is held to its precision, a nested one to `MAX_PRECISION`.
+        let held_to = if nested { MAX_PRECISION } else { precision };
+        let failed: Vec<String> = read.failed.iter().map(|(_, _, v)| v.clone()).collect();
+        let row = rows(&meta, read).remove(0);
+        if bits > 4 * held_to as u64 {
+            if failed != [format!("a decimal of {bits} bits")] {
+                return Err(format!("{text} {spelled}: failed {failed:?}, not by its size"));
+            }
+        } else if digits.len() > held_to {
+            if failed != [spelled.clone()] {
+                return Err(format!("{text} {spelled}: failed {failed:?}, not as its text"));
+            }
+        } else {
+            let want = match nested {
+                true => serde_json::json!({"id": 7, "p": {"price": spelled}}),
+                false => serde_json::json!({"id": 7, "p": spelled}),
+            };
+            if !failed.is_empty() || row != want {
+                return Err(format!("{text}: read {row} failing {failed:?}, not {want}"));
+            }
+        }
+        Ok(())
+    });
+    cov.assert_complete();
 }
