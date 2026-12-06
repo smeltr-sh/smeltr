@@ -292,6 +292,19 @@ async function editingIsSaved(j: Journey) {
   );
 }
 
+/** Expects the `id` of `kind` that the branch being edited holds to have `fields`, as the move drew and typed them. */
+async function savedWith(
+  j: Journey,
+  kind: 'sources' | 'destinations' | 'lookupTables',
+  id: string,
+  fields: Record<string, unknown>,
+) {
+  const on = encodeURIComponent(j.world.branch!);
+  const { config } = await (await j.truth()).get(`/api/areas/shared?branch=${on}`);
+  const saved = config[kind].find((x: { id: string }) => x.id === id);
+  expect(saved, `${id} holds what was typed`).toMatchObject(fields);
+}
+
 /** Answers the GUI's ask for a branch, if it asks: an edit made on main names a new one. */
 async function nameBranch(j: Journey) {
   const { page, world } = j;
@@ -524,6 +537,7 @@ const addSource: Move = {
     await save(j, unsaved(page));
     world.editing.sources.push(id);
     await editingIsSaved(j);
+    await savedWith(j, 'sources', id, { bucketSeconds: seconds });
     return `add source ${id}, every ${seconds}s`;
   },
 };
@@ -833,6 +847,7 @@ const addDestination: Move = {
     await save(j, unsaved(page));
     world.editing.destinations.push(id);
     await editingIsSaved(j);
+    await savedWith(j, 'destinations', id, { url: j.sink.url, defaultIndex: index });
     return `add destination ${id}, index ${index}`;
   },
 };
@@ -1276,8 +1291,17 @@ const rowsArrive: Move = {
   weight: (w) => (flowing(w).length && heartbeating(w, 'default').length ? 6 : 0),
   run: async (j) => {
     const { page, leader, sink, world } = j;
-    const before = sink.indexed;
     const route = flowing(world)[0];
+    // The destination's own index takes the rows, since no move's pipeline names another. A destination keeps the
+    // index it was added with, so main's copy of it, wherever it is now, has it.
+    const truth = await j.truth();
+    let index: string | undefined;
+    for (const area of ['shared', 'default', ...world.editing.groups])
+      index ??= (await truth.get(`/api/areas/${area}?branch=main`)).config.destinations.find(
+        (d: { id: string }) => d.id === route.to,
+      )?.defaultIndex;
+    if (index === undefined) throw new Error(`main holds no Elasticsearch destination ${route.to}`);
+    const before = sink.byIndex.get(index) ?? 0;
     await goto(page, leader, '#/map');
     const band = page.getByRole('region', { name: 'default', exact: true });
     await expect(band.getByRole('link', { name: new RegExp(`^${route.source} `) })).toContainText(
@@ -1286,8 +1310,10 @@ const rowsArrive: Move = {
         timeout: 60_000,
       },
     );
-    await expect.poll(() => sink.indexed, { timeout: 60_000 }).toBeGreaterThan(before);
-    return `rows flow from ${route.source} to ${route.to}`;
+    await expect
+      .poll(() => sink.byIndex.get(index) ?? 0, { timeout: 60_000 })
+      .toBeGreaterThan(before);
+    return `rows flow from ${route.source} to ${route.to}, index ${index}`;
   },
 };
 
@@ -1749,6 +1775,7 @@ const addReceiver: Move = {
     await save(j, unsaved(page));
     world.editing.sources.push(id);
     await editingIsSaved(j);
+    await savedWith(j, 'sources', id, { port, allowFrom: ['127.0.0.0/8'] });
     return `add syslog receiver ${id} on port ${port}`;
   },
 };
@@ -1809,13 +1836,14 @@ const addOtherDestination: Move = {
     await page.getByRole('button', { name: kind, exact: true }).click();
     const form = page.getByRole('dialog', { name: new RegExp(`new ${kind} destination`) });
     await form.getByRole('textbox', { name: /^id/ }).fill(id);
-    if (kind === 'HTTP')
-      await form.getByRole('textbox', { name: /^url/ }).fill(`http://127.0.0.1:9/${id}`);
-    else await form.getByRole('textbox', { name: /^bucket/ }).fill(`bucket-${id}`);
+    const [field, value] =
+      kind === 'HTTP' ? ['url', `http://127.0.0.1:9/${id}`] : ['bucket', `bucket-${id}`];
+    await form.getByRole('textbox', { name: new RegExp(`^${field}`) }).fill(value);
     await form.getByRole('button', { name: 'Add', exact: true }).click();
     await save(j, unsaved(page));
     world.editing.destinations.push(id);
     await editingIsSaved(j);
+    await savedWith(j, 'destinations', id, { [field]: value });
     return `add ${kind} destination ${id}`;
   },
 };
@@ -1843,9 +1871,9 @@ const addLookup: Move = {
     await save(j, unsaved(page));
     world.editing.lookups.push(id);
     await editingIsSaved(j);
-    const res = await (await j.truth()).get(`/api/areas/shared?branch=${world.branch}`);
-    const table = res.config.lookupTables.find((t: { id: string }) => t.id === id);
-    expect(table.rows).toHaveLength(rows);
+    await savedWith(j, 'lookupTables', id, {
+      rows: Array.from({ length: rows }, (_, r) => [`k${r + 1}`, `v${r + 1}`]),
+    });
     return `add lookup table ${id} of ${rows} row(s)`;
   },
 };
