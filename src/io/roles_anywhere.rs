@@ -185,8 +185,8 @@ impl Resource {
     }
 }
 
-/// The region `arn` names, when it is the ARN of an `of`, by its ID or by an alias. A trust anchor's region is where
-/// Roles Anywhere is asked for its sessions.
+/// The region `arn` names, when `arn` names a resource of the kind `of`, by its ID or by an alias. A trust anchor's
+/// region is where Roles Anywhere is asked for its sessions.
 pub(crate) fn region_of(arn: &str, of: Resource) -> Option<&str> {
     let arn = super::arn::Arn::read(arn.trim())?;
     let named = arn.resource.strip_prefix("alias/").unwrap_or(arn.resource);

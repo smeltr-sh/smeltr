@@ -3,7 +3,7 @@
 /// The parts of an ARN, `arn:partition:service:region:account:resource`, that a caller reads.
 pub(crate) struct Arn<'a> {
     pub(crate) service: &'a str,
-    /// Empty for a resource that is in no one region.
+    /// Empty when the resource belongs to no single region.
     pub(crate) region: &'a str,
     pub(crate) account: &'a str,
     /// The rest, which may hold `:` and `/` of its own.
@@ -11,7 +11,7 @@ pub(crate) struct Arn<'a> {
 }
 
 impl<'a> Arn<'a> {
-    /// `text`'s parts. `None` when `text` is no ARN.
+    /// The parts of `text`, or `None` when `text` is not an ARN.
     pub(crate) fn read(text: &'a str) -> Option<Arn<'a>> {
         let parts: Vec<&str> = text.splitn(6, ':').collect();
         let ["arn", _partition, service, region, account, resource] = parts[..] else {
