@@ -451,9 +451,7 @@ fn a_write_inside_the_query_is_refused_and_writes_nothing() {
         sql: query.clone(),
         binds: Vec::new(),
     };
-    let err = as_owner
-        .run(&statement, &[], &account())
-        .expect_err("a write is refused");
+    let err = as_owner.run(&statement, &[], &held()).expect_err("a write is refused");
     assert!(
         err.contains("read-only transaction"),
         "PostgreSQL's read-only error: {err}"
@@ -504,13 +502,13 @@ fn require_tls_verifies_the_server_and_binds_the_channel_to_its_certificate() {
     let certificate = Owner::connect(&host, port).one("SELECT pg_read_file('server.crt')");
     let one = plain_statement("SELECT 1 AS one");
     let mut unverified = driver_with(&host, port, READER, Encrypted::Require, None);
-    let err = unverified.run(&one, &[], &account()).expect_err("an unverified server");
+    let err = unverified.run(&one, &[], &held()).expect_err("an unverified server");
     assert!(err.contains("invalid peer certificate"), "{err}");
 
     // The certificate is signed with SHA-384, so a binding hashed any other way fails the sign-in.
     let mut verified = driver_with(&host, port, READER, Encrypted::Require, Some(certificate));
     verified
-        .run(&one, &[], &account())
+        .run(&one, &[], &held())
         .expect("a server its root signed, the channel bound");
 }
 
@@ -978,7 +976,9 @@ fn run_describes_the_query_and_reads_before_any_field_is_declared() {
     );
 }
 
-/// An account a driver's results are held of, with nothing to borrow above its reserve.
-fn account() -> std::sync::Arc<smeltr::memory_bank::MemoryAccount> {
-    smeltr::memory_bank::MemoryBank::new(0).open(smeltr::io::PAYLOAD_RESERVE as usize)
+/// A grant for a driver's results, with nothing to borrow above its account's reserve.
+fn held() -> smeltr::io::sql_source::DriverGrant {
+    smeltr::io::sql_source::DriverGrant::of(
+        &smeltr::memory_bank::MemoryBank::new(0).open(smeltr::io::PAYLOAD_RESERVE as usize),
+    )
 }
