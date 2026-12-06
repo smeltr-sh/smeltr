@@ -323,7 +323,7 @@ fn fields(rng: &mut Rng, most: usize, depth: usize) -> Vec<(String, DataType)> {
 }
 
 fn record(rng: &mut Rng, other_keys: &OtherKeys) -> DataType {
-    // Under `each`, more often open, as only an open record has keys.
+    // Under `each` an open record is drawn more often: only an open record has keys.
     let open = rng.chance(4) || (*other_keys == OtherKeys::Each && rng.chance(2));
     if open {
         reach("type open struct");
