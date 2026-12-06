@@ -342,8 +342,8 @@ impl<P: Protocol> HttpDestinationBuilder<P> {
         }
     }
 
-    /// The builder of destination `d`: named in its lines as its author named it, its throttled time counted into
-    /// `metrics`, and stalled after `d`'s time.
+    /// The builder of destination `d`: its lines name it as its author named it, its throttled time is counted into
+    /// `metrics` under `d`'s id, and it is stalled after `d`'s stall time.
     pub(crate) fn for_destination(
         protocol: P,
         d: &crate::io::settings::DestinationConfig,
