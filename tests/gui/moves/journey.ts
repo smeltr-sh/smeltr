@@ -3424,6 +3424,8 @@ const restartConversation: Move = {
     const title = rng.pick(world.conversations.filter((t) => !world.restarted.includes(t)));
     await openAgent(page);
     await conversationLink(page, title).click();
+    // The conversation, once read, lays its composer out anew, and the gauge with it.
+    await settled(page);
     const summarize = rng.chance(2);
     const summary = `Summary ${world.made++}`;
     if (summarize) model.answer([say(summary)]);
