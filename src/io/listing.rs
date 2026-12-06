@@ -316,7 +316,9 @@ impl Listing {
             let pages = state.pages.take().unwrap_or_else(|| {
                 if !std::mem::replace(&mut state.started, true) && self.start == ListStart::New {
                     let now = SystemTime::now();
-                    // To the millisecond, so a later holder starts no later than this one.
+                    // Rounded down to the millisecond, so a worker that resumes from it starts no later than this one did.
+                    // The start is fixed only once the leader has kept it, which a heartbeat carries: a worker that stops
+                    // before its first heartbeat leaves the next worker to stamp its own.
                     state.cursor = Some(stamp(now));
                     state.since = Some(now);
                 }
@@ -642,17 +644,9 @@ impl Queue for Listing {
         failed
     }
 
-    /// A first listing's cursor goes out alone, before anything it put in the ledger: a ledger too large for one
-    /// heartbeat is sent in parts, and a holder that took over between them reads the rest again rather than skip it.
     fn take_progress(&self) -> Option<Progress> {
         let mut state = self.state();
-        if state.cursor.is_some() {
-            return Some(Progress {
-                cursor: state.cursor.take(),
-                ..Progress::default()
-            });
-        }
-        if state.added.is_empty() && state.removed.is_empty() {
+        if state.cursor.is_none() && state.added.is_empty() && state.removed.is_empty() {
             return None;
         }
         Some(Progress {

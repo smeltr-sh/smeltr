@@ -118,9 +118,9 @@
     <code>start</code> says what the source reads first. <code>everything</code> reads every object
     its first listing finds. <code>new</code> reads only objects that arrive or change after the source
     first starts. After a restart, it also reads those that arrived while it was stopped. It goes by each
-    object's last-modified time in the bucket. It skips an object whose time is before the source first
-    started, even one that arrives later. Such an object is, for example, one copied in with its original
-    time kept, or one written soon after the start while the worker's clock was ahead of the bucket's.
+    object's last-modified time in the bucket. It skips an object whose time is before the source start
+    time, even an object that arrives later. Such an object is, for example, one copied in with its original
+    time kept.
   </p>
   <p>
     The source's progress belongs to its name and to its bucket and prefix. Renamed, or pointed at
