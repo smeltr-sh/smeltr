@@ -105,8 +105,8 @@ impl DriverGrant {
         DriverGrant::new(account.grant())
     }
 
-    /// Another handle on the same grant, for a driver's attempts. Only the crate's own drivers keep one, and each drops
-    /// it before the driver returns, so the source gets its grant back.
+    /// Another handle on the same grant, for a driver's attempts. A driver drops every handle before it returns, so the
+    /// source gets its grant back.
     pub(crate) fn share(&self) -> DriverGrant {
         DriverGrant(self.0.clone())
     }
