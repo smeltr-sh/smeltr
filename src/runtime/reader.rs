@@ -128,14 +128,14 @@ impl Reader {
             Some(reason) => reason,
             None => {
                 if self.unreachable.clear() {
-                    tracing::info!(name: "source_reachable", target: "pipelines", subject = %self.subject, "source error cleared");
+                    tracing::info!(name: "source_error_cleared", target: "pipelines", subject = %self.subject, "source error cleared");
                 }
                 return None;
             }
         };
         // One line for every source kind that knows its client's health, said once per change and on the interval.
         if let Some(error) = self.unreachable.fail_due(reason.clone()) {
-            tracing::warn!(name: "source_unreachable", target: "pipelines", subject = %self.subject, error, "source error");
+            tracing::warn!(name: "source_error", target: "pipelines", subject = %self.subject, error, "source error");
         }
         Some(crate::heartbeat::MetricSampleDto {
             metric: "smeltr_source_connection_error".to_string(),
@@ -809,8 +809,8 @@ mod tests {
         assert_eq!(
             said,
             vec![
-                ("source_unreachable", "source error"),
-                ("source_reachable", "source error cleared")
+                ("source_error", "source error"),
+                ("source_error_cleared", "source error cleared")
             ]
         );
         assert!(events.iter().any(|e| {
