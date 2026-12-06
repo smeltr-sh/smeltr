@@ -413,7 +413,7 @@ async fn begin(
     Ok(())
 }
 
-/// Runs `turn`, then ends it in `slot`: with what it returned, or as failed where it panicked.
+/// Runs `turn`, then ends its turn in `slot`: with what `turn` returned, or as failed if `turn` panicked.
 async fn end(slot: &Slot, turn: impl Future<Output = Result<Ended, String>>) {
     let outcome = std::panic::AssertUnwindSafe(turn).catch_unwind().await;
     if let Some(run) = hold(slot).as_mut() {
