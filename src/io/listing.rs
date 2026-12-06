@@ -48,7 +48,8 @@ const CHANGES_AT_ONCE: usize = 16;
 const MAX_LAPSES: u32 = 5;
 
 /// The most keys [`ReadWhen::Unchanged`] waits on for a second listing, so a listing of many new objects costs a
-/// bounded amount of memory. A key over it is recorded by a later listing, once those waiting are read.
+/// bounded amount of memory. A key over it is recorded by a later listing, once those waiting are read; while this
+/// many keys keep changing, a key listed after them is not read.
 const UNCHANGED_WAITING: usize = 10_000;
 
 /// The objects under a prefix of one bucket, as a [`Queue`]. A message's handle is its object's key.
@@ -405,6 +406,10 @@ impl Listing {
         if let Some(f) = state.in_flight.get_mut(key) {
             f.generation = generation;
             if f.until > now {
+                // Each listing that finds it the same while it is read keeps it ready, should the read lapse.
+                if self.read_when == ReadWhen::Unchanged && state.waiting.len() < UNCHANGED_WAITING {
+                    state.waiting.insert(key.to_string(), (entry, generation));
+                }
                 return;
             }
         }
@@ -1288,6 +1293,20 @@ mod tests {
         assert!(receive(&listing).is_empty(), "changed since");
         assert_eq!(receive(&listing), ["a"], "the same twice");
         assert!(listing.state().waiting.is_empty(), "no longer waiting");
+    }
+
+    #[test]
+    fn an_unchanged_object_whose_read_lapses_is_offered_on_the_next_listing() {
+        let s = Setup::new();
+        s.put("a", "1");
+        let listing = s
+            .listing("", ListStart::Everything, AfterCommit::Delete)
+            .read_when(ReadWhen::Unchanged);
+        assert!(receive(&listing).is_empty(), "seen once");
+        assert_eq!(receive(&listing), ["a"]);
+        assert!(receive(&listing).is_empty(), "in flight");
+        listing.extend(&handles(&["a"]), Duration::ZERO);
+        assert_eq!(receive(&listing), ["a"], "still the same");
     }
 
     #[test]

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ListingSettings } from './api';
+import { LISTED } from './sources';
 import { render } from 'svelte/server';
 import ListingFields, {
   listingModified,
@@ -82,5 +83,14 @@ describe('the listing Advanced marker', () => {
     expect(listingModified({ readWhen: 'unchanged' }, 'unchanged')).toBe(false);
     expect(listingModified({ readWhen: 'settled' }, 'unchanged')).toBe(true);
     expect(listingModified({ readWhen: 'unchanged' }, 'immediately')).toBe(true);
+  });
+});
+
+describe("each listing source's default read when", () => {
+  it('is the one the load gives it (`load::shared::to_list`)', () => {
+    expect(LISTED.s3List.readWhen).toBe('immediately');
+    expect(LISTED.gcsList.readWhen).toBe('immediately');
+    expect(LISTED.azureBlobList.readWhen).toBe('unchanged');
+    expect(LISTED.sftp.readWhen).toBe('unchanged');
   });
 });
