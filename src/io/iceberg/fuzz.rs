@@ -52,16 +52,16 @@ use crate::io::iceberg::metadata::{
 use crate::io::parquet::{Chunk, Columns};
 use crate::io::parquet_variant::tests::read as read_variant;
 use crate::io::settings::{Compression, DestinationConfig, SecretRef};
-use crate::io::{BatchCompletion, Destination, OwnedRecord};
+use crate::io::{Destination, OwnedRecord};
 use crate::plan::config::OtherKeys;
 
 /// The seeds a run takes.
 const SEEDS: std::ops::Range<u64> = 1..241;
 
-/// What a run must reach over its seeds.
 /// A file interval short enough that a table takes a commit while batches are still coming.
 const SHORT_INTERVAL: Duration = Duration::from_millis(20);
 
+/// What a run must reach over its seeds.
 const COVERED: &[&str] = &[
     "open record, other keys Column(\"rest\")",
     "open record, other keys Column(\"extra\")",
@@ -669,16 +669,24 @@ fn drive(
 ) -> Result<BTreeMap<u64, Vec<usize>>, String> {
     let mut refused: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
     let mut waiting = Vec::new();
-    let take = |done: Vec<BatchCompletion>, waiting: &mut Vec<u64>, refused: &mut BTreeMap<u64, Vec<usize>>| {
-        for c in done {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    // Takes what has landed, and when `all`, waits until nothing is waiting.
+    let land = |d: &mut dyn Destination, waiting: &mut Vec<u64>, refused: &mut BTreeMap<u64, Vec<usize>>, all: bool| loop {
+        for c in d.poll_completions().map_err(|e| format!("not landed: {e:?}"))? {
             refused
                 .entry(c.batch)
                 .or_default()
                 .extend(c.rejections.iter().map(|r| r.doc));
             waiting.retain(|b| *b != c.batch);
         }
+        if !all || waiting.is_empty() {
+            return Ok::<_, String>(());
+        }
+        if Instant::now() > deadline {
+            return Err(format!("batches {waiting:?} never landed"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
     };
-    let deadline = Instant::now() + Duration::from_secs(120);
     for batch in batches {
         let rows = delivered(record, leaves, &batch.rows);
         let now = d
@@ -686,26 +694,10 @@ fn drive(
             .map_err(|e| format!("batch {} not delivered: {e:?}", batch.id))?;
         refused.entry(batch.id).or_default().extend(now.iter().map(|r| r.doc));
         waiting.push(batch.id);
-        let done = d.poll_completions().map_err(|e| format!("not landed: {e:?}"))?;
-        take(done, &mut waiting, &mut refused);
-        while commit_each && !waiting.is_empty() {
-            if Instant::now() > deadline {
-                return Err(format!("batch {} never landed", batch.id));
-            }
-            std::thread::sleep(Duration::from_millis(5));
-            let done = d.poll_completions().map_err(|e| format!("not landed: {e:?}"))?;
-            take(done, &mut waiting, &mut refused);
-        }
+        land(d, &mut waiting, &mut refused, commit_each)?;
     }
     d.finish();
-    while !waiting.is_empty() {
-        let done = d.poll_completions().map_err(|e| format!("not landed: {e:?}"))?;
-        take(done, &mut waiting, &mut refused);
-        if Instant::now() > deadline {
-            return Err(format!("batches {waiting:?} never landed"));
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    land(d, &mut waiting, &mut refused, true)?;
     Ok(refused)
 }
 
@@ -892,7 +884,11 @@ fn written_as_asked(bytes: &[u8], properties: &BTreeMap<String, String>) -> Resu
 
 /// Err when the table's manifests were merged though its properties turn merging off. A merged manifest carries the
 /// files of the manifests it replaced as existing.
-fn merged_as_asked(table: &TableMetadata, objects: &[(String, Vec<u8>)], reached: &mut Vec<String>) -> Result<(), String> {
+fn merged_as_asked(
+    table: &TableMetadata,
+    objects: &[(String, Vec<u8>)],
+    reached: &mut Vec<String>,
+) -> Result<(), String> {
     let Some(snapshot) = table.current_snapshot() else {
         return Ok(());
     };
@@ -902,7 +898,10 @@ fn merged_as_asked(table: &TableMetadata, objects: &[(String, Vec<u8>)], reached
     let merged = manifest::read_manifest_list(&bytes.1)?
         .iter()
         .any(|m| m.existing_files_count.is_some_and(|n| n > 0));
-    let off = table.properties.get("commit.manifest-merge.enabled").is_some_and(|v| v == "false");
+    let off = table
+        .properties
+        .get("commit.manifest-merge.enabled")
+        .is_some_and(|v| v == "false");
     match (merged, off) {
         (true, true) => Err("the table's manifests were merged, and its properties turn merging off".into()),
         (true, false) => {
@@ -1451,15 +1450,19 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
             }
         }
         // As another engine set it: the number of small manifests that triggers a merge, low enough for a seed's commits
-        // to reach it.
-        if rng.chance(2) {
+        // to reach it. By the seed, not a draw, so the seeds' other draws stay as they were.
+        if !seed.is_multiple_of(2) {
             let mut fake = fake.lock();
             let table = fake.table.as_mut().ok_or("the earlier table was not made")?;
-            let min_count = 2 + rng.below(3);
-            table.properties.insert("commit.manifest.min-count-to-merge".into(), min_count.to_string());
+            let min_count = 2 + (seed / 2) % 3;
+            table
+                .properties
+                .insert("commit.manifest.min-count-to-merge".into(), min_count.to_string());
             // Merging off with a count that would merge, so only the switch keeps the manifests unmerged.
-            if rng.chance(4) {
-                table.properties.insert("commit.manifest-merge.enabled".into(), "false".into());
+            if seed % 8 == 1 {
+                table
+                    .properties
+                    .insert("commit.manifest-merge.enabled".into(), "false".into());
                 reached.push("manifest merging off".into());
             }
             commit_each = true;
