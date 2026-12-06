@@ -156,7 +156,7 @@
     ],
   };
   /** An AWS store's credential choices: `unnamed`, the choice for a config that names no credential, then an IAM
-   * role, whose help is `roleHelp`, IAM Roles Anywhere, and an access key. */
+   * role (its help is `roleHelp`), IAM Roles Anywhere and an access key. */
   const awsCredentials = (
     unnamed: Record<string, Credential>,
     roleHelp: string,
