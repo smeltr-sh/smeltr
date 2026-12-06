@@ -122,7 +122,16 @@ pub(crate) fn with_field_ids(
 fn labelled(fields: &Fields, table: &[NestedField], path: &str) -> Result<(Fields, Vec<WriteDefault>), String> {
     let (mut labelled, mut defaults): (Vec<Field>, Vec<WriteDefault>) = (fields.iter())
         .map(|field| match table.iter().find(|t| t.name == *field.name()) {
-            Some(t) => with_id(field, t.id, &t.field_type, &at(path, &t.name)),
+            Some(t) => match (
+                with_id(field, t.id, &t.field_type, &at(path, &t.name))?,
+                at(path, &t.name),
+            ) {
+                // A string column may hold a key (`OtherKeys::Each`), which a row that lacks it writes as its default.
+                ((f, _), path) if *f.data_type() == Arrow::Utf8 => {
+                    Ok((f, WriteDefault::Value(write_default(t, &Arrow::Utf8, &path)?)))
+                }
+                (written, _) => Ok(written),
+            },
             None => Ok((field.as_ref().clone(), WriteDefault::Written)),
         })
         .collect::<Result<Vec<_>, String>>()?

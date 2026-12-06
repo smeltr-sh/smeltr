@@ -436,7 +436,12 @@ impl DeltaCommitter {
 
     /// What each of the files' columns takes in a row: the record's value, or its column's default.
     fn defaults(&self) -> Vec<parquet::WriteDefault> {
-        let written = self.arrow.fields().iter().map(|_| parquet::WriteDefault::Written);
+        // A column may hold a key (`OtherKeys::Each`), which a row that lacks it writes as its default.
+        let written = self.arrow.fields().iter().map(|f| {
+            let column = self.schema.fields.iter().find(|c| c.name == *f.name());
+            (column.and_then(schema::default_of))
+                .map_or(parquet::WriteDefault::Written, |(_, v)| parquet::WriteDefault::Value(v))
+        });
         written
             .chain(
                 self.defaulted
@@ -1675,15 +1680,16 @@ mod tests {
     }
 
     /// Under `each`, a partition column the record does not declare takes the row's key of its name as the key's own
-    /// column holds it; a row without the key is in the null partition.
+    /// column holds it; a row without the key takes the column's default, as its file does.
     #[test]
     fn under_each_a_partition_on_a_key_the_record_lacks_reads_the_key() {
-        let table = Table::new();
-        table
-            .open(&st(&[("a", DataType::Str), ("region", DataType::Str)]), &["region"])
-            .unwrap();
+        let table = defaults_table(
+            &st(&[("a", DataType::Str)]),
+            &["region"],
+            &[defaulted("region", "string", true, "'eu'")],
+        );
         let route = DataType::Struct(vec![("a".into(), DataType::Str)], true);
-        let committer = table.open_with(&route, &["region"], &OtherKeys::Each).unwrap();
+        let mut committer = table.open_with(&route, &["region"], &OtherKeys::Each).unwrap();
         let partitioner = committer.partitioner().unwrap();
         let schema = parquet::Schema::route(&route).unwrap();
         let columns: Vec<ArrayRef> = vec![
@@ -1704,7 +1710,18 @@ mod tests {
         assert_eq!(us.values, [(region.clone(), r#""us""#.to_string())]);
         assert_eq!(us.path, ["region=%22us%22"]);
         let none = partitioner.partition(&row(1)).unwrap();
-        assert_eq!(none.values, [(region, String::new())]);
+        assert_eq!(none.values, [(region, "eu".to_string())]);
+        // Once the key's column is added, a row without the key still writes the default, as it partitions.
+        let widened = DataType::Struct(
+            vec![("a".into(), DataType::Str), ("region".into(), DataType::Variant)],
+            true,
+        );
+        committer.widen(&widened).unwrap();
+        let defaults = committer.defaults();
+        let Some(parquet::WriteDefault::Value(eu)) = defaults.get(1) else {
+            panic!("the key's column takes its default: {defaults:?}")
+        };
+        assert_eq!(arrow_array::cast::AsArray::as_string::<i32>(eu).value(0), "eu");
     }
 
     #[test]
