@@ -221,6 +221,14 @@
             "prs": [1213]
           },
           {
+            "text": "S3, SQS/S3 and Iceberg sources and destinations can sign in to AWS as an IAM role. Each worker assumes the role with its own AWS credentials. An access key can also name a role to assume.",
+            "prs": [1296]
+          },
+          {
+            "text": "A source's or destination's client certificate and trusted authorities are now under Advanced TLS. The framing of an S3 listing, GCS listing, Azure Blob listing, SFTP, S3 via SQS, GCS via Pub/Sub or Azure Blob via Storage queue source is now under Advanced.",
+            "prs": [1296]
+          },
+          {
             "text": "A slow delete no longer holds up an object source's reading. The source deletes the queue messages it finished, and deletes or moves the objects it read when `afterCommit` is `delete` or `move`, while it goes on reading.",
             "prs": [1297]
           },

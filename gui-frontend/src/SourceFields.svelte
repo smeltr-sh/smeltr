@@ -116,6 +116,7 @@
     return (
       accessModified(LISTING_STORE[s.type], s) ||
       listingModified(s) ||
+      framingSet(s) ||
       (s.encoding ?? 'auto') !== 'auto'
     );
   }
@@ -244,6 +245,10 @@
     }
   }
 
+  /** Whether any of a source's framing settings is set. */
+  const framingSet = (s: FramingSettings) =>
+    [s.framing, s.lineBreaker, s.lengthPrefix, s.fixedBytes].some((v) => v !== undefined);
+
   /** As `streamModified`, for an object source. */
   function objectsModified(s: ObjectSource): boolean {
     return (
@@ -251,6 +256,7 @@
       (s.type === 'gcsPubSub' && s.pubsubEndpoint !== undefined) ||
       (s.type === 'azureBlobQueue' &&
         (s.maxDeliveries ?? LIMITS.maxDeliveries.default) !== LIMITS.maxDeliveries.default) ||
+      framingSet(s) ||
       (s.encoding ?? 'auto') !== 'auto' ||
       (s.visibilitySecs ?? LIMITS.visibilitySecs.default) !== LIMITS.visibilitySecs.default
     );
@@ -300,7 +306,6 @@
 
 <!-- How an object or listing source reads what it reads, and cuts text into records: each names it the same way. -->
 {#snippet objectFramingField(source: ObjectSource | ListingSource)}
-  <AvroRead value={source} stream={false} {secrets} />
   <!-- An Avro file is its own records: the load refuses a framing beside it. -->
   {#if source.format !== 'avro'}
     {@render framingField(source)}
@@ -463,13 +468,14 @@
     <ConnectorAccess {store} value={source} show="credential" {secrets} />
   {/if}
   <ListingFields value={source} noun={listed.noun} within={listed.within} show="main" />
-  {@render objectFramingField(source)}
+  <AvroRead value={source} stream={false} {secrets} />
   {#if source.type !== 'sftp'}
     <TlsFields value={source} farEnd="source" />
   {/if}
   <Advanced label="Advanced" modified={listingSourceModified(source)}>
     <ConnectorAccess {store} value={source} show="advanced" />
     <ListingFields value={source} noun={listed.noun} within={listed.within} show="advanced" />
+    {@render objectFramingField(source)}
     {@render encodingField(source)}
   </Advanced>
 {/snippet}
@@ -1325,7 +1331,7 @@
       </Field>
     {/if}
     <ConnectorAccess {store} value={source} show="credential" {secrets} />
-    {@render objectFramingField(source)}
+    <AvroRead value={source} stream={false} {secrets} />
     <TlsFields value={source} farEnd="source" />
     <Advanced label="Advanced" modified={objectsModified(source)}>
       {#if source.type === 'gcsPubSub'}
@@ -1348,6 +1354,7 @@
         </UrlField>
       {/if}
       <ConnectorAccess {store} value={source} show="advanced" />
+      {@render objectFramingField(source)}
       {@render encodingField(source)}
       <Field optional field="visibilitySecs" label="visibility seconds">
         {#snippet help()}

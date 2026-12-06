@@ -153,8 +153,8 @@
     source="security-lake-destination"
     height={3000}
     crop={{ x: 608, y: 64, width: 1664, height: 2496 }}
-    alt="The Amazon S3 form on the Destinations page: id lake-okta-auth, its bucket and prefix, format parquet, and under Endpoint and delivery region us-east-1, the role ARN, external id acme-okta-auth and compression zstd."
-    caption="The same destination on the Destinations page. The role, its external id and compression sit under Endpoint and delivery."
+    alt="The Amazon S3 form on the Destinations page: id lake-okta-auth, its bucket and prefix, an IAM role as its credential with external ID acme-okta-auth, format parquet, and under Endpoint and delivery region us-east-1 and compression zstd."
+    caption="The same destination on the Destinations page. Its credential is an IAM role with an external ID. Region and compression sit under Endpoint and delivery."
   />
   <p>
     A file it writes on 3 November 2026 is named
