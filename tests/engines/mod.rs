@@ -898,7 +898,8 @@ fn ran_out_at(reached: f64, records: f64, took: Duration) -> f64 {
 /// How a run ended: timed for `TIMED`, or out of input before its clock stopped, which leaves no speed to report.
 enum Ran {
     Timed(Timed),
-    /// The fastest a warm-up window or a timed slice delivered, in input records a second.
+    /// What [`ran_out_at`] gives: the speed of the fastest window, or of the whole run if that is faster, in input
+    /// records a second.
     RanOut {
         reached: f64,
     },
