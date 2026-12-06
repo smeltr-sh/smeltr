@@ -209,7 +209,8 @@ describe('telling the leader somebody is working', () => {
       vi.spyOn(globalThis, 'fetch').mockImplementation(async () => answer(SIGNED_IN));
       await signIn('morgan', 'a password');
       const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => answer({}));
-      const reports = () => fetch.mock.calls.filter(([url]) => url === '/api/auth/session/activity').length;
+      const reports = () =>
+        fetch.mock.calls.filter(([url]) => url === '/api/auth/session/activity').length;
       for (let key = 0; key < 200; key++) await reportActivity();
       expect(reports()).toBe(1);
       vi.advanceTimersByTime(59_999);

@@ -561,7 +561,10 @@ mod tests {
         let token = issued(&s, "u_1", now);
         let soon = now + Duration::from_secs(1);
         assert!(s.touch(&token, soon));
-        assert!(s.resolve(&token, soon + DEFAULT_IDLE - Duration::from_millis(1)).is_ok());
+        assert!(
+            s.resolve(&token, soon + DEFAULT_IDLE - Duration::from_millis(1))
+                .is_ok()
+        );
     }
 
     /// The one that always wins. A session somebody is using all day still ends.
