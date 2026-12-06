@@ -243,4 +243,35 @@ describe('Polled', () => {
     expect(p.value).toBe(3);
     stop();
   });
+
+  it('a stopped poll reads nothing when the tab is shown again', async () => {
+    const { read, pending } = reads();
+    const { stop } = polled(read, { every: 1000, repeat: () => false });
+    pending[0].resolve(1);
+    await settle(0);
+    setHidden(true);
+    setHidden(false);
+    await settle(0);
+    expect(read).toHaveBeenCalledTimes(1);
+    stop();
+  });
+
+  it('an answer that restarts a waiting poll still waits every', async () => {
+    const { read, pending } = reads();
+    let rows = $state(0);
+    const { stop } = polled(read, {
+      every: 1000,
+      wait: true,
+      repeat: () => rows < 10,
+      apply: (n) => (rows = n),
+    });
+    await settle(1000);
+    expect(read).toHaveBeenCalledTimes(1);
+    pending[0].resolve(1);
+    await settle(0);
+    expect(read).toHaveBeenCalledTimes(1);
+    await settle(1000);
+    expect(read).toHaveBeenCalledTimes(2);
+    stop();
+  });
 });
