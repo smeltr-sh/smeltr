@@ -13,7 +13,7 @@
 //! everything here holds for every cloud.
 
 use crate::sync::{Condvar, Mutex, MutexGuard};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -756,17 +756,14 @@ impl Drop for ObjectSource {
 /// Deletes each finished message in `held` and drops each one deleted from `held` at once, so the keeper never extends
 /// a message already deleted. Answers how many it deleted, and the ones it failed on.
 fn delete(queue: &dyn Queue, held: &Mutex<HashMap<u64, Held>>) -> Deleted {
-    let finished: Vec<(u64, String)> = (held.lock().iter().filter(|(_, h)| h.open == 0))
+    let (ids, handles): (Vec<u64>, Vec<String>) = (held.lock().iter().filter(|(_, h)| h.open == 0))
         .map(|(id, h)| (*id, h.handle.clone()))
-        .collect();
-    let handles: Vec<String> = finished.iter().map(|(_, h)| h.clone()).collect();
+        .unzip();
     let failed = queue.delete(&handles);
+    let undeleted: HashSet<&String> = failed.iter().map(|(h, _)| h).collect();
     let mut held = held.lock();
-    let deleted = finished
-        .into_iter()
-        .filter(|(_, h)| !failed.iter().any(|(f, _)| f == h));
-    let deleted = deleted.filter_map(|(id, _)| held.remove(&id)).count();
-    (deleted, failed)
+    let deleted = ids.iter().zip(&handles).filter(|(_, h)| !undeleted.contains(h));
+    (deleted.filter_map(|(id, _)| held.remove(id)).count(), failed)
 }
 
 /// Extends each message in `held` before it shows again, until `stop` disconnects. On a thread of its own, so a read

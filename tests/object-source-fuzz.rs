@@ -1658,7 +1658,13 @@ impl Queue for FakeQueue {
         let mut calls = self.0.lock();
         if calls.deletes_failing > 0 {
             calls.deletes_failing -= 1;
-            return handles.iter().map(|h| (h.clone(), "refused".to_string())).collect();
+            // Every other handle, so a batch partly fails.
+            let (refused, done): (Vec<_>, Vec<_>) = handles.iter().enumerate().partition(|(i, _)| i % 2 == 0);
+            calls.deleted.extend(done.into_iter().map(|(_, h)| h.clone()));
+            return refused
+                .into_iter()
+                .map(|(_, h)| (h.clone(), "refused".to_string()))
+                .collect();
         }
         calls.deleted.extend_from_slice(handles);
         Vec::new()
@@ -2041,11 +2047,13 @@ fn offline_seed(seed: u64, reached: &mut Reached, runtime: &Arc<tokio::runtime::
             .iter()
             .map(|b| (b.to_string(), Arc::new(InMemory::new()) as Arc<dyn ObjectStore>))
             .collect();
-        if rng.chance(4) {
+        // Drawn apart, so the draws after them are the seed's as before.
+        let mut faults = Rng::seeded(seed ^ 0xde1e7e);
+        if faults.chance(4) {
             reached.reach("delete.failed");
-            announcer.queue.0.lock().deletes_failing = 1 + rng.below(3);
+            announcer.queue.0.lock().deletes_failing = 1 + faults.below(3);
         }
-        if rng.chance(4) {
+        if faults.chance(4) {
             reached.reach("delete.slow");
             announcer.queue.0.lock().delete_takes = SLOW_DELETE;
         }
