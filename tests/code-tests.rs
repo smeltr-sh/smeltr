@@ -6775,8 +6775,7 @@ fn a_copy_of_an_unrolled_array_stays_whole() {
     assert_eq!(cols(&rows, &["items", "copy"]), rows![[1, [1, 2]], [2, [1, 2]]]);
 }
 
-/// A field a `let` hides is not dead to an unroll: the block's end puts it back, and every row the unroll makes keeps
-/// it.
+/// A field a `let` hides is a parent field like any other: an unroll that keeps parent fields keeps it on every row.
 #[test]
 fn a_field_a_let_hides_survives_an_unroll() {
     let plan = ok(vec![
@@ -6787,8 +6786,7 @@ fn a_field_a_let_hides_survives_an_unroll() {
     assert_eq!(cols(&rows, &["a", "y"]), rows![[1, 7], [2, 7]]);
 }
 
-/// An unroll that keeps no parent field releases a field a `let` hides as it releases the rest: the block's end puts
-/// the name back, empty.
+/// An unroll that keeps no parent field takes a field a `let` hides out of the record, as it takes the rest.
 #[test]
 fn an_unroll_releases_a_field_a_let_hides() {
     let plan = ok(vec![
@@ -6797,6 +6795,20 @@ fn an_unroll_releases_a_field_a_let_hides() {
     ]);
     let rows = run(&plan, &["{}"]);
     assert_eq!(cols(&rows, &["a", "y", "z"]), rows![[1, null, null], [2, null, null]]);
+}
+
+/// `$ = …` replaces the record and the fields a `let` hides, on the rows it runs on.
+#[test]
+fn replacing_the_record_drops_a_field_a_let_hides() {
+    for (step, want) in [
+        ("let y = 0; $ = {z: 1};", rows![[null, 1], [null, 1]]),
+        ("let y = 0; $ = json(_raw);", rows![[null, 1], [null, 1]]),
+        ("if (c) { let y = 0; $ = {z: 1}; }", rows![[null, 1], [7, 1]]),
+    ] {
+        let plan = ok(vec![code(0, &format!("{JSON} c: bool = $.c; y = 7;")), code(1, step)]);
+        let rows = run(&plan, &[r#"{"c": true, "z": 1}"#, r#"{"c": false, "z": 1}"#]);
+        assert_eq!(cols(&rows, &["y", "z"]), want, "{step}");
+    }
 }
 
 /// A local is the step's own, not a parent field: it keeps its value on every row an unroll makes, as does a copy of

@@ -92,12 +92,11 @@ pub struct SymbolTable {
     reads_only: bool,
 }
 
-/// A local's binding, opened before the local is bound and closed when its block ends. Opening hides an object bound
-/// at the name outside the block; closing puts back what the name was.
+/// A local's binding, opened before the local is bound and closed when its block ends. A local's name is its own
+/// (`inline::lexical`), so nothing outside the block is bound at it.
 #[derive(Clone, Debug)]
 pub struct Scope {
     name: String,
-    saved: Option<Node>,
     /// Which local this is: two of one name, nested or one after the other, have two serials.
     serial: usize,
 }
@@ -204,10 +203,10 @@ impl SymbolTable {
         &self.root
     }
 
-    /// The record as `$` names it: the root, less the engine's own fields (`tree::is_internal`) and the open locals.
+    /// The record as `$` names it: the root, less the engine's own fields and the open locals (`tree::is_internal`).
     pub(crate) fn record(&self) -> Object {
         let mut o = self.root.clone();
-        o.fields.retain(|k, _| !tree::is_internal(k) && !self.is_local(k));
+        o.fields.retain(|k, _| !tree::is_internal(k));
         o
     }
 
@@ -251,13 +250,8 @@ impl SymbolTable {
     }
 
     pub(crate) fn open_scope(&mut self, name: &str) -> Scope {
-        let saved = self.root.get(name).cloned();
-        if let Some(Node::Object(_)) = saved {
-            self.root.take(name);
-        }
         let scope = Scope {
             name: name.to_string(),
-            saved,
             serial: self.opened,
         };
         self.opened += 1;
@@ -265,21 +259,22 @@ impl SymbolTable {
         scope
     }
 
-    /// Close `scope`, putting back what its name was before the scope opened.
+    /// Close `scope`: its name is bound no more.
     pub(crate) fn close_scope(&mut self, scope: &Scope) {
-        let saved = match self.open.iter().rposition(|s| s.name == scope.name) {
-            Some(i) => self.open.remove(i).saved,
-            None => scope.saved.clone(),
-        };
-        self.root.take(&scope.name);
-        if let Some(node) = saved {
-            self.root.put(&scope.name, node);
+        if let Some(i) = self.open.iter().rposition(|s| s.name == scope.name) {
+            self.open.remove(i);
         }
+        self.root.take(&scope.name);
     }
 
     /// Whether `name` is an open local's name or a path under it.
     pub(crate) fn is_local(&self, name: &str) -> bool {
         self.local_index(name).is_some()
+    }
+
+    /// Whether `name`, or the name above it, is what the user wrote for an open local.
+    pub(crate) fn names_a_local(&self, name: &str) -> bool {
+        (self.open.iter()).any(|s| crate::expr::inline::user_names(&s.name) == tree::head(name))
     }
 
     /// Where the open local `name` names, or is a path under, stands among the open locals: the `local_count` when it
@@ -307,36 +302,6 @@ impl SymbolTable {
     /// Whether `o` is known to hold no key besides its fields, so a read of another is a compile error.
     pub(crate) fn no_keys(&self, o: &Object) -> bool {
         o.unclaimed.is_none_or(|u| self.is_null(u))
-    }
-
-    /// Every slot an open local hides, which its block's end puts back.
-    pub(crate) fn hidden_slots(&self) -> Vec<SlotId> {
-        let mut out = Vec::new();
-        for scope in &self.open {
-            match &scope.saved {
-                Some(Node::Leaf(s)) => out.push(*s),
-                Some(Node::Object(o)) => out.extend(o.slots()),
-                None => {}
-            }
-        }
-        out
-    }
-
-    /// The slots of the record's fields an open local hides, less smeltr's own `__` fields. A local that hides a
-    /// local outside it hides no field.
-    pub(crate) fn hidden_field_slots(&self) -> Vec<SlotId> {
-        let mut out = Vec::new();
-        for (i, scope) in self.open.iter().enumerate() {
-            if scope.name.starts_with("__") || self.open[..i].iter().any(|outer| outer.name == scope.name) {
-                continue;
-            }
-            match &scope.saved {
-                Some(Node::Leaf(s)) => out.push(*s),
-                Some(Node::Object(o)) => out.extend(o.slots()),
-                None => {}
-            }
-        }
-        out
     }
 
     /// How many locals are open.

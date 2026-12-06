@@ -289,7 +289,6 @@ pub(crate) fn expand(stmts: &[Stmt]) -> Result<Vec<Stmt>, InlineError> {
 /// name.
 fn lexical(stmts: &[Stmt]) -> Vec<Stmt> {
     let mut stmts = stmts.to_vec();
-    let named = named_by_functions(&stmts);
     let declared: HashSet<String> = (stmts.iter())
         .filter_map(|s| match s {
             Stmt::Function { name, .. } => Some(name.clone()),
@@ -309,57 +308,14 @@ fn lexical(stmts: &[Stmt]) -> Vec<Stmt> {
             return None;
         }
         functions.remove(name);
-        if !named.contains(name) {
+        // A desugaring's temporary is spelled with a `#`, which no field's name holds.
+        if name.starts_with('#') {
             return None;
         }
         next += 1;
         Some(format!("{LOCAL_PREFIX}{next}_{name}"))
     });
     stmts
-}
-
-/// The names at the head of a name the bodies of `stmts`' functions and arrows read or write, their own among them.
-fn named_by_functions(stmts: &[Stmt]) -> HashSet<String> {
-    fn names_in(stmts: &[Stmt], out: &mut HashSet<String>) {
-        Stmt::any(stmts, &|_| true, &mut |s| {
-            match s {
-                Stmt::Assign { target, .. } | Stmt::IndexAssign { target, .. } | Stmt::Unroll { field: target, .. } => {
-                    out.insert(tree::head(target).to_string());
-                }
-                Stmt::Delete { names, .. } => out.extend(names.iter().map(|(n, _)| tree::head(n).to_string())),
-                _ => {}
-            }
-            for e in s.exprs() {
-                e.find_map::<()>(&mut |x| {
-                    match &x.kind {
-                        ExprKind::Field(n) | ExprKind::Call { name: n, .. } => {
-                            _ = out.insert(tree::head(n).to_string())
-                        }
-                        ExprKind::Arrow(f) => names_in(&f.body, out),
-                        _ => {}
-                    }
-                    None
-                });
-            }
-            false
-        });
-    }
-    let mut out = HashSet::new();
-    Stmt::any(stmts, &|_| true, &mut |s| {
-        if let Stmt::Function { function, .. } = s {
-            names_in(&function.body, &mut out);
-        }
-        for e in s.exprs() {
-            e.find_map::<()>(&mut |x| {
-                if let ExprKind::Arrow(f) = &x.kind {
-                    names_in(&f.body, &mut out);
-                }
-                None
-            });
-        }
-        false
-    });
-    out
 }
 
 /// Whether `body` writes `name` or a path under it, or binds it afresh, an arrow in it included.
@@ -1574,7 +1530,6 @@ fn rename(
     let mut map = std::borrow::Cow::Borrowed(map);
     for stmt in stmts {
         let names: Vec<&mut String> = match stmt {
-            Stmt::Declare { .. } => continue,
             // A function reads the names where it was written. Its parameters and its own locals are its own, renamed
             // where it is called.
             Stmt::Function { function, .. } => {
@@ -1601,7 +1556,9 @@ fn rename(
                 rename(body, &inner, fresh);
                 continue;
             }
-            Stmt::Assign { target, .. } | Stmt::IndexAssign { target, .. } => vec![target],
+            Stmt::Assign { target, .. } | Stmt::IndexAssign { target, .. } | Stmt::Declare { name: target, .. } => {
+                vec![target]
+            }
             Stmt::Delete { names, .. } => names.iter_mut().map(|(n, _)| n).collect(),
             Stmt::Unroll { field, .. } => vec![field],
             // A `catch` variable is a local of its `catch` block, as a loop's variable is of its body.
