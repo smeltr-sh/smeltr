@@ -3556,18 +3556,17 @@ fn an_s3_list_source_polling_every_0_seconds_is_refused() {
     assert!(e.is_empty(), "{e}");
 }
 
-/// Only the ledger records the first listing as read, so a source that keeps none would read it all again.
+/// A start from new skips what was modified before the source started, whatever it does after commit.
 #[test]
-fn an_s3_list_source_starting_at_new_objects_must_keep_them() {
+fn an_s3_list_source_starts_at_new_objects_whatever_it_does_after_commit() {
     for after in [
+        r#","afterCommit":"keep""#,
         r#","afterCommit":"delete""#,
         r#","afterCommit":"move","movePrefix":"done/""#,
     ] {
         let e = refusal(&s3_list_config(&format!(r#","prefix":"app/","start":"new"{after}"#)));
-        assert!(e.contains("starts at new objects and does not keep"), "{after}: {e}");
+        assert!(e.is_empty(), "{after}: {e}");
     }
-    let e = refusal(&s3_list_config(r#","start":"new","afterCommit":"keep""#));
-    assert!(e.is_empty(), "{e}");
 }
 
 #[test]

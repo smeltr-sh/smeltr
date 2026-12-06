@@ -18,7 +18,7 @@
 use crate::sync::{Condvar, Mutex, MutexGuard};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
@@ -26,9 +26,11 @@ use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 
 use crate::heartbeat::LedgerEntry;
+use crate::io::http_api::parse_time;
 use crate::io::object_source::{Message, ObjectRef, Queue, within};
 use crate::io::settings::{AfterCommit, ListStart};
 use crate::io::{IoError, Progress};
+use crate::logs::stamp;
 
 /// How long one page of a listing may take before the listing fails.
 const PAGE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -44,10 +46,6 @@ const CHANGES_AT_ONCE: usize = 16;
 
 /// How many times one version of an object may lapse before it counts as unreadable.
 const MAX_LAPSES: u32 = 5;
-
-/// The cursor of a source that has listed once. Its ledger then holds what a start from new skipped, so a later
-/// holder reads everything it does not hold.
-const LISTED: &str = "listed";
 
 /// The objects under a prefix of one bucket, as a [`Queue`]. A message's handle is its object's key.
 pub struct Listing {
@@ -95,10 +93,10 @@ struct State {
     /// The number of the last listing started.
     generation: u64,
     last_listing: Option<Instant>,
-    /// A listing has completed in this source's life, on this worker or one before it.
+    /// The source has started listing, on this worker or one before it, so its start is fixed.
     started: bool,
-    /// A listing has completed on this worker.
-    listed: bool,
+    /// From a start from new, when the source started: an object last modified before it is not read.
+    since: Option<SystemTime>,
     /// What `take_progress` hands out next. `added` is by key, so a key read twice is sent once.
     cursor: Option<String>,
     added: BTreeMap<String, String>,
@@ -316,6 +314,12 @@ impl Listing {
         let (mut pages, generation) = {
             let mut state = self.state();
             let pages = state.pages.take().unwrap_or_else(|| {
+                if !std::mem::replace(&mut state.started, true) && self.start == ListStart::New {
+                    let now = SystemTime::now();
+                    // To the millisecond, so a later holder starts no later than this one.
+                    state.cursor = Some(stamp(now));
+                    state.since = Some(now);
+                }
                 state.generation += 1;
                 state.last_listing = Some(Instant::now());
                 state.found.clear();
@@ -324,16 +328,12 @@ impl Listing {
             });
             (pages, state.generation)
         };
-        let enough = || {
-            let state = self.state();
-            state.found.len() >= max && (state.started || self.start == ListStart::Everything)
-        };
         let walked = self.runtime.block_on(async {
             loop {
                 if self.state().stopping {
                     return Err("the source is closing".to_string());
                 }
-                if enough() {
+                if self.state().found.len() >= max {
                     return Ok(true);
                 }
                 match tokio::time::timeout(self.page_timeout, pages.next()).await {
@@ -370,7 +370,8 @@ impl Listing {
 
     fn saw(&self, generation: u64, meta: &ObjectMeta) {
         let key = meta.location.as_ref();
-        if !key.starts_with(&self.prefix) {
+        let since = self.state().since;
+        if !key.starts_with(&self.prefix) || since.is_some_and(|since| before(meta.last_modified.into(), since)) {
             return;
         }
         let entry = serde_json::to_string(&Version {
@@ -421,8 +422,7 @@ impl Listing {
         if state.committed.contains_key(key) {
             return;
         }
-        // A first listing that starts from new records what it finds as read, steady or not.
-        if self.steady && (state.started || self.start == ListStart::Everything) {
+        if self.steady {
             let seen = state.unsteady.insert(key.to_string(), (entry.clone(), generation));
             if seen.is_none_or(|(before, _)| before != entry) {
                 return;
@@ -440,18 +440,6 @@ impl Listing {
         let now = Instant::now();
         let mut state = self.state();
         let state = &mut *state;
-        if !state.listed {
-            state.listed = true;
-            state.cursor = Some(LISTED.to_string());
-        }
-        if !state.started {
-            state.started = true;
-            if self.start == ListStart::New {
-                for found in std::mem::take(&mut state.found) {
-                    state.keep(found.key, found.entry, generation);
-                }
-            }
-        }
         if self.after_commit == AfterCommit::Keep {
             let in_flight = &state.in_flight;
             let gone: Vec<String> = state
@@ -532,6 +520,15 @@ impl Listing {
             .map(|(key, e_tag)| self.after_commit(key, e_tag.as_deref()));
         let changes = futures_util::stream::iter(changes).buffered(CHANGES_AT_ONCE);
         self.runtime.block_on(changes.collect())
+    }
+}
+
+/// Whether `modified` is before `since`. A time with no fraction of a second is from a store that keeps none, so it
+/// counts as before only if its whole second is: an object written in the second the source started is read.
+fn before(modified: SystemTime, since: SystemTime) -> bool {
+    match modified.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(at) if at.subsec_nanos() == 0 => modified + Duration::from_secs(1) <= since,
+        _ => modified < since,
     }
 }
 
@@ -648,9 +645,6 @@ impl Queue for Listing {
     /// A first listing's cursor goes out alone, before anything it put in the ledger: a ledger too large for one
     /// heartbeat is sent in parts, and a holder that took over between them reads the rest again rather than skip it.
     fn take_progress(&self) -> Option<Progress> {
-        if self.after_commit != AfterCommit::Keep {
-            return None;
-        }
         let mut state = self.state();
         if state.cursor.is_some() {
             return Some(Progress {
@@ -683,7 +677,11 @@ impl Queue for Listing {
             };
             state.ledger.insert(item, read);
         }
-        state.started |= from.cursor.is_some();
+        if let Some(cursor) = from.cursor {
+            state.started = true;
+            // A cursor that names no time, `listed`, is a source whose ledger holds what its start skipped.
+            state.since = parse_time(&cursor);
+        }
         Ok(())
     }
 
@@ -707,6 +705,14 @@ mod tests {
     use crate::memory_bank::MemoryBank;
 
     const HOUR: Duration = Duration::from_secs(3600);
+
+    /// The cursor of a source that started from new by recording its first listing in its ledger as read, as builds
+    /// before the start time was kept did: it reads everything its ledger does not hold.
+    const LISTED: &str = "listed";
+
+    /// Past the millisecond an object was written in, which a source that starts in it reads: a cursor keeps its
+    /// start to the millisecond.
+    const NEXT_MILLISECOND: Duration = Duration::from_millis(2);
 
     struct Setup {
         store: Arc<InMemory>,
@@ -793,7 +799,6 @@ mod tests {
         assert_eq!(receive(&listing), ["a", "b"]);
         assert!(receive(&listing).is_empty(), "in flight");
         assert!(commit(&listing, &handles(&["a", "b"])).is_empty());
-        assert_eq!(listing.take_progress().unwrap().cursor.as_deref(), Some(LISTED));
         let progress = listing.take_progress().unwrap();
         assert_eq!((progress.cursor.as_deref(), items(&progress)), (None, vec!["a", "b"]));
         assert!(
@@ -813,7 +818,6 @@ mod tests {
         let listing = s.listing("", ListStart::Everything, AfterCommit::Keep);
         assert_eq!(receive(&listing), ["a"]);
         commit(&listing, &handles(&["a"]));
-        listing.take_progress();
         let first = listing.take_progress().unwrap().added;
         s.put("a", "2");
         assert_eq!(receive(&listing), ["a"]);
@@ -831,7 +835,6 @@ mod tests {
         let listing = s.listing("", ListStart::Everything, AfterCommit::Keep);
         receive(&listing);
         commit(&listing, &handles(&["a", "b"]));
-        listing.take_progress();
         listing.take_progress();
         s.remove("a");
         assert!(receive(&listing).is_empty());
@@ -898,26 +901,30 @@ mod tests {
         assert_eq!(receive(&whole).len(), 4);
     }
 
+    /// A start from new reads only what is modified after the source started, whatever it does after commit, and
+    /// keeps none of what it skipped. Its start goes to the leader as its cursor, so a later holder starts there too.
     #[test]
-    fn a_start_from_new_reads_only_what_arrives_after_the_first_listing() {
+    fn a_start_from_new_reads_only_what_arrives_after_the_source_started() {
         let s = Setup::new();
         s.put("old", "1");
-        let listing = s.listing("", ListStart::New, AfterCommit::Keep);
-        assert!(receive(&listing).is_empty());
-        let cursor = listing.take_progress().unwrap();
-        assert_eq!(
-            cursor,
-            Progress {
-                cursor: Some(LISTED.to_string()),
-                ..Progress::default()
-            },
-            "alone"
-        );
-        assert_eq!(items(&listing.take_progress().unwrap()), ["old"]);
-        s.put("new", "2");
-        assert_eq!(receive(&listing), ["new"]);
+        std::thread::sleep(NEXT_MILLISECOND);
+        for after_commit in [AfterCommit::Keep, AfterCommit::Delete] {
+            let listing = s.listing("", ListStart::New, after_commit.clone());
+            assert!(receive(&listing).is_empty());
+            let cursor = listing.take_progress().unwrap();
+            assert!(cursor.added.is_empty(), "the old object is not kept");
+            assert!(parse_time(cursor.cursor.as_deref().unwrap()).is_some());
+            s.put("new", "2");
+            assert_eq!(receive(&listing), ["new"]);
+            assert!(listing.state().ledger.is_empty());
 
-        // Resumed from a source that has started, everything it does not hold is new.
+            let later = s.listing("", ListStart::New, after_commit);
+            later.resume(cursor).unwrap();
+            assert_eq!(receive(&later), ["new"]);
+            s.remove("new");
+        }
+
+        // Resumed from a source that recorded its first listing in its ledger, everything it does not hold is new.
         let resumed = s.listing("", ListStart::New, AfterCommit::Keep);
         resumed
             .resume(Progress {
@@ -925,6 +932,7 @@ mod tests {
                 ..Progress::default()
             })
             .unwrap();
+        s.put("new", "2");
         assert_eq!(receive(&resumed), ["new", "old"]);
     }
 
@@ -936,11 +944,9 @@ mod tests {
         let first = s.listing("", ListStart::Everything, AfterCommit::Keep);
         assert_eq!(receive(&first), ["a", "b"]);
         commit(&first, &handles(&["a"]));
-        let cursor = first.take_progress().unwrap();
         let progress = first.take_progress().unwrap();
 
         let next = s.listing("", ListStart::Everything, AfterCommit::Keep);
-        next.resume(cursor).unwrap();
         next.resume(progress).unwrap();
         assert_eq!(receive(&next), ["b"]);
     }
@@ -999,6 +1005,18 @@ mod tests {
             read.extend(handles);
         }
         assert_eq!(read, keys);
+    }
+
+    /// A store that keeps no fraction of a second may have written an object in the second the source started, so
+    /// that object is read; a finer time is compared as it is.
+    #[test]
+    fn an_object_from_the_second_a_source_started_is_read() {
+        let since = parse_time("2026-12-06T04:00:00.500Z").unwrap();
+        let at = |t: &str| parse_time(t).unwrap();
+        assert!(!before(at("2026-12-06T04:00:00.000Z"), since));
+        assert!(before(at("2026-12-06T03:59:59.000Z"), since));
+        assert!(before(at("2026-12-06T04:00:00.499Z"), since));
+        assert!(!before(at("2026-12-06T04:00:00.500Z"), since));
     }
 
     /// A walk that fails part way removes nothing from the ledger, and the next listing starts over without offering
@@ -1118,7 +1136,6 @@ mod tests {
         receive(&listing);
         commit(&listing, &handles(&["a"]));
         listing.take_progress();
-        listing.take_progress();
         s.remove("a");
         receive(&listing);
         s.put("a", "2");
@@ -1171,7 +1188,6 @@ mod tests {
             assert_eq!(receive_for(&listing, Duration::ZERO), ["a"]);
         }
         assert!(receive_for(&listing, Duration::ZERO).is_empty(), "unreadable");
-        listing.take_progress();
         assert_eq!(
             items(&listing.take_progress().unwrap()),
             ["a"],
@@ -1252,7 +1268,7 @@ mod tests {
         assert!(listing.state().in_flight.is_empty(), "forgotten");
     }
 
-    /// What a failed listing found is not read; the next that completes is the baseline of a start from new.
+    /// What a failed listing found is not read, and the start of a source from new is fixed when it first lists.
     #[test]
     fn a_failed_listing_leaves_nothing_to_read() {
         let s = Setup::new();
@@ -1271,13 +1287,13 @@ mod tests {
         stopper.join().unwrap();
         assert!(failed.message.contains("closing"), "{}", failed.message);
         assert!(listing.state().found.is_empty());
-        assert_eq!(listing.take_progress(), None);
+        let start = listing.take_progress().unwrap().cursor;
+        assert!(start.is_some());
 
-        // Reopened, as no source is but in this test, so the next listing completes.
+        // Reopened, as no source is but in this test, so the next listing completes from the same start.
         listing.state().stopping = false;
-        assert!(receive(&listing).is_empty(), "the baseline");
-        assert_eq!(listing.take_progress().unwrap().cursor.as_deref(), Some(LISTED));
-        assert_eq!(items(&listing.take_progress().unwrap()), ["a", "b", "c", "d"]);
+        assert!(receive(&listing).is_empty(), "all were there at the start");
+        assert_eq!(listing.take_progress(), None);
     }
 
     #[test]
@@ -1429,7 +1445,6 @@ mod tests {
         s.put("a", "a\nb\n");
         let mut first = source(&s, s.listing("", ListStart::Everything, AfterCommit::Keep));
         assert_eq!(read_lines(&mut first), ["a", "b"]);
-        let cursor = first.take_progress().unwrap();
         let mut progress = first.take_progress().unwrap();
         drop(first);
         let mut entry: serde_json::Value = serde_json::from_str(&progress.added[0].entry).unwrap();
@@ -1438,7 +1453,6 @@ mod tests {
         progress.added[0].entry = entry.to_string();
 
         let next = s.listing("", ListStart::Everything, AfterCommit::Keep);
-        next.resume(cursor).unwrap();
         next.resume(progress).unwrap();
         let mut next = source(&s, next);
         assert!(read_lines(&mut next).is_empty());
