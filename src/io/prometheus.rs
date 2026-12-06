@@ -1540,6 +1540,11 @@ fn varint(body: &[u8], at: &mut usize) -> Result<u64, String> {
     Err("a varint longer than ten bytes".into())
 }
 
+/// Prometheus's staleness marker, written when a series goes stale: a NaN that only its bits tell from other NaNs, so
+/// whatever carries it must keep them.
+#[cfg(test)]
+pub(crate) const STALE: f64 = f64::from_bits(0x7ff0_0000_0000_0002);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1675,13 +1680,11 @@ mod tests {
 
     #[test]
     fn a_staleness_marker_keeps_its_bits() {
-        // Prometheus marks a series gone with this NaN, and a writer downstream reads it by its bits.
-        let stale = f64::from_bits(0x7ff0_0000_0000_0002);
         let request = WriteRequest {
-            timeseries: vec![series(&[("__name__", "up")], &[(stale, 1)])],
+            timeseries: vec![series(&[("__name__", "up")], &[(STALE, 1)])],
             metadata: Vec::new(),
         };
-        assert_eq!(value(&rows(&snappy(&request))[0]).to_bits(), stale.to_bits());
+        assert_eq!(value(&rows(&snappy(&request))[0]).to_bits(), STALE.to_bits());
     }
 
     #[test]
@@ -2320,14 +2323,13 @@ mod tests {
             assert!(refused.contains(why), "{refused}, not {why}");
         }
         // 0.1 + 0.2 is not 0.3 in doubles, and is within the tolerance of it.
-        let stale = f64::from_bits(0x7ff0_0000_0000_0002);
         let taken = [
             int(6, 1.0),
             int(7, f64::NAN),
             float(0.3, 1.0),
             float(0.4, f64::NAN),
             Histogram {
-                sum: stale,
+                sum: STALE,
                 ..histogram()
             },
         ];
