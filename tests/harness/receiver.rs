@@ -314,6 +314,9 @@ pub const CONNECTION_LIMITS: &[&str] = &[
     "an idleTimeoutSecs",
 ];
 
+/// How long [`holds_to_limits`] watches for further closes once a connection over the cap is closed.
+const CLOSES_SETTLE: Duration = Duration::from_millis(300);
+
 /// The idle timeout [`random_connection_limits`] gives.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -358,15 +361,21 @@ pub fn holds_to_limits(connect: SocketAddr, limits: &ConnectionLimits) -> Result
         // receiver admitted first.
         let mut opened: Vec<TcpStream> = (0..=cap).map(|_| TcpStream::connect(connect).unwrap()).collect();
         // A cap comes with no idle timeout, so only the cap closes one.
-        let closed_now = crate::harness::wait_for(
+        let mut count_closed = || {
+            opened
+                .iter_mut()
+                .map(|c| closed(c, Duration::from_millis(1)))
+                .filter(|&c| c)
+                .count()
+        };
+        crate::harness::wait_for(
             &format!("one of {} connections to close, one more than a cap of {cap}", cap + 1),
             Duration::from_secs(10),
-            || {
-                let n = opened.iter_mut().map(|c| closed(c, Duration::from_millis(1))).filter(|&c| c).count();
-                (n > 0).then_some(n)
-            },
+            || Some(count_closed()).filter(|&n| n > 0),
         )?;
-        if closed_now == cap + 1 {
+        // Then long enough for a receiver that closes them all to have closed the rest.
+        std::thread::sleep(CLOSES_SETTLE);
+        if count_closed() == cap + 1 {
             return Err(format!("all {} connections were closed, under a cap of {cap}", cap + 1));
         }
     }
