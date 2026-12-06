@@ -9,9 +9,10 @@
 //! Nothing is ever checked out, and nothing spawns git: reads, writes and packing go through the object database in
 //! this process (`gix`). A read is of a commit, a save
 //! builds its tree in memory, and every ref moves by compare-and-swap on what the caller read -- so writers cannot
-//! interleave and none of them holds a lock.
+//! interleave and none of them waits on another. A repack waits until no handle is open before it removes anything
+//! ([`repack`]).
 
-use crate::sync::Mutex;
+use crate::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -70,9 +71,30 @@ impl From<GitError> for String {
 }
 
 /// The repository, opened for this call. Opening reads config and nothing more -- refs and objects are found on
-/// demand -- so a handle is not worth holding across threads, and `gix::Repository` is `!Sync` anyway.
-fn open(repo_path: &Path) -> Result<gix::Repository, GitError> {
-    gix::open(repo_path).map_err(|e| GitError::failed(format!("opening {}: {e}", repo_path.display())))
+/// demand -- so a handle is not worth holding across threads, and `gix::Repository` is `!Sync` anyway. Every handle
+/// on it is opened here, and holds [`OBJECTS`] shared for as long as it is open.
+pub(crate) fn open(repo_path: &Path) -> Result<Repo, GitError> {
+    let objects = OBJECTS.read();
+    let repo = gix::open(repo_path).map_err(|e| GitError::failed(format!("opening {}: {e}", repo_path.display())))?;
+    Ok(Repo {
+        repo,
+        _objects: objects,
+    })
+}
+
+/// An open handle on the repository, from [`open`].
+pub(crate) struct Repo {
+    repo: gix::Repository,
+    // Held so long as the handle is open, and used for nothing else ([`OBJECTS`]).
+    _objects: RwLockReadGuard<'static, ()>,
+}
+
+impl std::ops::Deref for Repo {
+    type Target = gix::Repository;
+
+    fn deref(&self) -> &gix::Repository {
+        &self.repo
+    }
 }
 
 /// What a rev names here: a branch, a commit id, or a tree id -- the same spec git would take.
@@ -548,7 +570,7 @@ fn tree_with(
 
 /// The tree a commit holds.
 fn tree_of(repo_path: &Path, commit: &str) -> Result<String, GitError> {
-    Ok(tree_at(&open(repo_path)?, commit)?.to_string())
+    Ok(tree_at(&*open(repo_path)?, commit)?.to_string())
 }
 
 /// Whether `commit` is reachable from `rev`. A commit with no ancestry in common is not, which is the same answer
@@ -893,7 +915,7 @@ pub fn read_blobs(repo_path: &Path, commit: &str, paths: &[String]) -> Result<Ve
 /// `commit`'s tree, opened once for many reads: a bundle is read a file at a time, and opening the repository costs
 /// more than reading a file out of it.
 pub struct OpenTree {
-    repo: gix::Repository,
+    repo: Repo,
     commit: String,
     /// The root tree, or why `commit` names none.
     root: Result<gix::ObjectId, String>,
@@ -1984,7 +2006,7 @@ fn saves(repo_path: &Path, branch: &str) -> Result<Vec<TimelineEvent>, GitError>
 /// Forget a change entirely, which is what deleting its branch means.
 fn delete_change(repo_path: &Path, branch: &str) -> Result<(), GitError> {
     check_branch_name(branch)?;
-    delete_ref(&open(repo_path)?, &change_ref(branch), None)
+    delete_ref(&*open(repo_path)?, &change_ref(branch), None)
 }
 
 // -- deploying -------------------------------------------------------------
@@ -2100,7 +2122,7 @@ pub(crate) fn squash_change_from(
         return Err(GitError::conflict(format!("{branch:?} is not open for review")));
     }
 
-    let (ahead, behind) = ahead_behind_in(&open(&repo)?, &tip)?;
+    let (ahead, behind) = ahead_behind_in(&*open(&repo)?, &tip)?;
     if ahead == 0 {
         return Err(GitError::conflict(format!("{branch:?} changes nothing")));
     }
@@ -2299,7 +2321,7 @@ fn deployed_in(repo: &gix::Repository) -> Option<gix::ObjectId> {
 
 /// The commit the fleet runs. `None` before anything has been deployed.
 pub fn deployed(repo_path: &Path) -> Option<String> {
-    deployed_in(&open(repo_path).ok()?).map(|id| id.to_string())
+    deployed_in(&*open(repo_path).ok()?).map(|id| id.to_string())
 }
 
 /// What a deployment can read in the `group` and `shared` folders of a commit: each entry's name and object id, with
@@ -2339,7 +2361,7 @@ impl ContentId {
 /// failure was represented without ever being deployed. A path the commit does not hold answers `None`, and a
 /// failure to read the commit at all is the only other case.
 pub(crate) fn content_id(repo_dir: &Path, commit: &str, group_id: &str) -> Result<ContentId, String> {
-    let repo = gix::open(repo_dir).map_err(|e| format!("opening {}: {e}", repo_dir.display()))?;
+    let repo = open(repo_dir).map_err(|e| e.message)?;
     let root = repo
         .rev_parse_single(format!("{commit}^{{tree}}").as_str())
         .map_err(|e| format!("{commit:?} names nothing here: {e}"))?;
@@ -2730,7 +2752,7 @@ pub fn list_branches(repo_path: &Path) -> Result<Vec<BranchSummary>, GitError> {
 /// How far `branch` has moved from `main`, and `main` from it. `(0, 0)` for `main` itself.
 pub fn ahead_behind(repo_path: &Path, branch: &str) -> Result<(u32, u32), GitError> {
     check_branch_name(branch)?;
-    ahead_behind_in(&open(repo_path)?, branch)
+    ahead_behind_in(&*open(repo_path)?, branch)
 }
 
 fn ahead_behind_in(repo: &gix::Repository, branch: &str) -> Result<(u32, u32), GitError> {
@@ -2770,7 +2792,7 @@ pub fn changed_files_at(repo_path: &Path, tip: &str) -> Result<Vec<FileChange>, 
 /// The commit `branch` left `main` at: what its changes are measured against ([`changed_files`]).
 pub fn branch_base(repo_path: &Path, branch: &str) -> Result<String, GitError> {
     check_branch_name(branch)?;
-    let (base, _) = since_main(&open(repo_path)?, branch)?;
+    let (base, _) = since_main(&*open(repo_path)?, branch)?;
     Ok(base.to_string())
 }
 
@@ -3288,22 +3310,11 @@ pub(crate) const PACK_LIMIT: usize = 50;
 
 /// How many loose objects and how many packs the repository at `repo_path` holds.
 pub(crate) fn object_files(repo_path: &Path) -> (usize, usize) {
-    let objects = repo_path.join("objects");
-    let count = |dir: &Path, wanted: &dyn Fn(&str) -> bool| {
-        std::fs::read_dir(dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|e| e.file_name().to_str().is_some_and(wanted))
-            .count()
-    };
-    let fan_out = std::fs::read_dir(&objects)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.file_name().len() == 2 && e.path().is_dir());
-    let loose = fan_out.map(|dir| count(&dir.path(), &|_| true)).sum();
-    (loose, count(&objects.join("pack"), &|n| n.ends_with(".idx")))
+    let loose = loose_objects(repo_path).map_or(0, |loose| loose.len());
+    (
+        loose,
+        packs_in(&repo_path.join("objects/pack")).map_or(0, |packs| packs.len()),
+    )
 }
 
 /// How long what no ref reaches is kept: git's own `gc.pruneExpire`. A save writes its objects before its ref moves,
@@ -3329,7 +3340,8 @@ fn repack(repo_path: &Path) -> Result<(), GitError> {
     use gix_pack::data::output::count::objects::ObjectExpansion;
     let _pass = tracing::trace_span!(target: "git", "a background pass", task = "pack the git store").entered();
     let failed = |e: &dyn std::fmt::Display| GitError::failed(format!("packing {}: {e}", repo_path.display()));
-    let repo = open(repo_path)?;
+    // Not through `open`: this pass takes `OBJECTS` alone, which a handle of its own, holding it shared, would block.
+    let repo = gix::open(repo_path).map_err(|e| failed(&e))?;
     let hash = repo.object_hash();
 
     // What is here before anything is written: each pack, when it was written and what it holds, and each loose
@@ -3349,17 +3361,9 @@ fn repack(repo_path: &Path) -> Result<(), GitError> {
     let loose = loose_objects(repo_path).map_err(|e| failed(&e))?;
 
     // Everything a ref reaches: the commits, and any annotated tag on the way to one.
+    let refs = ref_targets(&repo).map_err(|e| failed(&e))?;
     let (mut commits, mut tags) = (Vec::new(), Vec::new());
-    for reference in repo
-        .references()
-        .map_err(|e| failed(&e))?
-        .all()
-        .map_err(|e| failed(&e))?
-    {
-        let reference = reference.map_err(|e| failed(&e))?;
-        let Some(mut id) = reference.target().try_id().map(ToOwned::to_owned) else {
-            continue;
-        };
+    for (name, mut id) in refs.iter().cloned() {
         loop {
             let object = repo.find_object(id).map_err(|e| failed(&e))?;
             match object.kind {
@@ -3369,7 +3373,6 @@ fn repack(repo_path: &Path) -> Result<(), GitError> {
                     id = object.into_tag().target_id().map_err(|e| failed(&e))?.detach();
                 }
                 kind => {
-                    let name = reference.name().as_bstr();
                     return Err(failed(&format!("{name} names a {kind}, which nothing here writes")));
                 }
             }
@@ -3438,6 +3441,23 @@ fn repack(repo_path: &Path) -> Result<(), GitError> {
         kept.push(pack);
     }
 
+    // A save reuses an object already here, so a ref moved since `refs` was read may name what is about to go. With
+    // `OBJECTS` held alone no save is part-way, and unchanged refs mean no save finished since `refs` was read.
+    // Otherwise this repack removes nothing.
+    let Some(_removing) = objects_alone() else {
+        tracing::info!(
+            name: "repack_kept_old_packs", target: "git",
+            "a repository handle stayed open past the wait, so the old packs are kept until the next repack"
+        );
+        return Ok(());
+    };
+    if ref_targets(&repo).map_err(|e| failed(&e))? != refs {
+        tracing::info!(
+            name: "repack_kept_old_packs", target: "git",
+            "a ref moved during the repack, so the old packs are kept until the next repack"
+        );
+        return Ok(());
+    }
     for (pack, _, _) in before.iter().filter(|(pack, _, _)| !kept.contains(pack)) {
         remove_pack(pack);
     }
@@ -3445,6 +3465,50 @@ fn repack(repo_path: &Path) -> Result<(), GitError> {
         let _ = std::fs::remove_file(path);
     }
     Ok(())
+}
+
+/// Held shared by every open handle on any repository, and alone by [`repack`] while it removes objects. One lock for
+/// every repository of this process: a handle on any of them delays a repack of any.
+static OBJECTS: RwLock<()> = RwLock::new(());
+
+/// How long [`objects_alone`] waits before it looks again.
+const OBJECTS_FREE_POLL: Duration = Duration::from_millis(10);
+
+/// How long [`objects_alone`] waits for a moment nothing holds [`OBJECTS`]. A handle open longer, such as a fetch's,
+/// stops only that repack's removals.
+const OBJECTS_WAIT_AT_MOST: Duration = Duration::from_secs(5);
+
+/// Takes [`OBJECTS`] alone, polling for a moment nothing holds it rather than queuing: a queued request for it alone
+/// would stop new handles from opening, and a function that opens the repository while it holds a handle would then
+/// wait on itself. `None` when no such moment came within [`OBJECTS_WAIT_AT_MOST`].
+fn objects_alone() -> Option<RwLockWriteGuard<'static, ()>> {
+    let deadline = std::time::Instant::now() + OBJECTS_WAIT_AT_MOST;
+    loop {
+        if let Some(alone) = OBJECTS.try_write() {
+            return Some(alone);
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(OBJECTS_FREE_POLL);
+    }
+}
+
+/// Every ref that names an object, with that object, by the ref's name.
+fn ref_targets(repo: &gix::Repository) -> Result<Vec<(String, gix::ObjectId)>, String> {
+    let mut targets = Vec::new();
+    for reference in repo
+        .references()
+        .map_err(|e| e.to_string())?
+        .all()
+        .map_err(|e| e.to_string())?
+    {
+        let reference = reference.map_err(|e| e.to_string())?;
+        if let Some(id) = reference.target().try_id() {
+            targets.push((reference.name().as_bstr().to_string(), id.to_owned()));
+        }
+    }
+    Ok(targets)
 }
 
 /// The objects `id` names: a commit's tree and parents, a tree's entries, a tag's target. An object no longer here
@@ -3669,6 +3733,10 @@ pub(crate) fn commit_a_symlink(repo_path: &Path, branch: &str, path: &str, targe
 }
 
 #[cfg(test)]
+#[path = "../../tests/harness/wait.rs"]
+mod wait;
+
+#[cfg(test)]
 mod tests {
     /// Every ref moves through `edit_refs`, so every move is said. A second way to move one would move it unsaid.
     #[test]
@@ -3677,6 +3745,30 @@ mod tests {
         let code = &source[..source.find("#[cfg(test)]\nmod tests").unwrap_or(source.len())];
         let call = concat!(".edit_", "reference");
         assert_eq!(code.matches(call).count(), 1, "only edit_refs calls {call}");
+    }
+
+    /// A handle holds `OBJECTS` only if `open` opened it, so a handle opened any other way would let a repack remove
+    /// what its save is about to name. In the leader's code, only `open` and `repack` itself call `gix::open`.
+    #[test]
+    fn every_handle_opens_through_one_place() {
+        let call = concat!("gix::", "open(");
+        let (mut calls, mut dirs) = (
+            0,
+            vec![PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src/leader"))],
+        );
+        while let Some(dir) = dirs.pop() {
+            for path in std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()) {
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|x| x == "rs") {
+                    let source = std::fs::read_to_string(&path).unwrap();
+                    calls += source[..source.find("#[cfg(test)]").unwrap_or(source.len())]
+                        .matches(call)
+                        .count();
+                }
+            }
+        }
+        assert_eq!(calls, 2, "only open and repack call {call}");
     }
 
     use super::*;
@@ -3722,7 +3814,29 @@ mod tests {
         let old: Vec<_> = (0..=LOOSE_LIMIT)
             .map(|n| odb.write_blob(format!("old {n}")).unwrap().detach())
             .collect();
-        let weeks_ago = std::time::SystemTime::now() - Duration::from_secs(3 * 7 * 24 * 3600);
+        age_loose_objects(&repo);
+        let recent = odb.write_blob("recent").unwrap().detach();
+        drop(odb);
+        pack(&repo).unwrap();
+
+        assert_eq!(object_files(&repo).0, 0, "past the limit, everything is packed");
+        let odb = open(&repo).unwrap();
+        assert!(
+            old.iter().all(|id| odb.find_object(*id).is_err()),
+            "what nothing reaches went"
+        );
+        assert!(odb.find_object(recent).is_ok(), "what is recent stays");
+        assert!(
+            odb.find_commit(gix::ObjectId::from_hex(at.as_bytes()).unwrap()).is_ok(),
+            "a marker's commit stays"
+        );
+        assert!(main_head(&repo).is_some(), "and so does what a ref reaches");
+        std::fs::remove_dir_all(&data).ok();
+    }
+
+    /// Dates every loose object back one and a half times [`PRUNE_AFTER`].
+    fn age_loose_objects(repo: &Path) {
+        let weeks_ago = std::time::SystemTime::now() - 3 * PRUNE_AFTER / 2;
         for dir in std::fs::read_dir(repo.join("objects")).unwrap().flatten() {
             if dir.file_name().len() == 2 {
                 for object in std::fs::read_dir(dir.path()).unwrap().flatten() {
@@ -3738,21 +3852,119 @@ mod tests {
                 }
             }
         }
-        let recent = odb.write_blob("recent").unwrap().detach();
-        pack(&repo).unwrap();
+    }
 
-        assert_eq!(object_files(&repo).0, 0, "past the limit, everything is packed");
-        let odb = open(&repo).unwrap();
+    /// How long a test waits for a repack to write its pack.
+    const PASS_WAIT: Duration = Duration::from_secs(30);
+
+    /// How long a test watches a repack that must not remove anything yet.
+    const PASS_HELD: Duration = Duration::from_millis(200);
+
+    /// A repack removes nothing while a handle is open, and what nothing reaches once none is open.
+    #[test]
+    fn a_pass_removes_nothing_while_a_handle_is_open() {
+        let data = temp_dir("pack-held");
+        let repo = repo_path(&data);
+        init_bare_repo(&repo).unwrap();
+        ensure_main_commit(&repo).unwrap();
+        let old = open(&repo).unwrap().write_blob("unreached").unwrap().detach();
+        age_loose_objects(&repo);
+
+        let handle = open(&repo).unwrap();
+        let pack_dir = repo.join("objects/pack");
+        let packs = packs_in(&pack_dir).unwrap().len();
+        let pass = {
+            let repo = repo.clone();
+            std::thread::spawn(move || repack(&repo))
+        };
+        super::wait::wait_until("the pass to write its pack", PASS_WAIT, || {
+            packs_in(&pack_dir).unwrap().len() > packs
+        });
+        std::thread::sleep(PASS_HELD);
+        assert!(handle.find_object(old).is_ok(), "nothing goes while a handle is open");
+        drop(handle);
+        pass.join().unwrap().unwrap();
+
         assert!(
-            old.iter().all(|id| odb.find_object(*id).is_err()),
-            "what nothing reaches went"
+            open(&repo).unwrap().find_object(old).is_err(),
+            "once none is, what nothing reaches goes"
         );
-        assert!(odb.find_object(recent).is_ok(), "what is recent stays");
+        std::fs::remove_dir_all(&data).ok();
+    }
+
+    /// A repack that finds a handle open for the whole of its wait removes nothing; what it left is there for the next
+    /// repack. The test waits out the whole of [`OBJECTS_WAIT_AT_MOST`]: that wait is the case under test.
+    #[test]
+    fn a_repack_removes_nothing_when_a_handle_stays_open() {
+        let data = temp_dir("pack-blocked");
+        let repo = repo_path(&data);
+        init_bare_repo(&repo).unwrap();
+        ensure_main_commit(&repo).unwrap();
+        let old = open(&repo).unwrap().write_blob("unreached").unwrap().detach();
+        age_loose_objects(&repo);
+
+        let handle = open(&repo).unwrap();
+        let repo_for_pass = repo.clone();
+        let said = std::thread::spawn(move || crate::logs::said(|| repack(&repo_for_pass).unwrap()))
+            .join()
+            .unwrap();
+        assert!(handle.find_object(old).is_ok(), "nothing went");
         assert!(
-            odb.find_commit(gix::ObjectId::from_hex(at.as_bytes()).unwrap()).is_ok(),
-            "a marker's commit stays"
+            said.iter().any(|(_, _, name, _)| name == "repack_kept_old_packs"),
+            "and it says so"
         );
-        assert!(main_head(&repo).is_some(), "and so does what a ref reaches");
+        drop(handle);
+
+        repack(&repo).unwrap();
+        assert!(
+            open(&repo).unwrap().find_object(old).is_err(),
+            "the next repack removes it"
+        );
+        std::fs::remove_dir_all(&data).ok();
+    }
+
+    /// A save names an object it finds already here, long unreached, without writing it again. A repack that read the
+    /// refs before that save moved its ref keeps the object.
+    #[test]
+    fn a_pass_keeps_an_old_object_a_save_names_while_it_runs() {
+        let data = temp_dir("pack-race");
+        let repo = repo_path(&data);
+        init_bare_repo(&repo).unwrap();
+        ensure_main_commit(&repo).unwrap();
+        let content = b"what a deleted branch held".to_vec();
+        let old = open(&repo).unwrap().write_blob(&content).unwrap().detach();
+        age_loose_objects(&repo);
+
+        // A save under way: its handle is open from before the pass reads the refs until after its ref moves.
+        let save = open(&repo).unwrap();
+        let pack_dir = repo.join("objects/pack");
+        let packs = packs_in(&pack_dir).unwrap().len();
+        let pass = {
+            let repo = repo.clone();
+            std::thread::spawn(move || crate::logs::said(|| repack(&repo).unwrap()))
+        };
+        super::wait::wait_until("the pass to write its pack", PASS_WAIT, || {
+            packs_in(&pack_dir).unwrap().len() > packs
+        });
+        let main = main_head(&repo).unwrap();
+        let edit = FileEdit {
+            path: "groups/a/system.json".to_string(),
+            content: Some(content),
+        };
+        let saved = commit_edits(&repo, "revert", &main, None, &[edit], "save", &Actor::system()).unwrap();
+        assert!(matches!(saved, Committed::At(_)), "the save was made");
+        drop(save);
+        let said = pass.join().unwrap();
+
+        assert!(
+            open(&repo).unwrap().find_object(old).is_ok(),
+            "the object the save names stays"
+        );
+        assert!(
+            said.iter().any(|(_, _, name, _)| name == "repack_kept_old_packs"),
+            "and the repack says so"
+        );
+        check_repo(&repo).unwrap();
         std::fs::remove_dir_all(&data).ok();
     }
 
