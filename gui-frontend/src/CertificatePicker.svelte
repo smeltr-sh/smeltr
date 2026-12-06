@@ -4,14 +4,15 @@
   reads the newest version's leaf beside the name: the one a worker presents.
 -->
 <script module lang="ts">
-  /** What a certificate is picked for: served, presented as a client, or signing for IAM Roles Anywhere. */
+  /** What a certificate is picked for: a server's, a client's, or signing for IAM Roles Anywhere. */
   export type Use = 'server' | 'client' | 'signing';
 
   /** Why a worker refuses a certificate for each use, shown when one is picked anyway. */
   const REFUSED: Record<Use, string> = {
-    server: 'This certificate cannot be served: its usage does not permit server authentication.',
+    server:
+      'This certificate cannot be used for a server: its Extended Key Usage or Key Usage does not permit server authentication.',
     client:
-      'This certificate cannot be presented as a client: its usage does not permit client authentication.',
+      "This certificate cannot be used as a client's: its Extended Key Usage or Key Usage does not permit client authentication.",
     signing:
       'This certificate cannot sign: its Key Usage leaves out Digital Signature, which IAM Roles Anywhere requires.',
   };
@@ -50,7 +51,7 @@
     /** Set where the save refuses the picker left empty: the field then shows a `*` after its name and is marked
      * required to assistive technology, as `Field`'s `required` does. */
     required?: boolean;
-    /** What the certificate is used for. Every certificate is offered, and one a worker would refuse for it shows
+    /** What the certificate is used for. Every certificate is offered; one a worker would refuse for that use shows
      * why under the field. */
     usableAs: Use;
   } = $props();

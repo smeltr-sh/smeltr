@@ -60,7 +60,7 @@ async function options(usableAs: Use, value?: string): Promise<string[]> {
 
 const error = () => document.querySelector('.error')?.textContent?.trim();
 
-// Hiding one would leave nobody knowing why their certificate is missing.
+// Every certificate is listed, one the use refuses included, so nobody is left wondering why theirs is missing.
 it('offers every certificate, whatever it is used for', async () => {
   expect(await options('client')).toEqual(['none', 'web', 'mtls', 'both', 'encrypts']);
   expect(error()).toBeUndefined();
@@ -69,7 +69,7 @@ it('offers every certificate, whatever it is used for', async () => {
 it('says why a chosen certificate cannot be used for what it is picked for', async () => {
   await options('server', 'mtls');
   expect(error()).toBe(
-    'This certificate cannot be served: its usage does not permit server authentication.',
+    'This certificate cannot be used for a server: its Extended Key Usage or Key Usage does not permit server authentication.',
   );
 });
 

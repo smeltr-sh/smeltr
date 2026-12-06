@@ -236,9 +236,9 @@ pub(crate) fn signs(pem: &str) -> Result<(), Unusable> {
 /// Why a certificate's key may not sign.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Unsigned {
-    /// Its Key Usage names permissions that leave out a digital signature.
+    /// Its Key Usage leaves out a digital signature.
     NotPermitted,
-    /// Its Key Usage could not be read, and why.
+    /// Its Key Usage could not be read; this says why.
     Unreadable(String),
 }
 
@@ -260,7 +260,7 @@ pub(crate) fn may_sign(cert: &X509Certificate<'_>) -> Result<(), Unsigned> {
     }
 }
 
-/// The first certificate in `pem`.
+/// The first certificate in `pem`, which is the end-entity certificate.
 fn leaf(pem: &str) -> Result<CertificateDer<'static>, Unusable> {
     CertificateDer::pem_slice_iter(pem.as_bytes())
         .next()
@@ -359,7 +359,7 @@ mod tests {
     }
 
     /// A certificate whose Key Usage leaves out a digital signature cannot sign, whatever it is used for; one with
-    /// none at all can.
+    /// no Key Usage at all can.
     #[test]
     fn a_certificate_signs_only_where_its_key_usage_permits() {
         use rcgen::KeyUsagePurpose::{DigitalSignature, KeyEncipherment};

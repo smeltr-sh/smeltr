@@ -66,7 +66,7 @@ impl Certificate {
             .expect("`held_certificate` refuses a chain with no certificate");
         let (_, parsed) = x509_parser::parse_x509_certificate(leaf.as_ref())
             .map_err(|e| refused(format!("is not a certificate: {e}")))?;
-        // Roles Anywhere requires it of the end-entity certificate
+        // Roles Anywhere requires the end-entity certificate's Key Usage to include Digital Signature
         // (<https://docs.aws.amazon.com/rolesanywhere/latest/userguide/trust-model.html#signature-validation>).
         super::trust::may_sign(&parsed).map_err(|why| {
             refused(match why {
