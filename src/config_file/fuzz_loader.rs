@@ -73,10 +73,11 @@ fn refuse_roles_anywhere(
     refused.extend(beside.iter().filter(|(_, named)| *named).map(|(field, _)| *field));
 }
 
-/// A Roles Anywhere sign-in, when `drawn`, as the fields to set, adding to `refused` each field the loader must
-/// refuse. A `clean` case names all three fields, each from its good values; any other leaves each out one time in
-/// four. `unwanted` refuses every field drawn, where no Roles Anywhere sign-in is taken. `role` and `beside` are as
-/// `refuse_roles_anywhere` reads them.
+/// A Roles Anywhere sign-in, when `drawn`, as the fields to set; adds to `refused` each field the loader must refuse.
+/// A `clean` case names all three fields, each from its good values; any other case leaves each field out one time in
+/// four. `unwanted` refuses every field drawn, for a destination that takes no Roles Anywhere sign-in. `role` is
+/// whether a `roleArn` is set, and `beside` the fields beside it, each with whether it is set
+/// (`refuse_roles_anywhere`).
 pub(crate) fn draw_roles_anywhere(
     rng: &mut Rng,
     drawn: bool,
