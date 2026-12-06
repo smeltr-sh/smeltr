@@ -25,12 +25,12 @@ pub(crate) mod container;
 pub mod registry;
 pub(crate) mod row;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use apache_avro::Schema;
 use apache_avro::reader::datum::GenericDatumReader;
-use apache_avro::schema::{NamesRef, ResolvedSchema};
+use apache_avro::schema::{NamesRef, RecordField, ResolvedSchema};
 use apache_avro::types::Value as Avro;
 use arrow_schema::{DataType as Arrow, Fields, Schema as ArrowSchema};
 
@@ -148,14 +148,13 @@ fn precise(schema: &Schema) -> Result<(), String> {
 
 /// Whether a record in `names` holds itself with no union, array or map between: decoding it would never end.
 fn endless(names: &NamesRef<'_>) -> bool {
-    let mut ended = std::collections::HashSet::new();
+    let mut ended = HashSet::new();
     // A record whose fields hold only records already known to end itself ends. Repeat until no more do; each record
     // left never ends.
-    let ends =
-        |ended: &std::collections::HashSet<_>, f: &apache_avro::schema::RecordField| match resolve(&f.schema, names) {
-            Schema::Record(inner) => ended.contains(&inner.name),
-            _ => true,
-        };
+    let ends = |ended: &HashSet<_>, f: &RecordField| match resolve(&f.schema, names) {
+        Schema::Record(inner) => ended.contains(&inner.name),
+        _ => true,
+    };
     while let Some((name, _)) = names.iter().find(|(name, s)| {
         !ended.contains(name) && !matches!(s, Schema::Record(r) if !r.fields.iter().all(|f| ends(&ended, f)))
     }) {
