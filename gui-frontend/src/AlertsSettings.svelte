@@ -71,10 +71,12 @@
     replacingPassword = false;
   }
 
-  function answer(result: AlertSettingsResult): boolean {
+  /** Puts what `saved`'s save answered on its form. The other form keeps what was typed in it, still unsaved. */
+  function answer(result: AlertSettingsResult, saved: Baseline<AlertSettingsDto>): boolean {
     if (!result.ok || !result.settings) return false;
-    mailForm.adopt(result.settings);
-    ticksForm.adopt(result.settings);
+    saved.adopt(result.settings);
+    const other = saved === mailForm ? ticksForm : mailForm;
+    other.settled(result.settings, other.saved);
     return true;
   }
 
@@ -110,7 +112,7 @@
     if (busy) return;
     busy = true;
     try {
-      answer(await putAlertMail(mailSent()));
+      answer(await putAlertMail(mailSent()), mailForm);
     } catch (e) {
       reported(e);
     } finally {
@@ -124,7 +126,7 @@
     busy = true;
     try {
       const { passwordSet: _, ...mail } = settings.mail;
-      answer(await putAlertMail({ ...mail, enabled: false }));
+      answer(await putAlertMail({ ...mail, enabled: false }), mailForm);
     } catch (e) {
       reported(e);
     } finally {
@@ -143,7 +145,7 @@
   async function saveChannels(channels: (AlertChannel & { secret?: string })[]): Promise<boolean> {
     busy = true;
     try {
-      return answer(await putAlertChannels(channels));
+      return answer(await putAlertChannels(channels), ticksForm);
     } catch (e) {
       reported(e);
       return false;

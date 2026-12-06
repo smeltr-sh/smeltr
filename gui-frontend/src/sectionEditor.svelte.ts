@@ -75,8 +75,6 @@ export class SectionEditor<T> extends Baseline<T> {
    * file than the one just read. What is on screen stays the file; the panel
    * offers the edit. */
   moved: { value: string; rows: ChangeRow[] } | null = $state(null);
-  /** The value on screen, as the baseline carries it. */
-  text = $derived.by(() => this.#text(this.#opts.get()));
 
   /** Made where a component is made: it holds the edit through an effect of that component's. */
   constructor(file: string, opts: SectionOptions<T>) {
@@ -119,18 +117,8 @@ export class SectionEditor<T> extends Baseline<T> {
   }
 
   async load(): Promise<void> {
-    this.loading = true;
-    this.loadFailed = false;
     this.bundleProblems = [];
-    try {
-      const res = await getConfig();
-      if (!(await this.adoptRead(res))) this.loadFailed = true;
-    } catch (e) {
-      this.loadFailed = true;
-      reported(e);
-    } finally {
-      this.loading = false;
-    }
+    await this.loadWith(async () => this.adoptRead(await getConfig()));
   }
 
   /** Takes this file out of a config read, with the held edit and the rest the
@@ -206,7 +194,7 @@ export class SectionEditor<T> extends Baseline<T> {
       const request = () => this.#opts.put(value, this.readAtCommit);
       const res = await (this.#opts.validation ? this.#opts.validation.save(request) : request());
       if (res.ok) {
-        this.saved = submitted;
+        this.settled(value, submitted);
         this.readAtCommit = res.commit ?? null;
         return true;
       }

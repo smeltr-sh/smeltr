@@ -41,6 +41,20 @@ describe('Baseline', () => {
     expect(baseline.value).toEqual({ name: 'a', port: 2 });
   });
 
+  it('takes a save as saved without touching what is on the form', () => {
+    const { shown, baseline } = form();
+    baseline.adopt({ name: 'a', port: 1 });
+    shown.port = 2;
+    const sent = baseline.text;
+    shown.port = 3;
+    baseline.settled({ name: 'a', port: 2 }, sent);
+    expect(shown.port).toBe(3);
+    expect(baseline.value).toEqual({ name: 'a', port: 2 });
+    expect(baseline.isDirty).toBe(true);
+    shown.port = 2;
+    expect(baseline.isDirty).toBe(false);
+  });
+
   it('fails a load that answers nothing or throws, and is never changed then', async () => {
     const { shown, baseline } = form();
     await baseline.load(async () => null);

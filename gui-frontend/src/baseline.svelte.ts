@@ -15,8 +15,10 @@ export class Baseline<T> {
   loadFailed = $state(false);
   /** What `text` rendered when `value` went on screen. */
   saved = $state('');
+  /** The form as it would be saved. */
+  text = $derived.by(() => this.#text());
   /** Whether the form is dirty: never while loading or after a failed load. */
-  isDirty = $derived.by(() => !this.loading && !this.loadFailed && this.#text() !== this.saved);
+  isDirty = $derived.by(() => !this.loading && !this.loadFailed && this.text !== this.saved);
 
   /** `show` puts a value on the form; `text` renders the form as it would be saved. */
   constructor(show: (value: T) => void, text: () => string) {
@@ -33,8 +35,14 @@ export class Baseline<T> {
   /** Puts `value` on the form as what is saved, for a caller that ends the load itself. */
   protected put(value: T): void {
     this.#show(value);
+    this.settled(value, this.#text());
+  }
+
+  /** Takes `value` as what is saved, and `text` as the form's text for it, leaving the form as it is: what was typed
+   * while a save was under way stays on screen, and stays unsaved. */
+  settled(value: T, text: string): void {
     this.value = value;
-    this.saved = this.#text();
+    this.saved = text;
   }
 
   /** Puts the saved value back on the form; does nothing before a value is loaded. */
@@ -44,12 +52,19 @@ export class Baseline<T> {
 
   /** A read that throws, or answers nothing, fails the load. */
   async load(read: () => Promise<T | null | undefined>): Promise<void> {
+    await this.loadWith(async () => {
+      const value = await read();
+      if (value) this.adopt(value);
+      return !!value;
+    });
+  }
+
+  /** Runs `step` as the load: a step that throws, or answers false, fails it. */
+  protected async loadWith(step: () => Promise<boolean>): Promise<void> {
     this.loading = true;
     this.loadFailed = false;
     try {
-      const value = await read();
-      if (value) this.adopt(value);
-      else this.loadFailed = true;
+      if (!(await step())) this.loadFailed = true;
     } catch (e) {
       this.loadFailed = true;
       reported(e);
