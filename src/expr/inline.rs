@@ -307,10 +307,6 @@ fn lexical(stmts: &[Stmt]) -> Vec<Stmt> {
             return None;
         }
         functions.remove(name);
-        // A desugaring's temporary is spelled with a `#`, which no field's name holds, so it keeps its name.
-        if name.starts_with('#') {
-            return None;
-        }
         next += 1;
         Some(format!("{LOCAL_PREFIX}{next}_{name}"))
     });
@@ -656,8 +652,8 @@ impl Inliner {
             Stmt::For { var, var_span, .. } => (var, *var_span),
             _ => return Ok(()),
         };
-        let head = tree::head(name);
-        if !self.user_function(head) {
+        let head = user_names(tree::head(name));
+        if !self.user_function(&head) {
             return Ok(());
         }
         Err(InlineError {

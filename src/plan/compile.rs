@@ -2002,7 +2002,7 @@ impl Compiler<'_> {
         }
         // `move`'s write replaces what `to` held, whatever its type, as a Rename does.
         if let ExprKind::Field(from) = &value.kind
-            && from.starts_with(crate::expr::parse::MOVE_TEMP)
+            && crate::expr::inline::user_names(from).starts_with(crate::expr::parse::MOVE_TEMP)
             && guard.is_none()
             && !self.in_loop()
             && self.syms.node(target).is_some()
