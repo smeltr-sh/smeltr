@@ -8,55 +8,45 @@ use super::elastic_nodes::{Nodes, Sniffing};
 use super::http::{self, HttpTransport, Outcome, Protocol, Response, Sent, Transport, Unwritten, push_json_string};
 use super::{Destination, IoError};
 
+use crate::format::json::json_string_len;
 use crate::format::json_scan::{Malformed, Next, Reader};
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{BulkAction, DestinationConfig, ElasticDestinationConfig};
 use crate::metrics::MetricsHandle;
 
-/// One document waiting to be indexed, kept until the cluster confirms it. The bulk body is rebuilt from these on every
-/// attempt, because a retry must contain only the documents that failed.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PendingDoc {
-    pub index: String,
-    /// The document's `_id`. `None` lets Elasticsearch generate one.
-    pub id: Option<String>,
-    pub body: Vec<u8>,
-}
-
-/// Builds the NDJSON body for `docs`: an action line and a document line each, newline-terminated.
+/// What one document adds to a bulk body: its action line and the document, each ending in a newline. Kept as the
+/// document's item until the cluster confirms it, so a retry joins the items that failed.
 ///
-/// Every `body` here holds no newline of its own: `Elastic::item` refuses one that does, since a line ending early
-/// would pair every action after it with the wrong document.
+/// `document` holds no newline: it is the record as transform's JSON writer wrote it, which escapes every line break.
 ///
 /// Under `Create` a re-send of an id already present comes back as a `version_conflict_engine_exception`, which
 /// `classify_response` counts as success.
-pub fn bulk_body(docs: &[PendingDoc], action: BulkAction) -> Vec<u8> {
-    let action: &[u8] = match action {
-        BulkAction::Create => br#"{"create":{"_index":"#,
-        BulkAction::Index => br#"{"index":{"_index":"#,
-    };
-    // Sized once, not grown by doubling, which at each step holds the old buffer and one twice its size. The size is
-    // exact unless an index or id needs escaping.
-    let id = br#","_id":"#.len() + 2;
-    let mut out = Vec::with_capacity(docs.iter().map(|d| line(action, d, id) + d.body.len() + 1).sum());
-    for d in docs {
-        out.extend_from_slice(action);
-        push_json_string(&mut out, &d.index);
-        if let Some(id) = &d.id {
-            out.extend_from_slice(br#","_id":"#);
-            push_json_string(&mut out, id);
-        }
-        out.extend_from_slice(b"}}\n");
-        out.extend_from_slice(&d.body);
-        out.push(b'\n');
+pub fn bulk_item(action: BulkAction, index: &str, id: Option<&str>, document: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(action_len(action, index, id) + document.len() + 1);
+    out.extend_from_slice(opening(action));
+    push_json_string(&mut out, index);
+    if let Some(id) = id {
+        out.extend_from_slice(ID_KEY);
+        push_json_string(&mut out, id);
     }
+    out.extend_from_slice(b"}}\n");
+    out.extend_from_slice(document);
+    out.push(b'\n');
     out
 }
 
-/// The length of `d`'s action line, its newline included, when its index and id need no escaping. `id` is the bytes an
-/// id adds around its own.
-fn line(action: &[u8], d: &PendingDoc, id: usize) -> usize {
-    action.len() + d.index.len() + 2 + d.id.as_ref().map_or(0, |i| id + i.len()) + 3
+const ID_KEY: &[u8] = br#","_id":"#;
+
+fn opening(action: BulkAction) -> &'static [u8] {
+    match action {
+        BulkAction::Create => br#"{"create":{"_index":"#,
+        BulkAction::Index => br#"{"index":{"_index":"#,
+    }
+}
+
+/// The length of the action line [`bulk_item`] writes, its newline included.
+fn action_len(action: BulkAction, index: &str, id: Option<&str>) -> usize {
+    opening(action).len() + json_string_len(index) + id.map_or(0, |id| ID_KEY.len() + json_string_len(id)) + 3
 }
 
 /// Reads one bulk response body and says what to do with each document. An item that cannot be found or parsed is
@@ -276,16 +266,12 @@ impl Elastic {
 }
 
 impl Protocol for Elastic {
-    type Item = PendingDoc;
+    type Item = Vec<u8>;
 
     const COPIES: usize = 2;
 
-    fn item_heap(&self, doc: &PendingDoc) -> usize {
-        let id = doc
-            .id
-            .as_ref()
-            .map_or(0, |id| crate::core::buffer::allocated(id.capacity()));
-        crate::core::buffer::allocated(doc.index.capacity()) + id + crate::core::buffer::allocated(doc.body.capacity())
+    fn item_heap(&self, item: &Vec<u8>) -> usize {
+        crate::core::buffer::allocated(item.capacity())
     }
 
     fn name(&self) -> &'static str {
@@ -298,34 +284,26 @@ impl Protocol for Elastic {
         "/_bulk?filter_path=errors,items.*.status,items.*.error.type,items.*.error.reason,items.*.failure_store"
     }
 
-    /// The placement is the index name. The document is the record as transform's JSON writer wrote it, which
-    /// escapes every line break, so it is one line of the newline-delimited bulk body.
-    fn item(&self, row: Sent<'_>) -> Result<PendingDoc, String> {
-        Ok(PendingDoc {
-            index: row.placement.unwrap_or(&self.default_index).to_string(),
-            // A null id leaves Elasticsearch to generate one.
-            id: row.doc_id.map(str::to_string),
-            body: row.payload.to_vec(),
-        })
+    /// The placement is the index name.
+    fn item(&self, row: Sent<'_>) -> Result<Vec<u8>, String> {
+        let index = row.placement.unwrap_or(&self.default_index);
+        // A null id leaves Elasticsearch to generate one.
+        Ok(bulk_item(self.action, index, row.doc_id, row.payload))
     }
 
+    /// What the item for `row` holds, worked out without copying the document.
     fn held(&self, row: Sent<'_>) -> usize {
-        let index = row.placement.unwrap_or(&self.default_index).len();
-        let id = row.doc_id.map_or(0, |id| crate::core::buffer::allocated(id.len()));
-        let body = row.payload.len();
-        2 * std::mem::size_of::<PendingDoc>()
-            + crate::core::buffer::allocated(index)
-            + id
-            + crate::core::buffer::allocated(body)
-            + Self::COPIES * body
+        let index = row.placement.unwrap_or(&self.default_index);
+        let len = action_len(self.action, index, row.doc_id) + row.payload.len() + 1;
+        http::held_bytes::<Vec<u8>>(len, 0, Self::COPIES)
     }
 
-    fn size(&self, doc: &PendingDoc, _previous: Option<&PendingDoc>) -> usize {
-        doc.body.len()
+    fn size(&self, item: &Vec<u8>, _previous: Option<&Vec<u8>>) -> usize {
+        item.len()
     }
 
-    fn body(&self, docs: &[PendingDoc]) -> Vec<u8> {
-        bulk_body(docs, self.action)
+    fn body(&self, items: &[Vec<u8>]) -> Vec<u8> {
+        items.concat()
     }
 
     /// Per-document failures live inside a 200 body. A 400 (a request the cluster could not read) or a 413 (one larger
@@ -457,19 +435,22 @@ mod tests {
         assert_eq!(authorization("Basic dXNlcjpwYXNz".into()), "Basic dXNlcjpwYXNz");
     }
 
-    /// What `held` says a row holds is what its item holds, wherever it is filed.
+    /// What `held` says a row holds is what its item holds, under either action, with or without a placement, and with
+    /// an index or id that needs escaping.
     #[test]
     fn a_row_holds_what_its_item_holds() {
-        let elastic = Elastic::new("logs");
-        for placement in [None, Some("other-index")] {
-            for doc_id in [None, Some("id-1")] {
-                let row = Sent {
-                    payload: br#"{"a":1}"#,
-                    placement,
-                    doc_id,
-                };
-                let measured = http::held_by_item(&elastic, row);
-                assert_eq!(elastic.held(row), measured, "{placement:?} {doc_id:?}");
+        for action in [BulkAction::Create, BulkAction::Index] {
+            let elastic = Elastic::new("logs").with_action(action);
+            for placement in [None, Some("other-index"), Some("we\"ird\\")] {
+                for doc_id in [None, Some("id-1"), Some("a\u{1}b\tc")] {
+                    let row = Sent {
+                        payload: br#"{"a":1}"#,
+                        placement,
+                        doc_id,
+                    };
+                    let measured = http::held_by_item(&elastic, row);
+                    assert_eq!(elastic.held(row), measured, "{action:?} {placement:?} {doc_id:?}");
+                }
             }
         }
     }

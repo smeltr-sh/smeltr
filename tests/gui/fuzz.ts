@@ -50,6 +50,9 @@ function envNumber(name: string): number | undefined {
   return v !== undefined && /^\d+$/.test(v) ? Number(v) : undefined;
 }
 
+/** What a fuzzer's step or move answers when it found nothing to do, so it is not counted as reaching anything. */
+export type Nothing = { nothing: string };
+
 /** `SMELTR_FUZZ_SEED` is set: one seed is replayed, so what holds only over a range is not checked. */
 export function replaying(): boolean {
   return envNumber('SMELTR_FUZZ_SEED') !== undefined;
