@@ -107,6 +107,10 @@
             "prs": [1216]
           },
           {
+            "text": "A Code step with an `if` followed by more than 125 `else if`s, or a `switch` with more than 125 cases that end in `break`, is refused when saved. Before, it was saved. Each `else if`, and each case that ends in `break`, is one level of nesting. A Code step nests at most 128 levels, so each block around the `if` or `switch` lowers its limit by one. To map that many values, use a lookup table.",
+            "prs": [1234, 1235]
+          },
+          {
             "text": "An Unroll step with `keepParentFields` off: a later step that reads one of the parent's fields no longer compiles, because the field has left the record. Before, it read null. Turn `keepParentFields` on, or remove the read.",
             "prs": [1192]
           }
@@ -470,6 +474,10 @@
           {
             "text": "A CSV lookup table's cell can hold a line break inside quotes. Before, the file was refused as malformed.",
             "prs": [1239]
+          },
+          {
+            "text": "A Code step that nests more than 128 levels through `switch` cases, `else if`s, dotted field names in a type, or functions that call each other is refused when saved. Before, it could crash the leader or a worker.",
+            "prs": [1234, 1235, 1236, 1237]
           },
           {
             "text": "After an Unroll step with `keepParentFields` off, a later step can use a parent field's name again, at any type.",

@@ -62,6 +62,17 @@ const TERNARY_BP: u8 = 2;
 /// pieces of a template, which fold the same way.
 const MAX_DEPTH: u32 = 128;
 
+/// How deep in the tree a node stands, never past `MAX_DEPTH`.
+#[derive(Clone, Copy, Default)]
+struct Depth(u32);
+
+impl Depth {
+    /// This depth `levels` deeper, or `None` when that is past `MAX_DEPTH`.
+    fn deeper(self, levels: u32) -> Option<Depth> {
+        self.0.checked_add(levels).filter(|&d| d <= MAX_DEPTH).map(Depth)
+    }
+}
+
 /// The head of the name of the temporary `move(from, to)` desugars through: `let #move1 = from; delete(from);
 /// to = #move1;`. Code cannot spell it.
 pub(crate) const MOVE_TEMP: &str = "#move";
@@ -198,8 +209,7 @@ struct Parser<'s> {
     src: &'s str,
     tokens: Vec<Spanned>,
     pos: usize,
-    /// Current nesting depth, bounded by `MAX_DEPTH`.
-    depth: u32,
+    depth: Depth,
     /// How many temporaries this parser has made: the `n` of the next one's name, `#move{n}` or `#switch{n}`.
     temps: usize,
     /// Expression statements that end a block or a branch, with a `}` or an `else` straight after them: the value of a
@@ -232,7 +242,7 @@ fn shift_expr_spans(e: &mut Expr, offset: usize) {
 
 /// Parse one expression; the whole input must be consumed.
 pub(crate) fn parse_expr(src: &str) -> Result<Expr, ParseError> {
-    parse_expr_within(src, 0)
+    parse_expr_within(src, Depth::default())
 }
 
 /// `parse_expr`, with the text's [`Shape`].
@@ -251,7 +261,7 @@ const HOLE_DEPTH: u32 = 16;
 /// `parse_expr` for a fragment already `depth` levels into another expression: a template hole. The hole's tree
 /// hangs off the template's, so its nesting counts against the same `MAX_DEPTH`; a parser starting at 0 would let
 /// templates nested in templates grow the tree, and the stack under it, without bound.
-fn parse_expr_within(src: &str, depth: u32) -> Result<Expr, ParseError> {
+fn parse_expr_within(src: &str, depth: Depth) -> Result<Expr, ParseError> {
     let mut p = Parser::new(src)?;
     p.depth = depth;
     let e = p.expr_bp(0)?;
@@ -328,7 +338,7 @@ impl<'s> Parser<'s> {
             src,
             tokens,
             pos: 0,
-            depth: 0,
+            depth: Depth::default(),
             temps: 0,
             open_tails: Vec::new(),
             catches: Vec::new(),
@@ -460,19 +470,14 @@ impl<'s> Parser<'s> {
             return Ok(Expr::new(sp, ExprKind::Literal(Value::Str(String::new()))));
         }
         // The pieces fold into a left-nested `+` chain, one level per piece.
-        if self.depth + parts.len() as u32 > MAX_DEPTH {
-            return Err(self.too_deep());
-        }
+        self.fits(u32::try_from(parts.len()).unwrap_or(u32::MAX))?;
 
         let mut acc: Option<Expr> = None;
         for part in parts {
             let piece = match part {
                 TemplatePart::Lit(text) => Expr::new(sp, ExprKind::Literal(Value::Str(text))),
                 TemplatePart::Hole { src, offset } => {
-                    if self.depth + HOLE_DEPTH > MAX_DEPTH {
-                        return Err(self.too_deep());
-                    }
-                    let mut e = parse_expr_within(&src, self.depth + HOLE_DEPTH).map_err(|mut e| {
+                    let mut e = parse_expr_within(&src, self.fits(HOLE_DEPTH)?).map_err(|mut e| {
                         e.span = shift_span(e.span, offset);
                         e
                     })?;
@@ -536,15 +541,9 @@ impl<'s> Parser<'s> {
     /// One statement, pushed onto `out`. Most statements are one `Stmt`; `move()` and `switch` desugar to several,
     /// or to none.
     fn stmt(&mut self, out: &mut Vec<Stmt>) -> Result<(), ParseError> {
-        self.depth += 1;
-        if self.depth > MAX_DEPTH {
-            self.depth -= 1;
-            return Err(self.too_deep());
-        }
         let tails = self.open_tails.len();
         let from = out.len();
-        let r = self.stmt_inner(out);
-        self.depth -= 1;
+        let r = self.deeper_by(1, |p| p.stmt_inner(out));
         if r.is_ok() {
             self.shape.after(out, from);
             let last = self.last_span();
@@ -556,11 +555,24 @@ impl<'s> Parser<'s> {
         r
     }
 
-    fn too_deep(&self) -> ParseError {
-        ParseError {
-            span: self.peek_span(),
-            message: format!("expression nests more than {MAX_DEPTH} levels deep"),
-        }
+    /// Runs `f` `levels` deeper in the tree, or refuses when that is past `MAX_DEPTH`.
+    fn deeper_by<T>(
+        &mut self,
+        levels: u32,
+        f: impl FnOnce(&mut Self) -> Result<T, ParseError>,
+    ) -> Result<T, ParseError> {
+        let inner = self.fits(levels)?;
+        let at = std::mem::replace(&mut self.depth, inner);
+        let r = f(self);
+        self.depth = at;
+        r
+    }
+
+    /// Refuses when `levels` more would be past `MAX_DEPTH`, for a loop that builds levels of tree without recursing (a
+    /// fold, a wrap, template pieces).
+    fn fits(&self, levels: u32) -> Result<Depth, ParseError> {
+        let message = || self.error(format!("code nests more than {MAX_DEPTH} levels deep: flatten it"));
+        self.depth.deeper(levels).ok_or_else(message)
     }
 
     /// `try` and `switch` are contextual keywords: a name spelled so starts the statement only where the token after
@@ -622,7 +634,7 @@ impl<'s> Parser<'s> {
             None
         };
         self.expect_punct(Punct::Assign, "`=` after `let` binding")?;
-        let value = self.expr_bp(0)?;
+        let value = self.deeper_by(u32::from(ty.is_some()), |p| p.expr_bp(0))?;
         let value = declared(&name, ty, value);
         Ok(Stmt::Let { name, name_span, value })
     }
@@ -660,7 +672,7 @@ impl<'s> Parser<'s> {
             let ExprKind::Field(name) = e.kind else { unreachable!() };
             let ty = self.type_expr()?;
             if self.eat_punct(Punct::Assign) {
-                let value = declared(&name, Some(ty), self.expr_bp(0)?);
+                let value = declared(&name, Some(ty), self.deeper_by(1, |p| p.expr_bp(0))?);
                 return Ok(Stmt::Assign {
                     target: name,
                     target_span: e.span,
@@ -697,7 +709,7 @@ impl<'s> Parser<'s> {
         if let Some(op) = self.eat_assign_op() {
             let span = e.span;
             let (target, target_span) = self.assign_target(e, start, "a compound assignment")?;
-            let rhs = self.expr_bp(0)?;
+            let rhs = self.deeper_by(1, |p| p.expr_bp(0))?;
             let value = Expr {
                 kind: ExprKind::Binary {
                     op,
@@ -1278,16 +1290,10 @@ impl<'s> Parser<'s> {
 
     /// A type exception: one of the engine's types by name, `array<T>`, or `{name: T}`, open where it ends in `...`.
     fn type_expr(&mut self) -> Result<DataType, ParseError> {
-        self.depth += 1;
-        if self.depth > MAX_DEPTH {
-            self.depth -= 1;
-            return Err(self.error(format!("a type nests more than {MAX_DEPTH} levels deep")));
-        }
         let start = self.peek_span().start;
         self.in_type += 1;
-        let r = self.type_expr_inner();
+        let r = self.deeper_by(1, Self::type_expr_inner);
         self.in_type -= 1;
-        self.depth -= 1;
         if r.is_ok() && self.in_type == 0 {
             // A `>` `close_angle` took off a glued token ends the type inside that token.
             let last = self.last_span().end;
@@ -1415,9 +1421,9 @@ impl<'s> Parser<'s> {
         }
         let else_ = if self.peek() == &Token::Keyword(Keyword::Else) {
             self.advance();
-            // Not through `branch`: an `else if` chain is a list, and only its tree nests.
+            // Not through `branch`: an `else if` chain is a list, and only its tree nests, one level for each `if`.
             if self.peek() == &Token::Keyword(Keyword::If) {
-                vec![self.if_stmt()?]
+                vec![self.deeper_by(1, Self::if_stmt)?]
             } else {
                 self.branch()?
             }
@@ -1519,14 +1525,7 @@ impl<'s> Parser<'s> {
     /// recursion funnels through here, so the depth guard covers all of them; left- associative chains fold in the loop
     /// and instead of recursing.
     fn expr_bp(&mut self, min_bp: u8) -> Result<Expr, ParseError> {
-        self.depth += 1;
-        if self.depth > MAX_DEPTH {
-            self.depth -= 1;
-            return Err(self.too_deep());
-        }
-        let r = self.expr_bp_inner(min_bp);
-        self.depth -= 1;
-        r
+        self.deeper_by(1, |p| p.expr_bp_inner(min_bp))
     }
 
     fn expr_bp_inner(&mut self, min_bp: u8) -> Result<Expr, ParseError> {
@@ -1536,9 +1535,7 @@ impl<'s> Parser<'s> {
         loop {
             if AS_BP >= min_bp && self.peek() == &Token::Keyword(Keyword::As) {
                 folds += 1;
-                if self.depth + folds > MAX_DEPTH {
-                    return Err(self.too_deep());
-                }
+                self.fits(folds)?;
                 self.advance();
                 let ty = self.type_expr()?;
                 let span = lhs.span.join(self.last_span());
@@ -1560,9 +1557,7 @@ impl<'s> Parser<'s> {
                 }
             };
             folds += 1;
-            if self.depth + folds > MAX_DEPTH {
-                return Err(self.too_deep());
-            }
+            self.fits(folds)?;
             self.advance();
             lhs = match infix {
                 Some(op) => {
@@ -1665,9 +1660,7 @@ impl<'s> Parser<'s> {
                 Token::Punct(Punct::Dot) | Token::Punct(Punct::LParen) | Token::Punct(Punct::LBracket)
             ) {
                 wraps += 1;
-                if self.depth + wraps > MAX_DEPTH {
-                    return Err(self.too_deep());
-                }
+                self.fits(wraps)?;
             }
             // A dot here follows an expression, never a bare identifier chain (the lexer collapsed those).
             if self.peek() == &Token::Punct(Punct::Dot) {
@@ -2912,6 +2905,34 @@ mod tests {
         }
     }
 
+    /// A value wrapped by a type check or a compound assignment stands one level deeper than the same value alone, so
+    /// the limit counts its wrapper.
+    #[test]
+    fn a_wrapped_value_counts_its_wrapper() {
+        let at = |prefix: &str, n: usize| format!("{prefix}{}1;", "- ".repeat(n));
+        for prefix in ["let x: i64 = ", "x: i64 = ", "x += "] {
+            assert!(parse_block(&at(prefix, 125)).is_ok(), "{prefix}");
+            let err = parse_block(&at(prefix, 126)).expect_err(prefix);
+            assert!(err.message.contains("nests more than"), "{:?}", err.message);
+        }
+    }
+
+    #[test]
+    fn a_depth_stops_at_the_bound() {
+        assert_eq!(Depth::default().deeper(MAX_DEPTH).map(|d| d.0), Some(MAX_DEPTH));
+        assert!(Depth(MAX_DEPTH).deeper(1).is_none());
+        assert!(Depth(1).deeper(u32::MAX).is_none());
+    }
+
+    /// Each `else if` nests its `if` one level deeper, so a long chain is refused as deep nesting is.
+    #[test]
+    fn an_else_if_chain_is_bounded() {
+        let chain = |arms: usize| format!("{}x=1;", "if (a) x=1; else ".repeat(arms));
+        assert!(parse_block(&chain(100)).is_ok());
+        let err = parse_block(&chain(MAX_DEPTH as usize)).expect_err("a chain past the bound");
+        assert!(err.message.contains("nests more than"), "{:?}", err.message);
+    }
+
     #[test]
     fn a_left_associative_chain_folds_left_and_is_bounded() {
         let at = format!("1{}", " + 1".repeat(MAX_DEPTH as usize - 1));
@@ -3087,7 +3108,7 @@ mod tests {
             "> ".repeat(MAX_DEPTH as usize + 1)
         );
         let e = parse_block(&deep).unwrap_err();
-        assert!(e.message.contains("a type nests more than"), "{}", e.message);
+        assert!(e.message.contains("nests more than"), "{}", e.message);
         // `variant` is a type a declaration names.
         let s = parse_block("o: variant; let x: variant = 1;").unwrap();
         assert!(matches!(&s[0], Stmt::Declare { name, ty, .. } if name == "o" && *ty == DataType::Variant));
