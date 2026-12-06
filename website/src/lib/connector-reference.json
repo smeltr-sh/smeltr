@@ -1032,7 +1032,7 @@
               },
               {
                 "value": "settled",
-                "what": "Reads it once a poll interval has passed since its last-modified time."
+                "what": "Reads it once a poll interval has passed since its last-modified time. An object still being written is read if the store's clock is a poll interval or more behind the worker's."
               }
             ]
           },
@@ -1367,7 +1367,7 @@
               },
               {
                 "value": "settled",
-                "what": "Reads it once a poll interval has passed since its last-modified time."
+                "what": "Reads it once a poll interval has passed since its last-modified time. An object still being written is read if the store's clock is a poll interval or more behind the worker's."
               }
             ]
           },
@@ -1706,7 +1706,7 @@
               },
               {
                 "value": "settled",
-                "what": "Reads it once a poll interval has passed since its last-modified time."
+                "what": "Reads it once a poll interval has passed since its last-modified time. A blob still being written is read if the store's clock is a poll interval or more behind the worker's."
               }
             ]
           },
@@ -2035,7 +2035,7 @@
               },
               {
                 "value": "settled",
-                "what": "Reads it once a poll interval has passed since its last-modified time."
+                "what": "Reads it once a poll interval has passed since its last-modified time. A file still being written is read if the store's clock is a poll interval or more behind the worker's."
               }
             ]
           },
