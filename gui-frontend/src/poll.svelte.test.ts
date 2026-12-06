@@ -137,6 +137,24 @@ describe('Polled', () => {
     stop();
   });
 
+  it('reads again only when what follow returns changes, not on every change to what it reads', async () => {
+    let asked = $state('a');
+    let noise = $state(0);
+    const read = vi.fn(() => Promise.resolve(1));
+    const { stop } = polled(read, {
+      every: 60_000,
+      follow: () => (noise >= 0 ? asked : asked),
+    });
+    await settle(0);
+    noise = 1;
+    await settle(0);
+    expect(read, 'the same ask reads nothing').toHaveBeenCalledTimes(1);
+    asked = 'b';
+    await settle(0);
+    expect(read).toHaveBeenCalledTimes(2);
+    stop();
+  });
+
   it('does not start again when what its read reads changes, without follow', async () => {
     let asked = $state('a');
     const read = vi.fn((q: string) => Promise.resolve(q.length));

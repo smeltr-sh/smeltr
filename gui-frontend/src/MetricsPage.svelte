@@ -158,11 +158,9 @@
     every: REFRESH_MS,
     // A chart in a reply is read once: a long conversation would otherwise keep asking for each of its charts.
     repeat: () => !inline,
-    follow: () => {
-      // The split's names too, so a change in them (known to the page only once read) asks again.
-      for (const v of metric?.labels[view.by] ?? []) valueName(view.by, v);
-      return view;
-    },
+    // The split's names too, so a change in them (known to the page only once read) asks again.
+    follow: () =>
+      JSON.stringify([view, (metric?.labels[view.by] ?? []).map((v) => valueName(view.by, v))]),
     apply: adopt,
   });
   let failed = $derived(chart.error instanceof Error ? chart.error.message : listFailed);
