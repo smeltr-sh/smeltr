@@ -80,9 +80,26 @@ pub(crate) fn copy(path: &Path) -> std::io::Result<memmap2::Mmap> {
     copy.make_read_only()
 }
 
+/// The most bytes a Git LFS pointer may have: its spec requires fewer than 1024
+/// (<https://github.com/git-lfs/git-lfs/blob/main/docs/spec.md>).
+const POINTER_MAX_BYTES: u64 = 1023;
+
+/// The pointer `commit` holds at `path`, or `None` when it holds nothing there; `named` is the file as the error
+/// calls it. A file larger than a pointer is refused unread, since it is committed as its bytes, which can be
+/// gigabytes.
+pub(crate) fn pointer_at(repo: &Path, commit: &str, path: &str, named: &str) -> Result<Option<Pointer>, LookupError> {
+    let failed = |e: crate::leader::git::GitError| LookupError(format!("couldn't read lookup file `{named}`: {e}"));
+    let tree = crate::leader::git::open_tree(repo, commit).map_err(failed)?;
+    match tree.size(path).map_err(failed)? {
+        None => Ok(None),
+        Some(size) if size > POINTER_MAX_BYTES => pointer_in(&[], named).map(Some),
+        Some(_) => pointer_in(&tree.read(path).map_err(failed)?.unwrap_or_default(), named).map(Some),
+    }
+}
+
 /// The pointer `blob`, the file committed at `named`'s path, is. A lookup file is committed as a pointer, by an upload
 /// or by git-lfs: committed as its bytes it would reach every clone of the repository, every worker's included.
-pub(crate) fn pointer_in(blob: &[u8], named: &str) -> Result<Pointer, LookupError> {
+fn pointer_in(blob: &[u8], named: &str) -> Result<Pointer, LookupError> {
     Pointer::parse(blob).ok_or_else(|| {
         LookupError(format!(
             "lookup file `{named}` is committed as its bytes, not as a Git LFS pointer. Commit it with git-lfs, or \
@@ -179,9 +196,7 @@ impl Incoming {
             Err(e) => Err(failed(e)),
         }
     }
-}
 
-impl Incoming {
     /// Name the file `name`, for a file derived from a stored one whose name says what from, and map it. A file of
     /// that name is replaced: it is being written again because it did not read back.
     fn finish_as(mut self, name: &str) -> std::io::Result<memmap2::Mmap> {
@@ -382,6 +397,34 @@ mod tests {
         assert_eq!(pointer_in(pointer.text().as_bytes(), "t.csv").unwrap(), pointer);
         let err = pointer_in(b"ip,city\n", "t.csv").unwrap_err();
         assert!(err.0.contains("`t.csv`") && err.0.contains("git-lfs"), "{err}");
+    }
+
+    /// A file larger than a pointer is refused by its size, without being read: its bytes start as a pointer, and
+    /// reading them would take it for one.
+    #[test]
+    fn a_file_larger_than_a_pointer_is_refused_unread() {
+        use crate::leader::git;
+        let dir = std::env::temp_dir().join(format!("smeltr-pointer-at-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = git::repo_path(&dir);
+        git::init_bare_repo(&repo).unwrap();
+        let pointer = Pointer {
+            oid: "a".repeat(64),
+            size: 3,
+        };
+        let padded = format!("{}{}", pointer.text(), "x".repeat(POINTER_MAX_BYTES as usize));
+        let file = |path: &str, text: String| git::FileEdit {
+            path: path.to_string(),
+            content: Some(text.into_bytes()),
+        };
+        git::seed_first_commit(&repo, &[file("p", pointer.text()), file("big", padded)], "files").unwrap();
+        let main = git::main_head(&repo).unwrap();
+
+        assert_eq!(pointer_at(&repo, &main, "p", "p").unwrap(), Some(pointer));
+        let err = pointer_at(&repo, &main, "big", "big").unwrap_err();
+        assert!(err.0.contains("`big`") && err.0.contains("git-lfs"), "{err}");
+        assert_eq!(pointer_at(&repo, &main, "absent", "absent").unwrap(), None);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
