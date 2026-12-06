@@ -263,12 +263,9 @@ fn write_json(
             out.push(b'{');
             let mut first = true;
             for (name, t) in fields {
-                let Some(v) = members.get(name) else {
+                let Some(v) = members.get(name).filter(|v| v.shows_in_json()) else {
                     continue;
                 };
-                if !v.shows_in_json() {
-                    continue;
-                }
                 if !std::mem::take(&mut first) {
                     out.push(b',');
                 }

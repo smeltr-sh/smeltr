@@ -623,7 +623,9 @@ fn histogram(fields: &Fields) -> Result<Histogram, String> {
     let zero_count = (fields.zero_count).map_or(Ok(0.0), |z| self::count(z, "zeroCount"))?;
     let zero_threshold = match fields.zero_threshold {
         None => 0.0,
-        Some(threshold) => number(threshold).ok_or("a histogram's zeroThreshold is a number")?,
+        Some(threshold) => {
+            (number(threshold).filter(|t| t.is_finite())).ok_or("a histogram's zeroThreshold is a number")?
+        }
     };
     Ok(Histogram {
         count: Some(HistogramCount::Float(count)),
@@ -1656,6 +1658,44 @@ mod tests {
         }
         let why = refused(f64::INFINITY, 2.0);
         assert!(why.contains("count"), "{why}");
+    }
+
+    /// A NaN or infinite zeroThreshold is refused, as one that is no number is.
+    #[test]
+    fn a_zero_threshold_that_is_not_finite_is_refused() {
+        use crate::core::variant::{
+            Encoded, begin_array, begin_object, end, put_datetime, put_f64, put_i64, put_key, put_str,
+        };
+        for threshold in [f64::NAN, f64::INFINITY] {
+            let mut record = Vec::new();
+            let open = begin_object(&mut record);
+            put_key(&mut record, "name");
+            put_str(&mut record, "x");
+            put_key(&mut record, "type");
+            put_str(&mut record, "exponentialHistogram");
+            put_key(&mut record, "time");
+            put_datetime(&mut record, 1_000);
+            put_key(&mut record, "aggregationTemporality");
+            put_i64(&mut record, 2);
+            for (key, value) in [("count", 1.0), ("sum", 1.0), ("zeroThreshold", threshold)] {
+                put_key(&mut record, key);
+                put_f64(&mut record, value);
+            }
+            put_key(&mut record, "scale");
+            put_i64(&mut record, 0);
+            put_key(&mut record, "positive");
+            let positive = begin_object(&mut record);
+            put_key(&mut record, "offset");
+            put_i64(&mut record, 0);
+            put_key(&mut record, "bucketCounts");
+            let counts = begin_array(&mut record);
+            put_f64(&mut record, 1.0);
+            end(&mut record, counts, 1);
+            end(&mut record, positive, 2);
+            end(&mut record, open, 9);
+            let why = super::row(RowValue::Variant(Encoded::check(&record))).unwrap_err();
+            assert!(why.contains("zeroThreshold"), "{threshold}: {why}");
+        }
     }
 
     fn histogram(json: &str) -> Histogram {
