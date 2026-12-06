@@ -113,6 +113,7 @@ impl DriverGrant {
 /// One attempt at a statement, holding its rows of the source's grant. Unless it answers, it gives back what its rows
 /// took, so a retry on a new connection holds only its own rows.
 pub(crate) struct Attempt {
+    /// Where the grant goes back to when the attempt ends.
     from: DriverGrant,
     grant: MemoryGrant,
     /// What the grant held before the attempt.
@@ -224,8 +225,8 @@ pub trait Driver: Send {
     fn dialect(&self) -> Dialect;
 
     /// Runs `statement` in a read-only transaction, `values[n]` bound to placeholder `n + 1`, taking what its rows
-    /// hold of the grant `held`, row by row ([`Attempt::hold`]). A connection that broke is opened again here. Err is the
-    /// database's own message, or [`too_large`] for a result the source could never hold.
+    /// hold of the grant `held`, row by row ([`Attempt::hold`]). A connection that broke is opened again here. Err is
+    /// the database's own message, or [`too_large`] for a result the source could never hold.
     fn run(&mut self, statement: &Statement, values: &[Value], held: &DriverGrant) -> Result<Rows, String>;
 
     /// The columns `statement`'s result has, without running it.
@@ -1791,7 +1792,8 @@ mod tests {
 
     /// How many rows the ledger keeps first, leaving too little beside it for [`BESIDE_THE_LEDGER`] rows.
     const KEPT_BEFORE: i64 = 100_000;
-    /// How many rows make a result that fits the source's reserve alone, but not beside a ledger of [`KEPT_BEFORE`] rows.
+    /// How many rows make a result that fits the source's reserve alone, but not beside a ledger of [`KEPT_BEFORE`]
+    /// rows.
     const BESIDE_THE_LEDGER: i64 = 600_000;
 
     /// The ledger and the rows a poll reads are held of one grant, so a result that could never fit beside the ledger
