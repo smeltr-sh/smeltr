@@ -2618,7 +2618,10 @@ fn time(
     std::thread::sleep(Duration::from_secs(2));
     assert_eq!(count(), want, "{run}: records delivered, against records taken");
     if ran_out {
-        Ran::RanOut { reached }
+        // An input can run out before its first window starts, as when one stored object holds it all.
+        Ran::RanOut {
+            reached: reached.max(count() as f64 / kept / began.elapsed().as_secs_f64()),
+        }
     } else {
         Ran::Timed(Timed {
             delivered: want,
