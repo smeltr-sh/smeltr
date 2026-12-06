@@ -7610,5 +7610,8 @@ fn a_let_cannot_take_a_function_locals_name() {
 #[test]
 fn a_move_leaves_nothing_in_the_record() {
     let plan = ok(vec![code(0, "a = 1; move(a, b); snapshot = $;")]);
-    assert_eq!(fields(&run(&plan, &["{}"])[0]), json!({"b": 1, "snapshot": {"_raw": "{}", "b": 1}}));
+    assert_eq!(
+        fields(&run(&plan, &["{}"])[0]),
+        json!({"b": 1, "snapshot": {"_raw": "{}", "b": 1}})
+    );
 }

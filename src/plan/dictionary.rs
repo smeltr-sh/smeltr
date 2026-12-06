@@ -16,7 +16,8 @@ pub fn record_type(plan: &Plan, tag_field: &str) -> DataType {
     let layout = plan.delivery_layout();
     // A row with an exception not ignored holds the tag there, and any other row what the pipeline left, so the field
     // takes either.
-    let tag = tag_field.rsplit('.').fold(crate::plan::output::tag_type(), |ty, key| {
+    let keys = tree::segments(tag_field).collect::<Vec<_>>().into_iter().rev();
+    let tag = keys.fold(crate::plan::output::tag_type(), |ty, key| {
         DataType::Struct(vec![(key.to_string(), ty)], false)
     });
     meet(object_type(&root, &layout), &tag)

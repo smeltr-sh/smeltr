@@ -19,6 +19,8 @@ pub mod http;
 pub mod leader_tls;
 pub mod receiver;
 pub mod registry;
+pub mod remote_write;
+pub mod routes;
 pub mod sender;
 pub mod tick;
 
@@ -173,6 +175,18 @@ pub fn slot_of(meta: SourceMeta, name: &str) -> SlotId {
     meta.source_slot(at)
 }
 
+/// The float Prometheus writes for a series that went stale: a NaN of its own bits, which must not read as any other.
+pub const STALE: f64 = f64::from_bits(0x7ff0_0000_0000_0002);
+
+/// The doubles JSON cannot hold, so that a record's JSON document leaves them out, each with the name a fuzzer's
+/// coverage gives it.
+pub const UNWRITABLE: [(f64, &str); 4] = [
+    (STALE, "a staleness marker"),
+    (f64::NAN, "NaN"),
+    (f64::INFINITY, "+Inf"),
+    (f64::NEG_INFINITY, "-Inf"),
+];
+
 pub struct Env {
     pub pool: BufferPool,
     pub errors: ErrorSink,
@@ -221,6 +235,25 @@ impl Default for Env {
     fn default() -> Env {
         Env::new()
     }
+}
+
+/// What `run` makes of `records`, a receiver's of `meta`, through `plan`. A batch is one chunk's records, as a poll
+/// ends where what they came under changes.
+pub fn carry<T>(
+    meta: &SourceMeta,
+    plan: &Plan,
+    records: &[io::SourceRecord],
+    run: impl Fn(&mut Env, &Plan, &mut Batch) -> Vec<T>,
+) -> Vec<T> {
+    let mut env = Env::new();
+    let mut rows = Vec::new();
+    for batch in records.chunk_by(|a, b| std::sync::Arc::ptr_eq(&a.chunk, &b.chunk)) {
+        let mut columns = Batch::new(&plan.slot_layout, batch.len(), 0);
+        meta.ingest(&mut columns, batch, None, None, Some("in"), &mut env.pool);
+        rows.extend(run(&mut env, plan, &mut columns));
+        columns.reclaim(&mut env.pool);
+    }
+    rows
 }
 
 /// Seed `_raw` with one record's text per row.

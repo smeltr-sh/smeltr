@@ -7,6 +7,10 @@
         "title": "Before you upgrade",
         "items": [
           {
+            "text": "Lookup tables whose path was written by hand: if the path names a file outside the configuration's `lookups/` folder, or contains `./`, `//`, a trailing `/` or a `\\`, the table loses its file when the configuration loads, and each pipeline that uses the table reports that no file is uploaded for it. Before you upgrade, upload the table's file again.",
+            "prs": [1272]
+          },
+          {
             "text": "Pipelines that read or write `__live`: writing it no longer drops rows, and reading it before writing it no longer compiles. It is now a field like any other. Like every field whose name starts with `__`, it is left out of the records smeltr sends. To drop rows, use a Drop step.",
             "prs": [1279]
           },
@@ -405,6 +409,18 @@
           {
             "text": "A worker decoding records holds less memory between batches. Decoding a 4,000-log OTLP JSON export, it held 33.7% less between batches and 15.1% less at its peak.",
             "prs": [1219]
+          },
+          {
+            "text": "OTLP and Prometheus remote_write destinations send a NaN or an infinite value as it is, so a Prometheus staleness marker or a summary's NaN quantile arrives as it was received. Before, the OTLP destination sent a NaN quantile or summary sum as 0, and a NaN gauge or sum point with no value. The Prometheus remote_write destination refused the record.",
+            "prs": [1186]
+          },
+          {
+            "text": "A Prometheus remote_write destination refuses a delta sum, as it already refuses a delta histogram. Routes → Exceptions → `Refused` decides what happens to it. Before, it sent each interval's change as the series' value.",
+            "prs": [1186]
+          },
+          {
+            "text": "A Prometheus remote_write destination refuses a histogram with no time. Routes → Exceptions → `Refused` decides what happens to it. Before, it sent only the histogram's metadata and dropped its counts.",
+            "prs": [1186]
           }
         ]
       },
@@ -468,6 +484,10 @@
       {
         "title": "Security",
         "items": [
+          {
+            "text": "An import refuses a lookup table whose file is outside the export's `lookups/` folder, even when no pipeline uses the table. Before, an editor's import could copy any file the leader can read into the area.",
+            "prs": [1272]
+          },
           {
             "text": "A display name, a key's label or a role's name is refused when it holds a character that shows nothing on screen, such as a right-to-left override. Such a character could make the roster show a name other than the one saved. Names saved before stay as they are.",
             "prs": [1116]
