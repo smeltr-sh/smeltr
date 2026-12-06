@@ -943,47 +943,17 @@ mod tests {
     /// runtime's registry.
     #[test]
     fn a_reader_that_fails_to_start_stops_those_started_before_it() {
-        use crate::worker::tests::{commit, repo, write};
         let taken = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
         let port = taken.local_addr().unwrap().port();
-        let dir = repo("reader-fails-to-start");
-        write(&dir, "groups/west/system.json", r#"{"version":1}"#);
-        write(
-            &dir,
-            "groups/west/sources.json",
+        let spec = crate::worker::tests::unanswered(
+            "reader-fails-to-start",
             &format!(
                 r#"[{{"id":"m","type":"metrics","bucketSeconds":1}},
                     {{"id":"s","type":"socketReceiver","framing":"syslog","port":{port},"allowFrom":["127.0.0.0/8"]}}]"#
             ),
-        );
-        write(
-            &dir,
-            "groups/west/destinations.json",
-            r#"[{"id":"d","type":"kafka","brokers":"127.0.0.1:1","defaultTopic":"t"}]"#,
-        );
-        write(
-            &dir,
-            "groups/west/pipelines/p.json",
-            r#"{"id":"p","name":"p","steps":[]}"#,
-        );
-        write(
-            &dir,
-            "groups/west/routes.json",
             r#"[{"id":"r","source":"m","pipeline":"p","deliver":[{"to":["d"]}]},
                 {"id":"r2","source":"s","pipeline":"p","deliver":[{"to":["d"]}]}]"#,
         );
-        let spec = child::StartSpec {
-            state_dir: dir.clone(),
-            repo_dir: dir.clone(),
-            commit: commit(&dir, "reader-fails-to-start"),
-            group_id: "west".to_string(),
-            thread_limit: 1,
-            memory: 4 << 30,
-            heartbeat_interval: Duration::from_secs(1),
-            worker_id: "w1".to_string(),
-            secrets: vec![],
-            incarnation: 1,
-        };
         let runtime = child::Runtime::default();
 
         let refused = crate::worker::supervisor::start_deployment(&spec, &runtime).err();
