@@ -1001,6 +1001,48 @@ mod tests {
         assert_eq!(read, keys);
     }
 
+    /// A walk that fails part way removes nothing from the ledger, and the next listing starts over without offering
+    /// again what is in flight. A walk that ends removes what it did not see.
+    #[test]
+    fn a_walk_that_fails_part_way_starts_over() {
+        let s = Setup::new();
+        let keys: Vec<String> = (0..10).map(|i| format!("k{i:02}")).collect();
+        for key in &keys {
+            s.put(key, "1");
+        }
+        let listing = s.listing("", ListStart::Everything, AfterCommit::Keep);
+        let gone = LedgerEntry {
+            item: "gone".to_string(),
+            entry: "{}".to_string(),
+        };
+        (listing.resume(Progress {
+            cursor: Some(LISTED.to_string()),
+            added: vec![gone],
+            removed: Vec::new(),
+        }))
+        .unwrap();
+        let first: Vec<String> = (listing.receive(3, Duration::ZERO, HOUR).unwrap().into_iter())
+            .map(|m| m.handle)
+            .collect();
+        assert_eq!(first, keys[..3]);
+        listing.state().stopping = true;
+        assert!(listing.receive(3, Duration::ZERO, HOUR).is_err());
+        listing.state().stopping = false;
+        assert!(
+            listing.state().ledger.contains_key("gone"),
+            "a failed walk removes nothing"
+        );
+        assert_eq!(
+            receive(&listing),
+            keys[3..],
+            "the next listing starts over, skipping what is in flight"
+        );
+        assert!(
+            !listing.state().ledger.contains_key("gone"),
+            "a walk that ends removes what it did not see"
+        );
+    }
+
     /// How long each delete takes in [`a_commit_deletes_its_objects_side_by_side`].
     const SLOW_DELETE: Duration = Duration::from_millis(500);
 
