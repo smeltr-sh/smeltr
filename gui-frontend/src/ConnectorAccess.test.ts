@@ -113,6 +113,39 @@ describe('an AWS role', () => {
   });
 });
 
+describe('IAM Roles Anywhere', () => {
+  const role = 'arn:aws:iam::1:role/w';
+  const anywhere = {
+    rolesAnywhereCertificate: 'worker-1',
+    trustAnchorArn: 'arn:aws:rolesanywhere:us-east-1:1:trust-anchor/t',
+    profileArn: 'arn:aws:rolesanywhere:us-east-1:1:profile/p',
+  };
+
+  it('is the credential once its certificate, trust anchor and profile are named', () => {
+    expect(credentialOf('s3', { ...sqs(), roleArn: role, ...anywhere })).toBe('rolesAnywhere');
+    expect(credentialOf('iceberg', { roleArn: role, ...anywhere })).toBe('rolesAnywhere');
+  });
+
+  it('keeps the role across a switch from an IAM role, and drops its own fields for an access key', () => {
+    const d = sqs();
+    setCredential('s3', d, 'role');
+    setField('s3', d, 'roleArn', role);
+    setField('s3', d, 'externalId', 'x');
+    setCredential('s3', d, 'rolesAnywhere');
+    expect(d).toEqual({
+      ...sqs(),
+      roleArn: role,
+      rolesAnywhereCertificate: '',
+      trustAnchorArn: '',
+      profileArn: '',
+    });
+    expect(credentialOf('s3', d)).toBe('rolesAnywhere');
+    Object.assign(d, anywhere);
+    setCredential('s3', d, 'accessKey');
+    expect(d).toEqual({ ...sqs(), accessKeyId: '', secretAccessKey: '', roleArn: role });
+  });
+});
+
 describe('an AWS role left blank', () => {
   it('is dropped when the access key it moves to holds it as optional', () => {
     const d = sqs();

@@ -53,12 +53,14 @@
     }
   }
 
-  /** One field a credential is made of: a secret reference, or a plain name, with what to know about it wherever
-   * it is drawn. An optional one does not name the credential: two can share it. */
+  /** One field a credential is made of: a secret reference, a certificate from Admin -> Certificates, or a plain
+   * name, with what to know about it wherever it is drawn. An optional one does not name the credential: two can
+   * share it. */
   export type CredentialField = {
     key: string;
     name: string;
     secret: boolean;
+    certificate?: boolean;
     help?: string;
     optional?: boolean;
   };
@@ -105,11 +107,26 @@
       ...awsRole('A role to assume with the key, for resources in another account.', true),
     ],
   };
+  const AWS_ROLES_ANYWHERE: Credential = {
+    label: 'IAM Roles Anywhere',
+    fields: [
+      {
+        key: 'rolesAnywhereCertificate',
+        name: 'certificate',
+        secret: false,
+        certificate: true,
+        help: 'The certificate each worker signs in with. It must chain to the trust anchor.',
+      },
+      { key: 'trustAnchorArn', name: 'trust anchor ARN', secret: false },
+      { key: 'profileArn', name: 'profile ARN', secret: false },
+      { key: 'roleArn', name: 'role ARN', secret: false },
+    ],
+  };
   const AWS_AUTH_ENDPOINT = {
     key: 'authEndpoint',
     name: 'auth endpoint',
-    placeholder: "the region's STS",
-    help: "Where the role is assumed: an STS address. Left empty, the region's own.",
+    placeholder: "the region's own",
+    help: "Where the role is assumed: an STS or IAM Roles Anywhere address. Left empty, the region's own.",
   };
   const AZURE_AUTH_ENDPOINT = {
     key: 'authEndpoint',
@@ -129,6 +146,7 @@
         label: 'an IAM role',
         fields: awsRole("The role to assume, with each worker's credentials."),
       },
+      rolesAnywhere: AWS_ROLES_ANYWHERE,
       accessKey: AWS_ACCESS_KEY,
     },
     gcs: {
@@ -197,6 +215,7 @@
           "The role to assume, with each worker's credentials, in place of what the catalog vends.",
         ),
       },
+      rolesAnywhere: AWS_ROLES_ANYWHERE,
       accessKey: AWS_ACCESS_KEY,
     },
   };
@@ -290,6 +309,7 @@
 </script>
 
 <script lang="ts">
+  import CertificatePicker from './CertificatePicker.svelte';
   import Field from './Field.svelte';
   import Nested from './Nested.svelte';
   import UrlField from './UrlField.svelte';
@@ -368,7 +388,8 @@
       {:else if store === 's3'}
         How each worker signs in to AWS. Where each worker has AWS credentials (an EC2, ECS or EKS
         role, or environment variables), keep each worker's credentials and name nothing. Pick an
-        IAM role to assume a role with them, or an access key where a worker has none.
+        IAM role to assume a role with them. Where a worker has none, pick IAM Roles Anywhere to
+        sign in with a certificate, or an access key.
       {:else}
         What each worker signs in with. Its own credentials need nothing named here.
         {#if store === 'logAnalytics'}See Microsoft's <a
@@ -391,34 +412,48 @@
         {@const v = fields(value)[f.key]}
         {@const about = help[f.key] ?? f.help}
         {#snippet fieldHelp()}{about}{/snippet}
-        <Field
-          required={!f.optional}
-          optional={f.optional}
-          field={f.key}
-          label={f.name}
-          help={about ? fieldHelp : undefined}
-        >
-          {#if f.secret}
-            <SecretRefInput
-              value={v as SecretRef | undefined}
-              {secrets}
-              label={f.name}
-              onchange={(r) => setField(store, value, f.key, r ?? '')}
-            />
-          {:else}
-            <input
-              type="text"
-              value={(v as string | undefined) ?? ''}
-              oninput={(e) =>
-                setField(
-                  store,
-                  value,
-                  f.key,
-                  f.optional ? optional(e.currentTarget.value) : e.currentTarget.value,
-                )}
-            />
-          {/if}
-        </Field>
+        {#if f.certificate}
+          <!-- Named empty while none is chosen, so the choice stays this credential. -->
+          <CertificatePicker
+            bind:value={
+              () => (v as string | undefined) || undefined,
+              (n) => setField(store, value, f.key, n ?? '')
+            }
+            label={f.name}
+            usableAs="client"
+            field={f.key}
+            help={about}
+          />
+        {:else}
+          <Field
+            required={!f.optional}
+            optional={f.optional}
+            field={f.key}
+            label={f.name}
+            help={about ? fieldHelp : undefined}
+          >
+            {#if f.secret}
+              <SecretRefInput
+                value={v as SecretRef | undefined}
+                {secrets}
+                label={f.name}
+                onchange={(r) => setField(store, value, f.key, r ?? '')}
+              />
+            {:else}
+              <input
+                type="text"
+                value={(v as string | undefined) ?? ''}
+                oninput={(e) =>
+                  setField(
+                    store,
+                    value,
+                    f.key,
+                    f.optional ? optional(e.currentTarget.value) : e.currentTarget.value,
+                  )}
+              />
+            {/if}
+          </Field>
+        {/if}
       {/each}
     </Nested>
   {/if}

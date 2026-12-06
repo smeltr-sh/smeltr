@@ -15,7 +15,10 @@ use std::collections::BTreeSet;
 use serde_json::{Value, json};
 
 use super::dto::{ObjectBytes, StallAfter};
-use super::fuzz_loader::{self, Fuzzed, Pool, Verdict, garbage_value, parse, random_text, random_value};
+use super::fuzz_loader::{
+    self, Fuzzed, Pool, ROLES_ANYWHERE, Verdict, garbage_value, parse, random_text, random_value,
+    refuse_roles_anywhere,
+};
 use super::test_fixtures::example_json;
 use crate::fuzz::Rng;
 use crate::io::settings::{CatalogSignIn, DestinationKind, MAX_SENDERS};
@@ -388,6 +391,22 @@ fn known(rng: &mut Rng) -> Case {
     {
         refused.insert("authEndpoint");
     }
+    // A Roles Anywhere sign-in, each of its fields left out of an unclean case one time in four.
+    let mut roles_anywhere = Vec::new();
+    if rng.chance(3) {
+        for (field, pool) in ROLES_ANYWHERE {
+            if clean || !rng.chance(4) {
+                roles_anywhere.push((field, take(rng, pool)));
+            }
+        }
+    }
+    let drawn: Vec<_> = (roles_anywhere.iter()).map(|(field, (_, bad))| (*field, *bad)).collect();
+    let beside = [
+        ("accessKeyId", key_id.is_some()),
+        ("secretAccessKey", secret_key.is_some()),
+        ("externalId", external_id.is_some()),
+    ];
+    refuse_roles_anywhere(&drawn, role.is_some(), &beside, &mut refused);
 
     let (warehouse, namespace, table) = (
         rng.chance(2).then(|| take(rng, WAREHOUSES)),
@@ -428,6 +447,9 @@ fn known(rng: &mut Rng) -> Case {
         if let Some(v) = value {
             fields.insert(key.into(), v);
         }
+    }
+    for (key, (value, _)) in roles_anywhere {
+        fields.insert(key.into(), value);
     }
 
     let (mut unreadable, mut duplicate) = (false, false);
@@ -558,6 +580,9 @@ fn garbage(rng: &mut Rng) -> Case {
         ("secretAccessKey", SECRETS),
         ("roleArn", ROLES),
         ("externalId", EXTERNAL_IDS),
+        ("rolesAnywhereCertificate", ROLES_ANYWHERE[0].1),
+        ("trustAnchorArn", ROLES_ANYWHERE[1].1),
+        ("profileArn", ROLES_ANYWHERE[2].1),
         ("compression", COMPRESSIONS),
         ("inFlight", IN_FLIGHTS),
         ("maxObjectBytes", OBJECT_BYTES),
@@ -683,6 +708,9 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
         "secretAccessKey",
         "roleArn",
         "externalId",
+        "rolesAnywhereCertificate",
+        "trustAnchorArn",
+        "profileArn",
     ];
     if c.storage.is_some() != access.iter().any(|k| case.dest.get(*k).is_some()) {
         return Err(format!("built storage {:?}", c.storage));
@@ -710,7 +738,7 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
 }
 
 /// Every option of an Iceberg destination, by its name in the file.
-const OPTIONS: [&str; 24] = [
+const OPTIONS: [&str; 27] = [
     "catalog",
     "warehouse",
     "namespace",
@@ -730,6 +758,9 @@ const OPTIONS: [&str; 24] = [
     "secretAccessKey",
     "roleArn",
     "externalId",
+    "rolesAnywhereCertificate",
+    "trustAnchorArn",
+    "profileArn",
     "compression",
     "inFlight",
     "maxObjectBytes",

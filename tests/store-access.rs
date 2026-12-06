@@ -66,7 +66,6 @@ pub const ACCESS_OPTIONS: &[&str] = &[
     "broken.s3.halfKey",
     "broken.s3.roleArn",
     "broken.s3.empty",
-    "broken.s3.rolesAnywhere",
     "broken.azure.account",
     "broken.azure.principal",
     "broken.azure.credentials",
@@ -184,14 +183,18 @@ fn draw_s3(rng: &mut Rng, cov: &mut Reached, target: Target, d: &mut Map<String,
     if rng.chance(3) {
         cov.reach("s3.roleArn");
         d.insert("roleArn".into(), json!("arn:aws:iam::123456789012:role/writer"));
-        if !d.contains_key("accessKeyId") && rng.chance(2) {
-            cov.reach("s3.rolesAnywhere");
-            for (k, v) in roles_anywhere() {
-                d.insert(k.into(), v);
+        // Roles Anywhere signs in in place of a key and quotes no external ID, so it takes the external ID's draw
+        // where no key is drawn.
+        if rng.chance(2) {
+            if d.contains_key("accessKeyId") {
+                cov.reach("s3.externalId");
+                d.insert("externalId".into(), json!("ext-1"));
+            } else {
+                cov.reach("s3.rolesAnywhere");
+                for (k, v) in roles_anywhere() {
+                    d.insert(k.into(), v);
+                }
             }
-        } else if rng.chance(2) {
-            cov.reach("s3.externalId");
-            d.insert("externalId".into(), json!("ext-1"));
         }
         if rng.chance(2) {
             cov.reach("s3.authEndpoint");
@@ -308,7 +311,7 @@ fn draw_sftp(rng: &mut Rng, cov: &mut Reached, target: Target, d: &mut Map<Strin
 /// The breaks of `store`'s access, by the name `break_access` takes.
 pub fn access_breaks(store: Store) -> &'static [&'static str] {
     match store {
-        Store::S3 => &["endpoint", "s3.halfKey", "s3.roleArn", "s3.empty", "s3.rolesAnywhere"],
+        Store::S3 => &["endpoint", "s3.halfKey", "s3.roleArn", "s3.empty"],
         Store::Gcs => &["endpoint"],
         Store::Azure => &[
             "endpoint",
@@ -364,38 +367,6 @@ pub fn break_access(rng: &mut Rng, what: &str, d: &mut Map<String, Value>) -> Op
                 "roleArn" => "roleArn",
                 _ => "externalId",
             })
-        }
-        "s3.rolesAnywhere" => {
-            for k in ["accessKeyId", "secretAccessKey", "externalId"] {
-                d.remove(k);
-            }
-            d.insert("roleArn".into(), json!("arn:aws:iam::123456789012:role/writer"));
-            for (k, v) in roles_anywhere() {
-                d.insert(k.into(), v);
-            }
-            match rng.below(3) {
-                0 => {
-                    let dropped = *rng.pick(&["rolesAnywhereCertificate", "trustAnchorArn", "profileArn"]);
-                    d.remove(dropped);
-                    // The other two are refused for the one missing, each at its own field.
-                    Some(if dropped == "profileArn" {
-                        "profileArn"
-                    } else if dropped == "trustAnchorArn" {
-                        "trustAnchorArn"
-                    } else {
-                        "rolesAnywhereCertificate"
-                    })
-                }
-                1 => {
-                    d.insert("externalId".into(), json!("x"));
-                    Some("externalId")
-                }
-                _ => {
-                    let profile = "arn:aws:rolesanywhere:us-east-1:123456789012:profile/p";
-                    d.insert("trustAnchorArn".into(), json!(profile));
-                    Some("trustAnchorArn")
-                }
-            }
         }
         "azure.account" => {
             set("account", json!(" "));

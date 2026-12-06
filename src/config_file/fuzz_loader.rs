@@ -17,6 +17,56 @@ pub(crate) fn parse(json: &str) -> Value {
     serde_json::from_str(json).unwrap()
 }
 
+/// The fields of an AWS access's IAM Roles Anywhere sign-in, each with the values it is drawn from.
+pub(crate) const ROLES_ANYWHERE: [(&str, Pool); 3] = [
+    (
+        "rolesAnywhereCertificate",
+        &[(r#""worker-1""#, false), (r#"" worker-1 ""#, false), (r#"" ""#, true)],
+    ),
+    (
+        "trustAnchorArn",
+        &[
+            (r#""arn:aws:rolesanywhere:us-west-2:123456789012:trust-anchor/ta""#, false),
+            (r#""arn:aws-cn:rolesanywhere:cn-north-1:123456789012:trust-anchor/ta""#, false),
+            (r#""arn:aws:rolesanywhere:us-west-2:123456789012:profile/p""#, true),
+            (r#""arn:aws:rolesanywhere::123456789012:trust-anchor/ta""#, true),
+            (r#""ta""#, true),
+            (r#"" ""#, true),
+        ],
+    ),
+    (
+        "profileArn",
+        &[
+            (r#""arn:aws:rolesanywhere:us-west-2:123456789012:profile/p""#, false),
+            (r#""""#, true),
+        ],
+    ),
+];
+
+/// Adds to `refused` the fields a Roles Anywhere sign-in refuses: of its own, each `drawn` bad and each left out
+/// when any is drawn; and beside it, a missing `roleArn` and each of `beside` it names, which it takes the place of.
+/// `drawn` pairs each field drawn with whether its value is bad.
+pub(crate) fn refuse_roles_anywhere(
+    drawn: &[(&'static str, bool)],
+    role: bool,
+    beside: &[(&'static str, bool)],
+    refused: &mut BTreeSet<&'static str>,
+) {
+    if drawn.is_empty() {
+        return;
+    }
+    for (field, _) in ROLES_ANYWHERE {
+        if drawn.iter().all(|(d, _)| *d != field) {
+            refused.insert(field);
+        }
+    }
+    refused.extend(drawn.iter().filter(|(_, bad)| *bad).map(|(field, _)| *field));
+    if !role {
+        refused.insert("roleArn");
+    }
+    refused.extend(beside.iter().filter(|(_, named)| *named).map(|(field, _)| *field));
+}
+
 /// Text pasted from up to seven of `pieces`, the fuzzer's own cuts of what breaks its fields' parsers.
 pub(crate) fn random_text(rng: &mut Rng, pieces: &[&str]) -> String {
     (0..rng.below(8)).map(|_| *rng.pick(pieces)).collect()

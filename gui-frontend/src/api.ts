@@ -893,7 +893,7 @@ export interface S3Access {
   region?: string;
   /** An S3-compatible service's address. Absent is AWS. */
   endpoint?: string;
-  /** Where credentials for assuming `roleArn` are obtained. Absent is the region's own. */
+  /** Where `roleArn` is assumed: STS, or IAM Roles Anywhere. Absent is the region's own. */
   authEndpoint?: string;
   /** Both or neither. Neither takes the host's credentials. */
   accessKeyId?: SecretRef;
@@ -901,6 +901,11 @@ export interface S3Access {
   /** A role to assume, for a bucket in another account. */
   roleArn?: string;
   externalId?: string;
+  /** All three or none: the certificate, from Admin -> Certificates, that assumes `roleArn` through IAM Roles
+   * Anywhere in place of an access key, and the trust anchor and profile that admit it. */
+  rolesAnywhereCertificate?: string;
+  trustAnchorArn?: string;
+  profileArn?: string;
 }
 
 /** Where an SFTP server is reached, which server it must be, and how this side signs in, as the SFTP source and

@@ -1887,6 +1887,9 @@ pub(super) fn check_unity_catalog(uc: &UnityCatalogDto, access: &S3AccessDto, wh
         ("secretAccessKey", access.secret_access_key.is_some()),
         ("roleArn", access.role_arn.is_some()),
         ("authEndpoint", access.auth_endpoint.is_some()),
+        ("rolesAnywhereCertificate", access.roles_anywhere_certificate.is_some()),
+        ("trustAnchorArn", access.trust_anchor_arn.is_some()),
+        ("profileArn", access.profile_arn.is_some()),
     ];
     for (field, _) in own.into_iter().filter(|(_, set)| *set) {
         errors.at(field).push(format!(
