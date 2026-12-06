@@ -105,6 +105,8 @@ export type World = {
   certificates: Map<string, Pki>;
   /** For names nothing has used yet. */
   made: number;
+  /** Each Elasticsearch destination's index, which it keeps after it is removed, for a rollback that runs it again. */
+  indexes: Map<string, string>;
   /** The schemas added with fields, whose fields the Elasticsearch view can map. */
   fielded: string[];
   /** When the administrator signed in, the API's own sign-in among them: the leader allows five a minute. */
@@ -148,6 +150,7 @@ export function newWorld(): World {
     held: false,
     change: null,
     closed: false,
+    indexes: new Map(),
     workers: new Map(),
     secrets: new Map(),
     certificates: new Map(),
@@ -775,6 +778,7 @@ const fillAvro: Move = {
 /** Fills the add-destination dialog, opened at its type catalog, as an Elasticsearch destination at the sink,
  * and presses Add. */
 async function addElasticsearch(j: Journey, id: string, index: string) {
+  j.world.indexes.set(id, index);
   const { page, sink } = j;
   await page.getByRole('button', { name: 'Elasticsearch', exact: true }).click();
   const form = page.getByRole('dialog', { name: /new Elasticsearch destination/ });
@@ -877,6 +881,8 @@ const duplicateDestination: Move = {
     await form.getByRole('button', { name: 'Add', exact: true }).click();
     await save(j, unsaved(page));
     world.editing.destinations.push(id);
+    const index = world.indexes.get(original);
+    if (index !== undefined) world.indexes.set(id, index);
     await editingIsSaved(j);
     const on = encodeURIComponent(world.branch!);
     const res = await (await j.truth()).get(`/api/areas/shared?branch=${on}`);
@@ -1292,14 +1298,9 @@ const rowsArrive: Move = {
   run: async (j) => {
     const { page, leader, sink, world } = j;
     const route = flowing(world)[0];
-    // The destination's own index takes the rows, since no move's pipeline names another. A destination keeps the
-    // index it was added with, so main's copy of it, wherever it is now, has it.
-    let index: string | undefined;
-    for (const area of ['shared', 'default', ...world.editing.groups])
-      index ??= (await areaConfig(j, area, 'main')).destinations.find(
-        (d: { id: string }) => d.id === route.to,
-      )?.defaultIndex;
-    if (index === undefined) throw new Error(`main holds no Elasticsearch destination ${route.to}`);
+    // The destination's own index takes the rows, since no move's pipeline names another.
+    const index = route.to === null ? undefined : world.indexes.get(route.to);
+    if (index === undefined) throw new Error(`no Elasticsearch destination ${route.to} was added`);
     const before = sink.byIndex.get(index) ?? 0;
     await goto(page, leader, '#/map');
     const band = page.getByRole('region', { name: 'default', exact: true });
@@ -2862,11 +2863,14 @@ const capture: Move = {
   },
 };
 
-/** The running routes from a metrics source whose pipeline the branch still holds: a capture from its editor's sample
- * menu reads the source on the workers running it. */
+/** The running routes from a metrics source whose source and pipeline the branch still holds: a capture from its
+ * editor's sample menu reads the source on the workers running it. */
 const capturable = (w: World) =>
   w.deploys[w.running].config.routes.filter(
-    (r) => r.source.startsWith('src-') && w.editing.pipelines.includes(r.pipeline),
+    (r) =>
+      r.source.startsWith('src-') &&
+      w.editing.sources.includes(r.source) &&
+      w.editing.pipelines.includes(r.pipeline),
   );
 
 /** Runs a pipeline over a capture of its source without saving it, then saves that input as a sample from the menu
