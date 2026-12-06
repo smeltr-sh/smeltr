@@ -33,7 +33,8 @@
     warning?: string | null;
     /** Offers "none", for a choice that may present nothing. */
     optional?: boolean;
-    /** Marks a choice the save refuses empty (`Field`). */
+    /** Set where the save refuses the picker left empty: the field then shows a `*` after its name and is marked
+     * required to assistive technology, as `Field`'s `required` does. */
     required?: boolean;
     /** The side it is presented from: only a certificate usable from it is offered, since a worker refuses any
      * other. */
