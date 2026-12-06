@@ -445,7 +445,7 @@ fn evolve(
             table.last_column_id,
             table.format_version,
         )
-        .map_err(refused)?;
+        .map_err(|why| IoError::rejected(format!("iceberg table {}: {why}", config.table)))?;
         if !evolution.changed {
             return Ok((loaded, evolution.schema));
         }
@@ -890,20 +890,21 @@ impl IcebergCommitter {
         config: &IcebergDestinationConfig,
         record: &DataType,
         widened: &DataType,
-    ) -> Result<parquet::Schema, String> {
-        let schema = parquet::Schema::route(record)?.with_keys(widened)?;
-        let loaded = (self.catalog.load_table(&self.namespace, &self.table))
-            .map_err(|e| e.to_string())?
-            .ok_or("the table was dropped")?;
+    ) -> Result<parquet::Schema, IoError> {
+        let schema = (parquet::Schema::route(record).and_then(|s| s.with_keys(widened))).map_err(IoError::rejected)?;
+        let loaded = (self.catalog.load_table(&self.namespace, &self.table))?
+            .ok_or_else(|| IoError::transient("the table was dropped"))?;
         if loaded.metadata.table_uuid != self.uuid {
-            return Err("the table was replaced by another of its name; the destination restarts on it".into());
+            return Err(IoError::transient(
+                "the table was replaced by another of its name; the destination restarts on it",
+            ));
         }
-        let (loaded, table) =
-            evolve(&mut self.catalog, &self.subject, config, widened, loaded).map_err(|e| e.to_string())?;
-        self.partition_types = partition_types(&self.spec, &table, &loaded.metadata.schemas)?;
+        let (loaded, table) = evolve(&mut self.catalog, &self.subject, config, widened, loaded)?;
+        self.partition_types =
+            partition_types(&self.spec, &table, &loaded.metadata.schemas).map_err(IoError::rejected)?;
         self.metadata = loaded.metadata;
         self.schema = table;
-        self.file_schema(schema)
+        self.file_schema(schema).map_err(IoError::rejected)
     }
 
     /// Whether a lost commit is in the table as last read.
@@ -1698,7 +1699,7 @@ mod tests {
         let mut committer = committer(&url, &config, &route, &store);
         let widened = DataType::Struct(vec![("a".into(), DataType::Str), ("k".into(), DataType::Variant)], true);
         let why = committer.widen(&config, &route, &widened).unwrap_err();
-        assert!(why.contains('k'), "{why}");
+        assert!(why.message.contains('k'), "{why}");
     }
 
     #[test]

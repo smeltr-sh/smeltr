@@ -981,10 +981,10 @@ fn place(texts: &mut Vec<String>, text: &str) -> usize {
 }
 
 /// The schema of a route's record widened by its keys (`OtherKeys::Each`); Err for a record that writes nothing yet.
-fn schema_of_widened(widened: &DataType) -> Result<row::RowSchema, String> {
+fn schema_of_widened(widened: &DataType) -> Result<row::RowSchema, IoError> {
     match other_keys::writes_nothing(widened) {
-        true => Err(other_keys::NOTHING.to_string()),
-        false => row::RowSchema::of(widened, &OtherKeys::Each),
+        true => Err(IoError::rejected(other_keys::NOTHING)),
+        false => row::RowSchema::of(widened, &OtherKeys::Each).map_err(IoError::rejected),
     }
 }
 
