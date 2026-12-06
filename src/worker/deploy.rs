@@ -560,7 +560,7 @@ pub(crate) fn deploy(
         kafka: Arc::new(crate::io::kafka::Clients::with_fill_queues(thread_limit)),
     };
     let depth = lane_depth(thread_limit, system.topology.sources.len());
-    // Filled as its threads start, so a thread that fails to start stops every one started before it.
+    // The deployment fills as its threads start, so a thread that fails to start stops every thread started before it.
     let mut deployment = Deployment {
         readers: Vec::new(),
         pool: Vec::new(),
@@ -939,7 +939,7 @@ mod tests {
         );
     }
 
-    /// A reader that fails to start stops the readers started before it: none is left running, so none holds the
+    /// A reader that fails to start stops the readers started before it: none keeps running, so none still holds the
     /// runtime's registry.
     #[test]
     fn a_reader_that_fails_to_start_stops_those_started_before_it() {
