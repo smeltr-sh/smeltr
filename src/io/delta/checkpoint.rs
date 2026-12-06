@@ -1134,9 +1134,8 @@ mod tests {
     fn a_checkpoint_is_due_once_a_multiple_of_the_interval_passes_since_the_newest_and_never_at_version_0() {
         let (_, log) = table();
         create(&log, &[], &[]);
-        let base = load(&log);
         let due_at = |config: &[(&str, &str)], checkpointed: Option<i64>, version: i64| {
-            let mut snapshot = base.clone();
+            let mut snapshot = load(&log);
             snapshot.metadata = metadata(config);
             snapshot.checkpoint = checkpointed.map(|version| Checkpoint {
                 version,
