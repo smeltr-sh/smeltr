@@ -118,11 +118,8 @@ pub(crate) fn destination_of<P: Protocol>(
     account: &Arc<crate::memory_bank::MemoryAccount>,
     metrics: crate::metrics::MetricsHandle,
 ) -> HttpDestination<P, HttpTransport> {
-    HttpDestinationBuilder::new(protocol)
-        .with_subject(&d.name)
-        .with_metrics(metrics, d.id)
+    HttpDestinationBuilder::for_destination(protocol, d, metrics)
         .with_max_request_bytes(config.max_request_bytes)
-        .with_stall_after(d.stall_after)
         .with_senders_from(make, config.in_flight, account)
 }
 
