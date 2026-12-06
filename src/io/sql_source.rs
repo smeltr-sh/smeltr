@@ -73,7 +73,6 @@ pub(crate) fn held_whole(held: &DriverGrant, rows: Rows) -> Result<Rows, String>
 
 /// The source's grant, handed to the driver while a statement runs: the source's ledger and the rows the statement
 /// reads are held of the one grant, so a result that could never fit beside the ledger is [`TooLarge`] at once.
-#[derive(Clone)]
 pub struct DriverGrant(Rc<RefCell<Handed>>);
 
 /// What a [`DriverGrant`] carries between the source and the driver's attempts.
@@ -106,13 +105,19 @@ impl DriverGrant {
         DriverGrant::new(account.grant())
     }
 
+    /// Another handle on the same grant, for a driver's attempts. Only the crate's own drivers keep one, and each drops
+    /// it before the driver returns, so the source gets its grant back.
+    pub(crate) fn share(&self) -> DriverGrant {
+        DriverGrant(self.0.clone())
+    }
+
     /// Takes the grant for one attempt at the statement. One attempt runs at a time.
     pub(crate) fn attempt(&self) -> Attempt {
         let mut handed = self.0.borrow_mut();
         let grant = handed.grant.take().expect("one attempt at a time");
         handed.refused = None;
         Attempt {
-            from: self.clone(),
+            from: self.share(),
             base: grant.bytes(),
             grant,
             rows: 0,
