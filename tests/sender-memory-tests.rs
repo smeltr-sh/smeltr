@@ -7,7 +7,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::net::TcpListener;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use smeltr::config_file::load_str;
 use smeltr::io::OwnedRecord;
@@ -129,15 +129,9 @@ fn holds_what_it_is_counted_at(destination: impl Fn(&str) -> String, row: impl F
     let before = kib("VmRSS:");
     std::fs::write("/proc/self/clear_refs", "5").expect("the peak resets");
     d.send(1, &rows).unwrap();
-    let deadline = Instant::now() + ARRIVE_WITHIN;
-    while read.load(Ordering::SeqCst) < SENDERS {
-        assert!(
-            Instant::now() < deadline,
-            "{} of {SENDERS} requests arrived",
-            read.load(Ordering::SeqCst)
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    crate::harness::wait_until(&format!("{SENDERS} requests to arrive"), ARRIVE_WITHIN, || {
+        read.load(Ordering::SeqCst) >= SENDERS
+    });
     let each = (kib("VmHWM:").saturating_sub(before) << 10) / SENDERS;
     // Each sender's own bytes, and its request's share of the copies that its rows' delivery unit takes with them.
     let copies = d

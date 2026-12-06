@@ -220,6 +220,8 @@ num-bigint = "0.4.8"
 # OTLP/HTTP's protobuf bodies, decoded into the few log messages `io::otlp` declares by hand.
 prost = { version = "0.14", default-features = false, features = ["derive", "std"] }
 lettre = { version = "0.11.24", default-features = false, features = ["smtp-transport", "tokio1", "tokio1-rustls", "rustls-no-provider", "rustls-native-certs", "builder"] }
+# The compiler's field tree (`plan::tree::Object`): a copy shares the tree, and a write copies only the path to its key.
+rpds = "1.2.1"
 
 # No `[features]`: every module compiles in every build, and the role a
 # process plays is configuration (`src/bin/smeltr/main.rs`).

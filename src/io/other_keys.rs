@@ -19,13 +19,14 @@
 //! registration for each new key, and a table that keeps every key it was ever sent as a column.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::core::column::DataType;
 use crate::core::variant::{self, Encoded, Value};
 use crate::format::row_value::RowValue;
 use crate::io::OwnedRecord;
 use crate::io::files::{FileRow, Partition, admit_line};
-use crate::io::parquet::at;
+use crate::io::parquet::{OTHER_KEYS, at};
 use crate::plan::config::{OtherKeys, Payload};
 use crate::sync::Mutex;
 
@@ -42,9 +43,13 @@ impl Seen {
         (self.at.iter().find(|(p, _)| p == path)).map_or(&[], |(_, keys)| keys)
     }
 
-    /// Adds `key` at `path`. False where it was seen, or starts with `__`, which is never written.
+    /// Adds `key` at `path`. True if it is new there; false if it was added there already, or is never written: a
+    /// `__` key of the record itself, or one named `OTHER_KEYS`.
     pub(crate) fn add(&mut self, path: &str, key: &str) -> bool {
-        if key.starts_with("__") || self.keys(path).iter().any(|k| k == key) {
+        if (path.is_empty() && crate::plan::tree::is_internal(key))
+            || key == OTHER_KEYS
+            || self.keys(path).iter().any(|k| k == key)
+        {
             return false;
         }
         match self.at.iter_mut().find(|(p, _)| p == path) {
@@ -101,6 +106,9 @@ pub(crate) fn keys_of_variant<'v>(record: &DataType, value: Encoded<'v>, found: 
     walk(record, value, "", found)
 }
 
+/// How long a refused set of new keys stays refused without a new build.
+const RETRY_REFUSED: Duration = Duration::from_secs(5 * 60);
+
 /// A destination's record, widened as keys arrive, and what its writer builds of each widening: a file's schema, a
 /// stream's registered schema. One per record type the destination writes.
 pub(crate) struct Widening<T> {
@@ -110,6 +118,17 @@ pub(crate) struct Widening<T> {
     current: Result<Arc<T>, String>,
     /// How many times it has widened.
     version: usize,
+    /// Each set of new keys a build refused. A row whose new keys include every key of a set is refused again
+    /// without a build until `RETRY_REFUSED` has passed since the refusal, whatever the reason, so the table is asked
+    /// once in that time.
+    refused: Vec<Refusal>,
+}
+
+/// A set of new keys, each by its open struct's path, that a build refused, with why and the time the refusal ends.
+struct Refusal {
+    keys: Vec<(String, String)>,
+    why: String,
+    until: Instant,
 }
 
 impl<T> Widening<T> {
@@ -121,6 +140,7 @@ impl<T> Widening<T> {
             record: record.clone(),
             seen,
             version: 0,
+            refused: Vec::new(),
         }
     }
 
@@ -131,21 +151,39 @@ impl<T> Widening<T> {
 
     /// What a row whose other keys are `keys`, each by its open struct's path, is written with: the current schema, or
     /// one built by `build` from the record widened by the keys not seen before. Err is why the row is refused: the
-    /// record widened by its keys cannot be written, and the keys are not kept.
+    /// record widened by its keys cannot be written; its new keys are not added, and are refused again without a build
+    /// until `RETRY_REFUSED` has passed (`refused`).
     pub(crate) fn take<'k>(
         &mut self,
         keys: impl IntoIterator<Item = (&'k str, &'k str)>,
         build: impl FnOnce(&DataType) -> Result<T, String>,
     ) -> Result<(usize, Arc<T>), String> {
         let mut seen = self.seen.clone();
-        let mut new = false;
+        let mut new = Vec::new();
         for (path, key) in keys {
-            new |= seen.add(path, key);
+            if seen.add(path, key) {
+                new.push((path.to_string(), key.to_string()));
+            }
         }
-        if !new {
+        if new.is_empty() {
             return self.current();
         }
-        let schema = Arc::new(build(&widened(&self.record, &seen))?);
+        let now = Instant::now();
+        self.refused.retain(|r| now < r.until);
+        if let Some(r) = (self.refused.iter()).find(|r| r.keys.iter().all(|k| new.contains(k))) {
+            return Err(r.why.clone());
+        }
+        let schema = match build(&widened(&self.record, &seen)) {
+            Ok(schema) => Arc::new(schema),
+            Err(why) => {
+                self.refused.push(Refusal {
+                    keys: new,
+                    why: why.clone(),
+                    until: now + RETRY_REFUSED,
+                });
+                return Err(why);
+            }
+        };
         self.seen = seen;
         self.current = Ok(schema.clone());
         self.version += 1;
@@ -371,14 +409,29 @@ mod tests {
         assert!(seen.add("", "b"));
         assert!(!seen.add("", "z"));
         assert!(!seen.add("", "__hidden"));
+        assert!(!seen.add("o", OTHER_KEYS));
         assert!(seen.add("o", "m"));
+        assert!(
+            seen.add("o", "__trace"),
+            "below the record itself, a `__` key is a key like any other"
+        );
         assert!(seen.add("l[]", "e"));
         assert_eq!(
             widened(&record, &seen),
             st(
                 &[
                     ("a", DataType::Str),
-                    ("o", st(&[("k", DataType::I64), ("m", DataType::Variant)], true)),
+                    (
+                        "o",
+                        st(
+                            &[
+                                ("k", DataType::I64),
+                                ("m", DataType::Variant),
+                                ("__trace", DataType::Variant)
+                            ],
+                            true,
+                        ),
+                    ),
                     ("l", DataType::Array(Box::new(st(&[("e", DataType::Variant)], true)))),
                     ("z", DataType::Variant),
                     ("b", DataType::Variant),
@@ -409,8 +462,9 @@ mod tests {
         assert_eq!(found, [("", "z"), ("o", "m"), ("l[]", "e"), ("l[]", "f")]);
     }
 
+    /// A refused key is refused again without a build, alone or with other new keys, until `RETRY_REFUSED` has passed.
     #[test]
-    fn a_widening_builds_once_for_each_new_key_and_keeps_none_it_could_not_build() {
+    fn a_widening_builds_each_new_key_once_and_a_refused_key_is_built_again_only_after_the_retry_time() {
         let record = st(&[("a", DataType::Str)], true);
         let built = std::cell::Cell::new(0);
         let build = |ty: &DataType| {
@@ -432,5 +486,15 @@ mod tests {
         assert_eq!(widening.current().unwrap().0, 1);
         assert_eq!(widening.take([("", "y"), ("", "z")], build).unwrap().0, 2);
         assert_eq!(built.get(), 4);
+        assert_eq!(widening.take([("", "bad")], build), Err("no".to_string()));
+        assert_eq!(widening.take([("", "x"), ("", "bad")], build), Err("no".to_string()));
+        assert_eq!(built.get(), 4, "a refused key is not built again");
+        widening.refused[0].until = Instant::now();
+        assert_eq!(widening.take([("", "bad")], build), Err("no".to_string()));
+        assert_eq!(
+            built.get(),
+            5,
+            "a refused key is built again once the retry time has passed"
+        );
     }
 }
