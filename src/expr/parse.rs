@@ -1659,7 +1659,7 @@ impl<'s> Parser<'s> {
                 // `tags[0]["geo"]["city"]`.
                 if self.peek() != &Token::Punct(Punct::LParen) {
                     let span = e.span.join(name_span);
-                    // The wrap above counted the first segment.
+                    // The `lower(1)` above counted the first segment; this counts the rest.
                     self.lower(u32::try_from(name.split('.').count() - 1).unwrap_or(u32::MAX))?;
                     for segment in name.split('.') {
                         let index = Expr::new(name_span, ExprKind::Literal(Value::Str(segment.to_string())));
