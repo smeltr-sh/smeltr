@@ -149,10 +149,9 @@
     or <code>move</code> only the holder remembers it, so a restart or a new holder hands it out again.
   </p>
   <p>
-    <code>start</code> says what the first listing reads. <code>everything</code> reads every blob
-    it finds. <code>new</code> records every blob it finds as read and reads only what arrives or
-    changes after it; it needs <code>afterCommit</code> <code>keep</code>, since only the ledger
-    remembers what was skipped.
+    <code>start</code> says what the source reads first. <code>everything</code> reads every blob
+    its first listing finds. <code>new</code> reads only blobs that arrive or change after the source
+    first starts. After a restart, it also reads those that arrived while it was stopped.
   </p>
   <p>
     The source's progress belongs to its name and to its storage account, container and prefix.

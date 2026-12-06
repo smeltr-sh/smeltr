@@ -109,9 +109,8 @@
   </ul>
   <p>
     <code>start</code> says what the source reads first. <code>everything</code> reads every object
-    its first listing finds. <code>new</code> records what its first listing finds in the ledger as
-    read, and reads only objects that arrive or change after it; it needs
-    <code>afterCommit</code> <code>keep</code>, the only setting that keeps a ledger.
+    its first listing finds. <code>new</code> reads only objects that arrive or change after the source
+    first starts. After a restart, it also reads those that arrived while it was stopped.
   </p>
   <p>
     The source's progress belongs to its name and to its bucket and prefix. Renamed, or pointed at
@@ -147,7 +146,7 @@
       Check that the object's key starts with <code>prefix</code>, which does not start with
       <code>/</code>. Check the worker log for a listing that fails, and that the credentials allow
       <code>s3:ListBucket</code>. With <code>start</code> <code>new</code>, the source does not read
-      an object already there at the first listing until it changes.
+      an object already there when it first started until it changes.
     </dd>
     <dt><strong>The worker column is empty</strong></dt>
     <dd>

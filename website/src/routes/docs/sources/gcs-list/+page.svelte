@@ -114,9 +114,9 @@
     or moves an empty object unread.
   </p>
   <p>
-    <code>start</code> <code>everything</code> reads every object the first listing finds.
-    <code>new</code> records the first listing as read and reads only what arrives or changes after
-    it, so it needs <code>keep</code>.
+    <code>start</code> says what the source reads first. <code>everything</code> reads every object
+    its first listing finds. <code>new</code> reads only objects that arrive or change after the source
+    first starts. After a restart, it also reads those that arrived while it was stopped.
   </p>
   <p>
     The source's progress belongs to its name and to its bucket and prefix. Renamed, or pointed at
@@ -147,8 +147,8 @@
     <dt><strong>Nothing arrives</strong></dt>
     <dd>
       Check that the object's name starts with <code>prefix</code>, and that the poll interval has
-      passed. With <code>start</code> <code>new</code>, the source does not read what was there at
-      the first listing until it changes. The worker log of the holder says why a listing failed,
+      passed. With <code>start</code> <code>new</code>, the source does not read what was there when
+      it first started until it changes. The worker log of the holder says why a listing failed,
       such as a missing role.
     </dd>
     <dt><strong>The worker column is empty</strong></dt>

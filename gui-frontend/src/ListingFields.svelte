@@ -11,11 +11,6 @@
 <script module lang="ts">
   import { LIMITS, type AfterCommit, type ListingSettings, type ListStart } from './api';
 
-  /** `new` only beside `keep`: only the ledger `keep` writes records the first listing as read. */
-  export function canStartNew(d: ListingSettings): boolean {
-    return (d.afterCommit ?? 'keep') === 'keep';
-  }
-
   /** `move` only beside a prefix: every key is under an empty one, so a moved key would be listed again. The load
    * drops a leading `/`, so `/` is empty too. */
   export function canMove(d: ListingSettings): boolean {
@@ -29,12 +24,11 @@
   }
 
   /** Sets what happens after commit, and unsets what the load refuses beside it: a move prefix with anything but
-   * `move`, and `new` with anything but `keep`. */
+   * `move`. */
   export function setAfterCommit(d: ListingSettings, after: AfterCommit) {
     if (after === 'keep') delete d.afterCommit;
     else d.afterCommit = after;
     if (after !== 'move') delete d.movePrefix;
-    if (!canStartNew(d)) delete d.start;
   }
 
   /** For the Advanced header's marker: whether the half under Advanced is set off its default. */
@@ -120,15 +114,16 @@
   {/if}
   <Field field="start" label="start at">
     {#snippet help()}
-      What it reads first: <code>everything</code> its first listing finds, or only what arrives
-      after it, <code>new</code>. <code>new</code> needs after commit <code>keep</code>.
+      What it reads first: <code>everything</code> its first listing finds, or only what arrives or
+      changes after the source first starts, <code>new</code>. A restart reads what arrived while
+      the source was down.
     {/snippet}
     <select
       value={value.start ?? 'everything'}
       onchange={(e) => setStart(value, e.currentTarget.value as ListStart)}
     >
       <option value="everything">everything</option>
-      <option value="new" disabled={!canStartNew(value)}>new</option>
+      <option value="new">new</option>
     </select>
   </Field>
 {:else}
