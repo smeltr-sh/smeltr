@@ -218,6 +218,7 @@ mod tests {
             "batch_wait",
             "columns",
             "csv",
+            "forms",
             "gzip",
             "line_breaker",
             "lines",
