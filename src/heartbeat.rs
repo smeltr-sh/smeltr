@@ -2653,8 +2653,8 @@ mod tests {
             SqlVerdict::Unknown(_)
         ));
         assert_eq!(
-            serde_json::to_string(&serde_json::from_str::<SqlVerdict>(verdict).unwrap()).unwrap(),
-            verdict
+            serde_json::to_value(serde_json::from_str::<SqlVerdict>(verdict).unwrap()).unwrap(),
+            serde_json::from_str::<serde_json::Value>(verdict).unwrap()
         );
 
         assert_eq!(
