@@ -190,7 +190,8 @@ impl Resource {
 pub(crate) fn region_of(arn: &str, of: Resource) -> Option<&str> {
     let arn = super::arn::Arn::read(arn.trim())?;
     let named = arn.resource.strip_prefix("alias/").unwrap_or(arn.resource);
-    let is_of = named.strip_prefix(of.kind()).is_some_and(|id| id.starts_with('/'));
+    let id = named.strip_prefix(of.kind()).and_then(|rest| rest.strip_prefix('/'));
+    let is_of = id.is_some_and(|id| !id.is_empty());
     (arn.service == "rolesanywhere" && !arn.region.is_empty() && is_of).then_some(arn.region)
 }
 
@@ -461,6 +462,8 @@ mod tests {
             ),
             ("arn:aws:rolesanywhere:us-east-1:1:alias/profile/p", TrustAnchor, None),
             ("arn:aws:rolesanywhere:us-east-1:1:trust-anchors/x", TrustAnchor, None),
+            ("arn:aws:rolesanywhere:us-east-1:1:trust-anchor/", TrustAnchor, None),
+            ("arn:aws:rolesanywhere:us-east-1:1:alias/profile/", Profile, None),
             (ROLE.profile_arn, TrustAnchor, None),
             (ROLE.profile_arn, Profile, Some("eu-west-2")),
             (
