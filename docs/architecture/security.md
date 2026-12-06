@@ -114,9 +114,9 @@ first refresh when the provider refuses, when the fresh ID token no longer
 names a group that gives a role, or when OIDC is turned off or is configured
 with another provider or client. Only a person holding a group that gives
 some role is let in; anyone else who can sign up at the provider would
-otherwise hold a session that gives nothing. A refused sign-in is logged with the groups the provider sent,
-since those are the names a role's groups must match before anybody has been
-let in. The sign-in is the authorization code
+otherwise hold a session that gives nothing. A refused sign-in is logged
+with the groups the provider sent, since those are the names a role's groups
+must match before anybody has been let in. The sign-in is the authorization code
 flow with PKCE, bound to the browser that started it, and the ID token's
 signature is checked in the module that performs all the leader's other
 cryptography.
