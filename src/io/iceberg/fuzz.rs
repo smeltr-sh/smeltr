@@ -59,6 +59,9 @@ use crate::plan::config::OtherKeys;
 const SEEDS: std::ops::Range<u64> = 1..241;
 
 /// What a run must reach over its seeds.
+/// A file interval short enough that a table takes a commit while batches are still coming.
+const SHORT_INTERVAL: Duration = Duration::from_millis(20);
+
 const COVERED: &[&str] = &[
     "open record, other keys Column(\"rest\")",
     "open record, other keys Column(\"extra\")",
@@ -156,6 +159,8 @@ const COVERED: &[&str] = &[
     "fault Late",
     "fault Dropped",
     "fault Refused",
+    "manifests merged",
+    "manifest merging off",
 ];
 
 /// The types of a column the earlier table has and the record lacks.
@@ -653,12 +658,14 @@ fn delivered(record: &DataType, leaves: &[(String, &str)], rows: &[Option<BTreeM
         .collect()
 }
 
-/// Hands `batches` to `d` as egress would, and waits until every one has landed. Answers the rows refused, by batch.
+/// Hands `batches` to `d` as egress would, each delivered before the next when `commit_each`, and waits until every one
+/// is delivered. Returns the rows refused, by batch.
 fn drive(
     d: &mut dyn Destination,
     record: &DataType,
     leaves: &[(String, &str)],
     batches: &[Batch],
+    commit_each: bool,
 ) -> Result<BTreeMap<u64, Vec<usize>>, String> {
     let mut refused: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
     let mut waiting = Vec::new();
@@ -681,6 +688,14 @@ fn drive(
         waiting.push(batch.id);
         let done = d.poll_completions().map_err(|e| format!("not landed: {e:?}"))?;
         take(done, &mut waiting, &mut refused);
+        while commit_each && !waiting.is_empty() {
+            if Instant::now() > deadline {
+                return Err(format!("batch {} never landed", batch.id));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            let done = d.poll_completions().map_err(|e| format!("not landed: {e:?}"))?;
+            take(done, &mut waiting, &mut refused);
+        }
     }
     d.finish();
     while !waiting.is_empty() {
@@ -875,6 +890,29 @@ fn written_as_asked(bytes: &[u8], properties: &BTreeMap<String, String>) -> Resu
     Ok(())
 }
 
+/// Err when the table's manifests were merged though its properties turn merging off. A merged manifest carries the
+/// files of the manifests it replaced as existing.
+fn merged_as_asked(table: &TableMetadata, objects: &[(String, Vec<u8>)], reached: &mut Vec<String>) -> Result<(), String> {
+    let Some(snapshot) = table.current_snapshot() else {
+        return Ok(());
+    };
+    let bytes = (objects.iter())
+        .find(|(uri, _)| *uri == snapshot.manifest_list)
+        .ok_or(format!("{} is not in the bucket", snapshot.manifest_list))?;
+    let merged = manifest::read_manifest_list(&bytes.1)?
+        .iter()
+        .any(|m| m.existing_files_count.is_some_and(|n| n > 0));
+    let off = table.properties.get("commit.manifest-merge.enabled").is_some_and(|v| v == "false");
+    match (merged, off) {
+        (true, true) => Err("the table's manifests were merged, and its properties turn merging off".into()),
+        (true, false) => {
+            reached.push("manifests merged".into());
+            Ok(())
+        }
+        (false, _) => Ok(()),
+    }
+}
+
 fn check_table(
     fake: &Arc<Mutex<Fake>>,
     store: &Arc<InMemory>,
@@ -895,8 +933,10 @@ fn check_table(
         }
         Ok::<_, object_store::Error>(objects)
     });
+    let objects = objects.map_err(|e| e.to_string())?;
+    merged_as_asked(&table, &objects, reached)?;
     let metadata = serde_json::to_value(&table).map_err(|e| e.to_string())?;
-    let read = read_back::read(&metadata, objects.map_err(|e| e.to_string())?)?;
+    let read = read_back::read(&metadata, objects)?;
     for gap in &read.gaps {
         reached.push(format!("iceberg gap {gap:?}"));
     }
@@ -1162,11 +1202,11 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     // a draw, so the seeds' other draws stay as they were.
     let file_interval = if seed.is_multiple_of(5) {
         reached.push("file interval short".into());
-        Duration::from_millis(20)
+        SHORT_INTERVAL
     } else {
         Duration::from_secs(60)
     };
-    let config = IcebergDestinationConfig {
+    let mut config = IcebergDestinationConfig {
         other_keys,
         catalog: url.clone(),
         warehouse,
@@ -1180,7 +1220,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         max_object_bytes,
         file_interval,
     };
-    let d = DestinationConfig {
+    let mut d = DestinationConfig {
         id: crate::core::id::DestId::new(0),
         name: "d".into(),
         kind: crate::io::settings::DestinationKind::Iceberg(config.clone()),
@@ -1198,6 +1238,8 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     let mut lacked: Vec<(i32, Held)> = Vec::new();
     let mut version_3 = false;
     let existing = rng.chance(3);
+    // Whether each batch gets a commit of its own, so the table has the manifests a merge takes.
+    let mut commit_each = false;
     if existing {
         reached.push("existing table".into());
         let mut earlier: Vec<(&str, &str)> = columns.iter().copied().filter(|_| rng.chance(2)).collect();
@@ -1408,6 +1450,20 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
                 reached.push("table bloom filter".into());
             }
         }
+        // As another engine set it: the number of small manifests that triggers a merge, low enough for a seed's commits
+        // to reach it.
+        if rng.chance(2) {
+            let mut fake = fake.lock();
+            let table = fake.table.as_mut().ok_or("the earlier table was not made")?;
+            let min_count = 2 + rng.below(3);
+            table.properties.insert("commit.manifest.min-count-to-merge".into(), min_count.to_string());
+            // Merging off with a count that would merge, so only the switch keeps the manifests unmerged.
+            if rng.chance(4) {
+                table.properties.insert("commit.manifest-merge.enabled".into(), "false".into());
+                reached.push("manifest merging off".into());
+            }
+            commit_each = true;
+        }
     } else {
         reached.push("new table".into());
     }
@@ -1429,6 +1485,10 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         .collect();
     fake.lock().faults = faults.clone();
 
+    if commit_each {
+        config.file_interval = SHORT_INTERVAL;
+        d.kind = crate::io::settings::DestinationKind::Iceberg(config.clone());
+    }
     let writers = if rng.chance(3) { 2 } else { 1 };
     let mut built = Vec::new();
     for _ in 0..writers {
@@ -1532,7 +1592,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         let handles: Vec<_> = (built.into_iter().zip(&plans))
             .map(|(mut d, batches)| {
                 let (record, leaves) = (&record, &leaves);
-                scope.spawn(move || drive(&mut d, record, leaves, batches))
+                scope.spawn(move || drive(&mut d, record, leaves, batches, commit_each))
             })
             .collect();
         handles
