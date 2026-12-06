@@ -904,7 +904,6 @@ fn a_destination_capture_carries_the_row_s_internal_fields() {
     let batch = &report.batches[0];
     let column = |name: &str| batch.column(name).unwrap_or_else(|| panic!("no {name}: {report:?}"));
     assert_eq!(batch.rows[0].values[column("__source.topic")], serde_json::json!("t"));
-    assert_eq!(batch.column("__live"), None, "true on every row sent: {report:?}");
 }
 
 /// A transform thread copies no more than a capture's bytes still hold, whatever its count allows.

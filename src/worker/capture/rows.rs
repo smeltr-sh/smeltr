@@ -184,17 +184,13 @@ fn written_fields(record: &DataType) -> Vec<(Entry, DataType)> {
 }
 
 /// Every `__` field a pipeline's plan holds at its end, as a column with the slot that holds it: its `__source` fields
-/// and any `__destination` field it set. Not `__live`, which is true on every row a destination is sent, and not a name
-/// in `DESTINATION_COLUMNS`, which a destination capture fills with what the row was actually given.
+/// and any `__destination` field it set. Not a name in `DESTINATION_COLUMNS`, which a destination capture fills with
+/// what the row was actually given.
 fn internal_columns(plan: &crate::plan::compile::Plan) -> Vec<(CaptureColumn, crate::core::id::SlotId)> {
     plan.tree
         .leaves()
         .into_iter()
-        .filter(|(name, _)| {
-            name.starts_with("__")
-                && name != "__live"
-                && !crate::heartbeat::DESTINATION_COLUMNS.contains(&name.as_str())
-        })
+        .filter(|(name, _)| name.starts_with("__") && !crate::heartbeat::DESTINATION_COLUMNS.contains(&name.as_str()))
         .map(|(name, slot)| {
             let ty = plan.slot_layout[slot].spell();
             (CaptureColumn { name, ty }, slot)

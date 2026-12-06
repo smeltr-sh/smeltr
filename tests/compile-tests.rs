@@ -398,13 +398,13 @@ fn declared_types_survive_into_the_slot_layout() {
     assert_eq!(port.ty, DataType::I64);
 }
 
-/// Ingest writes the reserved slots and the source's fields by position, so the plan must bind each name where ingest
+/// Ingest writes the prefix and the source's fields by position, so the plan must bind each name where ingest
 /// writes it: source field `i` at `RAW_SLOTS + i`.
 #[test]
-fn reserved_slots_come_first_then_the_sources_own_fields() {
+fn the_prefix_comes_first_then_the_sources_own_fields() {
     use smeltr::core::batch::{RAW_SLOTS, SLOT_LIVE, SLOT_RAW, raw_layout};
     let p = ok(vec![json("")]);
-    assert_eq!(p.provenance[SLOT_LIVE].name, "__live");
+    assert_eq!(p.provenance[SLOT_LIVE].name, "<live>");
     assert_eq!(p.provenance[SLOT_RAW].name, "_raw");
     assert_eq!(p.slot_layout.as_slice()[..RAW_SLOTS], raw_layout()[..]);
     for (i, (name, ty)) in smeltr::plan::fields::SourceMeta::KAFKA

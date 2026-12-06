@@ -2,7 +2,7 @@
 //! `Plan` type.
 //!
 //! Conditionals are predication, not control flow. A guard is a Bool column; an `Eval` of `x` under it compiles to `x'
-//! = guard ? f(y) : x`, a `Drop` to `live' = live && !(c && guard)`, and a `Parser`'s declared fields the same way an
+//! = guard ? f(y) : x`, a `drop()` to a `Leave` of the rows `c && guard` selects, and a `Parser`'s declared fields the same way an
 //! `Eval` assignment's are -- parsed unconditionally into fresh slots, then blended into each name's prior value.
 //! `Unroll` is a compile error inside a conditional: it changes how many rows there are, and a row the guard does not
 //! take has no element.
@@ -67,7 +67,7 @@ pub(crate) fn ingest_fields(meta: &SourceMeta) -> Vec<(Place, DataType)> {
 /// `core::batch`'s prefix names, in slot order. The array length is `PREFIX_SLOTS`, so the prefix and its layout
 /// cannot drift.
 fn prefix_names() -> impl Iterator<Item = (&'static str, DataType)> {
-    const NAMES: [&str; crate::core::batch::PREFIX_SLOTS] = ["__live"];
+    const NAMES: [&str; crate::core::batch::PREFIX_SLOTS] = ["<live>"];
     NAMES.into_iter().zip(crate::core::batch::prefix_layout())
 }
 
@@ -89,17 +89,13 @@ pub struct Instr {
     /// reader set `reuse` rests on; a slot liveness did not see read is already a slot it would hand away.
     pub constant_ok: bool,
     pub function: FunctionId,
-    /// The pipeline's mask, `SLOT_LIVE`. A row dropped before the instruction takes no step, so a kernel visits only
-    /// the rows this keeps, and what the instruction raises on any other row is retracted
-    /// (`plan::exec::retract_masked`). `None` in a loop's body, whose rows are its wave's.
-    pub(crate) live: Option<SlotId>,
 }
 
 impl Instr {
     /// Every slot this instruction reads from the batch it runs on, its guard included, a slot possibly more than
     /// once. A loop's body runs on the loop's wave, so what it reads counts here, less the slots the loop fills itself.
     fn reads(&self, f: &mut impl FnMut(SlotId)) {
-        self.guard.iter().chain(&self.live).copied().for_each(&mut *f);
+        self.guard.iter().copied().for_each(&mut *f);
         match &self.op {
             Op::Eval { ir } => walk_slots(ir, f),
             Op::Call { input, guard, call, .. } => {
@@ -723,16 +719,8 @@ pub fn compile(p: &PipelineConfig, meta: &SourceMeta) -> Result<Plan, Vec<Compil
     // them comes twice.
     let mut seen = HashSet::new();
     plan.warnings.retain(|w| seen.insert((w.function, w.message.clone())));
-    stamp_live(&mut plan);
     liveness(&mut plan);
     Ok(plan)
-}
-
-/// Sets each top-level instruction's `Instr::live` to the pipeline's mask.
-fn stamp_live(plan: &mut Plan) {
-    for instr in &mut plan.instrs {
-        instr.live = Some(SLOT_LIVE);
-    }
 }
 
 /// What a `while`'s condition is called where it is not a `bool`.
@@ -1365,7 +1353,6 @@ impl Compiler<'_> {
             guard: None,
             reuse: None,
             constant_ok: false,
-            live: None,
             function: id,
         });
         self.hoisted.insert(out, depth);
@@ -1615,7 +1602,6 @@ impl Compiler<'_> {
             guard: None,
             reuse: None,
             constant_ok: false,
-            live: None,
             function,
         });
     }
@@ -1686,7 +1672,6 @@ impl Compiler<'_> {
             guard: reach,
             reuse: None,
             constant_ok: false,
-            live: None,
             function: f,
         });
     }
@@ -3222,8 +3207,8 @@ impl Compiler<'_> {
         self.end(mask, id);
     }
 
-    /// `break`, `continue` or an inlined `return`: the rows `here`'s guard selects leave every region out to the
-    /// nearest `to`.
+    /// `drop()`, `break`, `continue` or an inlined `return`: the rows `here`'s guard selects leave every region out to
+    /// the nearest `to`.
     fn leave(&mut self, to: Region, here: Here) {
         let Here { guard, id } = here;
         match guard {
@@ -3824,16 +3809,16 @@ impl Compiler<'_> {
                 clear.push(slot);
             }
         }
-        // A slot no name holds, nor a local hides, is dead, so no row copies it: a staging slot a parse wrote, a
-        // temporary. The pipeline's mask is the one other slot every row keeps.
-        let live: HashSet<SlotId> = places
+        // A slot past the prefix that no name holds, nor a local hides, is dead, so no row copies it: a staging slot a
+        // parse wrote, a temporary.
+        let held: HashSet<SlotId> = places
             .iter()
             .map(|(_, s)| *s)
             .chain(self.syms.hidden_slots())
             .chain(clear.iter().copied())
-            .chain([SLOT_LIVE])
             .collect();
-        clear.extend((0..out_slot.index()).map(SlotId::at).filter(|s| !live.contains(s)));
+        let past_prefix = crate::core::batch::PREFIX_SLOTS..out_slot.index();
+        clear.extend(past_prefix.map(SlotId::at).filter(|s| !held.contains(s)));
         self.emit(
             Op::Unroll {
                 array: array_slot,
@@ -4108,7 +4093,6 @@ impl Compiler<'_> {
             guard,
             reuse: None,
             constant_ok: false,
-            live: None,
             function: id,
         });
     }
@@ -4202,7 +4186,6 @@ impl Compiler<'_> {
                     guard,
                     reuse: None,
                     constant_ok: false,
-                    live: None,
                     function: id,
                 });
             }
@@ -4260,7 +4243,6 @@ impl Compiler<'_> {
             guard,
             reuse: None,
             constant_ok: false,
-            live: None,
             function: id,
         });
         true
@@ -5218,8 +5200,8 @@ mod tests {
         }
     }
 
-    /// The pipeline's mask is the runtime's own: a pipeline's `__live` is an ordinary field, so it drops no row and
-    /// keeps a literal as its value.
+    /// The pipeline's mask is the runtime's own: a pipeline's `__live` is an ordinary field, so it drops no row,
+    /// keeps a literal as its value, and is not there to read until a step writes it.
     #[test]
     fn a_pipelines_own_live_is_an_ordinary_field() {
         for body in [
@@ -5239,6 +5221,11 @@ mod tests {
             assert_eq!(crate::core::bits::popcount(live.values), 2, "{body}: every row stays");
             batch.reclaim(&mut pool);
         }
+        let unbound = compile(&code_pipeline("if (!__live) { drop(); }"), &SourceMeta::KAFKA).unwrap_err();
+        assert!(
+            unbound.iter().any(|e| e.message == "`__live` is not a field"),
+            "{unbound:?}"
+        );
         let plan = compile(&code_pipeline("__live = true"), &SourceMeta::KAFKA).unwrap();
         let mut pool = BufferPool::new();
         let (_, batch) = run_rows(&plan, 2, &mut pool);

@@ -114,12 +114,13 @@ record's.
 
 ## Regions
 
-A block a row can leave early is a region: an `if` branch, a loop and each
-of its trips, an inlined function's body, a `try`. A region's guard is a
-mask of the rows still in it. Leaving clears a row's bit in every region
-from the innermost out to the one it leaves: `continue` the trip, `break`
-the loop, `return` the body, and a failure the nearest `try` with a
-`catch`, or with none the outermost `try`. A row that left blends its prior
+A block a row can leave early is a region: the pipeline, an `if` branch, a
+loop and each of its trips, an inlined function's body, a `try`. A region's
+guard is a mask of the rows still in it; the pipeline's is the liveness
+mask, which no name in a pipeline reaches. Leaving clears a row's bit in
+every region from the innermost out to the one it leaves: `drop()` the
+pipeline, `continue` the trip, `break` the loop, `return` the body, and a
+failure the nearest `try` with a `catch`, or with none the outermost `try`. A row that left blends its prior
 value for every later write, as a row the guard never took does. A
 `finally` runs on every row that entered its `try`. A `while` tests its
 condition before the loop and at the end of each trip, outside the trip, so
@@ -134,7 +135,7 @@ begin with them: the liveness mask, then the record, then the kind's
 
 ```mermaid
 flowchart LR
-  live["__live"] --> record["the record: _raw, or one field per typed column"] --> meta["__source fields"] --> rest["what the pipeline writes"]
+  live["the liveness mask"] --> record["the record: _raw, or one field per typed column"] --> meta["__source fields"] --> rest["what the pipeline writes"]
 ```
 
 Every source hands each poll's records as one chunk of columns, and each

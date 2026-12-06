@@ -124,8 +124,7 @@ impl SourceMeta {
                 }
             }
         }
-        // `__live` is the one name a pipeline cannot take a value of from its input: the engine primes it.
-        let meta = SourceMeta::NONE.declare(record, |key| key != "__live")?;
+        let meta = SourceMeta::NONE.declare(record, true)?;
         Ok(if open { meta.opened() } else { meta })
     }
 

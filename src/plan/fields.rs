@@ -548,13 +548,13 @@ impl SourceMeta {
     pub const NONE: SourceMeta = SourceMeta::new("", PAYLOAD_RECORD, &[(SOURCE_BYTES, DataType::Bytes)]);
 
     /// This meta with `record` as its record's fields in place of `_raw`, and without `__source.bytes`. A field's name is a path, as a pipeline
-    /// writes one (`user.name`, `labels["a.b"]`). Err for no fields, a name the engine keeps for itself (`__live`,
-    /// `__source`), or two names where one is the other or holds it: each would take a slot another reads.
+    /// writes one (`user.name`, `labels["a.b"]`). Err for no fields, a name starting with `__`, which the engine keeps
+    /// for itself (`__source`), or two names where one is the other or holds it: each would take a slot another reads.
     pub fn declaring(self, record: Vec<(String, DataType)>) -> Result<SourceMeta, String> {
         if record.is_empty() {
             return Err("a source that declares its record declares at least one field".into());
         }
-        self.declare(record, |_| false)
+        self.declare(record, false)
     }
 
     /// This meta reading each payload as Avro into `record`, open (`opened`). It may declare no field, and keeps
@@ -564,7 +564,7 @@ impl SourceMeta {
         Ok(SourceMeta {
             source,
             format: Format::Avro,
-            ..self.declare(record, |_| false)?.opened()
+            ..self.declare(record, false)?.opened()
         })
     }
 
@@ -577,19 +577,15 @@ impl SourceMeta {
         self
     }
 
-    /// `declaring`, allowing a field under an internal key where `internal` says so. A field declared as an object is
+    /// `declaring`, allowing a field under an internal key where `internal`. A field declared as an object is
     /// its leaves, each a field of the record, and the object's unclaimed fields where it is open (Language).
-    pub(crate) fn declare(
-        self,
-        record: Vec<(String, DataType)>,
-        internal: fn(&str) -> bool,
-    ) -> Result<SourceMeta, String> {
+    pub(crate) fn declare(self, record: Vec<(String, DataType)>, internal: bool) -> Result<SourceMeta, String> {
         use crate::plan::tree;
         let mut fields: Vec<(Entry, DataType)> = Vec::with_capacity(record.len());
         // Each field's place, by its keys, and the name it was declared under.
         let mut places: Vec<(Vec<String>, bool, &str)> = Vec::with_capacity(record.len());
         for (name, ty) in &record {
-            let unfit = |key: &std::borrow::Cow<str>| key.is_empty() || tree::is_internal(key) && !internal(key);
+            let unfit = |key: &std::borrow::Cow<str>| key.is_empty() || tree::is_internal(key) && !internal;
             if tree::unclaimed_object(name).is_some() || tree::segments(name).next().is_none_or(|key| unfit(&key)) {
                 return Err(format!("`{name}` is not a name a record field can take"));
             }
