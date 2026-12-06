@@ -400,20 +400,36 @@ impl Objects {
         refs.filter(|r| r.name() == from).for_each(|r| *r = to.clone());
     }
 
-    /// Points every reference to certificate `from` at `to`.
+    /// Points every reference to certificate `from` at `to`, in the fields that `certificates` lists for each source
+    /// and destination.
     pub fn match_certificate(&mut self, from: &str, to: &str) {
-        let renamed = |key: Option<&str>, name: &mut String| {
-            if matches!(key, Some("certificate" | "rolesAnywhereCertificate")) && name == from {
-                *name = to.to_string();
-            }
-        };
         for s in &mut self.file.sources {
-            *s = strings_rewritten(s, renamed);
+            let fields = s.certificates();
+            *s = certificate_renamed(s, fields, from, to);
         }
         for d in &mut self.file.destinations {
-            *d = strings_rewritten(d, renamed);
+            let fields = d.certificates();
+            *d = certificate_renamed(d, fields, from, to);
         }
     }
+}
+
+/// `item` with certificate `from` renamed `to` in each of `fields` whose certificate name is `from`.
+fn certificate_renamed<T: Serialize + serde::de::DeserializeOwned>(
+    item: &T,
+    fields: Vec<(&'static str, String)>,
+    from: &str,
+    to: &str,
+) -> T {
+    let naming: Vec<&str> = (fields.into_iter())
+        .filter(|(_, name)| name == from)
+        .map(|(field, _)| field)
+        .collect();
+    strings_rewritten(item, |key, name| {
+        if key.is_some_and(|k| naming.contains(&k)) && name == from {
+            *name = to.to_string();
+        }
+    })
 }
 
 /// Keeps only the objects of `f` that `keep` answers true for.
@@ -731,5 +747,22 @@ mod tests {
         objects.match_certificate("aws-signer", "signer-here");
         let source = serde_json::to_value(&objects.file.sources[0]).unwrap();
         assert_eq!(source["rolesAnywhereCertificate"], json!("signer-here"));
+    }
+
+    /// A certificate is renamed only in the fields a source declares for certificates: a `properties` value equal to
+    /// the name is left as written.
+    #[test]
+    fn text_that_is_no_certificate_field_is_left_alone() {
+        let mut objects = imported();
+        objects.file.sources = vec![
+            serde_json::from_value(
+                json!({"id": "fw", "type": "kafka", "brokers": "b:9092", "topics": ["fw"],
+                "properties": {"certificate": "kafka-client"}}),
+            )
+            .unwrap(),
+        ];
+        objects.match_certificate("kafka-client", "fw-client");
+        let source = serde_json::to_value(&objects.file.sources[0]).unwrap();
+        assert_eq!(source["properties"]["certificate"], json!("kafka-client"));
     }
 }
