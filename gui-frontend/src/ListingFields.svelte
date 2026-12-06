@@ -77,9 +77,9 @@
   <Field field="afterCommit" label="after commit">
     {#snippet help()}
       What it does with {noun === 'object' ? 'an' : 'a'}
-      {noun} once every record is delivered. <code>keep</code> leaves it and records it as read,
-      which needs only read access and costs a full listing per poll. <code>delete</code> deletes
-      it.
+      {noun} once every record is delivered. <code>keep</code> leaves it, and the leader records its
+      name and version, so it is read again only if it changes. <code>keep</code> needs only read
+      access and costs a full listing per poll. <code>delete</code> deletes it.
       <code>move</code> moves it under the move prefix in place of the prefix.
     {/snippet}
     <select

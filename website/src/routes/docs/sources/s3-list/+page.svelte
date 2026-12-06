@@ -94,10 +94,11 @@
   </p>
   <ul>
     <li>
-      <strong><code>keep</code></strong> leaves it in the bucket and records its key and version in
-      a <strong>ledger</strong>. The holder reports the ledger to the leader, and the next holder
-      reads only what it does not hold. A key gone from the bucket leaves the ledger. Every listing
-      lists everything under the prefix.
+      <strong><code>keep</code></strong> leaves it in the bucket and records its key and ETag in a
+      <strong>ledger</strong>. When an object's ETag changes, the source reads the object again,
+      whole. The holder reports the ledger to the leader, and the next holder reads only what it
+      does not hold. A key gone from the bucket leaves the ledger. Every listing lists everything
+      under the prefix.
     </li>
     <li>
       <strong><code>delete</code></strong> deletes it, and <strong><code>move</code></strong> copies

@@ -101,10 +101,11 @@
   </p>
   <p>
     With <code>afterCommit</code> <code>keep</code>, the progress is a <strong>ledger</strong>: each
-    object read, by name and version. The holder records an object in it once Smeltr delivers every
-    record of the object and reports it to the leader on its heartbeats, so the next holder reads
-    only what is not in it. An object that leaves the bucket leaves the ledger. Every listing walks
-    the whole prefix, so a large prefix costs a full listing each poll.
+    object read, by name and ETag. When an object's ETag changes, the source reads the object again,
+    whole. The holder records an object in it once Smeltr delivers every record of the object and
+    reports it to the leader on its heartbeats, so the next holder reads only what is not in it. An
+    object that leaves the bucket leaves the ledger. Every listing walks the whole prefix, so a
+    large prefix costs a full listing each poll.
   </p>
   <p>
     With <code>delete</code> or <code>move</code>, the bucket itself says what is still to read and
