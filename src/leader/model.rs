@@ -683,12 +683,7 @@ impl Folded {
     fn anthropic(&mut self, event: Value, heard: Heard<'_>) -> Result<(), String> {
         let at = event["index"].as_u64().unwrap_or_default() as usize;
         match event["type"].as_str().unwrap_or_default() {
-            "message_start" => {
-                if !event["message"].is_object() {
-                    return Err("the endpoint streamed a message that is not an object".to_string());
-                }
-                self.answer = event["message"].clone();
-            }
+            "message_start" => self.answer = event["message"].clone(),
             "content_block_start" => {
                 let blocks = self
                     .answer
@@ -697,9 +692,6 @@ impl Folded {
                     .ok_or("the endpoint streamed a block before its message")?;
                 if blocks.len() != at {
                     return Err("the endpoint streamed its blocks out of order".to_string());
-                }
-                if !event["content_block"].is_object() {
-                    return Err("the endpoint streamed a block that is not an object".to_string());
                 }
                 blocks.push(event["content_block"].clone());
             }
@@ -2018,7 +2010,7 @@ mod tests {
                     json!({"type": "content_block_start", "index": 0, "content_block": "text"}),
                     json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hi"}}),
                 ],
-                "the endpoint streamed a block that is not an object",
+                "the endpoint streamed into a block it never started",
             ),
             (
                 "a message that is not an object",
@@ -2026,7 +2018,7 @@ mod tests {
                     json!({"type": "message_start", "message": "msg_1"}),
                     json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}}),
                 ],
-                "the endpoint streamed a message that is not an object",
+                "the endpoint streamed the end of a message it never started",
             ),
             (
                 "a message's end before its start",
