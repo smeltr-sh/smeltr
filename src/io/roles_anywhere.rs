@@ -49,8 +49,7 @@ impl Certificate {
         let refused = |why: String| IoError::transient(format!("{of}: the certificate {name:?} {why}"));
         let key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&presented.key)
             .map_err(|e| refused(format!("has a key that cannot sign: {e}")))?;
-        // The schemes Roles Anywhere names: RSA and ECDSA only over SHA-256, which leaves out every curve but P-256,
-        // and ML-DSA.
+        // The schemes Roles Anywhere names: RSA over SHA-256, ECDSA over SHA-256, which is P-256 only, and ML-DSA.
         let signer = key
             .choose_scheme(&[
                 SignatureScheme::RSA_PKCS1_SHA256,
@@ -225,12 +224,12 @@ mod tests {
         profile_arn: "arn:aws:rolesanywhere:eu-west-2:123456789012:profile/p-1",
     };
 
-    /// 2026-12-06T12:00:00Z.
+    /// Noon on 2026-12-06, UTC.
     fn noon() -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(1_796_558_400)
     }
 
-    /// The body a session for `ROLE` is asked with.
+    /// The request body that asks for a session for `ROLE`.
     fn session_body() -> String {
         serde_json::json!({
             "durationSeconds": 3600,
@@ -321,16 +320,16 @@ mod tests {
         }
     }
 
-    /// An ML-DSA key signs the string to sign itself, under the one algorithm Roles Anywhere names for every
-    /// ML-DSA parameter set.
+    /// An ML-DSA key signs the string to sign as it is, under `AWS4-X509-MLDSA`, the one algorithm Roles Anywhere
+    /// names for all three ML-DSA parameter sets.
     #[test]
     fn an_ml_dsa_key_signs_the_string_to_sign() {
         use aws_lc_rs::signature::{KeyPair, ML_DSA_65, ML_DSA_65_SIGNING, PqdsaKeyPair};
 
         let pair = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).unwrap();
         let pkcs8 = pair.to_pkcs8v1().unwrap().as_ref().to_vec();
-        // rcgen issues no certificate for an ML-DSA key without an unstable feature, so the key stands beside a
-        // P-256 certificate: what is signed and how depends on the key alone.
+        // rcgen issues no certificate for an ML-DSA key without an unstable feature, so the test pairs the key with a
+        // P-256 certificate: what is signed, and how, depends on the key alone.
         let leaf = rcgen::CertificateParams::new(vec!["worker-1".to_string()])
             .map(|mut params| {
                 params.serial_number = Some(rcgen::SerialNumber::from(7u64));
