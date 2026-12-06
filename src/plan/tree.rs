@@ -81,8 +81,8 @@ pub(crate) fn unclaimed_object(entry: &str) -> Option<&str> {
     }
 }
 
-/// Whether `key`, a field of the root, is the engine's own: `__live` and a source's metadata. The serializer leaves
-/// them out of the record, and `$` does too.
+/// Whether `key`, a field of the root, is one the serializer leaves out of the record, as `$` does: a source's
+/// metadata, and every other field whose name starts with `__`.
 pub(crate) fn is_internal(key: &str) -> bool {
     key.starts_with("__")
 }

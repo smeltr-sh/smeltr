@@ -615,6 +615,7 @@ pub async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query)
             refresh_token,
             nonce: flow.nonce.clone(),
             issuer: settings.issuer.clone(),
+            client_id: settings.client_id.clone(),
         };
         auth.sessions.give_grant(&issued.token, grant, Instant::now());
     }
@@ -633,8 +634,9 @@ pub async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query)
 }
 
 /// Refresh every OIDC session whose grant is `every` old, so what the provider says of each person now reaches the
-/// gate. A provider that refuses a grant, or whose answer no longer admits the person, ends that session. A provider
-/// that cannot be reached leaves every session as it is, to be tried again one interval later.
+/// gate. A provider that refuses a grant, or whose answer no longer admits the person, ends that session, and so does
+/// a grant that can never be spent: OIDC turned off, or a provider or client other than the one configured. A
+/// provider that cannot be reached leaves every session as it is, to be tried again one interval later.
 pub async fn refresh_due(auth: &Auth, every: Duration) {
     let _pass = tracing::trace_span!(target: "accounts", "a background pass", task = "refresh OIDC sessions");
     let due = auth.sessions.due_grants(Instant::now(), every);
@@ -648,12 +650,31 @@ pub async fn refresh_due(auth: &Auth, every: Duration) {
     };
     let settings = match usable(auth).await {
         Ok(Some(settings)) => settings,
-        Ok(None) => return retry_all(due),
+        Ok(None) => {
+            for d in due {
+                end_session(auth, &d, "OIDC is turned off").await;
+            }
+            return;
+        }
         Err(e) => {
             tracing::error!(name: "identity_unavailable", target: "accounts", error = %e, "the OIDC settings could not be read");
             return retry_all(due);
         }
     };
+    let (due, unspendable): (Vec<Due>, Vec<Due>) = due
+        .into_iter()
+        .partition(|d| d.grant.issuer == settings.issuer && d.grant.client_id == settings.client_id);
+    for d in unspendable {
+        end_session(
+            auth,
+            &d,
+            "the provider or client the session was issued by is no longer the one configured",
+        )
+        .await;
+    }
+    if due.is_empty() {
+        return;
+    }
     let Some(secret) = settings.client_secret.clone() else {
         return retry_all(due);
     };
@@ -674,11 +695,6 @@ pub async fn refresh_due(auth: &Auth, every: Duration) {
     };
     let mut due = due.into_iter();
     while let Some(d) = due.next() {
-        // A grant from a provider no longer configured is one this leader cannot spend.
-        if d.grant.issuer != settings.issuer {
-            auth.sessions.drop_grant(&d.key);
-            continue;
-        }
         let refreshed = oidc::refresh(
             &known.client,
             &known.provider,

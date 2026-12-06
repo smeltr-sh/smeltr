@@ -28,7 +28,7 @@ use smeltr::io::settings::{
     SftpCredential,
 };
 use smeltr::io::{OwnedRecord, Rejection};
-use smeltr::plan::config::{OtherKeys, Payload};
+use smeltr::plan::config::{OtherKeys, Payload, Wrap};
 
 use crate::harness::destination;
 use crate::harness::fuzz::Rng;
@@ -617,18 +617,13 @@ struct Sent {
     also: Option<String>,
 }
 
-/// A JSON record, maybe padded with what the line formats trim.
-fn record_text(rng: &mut Rng, n: usize) -> (String, String, String) {
+/// A JSON record and the message it holds.
+fn record_text(rng: &mut Rng, n: usize) -> (String, String) {
     let msg: String = (0..rng.below(12))
         .map(|_| *rng.pick(&['a', 'b', 'z', '0', '9', 'é', '"', '\\', ' ', ',', '\n', '\u{2028}']))
         .collect();
     let body = serde_json::to_string(&json!({"n": n, "msg": msg})).unwrap();
-    let padded = match rng.below(4) {
-        0 => format!(" {body}\n"),
-        1 => format!("{body}\r\n"),
-        _ => body.clone(),
-    };
-    (padded, body, msg)
+    (body, msg)
 }
 
 /// Bytes in any encoding, sometimes with a line break.
@@ -714,12 +709,12 @@ fn rows_for(
     match &c.format {
         format if format.writes_columns() => {
             let plan = plan.expect("a plan for Parquet, Avro and CSV");
-            let drawn_records: Vec<(String, String, String)> = (0..rows).map(|i| record_text(rng, first + i)).collect();
+            let drawn_records: Vec<(String, String)> = (0..rows).map(|i| record_text(rng, first + i)).collect();
             // Some records hold a key no field declares, which `each` writes in a column of its own.
             let keyed: Vec<bool> = (0..rows).map(|_| rng.chance(3)).collect();
             let bodies: Vec<String> = (drawn_records.iter().zip(&keyed))
                 .enumerate()
-                .map(|(i, ((_, body, msg), &keyed))| match keyed {
+                .map(|(i, ((body, msg), &keyed))| match keyed {
                     true => serde_json::to_string(&json!({"n": first + i, "msg": msg, "k": first + i})).unwrap(),
                     false => body.clone(),
                 })
@@ -788,7 +783,7 @@ fn rows_for(
                         } else {
                             n.to_string()
                         };
-                        format!("msg: \"{}\", n: {n}, ", drawn_records[i].2).into_bytes()
+                        format!("msg: \"{}\", n: {n}, ", drawn_records[i].1).into_bytes()
                     }),
                 })
                 .collect()
@@ -799,29 +794,34 @@ fn rows_for(
             .map(|(i, (prefix, placed))| {
                 let (value, payload, line) = match format {
                     ObjectFormat::Ndjson | ObjectFormat::Json => {
-                        let (padded, body, _) = record_text(rng, first + i);
-                        (padded.into_bytes(), Payload::Record, Some(body.into_bytes()))
+                        let (body, _) = record_text(rng, first + i);
+                        (body.clone().into_bytes(), Payload::Record, Some(body.into_bytes()))
                     }
                     ObjectFormat::Text { field, newlines } => {
-                        let text = record_text(rng, first + i).2.into_bytes();
+                        let text = record_text(rng, first + i).1.into_bytes();
                         let line = one_line(&text, *newlines, cov);
-                        (text, Payload::Text { field: field.clone() }, line)
+                        (text, Payload::text(field), line)
                     }
                     ObjectFormat::Bytes { field, newlines } => {
                         let bytes = raw_bytes(rng);
                         let line = one_line(&bytes, *newlines, cov);
-                        (bytes, Payload::Bytes { field: field.clone() }, line)
+                        (bytes, Payload::bytes(field), line)
                     }
                     ObjectFormat::Parquet { .. } | ObjectFormat::Avro { .. } | ObjectFormat::Csv { .. } => {
                         unreachable!()
                     }
                 };
+                // As transform hands it over: text and bytes held on one line as the format says.
+                let payload = match format {
+                    ObjectFormat::Text { newlines, .. } | ObjectFormat::Bytes { newlines, .. } => {
+                        payload.wrapped(Wrap::Line(*newlines))
+                    }
+                    _ => payload,
+                };
                 Sent {
                     row: OwnedRecord {
-                        value,
-                        payload,
                         placement: prefix.clone(),
-                        ..OwnedRecord::default()
+                        ..crate::harness::wrapped(&payload, &value)
                     },
                     prefix,
                     line: if placed { line } else { None },
@@ -1228,9 +1228,15 @@ fn offline_seed(
 
     let parquet = c.format.writes_columns();
     let store = Arc::new(InMemory::new());
-    let mut d =
-        smeltr::io::objects::destination(c, &config, parquet.then_some(records), store.clone(), runtime.clone())
-            .map_err(|e| format!("no destination: {e}\n{json}"))?;
+    let mut d = smeltr::io::objects::destination(
+        c,
+        &config,
+        &crate::harness::queue_account(),
+        parquet.then_some(records),
+        store.clone(),
+        runtime.clone(),
+    )
+    .map_err(|e| format!("no destination: {e}\n{json}"))?;
     let sent = batches_for(&mut rng, reached, c, Some(plan));
     let batches: Vec<Vec<OwnedRecord>> = sent.iter().map(|b| b.iter().map(|s| s.row.clone()).collect()).collect();
     let start = SystemTime::now();
@@ -1278,7 +1284,7 @@ fn live_fuzz(
         let parquet = c.format.writes_columns();
         let mut d = smeltr::io::build_destination(
             &config,
-            crate::harness::tick::QUEUE_BYTES,
+            &crate::harness::queue_account(),
             metrics,
             &secrets,
             parquet.then_some(&records),
