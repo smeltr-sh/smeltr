@@ -584,7 +584,12 @@ impl ObjectSource {
                     continue;
                 }
             };
-            // A message that names no object has none open, so it is finished at once.
+            // A message that names no object is finished at once, as `settle` finishes a message when it has read the last
+            // of its objects.
+            if objects.is_empty() && !self.queue.record(&message.handle) {
+                self.messages_finished += 1;
+                continue;
+            }
             let id = self.next_message;
             self.next_message += 1;
             self.held.lock().insert(

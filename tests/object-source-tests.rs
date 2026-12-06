@@ -30,6 +30,9 @@ struct Calls {
     deletes_wait: bool,
     /// How many deletes fail before one succeeds.
     deletes_failing: usize,
+    /// Each message recorded; while `keeps` is set, none is left to delete, as under a listing's `keep`.
+    recorded: Vec<String>,
+    keeps: bool,
     /// What a depth call answers, or none for a queue that cannot count.
     depth: Option<Result<i64, String>>,
 }
@@ -61,6 +64,12 @@ impl Queue for FakeQueue {
         };
         to.extend_from_slice(handles);
         Vec::new()
+    }
+
+    fn record(&self, handle: &str) -> bool {
+        let mut calls = self.0.lock();
+        calls.recorded.push(handle.to_string());
+        !calls.keeps
     }
 
     fn delete(&self, handles: &[String]) -> Vec<(String, String)> {
@@ -585,6 +594,24 @@ fn an_unreadable_object_leaves_its_message_on_the_queue() {
     let mut deleted = s.deleted_once(&mut source, 2);
     deleted.sort();
     assert_eq!(deleted, ["fine", "test-event"]);
+}
+
+#[test]
+fn a_message_that_names_no_object_is_recorded_and_kept_where_the_queue_keeps() {
+    let s = Setup::new();
+    s.queue.0.lock().keeps = true;
+    s.queue.0.lock().inbox.push(Message {
+        handle: "test-event".to_string(),
+        objects: Ok(Vec::new()),
+    });
+    let mut source = s.source(Framing::Lines, HOUR);
+    assert!(poll(&mut source).is_empty());
+    assert_eq!(s.queue.0.lock().recorded, ["test-event"]);
+    assert_eq!(source.take_finished(), 1);
+    // A source deletes what is left before its drop returns.
+    drop(source);
+    let calls = s.queue.0.lock();
+    assert!(calls.deleted.is_empty() && calls.extended.is_empty() && calls.shown.is_empty());
 }
 
 #[test]
