@@ -1381,7 +1381,7 @@ const rollBack: Move = {
               (t) =>
                 t.workerId === w &&
                 (t.commit === history.deployed ||
-                  (t.supervising?.desiredCommit === history.deployed && !!t.supervising.failure)),
+                  (t.supervising?.desiredCommit === history.deployed && !!t.supervising?.failure)),
             ),
           );
         },

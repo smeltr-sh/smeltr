@@ -7,6 +7,10 @@
         "title": "Before you upgrade",
         "items": [
           {
+            "text": "Lookup tables whose path was written by hand: if the path names a file outside the configuration's `lookups/` folder, or contains `./`, `//`, a trailing `/` or a `\\`, the table loses its file when the configuration loads, and each pipeline that uses the table reports that no file is uploaded for it. Before you upgrade, upload the table's file again.",
+            "prs": [1272]
+          },
+          {
             "text": "Pipelines that read or write `__live`: writing it no longer drops rows, and reading it before writing it no longer compiles. It is now a field like any other. Like every field whose name starts with `__`, it is left out of the records smeltr sends. To drop rows, use a Drop step.",
             "prs": [1279]
           },
@@ -468,6 +472,10 @@
       {
         "title": "Security",
         "items": [
+          {
+            "text": "An import refuses a lookup table whose file is outside the export's `lookups/` folder, even when no pipeline uses the table. Before, an editor's import could copy any file the leader can read into the area.",
+            "prs": [1272]
+          },
           {
             "text": "A display name, a key's label or a role's name is refused when it holds a character that shows nothing on screen, such as a right-to-left override. Such a character could make the roster show a name other than the one saved. Names saved before stay as they are.",
             "prs": [1116]

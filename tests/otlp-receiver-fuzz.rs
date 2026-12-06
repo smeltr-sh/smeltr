@@ -86,7 +86,12 @@ fn random_settings(rng: &mut Rng, ipv6: bool) -> Settings {
 }
 
 /// The receivers `settings` names, each opened on the port in turn.
-fn open(settings: &Settings, pki: &Pki, limits: ConnectionLimits) -> Vec<(Signal, Box<dyn Source>)> {
+fn open(
+    settings: &Settings,
+    pki: &Pki,
+    limits: ConnectionLimits,
+    after_delivery: bool,
+) -> Vec<(Signal, Box<dyn Source>)> {
     (settings.receivers.iter())
         .map(|taking| {
             let otlp = Receiver::Otlp(taking.signal);
@@ -101,6 +106,7 @@ fn open(settings: &Settings, pki: &Pki, limits: ConnectionLimits) -> Vec<(Signal
                     pki,
                 );
                 receiver::receiver_of(&mut config).connections = limits;
+                receiver::receiver_of(&mut config).answer_after_delivery = after_delivery;
                 receiver::opened(config, &secrets)
             };
             (taking.signal, source)
@@ -3032,7 +3038,8 @@ fn every_setting_answers_random_otlp_exports_as_otlp_does() {
             )
             .chain([0, 200, 400, 401, 404, 405, 413, 415].map(|status| format!("answered {status}")))
             .chain([0, 3, 12, 16].map(|code| format!("grpc-status {code}")))
-            .chain(receiver::CONNECTION_LIMITS.iter().map(|s| s.to_string())),
+            .chain(receiver::CONNECTION_LIMITS.iter().map(|s| s.to_string()))
+            .chain(receiver::ANSWERS.iter().map(|s| s.to_string())),
     );
     fuzz::run(1..151, |seed| {
         let mut g = Gen {
@@ -3056,7 +3063,9 @@ fn every_setting_answers_random_otlp_exports_as_otlp_does() {
         }
         let (limits, limited) = receiver::random_connection_limits(&mut g.rng);
         cov.reach(limited);
-        let mut sources = open(&settings, &pki, limits);
+        let (after_delivery, answered) = receiver::answer_of(seed);
+        cov.reach(answered);
+        let mut sources = open(&settings, &pki, limits, after_delivery);
         let sent: Vec<Sent> = (0..10).map(|_| random_request(&mut g, &settings)).collect();
         let connect = settings.connect;
         let sending = Arc::new((settings, sent));
@@ -3072,14 +3081,20 @@ fn every_setting_answers_random_otlp_exports_as_otlp_does() {
                 .map(|sent| runtime.block_on(exchange(settings, &senders_pki, sent)))
                 .collect::<Vec<Answer>>()
         });
-        // An export is answered once its records are committed, so they are taken as they arrive.
+        // An export answered after delivery waits for its records to be committed, so they are committed as they
+        // arrive. One answered on receipt does not, so nothing is committed until every export is answered.
         let deadline = Instant::now() + Duration::from_secs(120);
         let mut took: Vec<(Signal, Vec<Got>)> = sources.iter().map(|(signal, _)| (*signal, Vec::new())).collect();
+        let mut held: Vec<(usize, fake::Batches)> = Vec::new();
         let mut poll = |sources: &mut Vec<(Signal, Box<dyn Source>)>, wait: u64| {
-            for ((signal, source), (_, took)) in sources.iter_mut().zip(&mut took) {
+            for (i, ((signal, source), (_, took))) in sources.iter_mut().zip(&mut took).enumerate() {
                 let batch = fake::poll(source.as_mut(), 10_000, 1 << 26, Duration::from_millis(wait)).unwrap();
-                commit(source, &batch);
                 took.extend(read_back(*signal, &batch));
+                if after_delivery {
+                    commit(source, &batch);
+                } else {
+                    held.push((i, batch));
+                }
             }
         };
         while !sender.is_finished() {
@@ -3090,6 +3105,9 @@ fn every_setting_answers_random_otlp_exports_as_otlp_does() {
         }
         let answers = sender.join().unwrap();
         poll(&mut sources, 50);
+        for (i, batch) in &held {
+            commit(&mut sources[*i].1, batch);
+        }
 
         let (settings, sent) = &*sending;
         let mut expected_records: Vec<(Signal, Vec<Got>)> =
@@ -3280,7 +3298,7 @@ fn live_collectors_deliver_random_exports_under_random_configurations() {
             "under {:?}, listening on {}, exporting {exporters:?}",
             settings.tls, settings.listen
         );
-        let mut sources = open(&settings, &pki, ConnectionLimits::default());
+        let mut sources = open(&settings, &pki, ConnectionLimits::default(), true);
 
         let scratch = Scratch(std::env::temp_dir().join(format!("smeltr-otlp-fuzz-{}-{seed}", std::process::id())));
         let dir = &scratch.0;

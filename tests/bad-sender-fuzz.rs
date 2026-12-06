@@ -344,6 +344,10 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a connection stalled partway pauses.
 const STALL: Duration = Duration::from_millis(800);
 
+/// How long the held connections are given to be admitted before any that send open. Nothing outside the receiver
+/// sees it admit one, so this is a margin for its accept thread rather than a wait for an event.
+const ADMITTED_WITHIN: Duration = Duration::from_millis(300);
+
 /// The address senders connect from, another the receiver's networks admit, and one they do not.
 const FROM: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 1);
 const OTHER: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 3);
@@ -554,7 +558,7 @@ fn misbehaving_senders_never_get_a_record_invented_lost_or_taken_twice() {
         }
         // An HTTP receiver admits the connections it accepts in any order, so the held ones are let in first.
         if !held.is_empty() {
-            std::thread::sleep(Duration::from_millis(300));
+            std::thread::sleep(ADMITTED_WITHIN);
         }
         let opened_at = Instant::now();
 

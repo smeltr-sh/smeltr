@@ -20,6 +20,7 @@ pub mod leader_tls;
 pub mod receiver;
 pub mod registry;
 pub mod remote_write;
+pub mod routes;
 pub mod sender;
 pub mod tick;
 
