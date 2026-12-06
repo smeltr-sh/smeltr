@@ -15,7 +15,7 @@
   import { editable } from './access';
   import TypePicker from './TypePicker.svelte';
   import { LOOKUP_COLUMN_TYPE_GROUPS } from './pipeline';
-  import { columnStats, renamed, typed, typeOf } from './lookups';
+  import { columnStats, typed, typeOf } from './lookups';
 
   let {
     headers = $bindable(),
@@ -31,6 +31,14 @@
   } = $props();
 
   const readOnly = !editable();
+
+  /** Each column's type by its position while the grid edits, so a rename or a removal moves no other column's. */
+  let types = $state(headers.map((h) => fields?.find((f) => f.name === h)?.type));
+  function save() {
+    fields = headers.flatMap((name, c) =>
+      types[c] === undefined ? [] : [{ name, type: types[c] }],
+    );
+  }
 
   const PAGE = 100;
   let q = $state('');
@@ -59,7 +67,10 @@
   /** Adds a column at the end, or removes column `at`, in the header and every row. */
   function column(at?: number) {
     if (at === undefined) headers.push(`col${headers.length + 1}`);
-    else fields = renamed(fields, headers.splice(at, 1)[0]);
+    else headers.splice(at, 1);
+    if (at === undefined) types.push(undefined);
+    else types.splice(at, 1);
+    save();
     for (const r of rows) {
       if (at === undefined) r.push('');
       else r.splice(at, 1);
@@ -107,10 +118,9 @@
               <span class="cell">
                 <input
                   aria-label="column name"
-                  value={headers[c]}
-                  oninput={(e) => {
-                    fields = renamed(fields, headers[c], e.currentTarget.value);
-                    headers[c] = e.currentTarget.value;
+                  bind:value={headers[c]}
+                  oninput={() => {
+                    save();
                     onedit();
                   }}
                 />
@@ -132,11 +142,14 @@
           {#each headers as h, c (c)}
             <th>
               <TypePicker
-                value={typeOf(fields, h)}
+                value={typeOf(types[c] === undefined ? [] : [{ name: h, type: types[c] }], h)}
                 groups={LOOKUP_COLUMN_TYPE_GROUPS}
                 disabled={readOnly}
                 ariaLabel={`${h} type`}
-                onpick={(key) => (fields = typed(fields, h, key))}
+                onpick={(key) => {
+                  types[c] = typed([], h, key)[0]?.type;
+                  save();
+                }}
               />
               <span class="stats">{stats[c]?.[1]} distinct · {stats[c]?.[2]} empty</span>
             </th>

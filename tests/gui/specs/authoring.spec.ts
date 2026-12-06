@@ -2779,6 +2779,13 @@ test('A9: a lookup table typed in by hand enriches the records of a pipeline tha
   await name.fill('region');
   await expect(admin.getByRole('combobox', { name: 'region type' })).toHaveValue('str');
   await name.fill('value');
+  // A rename that passes through another column's name leaves that column's type alone.
+  const key = admin.getByLabel('column name').nth(0);
+  await key.fill('');
+  await key.pressSequentially('valuex');
+  await key.fill('key');
+  await expect(admin.getByRole('combobox', { name: 'value type' })).toHaveValue('str');
+  await expect(admin.getByRole('combobox', { name: 'key type' })).toHaveValue('variant');
   await admin.getByRole('button', { name: 'Save', exact: true }).click();
   // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
   await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
