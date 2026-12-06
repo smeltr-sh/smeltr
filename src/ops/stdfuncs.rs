@@ -702,12 +702,10 @@ fn js_replacement(repl: &str, groups: usize) -> std::borrow::Cow<'_, str> {
             && let Some(close) = after.find('>')
             && close > 0
         {
-            out.push_str("${");
-            out.push_str(&after[..close]);
-            out.push('}');
+            out.extend(["${", &after[..close], "}"]);
             rest = &after[close + 1..];
         } else if let Some(digits) = js_group(tail, 2, groups).or_else(|| js_group(tail, 1, groups)) {
-            out.push_str(&format!("${{{digits}}}"));
+            out.extend(["${", digits, "}"]);
             rest = &tail[1 + digits.len()..];
         } else if tail[1..].starts_with(|c: char| c.is_ascii_digit()) {
             // A group the pattern lacks stays as written.
