@@ -1595,22 +1595,41 @@ mod tests {
 
     const T: &str = r#""time":"2026-10-11T18:00:00Z""#;
 
+    /// `json` as the destination reads it, each string `"$i"` in it the double `doubles[i]`: what JSON cannot hold,
+    /// such as NaN.
+    fn read_with(json: &str, doubles: &[f64]) -> Result<Row, String> {
+        use crate::core::variant::{self, Encoded, Value, begin_array, begin_object, end, put_f64, put_key};
+        fn put(v: Encoded, doubles: &[f64], out: &mut Vec<u8>) {
+            match variant::read(v) {
+                Value::Str(s) if s.starts_with('$') => put_f64(out, doubles[s[1..].parse::<usize>().unwrap()]),
+                Value::Array(items) => {
+                    let open = begin_array(out);
+                    let n = items.map(|item| put(item, doubles, out)).count();
+                    end(out, open, n);
+                }
+                Value::Object(entries) => {
+                    let open = begin_object(out);
+                    let n = (entries.map(|(key, value)| {
+                        put_key(out, key);
+                        put(value, doubles, out);
+                    }))
+                    .count();
+                    end(out, open, n);
+                }
+                _ => out.extend(v.bytes()),
+            }
+        }
+        let mut record = Vec::new();
+        put(variant_of(json).get(), doubles, &mut record);
+        super::row(RowValue::Variant(Encoded::check(&record)))
+    }
+
     /// A NaN or an infinity is sent as it is, and a staleness marker keeps its bits, as Prometheus reads it by them.
     #[test]
     fn a_staleness_marker_and_an_infinity_are_sent_as_they_are() {
-        use crate::core::variant::{Encoded, begin_object, end, put_datetime, put_f64, put_key, put_str};
         let stale = f64::from_bits(0x7ff0_0000_0000_0002);
         for value in [stale, f64::INFINITY] {
-            let mut record = Vec::new();
-            let open = begin_object(&mut record);
-            put_key(&mut record, "name");
-            put_str(&mut record, "up");
-            put_key(&mut record, "time");
-            put_datetime(&mut record, 1_000);
-            put_key(&mut record, "value");
-            put_f64(&mut record, value);
-            end(&mut record, open, 3);
-            let row = super::row(RowValue::Variant(Encoded::check(&record))).unwrap();
+            let row = read_with(&format!(r#"{{"name":"up",{T},"value":"$0"}}"#), &[value]).unwrap();
             let sent = match row.points[0].point {
                 Some(Point::Sample(sent)) => sent,
                 _ => panic!("{row:?} is no sample"),
@@ -1623,34 +1642,12 @@ mod tests {
     /// infinite count is refused too.
     #[test]
     fn a_bound_or_count_that_is_not_finite_is_refused() {
-        use crate::core::variant::{Encoded, begin_array, begin_object, end, put_datetime, put_f64, put_key, put_str};
         let refused = |count: f64, bound: f64| {
-            let mut record = Vec::new();
-            let open = begin_object(&mut record);
-            put_key(&mut record, "name");
-            put_str(&mut record, "x");
-            put_key(&mut record, "type");
-            put_str(&mut record, "histogram");
-            put_key(&mut record, "time");
-            put_datetime(&mut record, 1_000);
-            for (key, value) in [("count", count), ("sum", 1.0)] {
-                put_key(&mut record, key);
-                put_f64(&mut record, value);
-            }
-            put_key(&mut record, "explicitBounds");
-            let bounds = begin_array(&mut record);
-            for bound in [1.0, bound] {
-                put_f64(&mut record, bound);
-            }
-            end(&mut record, bounds, 2);
-            put_key(&mut record, "bucketCounts");
-            let counts = begin_array(&mut record);
-            for count in [0.0, 0.0, 1.0] {
-                put_f64(&mut record, count);
-            }
-            end(&mut record, counts, 3);
-            end(&mut record, open, 7);
-            super::row(RowValue::Variant(Encoded::check(&record))).unwrap_err()
+            let json = format!(
+                r#"{{"name":"x","type":"histogram",{T},"count":"$0","sum":1.0,"explicitBounds":[1.0,"$1"],
+                "bucketCounts":[0,0,1]}}"#
+            );
+            read_with(&json, &[count, bound]).unwrap_err()
         };
         for bound in [f64::NAN, f64::INFINITY] {
             let why = refused(1.0, bound);
@@ -1663,37 +1660,12 @@ mod tests {
     /// A NaN or infinite zeroThreshold is refused, as one that is no number is.
     #[test]
     fn a_zero_threshold_that_is_not_finite_is_refused() {
-        use crate::core::variant::{
-            Encoded, begin_array, begin_object, end, put_datetime, put_f64, put_i64, put_key, put_str,
-        };
         for threshold in [f64::NAN, f64::INFINITY] {
-            let mut record = Vec::new();
-            let open = begin_object(&mut record);
-            put_key(&mut record, "name");
-            put_str(&mut record, "x");
-            put_key(&mut record, "type");
-            put_str(&mut record, "exponentialHistogram");
-            put_key(&mut record, "time");
-            put_datetime(&mut record, 1_000);
-            put_key(&mut record, "aggregationTemporality");
-            put_i64(&mut record, 2);
-            for (key, value) in [("count", 1.0), ("sum", 1.0), ("zeroThreshold", threshold)] {
-                put_key(&mut record, key);
-                put_f64(&mut record, value);
-            }
-            put_key(&mut record, "scale");
-            put_i64(&mut record, 0);
-            put_key(&mut record, "positive");
-            let positive = begin_object(&mut record);
-            put_key(&mut record, "offset");
-            put_i64(&mut record, 0);
-            put_key(&mut record, "bucketCounts");
-            let counts = begin_array(&mut record);
-            put_f64(&mut record, 1.0);
-            end(&mut record, counts, 1);
-            end(&mut record, positive, 2);
-            end(&mut record, open, 9);
-            let why = super::row(RowValue::Variant(Encoded::check(&record))).unwrap_err();
+            let json = format!(
+                r#"{{"name":"x","type":"exponentialHistogram",{T},"aggregationTemporality":2,"count":1.0,"sum":1.0,
+                "zeroThreshold":"$0","scale":0,"positive":{{"offset":0,"bucketCounts":[1]}}}}"#
+            );
+            let why = read_with(&json, &[threshold]).unwrap_err();
             assert!(why.contains("zeroThreshold"), "{threshold}: {why}");
         }
     }
