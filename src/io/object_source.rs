@@ -1205,7 +1205,9 @@ fn open_object(
         }
         Ok::<_, object_store::Error>((meta, chunk))
     };
-    let (meta, chunk) = within(&runtime, GET_TIMEOUT, first)?.map_err(|e| e.to_string())?;
+    let (meta, chunk) = runtime
+        .block_on(within(GET_TIMEOUT, first))?
+        .map_err(|e| e.to_string())?;
     let mut raw = Ranges {
         store,
         runtime,
@@ -1665,15 +1667,10 @@ fn read_buffered(from: &mut impl BufRead, out: &mut [u8]) -> std::io::Result<usi
     Ok(n)
 }
 
-/// What `call` answers on `runtime`, or why it gave none within `limit`.
-pub(crate) fn within<T>(
-    runtime: &tokio::runtime::Runtime,
-    limit: Duration,
-    call: impl std::future::Future<Output = T>,
-) -> Result<T, String> {
-    runtime
-        .block_on(async { tokio::time::timeout(limit, call).await })
-        .map_err(|_| format!("no answer within {limit:?}"))
+/// What `call` answers, or why it gave none within `limit`.
+pub(crate) async fn within<T>(limit: Duration, call: impl std::future::Future<Output = T>) -> Result<T, String> {
+    let answer = tokio::time::timeout(limit, call).await;
+    answer.map_err(|_| format!("no answer within {limit:?}"))
 }
 
 /// An object read one ranged GET at a time, each pinned to the version first seen: one replaced mid-read fails rather
@@ -1709,7 +1706,9 @@ impl BufRead for Ranges {
             // The chunk read is let go first, so only one is held at a time.
             self.chunk = bytes::Bytes::new();
             let get = async { self.store.get_opts(&self.path, options).await?.bytes().await };
-            let chunk = within(&self.runtime, GET_TIMEOUT, get)
+            let chunk = self
+                .runtime
+                .block_on(within(GET_TIMEOUT, get))
                 .map_err(std::io::Error::other)?
                 .map_err(std::io::Error::other)?;
             if chunk.is_empty() {
