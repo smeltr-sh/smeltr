@@ -58,17 +58,10 @@ pub use bundle::{
 pub(crate) use bundle::{LOOKUP_TABLES_FILE, is_safe_secret_name, unsafe_secret_name};
 pub use dto::{
     AnswerDto, AssignmentDto, DeliverRuleDto, DestinationDto, DestinationKindDto, ElasticsearchDestinationDto,
-<<<<<<< HEAD
-    FileConfig, GrokPatternDto, KafkaDestinationDto, KafkaSourceDto, LeaderSecretDto, LogsSourceDto, LookupSourceDto,
-    LookupTableDto, MatchKindDto, MetricsSourceDto, NoUnknownKeys, OnExceptionDto, ParserKindDto, PipelineDto,
-    RouteDto, S3ListSourceDto, SchemaDto, SecretRefDto, SourceDto, SourceKindDto, SqlKind, SqlSourceDto,
+    FileConfig, GrokPatternDto, KafkaDestinationDto, KafkaSourceDto, LeaderSecretDto, LogsSourceDto, LookupPath,
+    LookupSourceDto, LookupTableDto, MatchKindDto, MetricsSourceDto, NoUnknownKeys, OnExceptionDto, ParserKindDto,
+    PipelineDto, RouteDto, S3ListSourceDto, SchemaDto, SecretRefDto, SourceDto, SourceKindDto, SqlKind, SqlSourceDto,
     StartPositionDto, StepDto,
-=======
-    FileConfig, GrokPatternDto, KafkaDestinationDto, KafkaSourceDto, LeaderSecretDto, LogsSourceDto, LookupOutputDto,
-    LookupPath, LookupSourceDto, LookupTableDto, MatchKindDto, MetricsSourceDto, NoUnknownKeys, OnExceptionDto,
-    ParserKindDto, PipelineDto, RouteDto, S3ListSourceDto, SchemaDto, SecretRefDto, SourceDto, SourceKindDto, SqlKind,
-    SqlSourceDto, StartPositionDto, StepDto,
->>>>>>> origin/main
 };
 pub(crate) use dto::{CompoundTypeDto, DataTypeDto, EventHubsSourceDto, FieldDto, Requirement, SchemaFieldDto};
 pub use export::{Export, export};

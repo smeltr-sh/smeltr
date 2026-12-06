@@ -810,72 +810,12 @@ fn the_guis_array_of_objects_declared_type_loads_compiles_and_survives_a_save() 
 /// path, one at the root, one in `samples/`, or one reached out of `lookups/` by `..` -- whether or not a pipeline
 /// uses the table. A path has one spelling, so a part that is `.` or empty, and a `\`, are refused too.
 #[test]
-<<<<<<< HEAD
-fn an_absolute_lookup_table_path_is_refused_at_load() {
-    let (file, path) = a_readable_file_outside_every_root("csv");
-    let json = r#"{
-      "version": 1,
-      "lookupTables": [
-        {"id":"t1","type":"csv","path":"@PATH@","delimiter":":"}
-      ],
-      "pipelines": [{
-        "id":"p1","name":"p1",
-        "steps":[{"type":"lookup","id":"s1","input":"_raw","table":"t1",
-                  "matchKind":"exact","multiplicity":"first","keyColumn":"root",
-                  "outputs":["root"]}]
-      }]
-    }"#
-    .replace("\"@PATH@\"", &path);
-    let err = refusal(&json);
-    std::fs::remove_file(&file).ok();
-    assert!(err.contains("is an absolute path"), "got: {err}");
-}
-
-#[test]
-fn an_absolute_mmdb_lookup_path_is_refused_at_load() {
-    let (file, path) = a_readable_file_outside_every_root("mmdb");
-    let json = r#"{
-      "version": 1,
-      "lookupTables": [{"id":"t1","type":"mmdb","path":"@PATH@"}],
-      "pipelines": [{
-        "id":"p1","name":"p1",
-        "steps":[{"type":"lookup","id":"s1","input":"_raw","table":"t1",
-                  "matchKind":"cidr","multiplicity":"best",
-                  "outputs":["country"]}]
-      }]
-    }"#
-    .replace("\"@PATH@\"", &path);
-    let err = refusal(&json);
-    std::fs::remove_file(&file).ok();
-    assert!(err.contains("is an absolute path"), "got: {err}");
-}
-
-/// A bundle keeps its lookup files in `lookups/`, so a table naming a file anywhere else is refused -- at the root,
-/// in `samples/`, or reached out of `lookups/` by `..`.
-#[test]
-fn a_lookup_file_outside_lookups_is_refused_at_load() {
-    let json = |path: &str| {
-        r#"{
-          "version": 1,
-          "lookupTables": [
-            {"id":"t1","type":"csv","path":"@PATH@","delimiter":","}
-          ],
-          "pipelines": [{
-            "id":"p1","name":"p1",
-            "steps":[{"type":"lookup","id":"s1","input":"_raw","table":"t1",
-                      "matchKind":"exact","multiplicity":"first","keyColumn":"name",
-                      "outputs":["shell"]}]
-          }]
-        }"#
-        .replace("@PATH@", path)
-=======
 fn a_lookup_file_outside_lookups_does_not_parse() {
     let parsed = |table: String| {
         serde_json::from_str::<smeltr::config_file::FileConfig>(&format!(
             r#"{{"version": {}, "lookupTables": [{table}]}}"#,
             smeltr::config_file::CURRENT_VERSION
         ))
->>>>>>> origin/main
     };
     let csv = |path: &str| format!(r#"{{"id":"t1","type":"csv","path":"{path}","delimiter":","}}"#);
     let mmdb = |path: &str| format!(r#"{{"id":"t1","type":"mmdb","path":"{path}"}}"#);
