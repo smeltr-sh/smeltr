@@ -274,6 +274,10 @@
         "title": "Run a fleet",
         "items": [
           {
+            "text": "When an Anthropic model's endpoint streams an answer that the agent cannot read, the agent's turn ends with an error that says what was wrong. Before, the conversation could show its turn as running for good and refuse every new message.",
+            "prs": [1319]
+          },
+          {
             "text": "One client signing in under many invented usernames no longer stops everyone else from signing in, `admin` included. Before, once 4,096 different usernames had been tried within a minute, every username not among them was refused. A username that has used its 5 attempts now gets one back every 12 seconds. Before, it waited for its oldest attempt to be a minute old. Sign-in attempts from IPv6 addresses are now limited to 30 a minute per /64 network. Before, the limit was per address, so a client could get a new allowance by switching addresses within its network. Clients that share a /64 network now share its 30 attempts.",
             "prs": [1223]
           },
