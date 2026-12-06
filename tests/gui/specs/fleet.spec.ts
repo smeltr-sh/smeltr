@@ -424,7 +424,10 @@ test("exceptions are counted from the leader's series over the range their own c
     });
   });
 
+  // Signing in opens Status, which read its series before this test's route was set and reads them
+  // again only once a point has passed, so the test reloads the page.
   await goto(admin, leader, '#/status');
+  await admin.reload();
   const errors = admin.locator('section.exceptions');
   await expect(errors.getByText('600 exceptions.')).toBeVisible();
   await expect(errors.getByRole('row', { name: /orders\s+3\s+Conversion\s+600/ })).toBeVisible();
