@@ -21,130 +21,7 @@ use crate::harness::receiver::free_loopback;
 use crate::harness::wait_until;
 use crate::live;
 
-mod wire {
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct WriteRequest {
-        #[prost(message, repeated, tag = "1")]
-        pub timeseries: Vec<TimeSeries>,
-        #[prost(message, repeated, tag = "3")]
-        pub metadata: Vec<MetricMetadata>,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct MetricMetadata {
-        #[prost(enumeration = "MetricType", tag = "1")]
-        pub r#type: i32,
-        #[prost(string, tag = "2")]
-        pub metric_family_name: String,
-        #[prost(string, tag = "4")]
-        pub help: String,
-        #[prost(string, tag = "5")]
-        pub unit: String,
-    }
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
-    pub enum MetricType {
-        Unknown = 0,
-        Counter = 1,
-        Gauge = 2,
-        Histogram = 3,
-        GaugeHistogram = 4,
-        Summary = 5,
-        Info = 6,
-        Stateset = 7,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct TimeSeries {
-        #[prost(message, repeated, tag = "1")]
-        pub labels: Vec<Label>,
-        #[prost(message, repeated, tag = "2")]
-        pub samples: Vec<Sample>,
-        #[prost(message, repeated, tag = "3")]
-        pub exemplars: Vec<Exemplar>,
-        #[prost(message, repeated, tag = "4")]
-        pub histograms: Vec<Histogram>,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct Exemplar {
-        #[prost(message, repeated, tag = "1")]
-        pub labels: Vec<Label>,
-        #[prost(double, tag = "2")]
-        pub value: f64,
-        #[prost(int64, tag = "3")]
-        pub timestamp: i64,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct Label {
-        #[prost(string, tag = "1")]
-        pub name: String,
-        #[prost(string, tag = "2")]
-        pub value: String,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct Sample {
-        #[prost(double, tag = "1")]
-        pub value: f64,
-        #[prost(int64, tag = "2")]
-        pub timestamp: i64,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct Histogram {
-        #[prost(oneof = "Count", tags = "1, 2")]
-        pub count: Option<Count>,
-        #[prost(double, tag = "3")]
-        pub sum: f64,
-        #[prost(sint32, tag = "4")]
-        pub schema: i32,
-        #[prost(double, tag = "5")]
-        pub zero_threshold: f64,
-        #[prost(oneof = "ZeroCount", tags = "6, 7")]
-        pub zero_count: Option<ZeroCount>,
-        #[prost(message, repeated, tag = "8")]
-        pub negative_spans: Vec<BucketSpan>,
-        #[prost(sint64, repeated, tag = "9")]
-        pub negative_deltas: Vec<i64>,
-        #[prost(double, repeated, tag = "10")]
-        pub negative_counts: Vec<f64>,
-        #[prost(message, repeated, tag = "11")]
-        pub positive_spans: Vec<BucketSpan>,
-        #[prost(sint64, repeated, tag = "12")]
-        pub positive_deltas: Vec<i64>,
-        #[prost(double, repeated, tag = "13")]
-        pub positive_counts: Vec<f64>,
-        #[prost(enumeration = "ResetHint", tag = "14")]
-        pub reset_hint: i32,
-        #[prost(int64, tag = "15")]
-        pub timestamp: i64,
-        #[prost(double, repeated, tag = "16")]
-        pub custom_values: Vec<f64>,
-    }
-    #[derive(Clone, PartialEq, prost::Oneof)]
-    pub enum Count {
-        #[prost(uint64, tag = "1")]
-        Int(u64),
-        #[prost(double, tag = "2")]
-        Float(f64),
-    }
-    #[derive(Clone, PartialEq, prost::Oneof)]
-    pub enum ZeroCount {
-        #[prost(uint64, tag = "6")]
-        Int(u64),
-        #[prost(double, tag = "7")]
-        Float(f64),
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct BucketSpan {
-        #[prost(sint32, tag = "1")]
-        pub offset: i32,
-        #[prost(uint32, tag = "2")]
-        pub length: u32,
-    }
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
-    pub enum ResetHint {
-        Unknown = 0,
-        Yes = 1,
-        No = 2,
-        Gauge = 3,
-    }
-}
+use crate::harness::remote_write::{self, span};
 
 fn config(url: &str) -> PrometheusDestinationConfig {
     PrometheusDestinationConfig {
@@ -217,9 +94,9 @@ fn deliver<T: Transport>(
     send_and_wait(d, 0, rows)
 }
 
-fn decoded(body: &[u8]) -> wire::WriteRequest {
+fn decoded(body: &[u8]) -> remote_write::WriteRequest {
     let raw = snap::raw::Decoder::new().decompress_vec(body).unwrap();
-    wire::WriteRequest::decode(raw.as_slice()).unwrap()
+    remote_write::WriteRequest::decode(raw.as_slice()).unwrap()
 }
 
 /// A store refuses a request without naming the sample at fault, so the halves find it, and it alone is refused.
@@ -302,10 +179,6 @@ fn row(json: &str) -> OwnedRecord {
     crate::harness::encoded(&Payload::RemoteWrite, json)
 }
 
-fn span(offset: i32, length: u32) -> wire::BucketSpan {
-    wire::BucketSpan { offset, length }
-}
-
 /// Exponential histograms, from a Prometheus receiver's record or an OTLP point's, go as native histograms, and
 /// histograms of explicit buckets as classic `_bucket`, `_sum` and `_count` series.
 #[test]
@@ -342,13 +215,8 @@ fn a_histogram_row_is_sent_as_a_native_or_a_classic_histogram() {
     assert_eq!(request.timeseries.len(), 2 + 6 + 4);
     let a = &request.timeseries[0].histograms[0];
     assert_eq!(
-        (a.count.clone(), a.zero_count.clone(), a.schema, a.reset_hint),
-        (
-            Some(wire::Count::Int(10)),
-            Some(wire::ZeroCount::Int(1)),
-            0,
-            wire::ResetHint::Unknown as i32
-        )
+        (a.count_int, a.count_float, a.zero_count_int, a.schema, a.reset_hint),
+        (Some(10), None, Some(1), 0, remote_write::ResetHint::Unknown as i32)
     );
     assert_eq!((a.sum, a.zero_threshold, a.timestamp), (20.5, 0.001, 1_791_741_600_000));
     assert_eq!(a.positive_spans, [span(1, 1), span(3, 2)]);
@@ -359,8 +227,8 @@ fn a_histogram_row_is_sent_as_a_native_or_a_classic_histogram() {
     );
     let b = &request.timeseries[1].histograms[0];
     assert_eq!(
-        (b.count.clone(), b.schema, b.reset_hint),
-        (Some(wire::Count::Float(2.5)), 8, wire::ResetHint::Gauge as i32)
+        (b.count_int, b.count_float, b.schema, b.reset_hint),
+        (None, Some(2.5), 8, remote_write::ResetHint::Gauge as i32)
     );
     // OTLP's buckets 4 and 5 at scale 10 are both 1 at scale 8, Prometheus's 2.
     assert_eq!(
@@ -440,7 +308,7 @@ fn a_series_mixing_samples_and_histograms_goes_oldest_first() {
     );
     assert_eq!(
         request.timeseries[0].histograms[0].reset_hint,
-        wire::ResetHint::No as i32
+        remote_write::ResetHint::No as i32
     );
 }
 
@@ -487,11 +355,11 @@ fn a_histogram_prometheus_does_not_store_is_refused() {
     assert_eq!(request.timeseries[0].histograms.len(), 1);
     assert_eq!(
         request.timeseries[0].histograms[0].reset_hint,
-        wire::ResetHint::Yes as i32
+        remote_write::ResetHint::Yes as i32
     );
 }
 
-fn exemplar_labels(e: &wire::Exemplar) -> Vec<(&str, &str)> {
+fn exemplar_labels(e: &remote_write::Exemplar) -> Vec<(&str, &str)> {
     e.labels.iter().map(|l| (l.name.as_str(), l.value.as_str())).collect()
 }
 
@@ -606,14 +474,14 @@ fn each_family_s_metadata_is_sent_once() {
     assert_eq!(
         request.metadata,
         [
-            wire::MetricMetadata {
-                r#type: wire::MetricType::Counter as i32,
+            remote_write::MetricMetadata {
+                r#type: remote_write::MetricType::Counter as i32,
                 metric_family_name: "requests".into(),
                 help: "Requests served.".into(),
                 unit: "requests".into(),
             },
-            wire::MetricMetadata {
-                r#type: wire::MetricType::GaugeHistogram as i32,
+            remote_write::MetricMetadata {
+                r#type: remote_write::MetricType::GaugeHistogram as i32,
                 metric_family_name: "latency".into(),
                 help: String::new(),
                 unit: "seconds".into(),
@@ -689,44 +557,6 @@ fn every_request_is_remote_write_with_its_headers() {
     assert_eq!((sample.value, sample.timestamp), (1.0, 1_791_741_600_250));
 }
 
-/// A remote_write 2.0 request as a store reads it, each string an index into `symbols`.
-mod wire_v2 {
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct Request {
-        #[prost(string, repeated, tag = "4")]
-        pub symbols: Vec<String>,
-        #[prost(message, repeated, tag = "5")]
-        pub timeseries: Vec<TimeSeries>,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct TimeSeries {
-        #[prost(uint32, repeated, tag = "1")]
-        pub labels_refs: Vec<u32>,
-        #[prost(message, repeated, tag = "2")]
-        pub samples: Vec<Sample>,
-        #[prost(message, optional, tag = "5")]
-        pub metadata: Option<Metadata>,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct Sample {
-        #[prost(double, tag = "1")]
-        pub value: f64,
-        #[prost(int64, tag = "2")]
-        pub timestamp: i64,
-        #[prost(int64, tag = "3")]
-        pub start_timestamp: i64,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct Metadata {
-        #[prost(int32, tag = "1")]
-        pub r#type: i32,
-        #[prost(uint32, tag = "3")]
-        pub help_ref: u32,
-        #[prost(uint32, tag = "4")]
-        pub unit_ref: u32,
-    }
-}
-
 /// A destination set to 2.0 sends 2.0's `Content-Type` and version, its labels from the request's table, a row's
 /// start time, and a family's metadata on its series.
 #[test]
@@ -755,7 +585,7 @@ fn a_2_0_destination_sends_2_0_with_metadata_on_each_series() {
         assert!(head.contains(header), "{header} in {head}");
     }
     let raw = snap::raw::Decoder::new().decompress_vec(&body).unwrap();
-    let request = wire_v2::Request::decode(raw.as_slice()).unwrap();
+    let request = remote_write::v2::Request::decode(raw.as_slice()).unwrap();
     let s = |at: u32| request.symbols[at as usize].as_str();
     assert_eq!(s(0), "");
     let [series] = &request.timeseries[..] else {

@@ -1478,56 +1478,6 @@ fn a_prometheus_receiver_refuses_before_anything_is_taken() {
     assert_eq!((status, answer.as_str()), (200, ""));
 }
 
-/// The messages of a remote_write 2.0 request, with prometheus/prompb's `write/v2` field numbers. Each string is an
-/// index into `symbols`.
-mod remote_write_v2 {
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct Request {
-        #[prost(string, repeated, tag = "4")]
-        pub symbols: Vec<String>,
-        #[prost(message, repeated, tag = "5")]
-        pub timeseries: Vec<TimeSeries>,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct TimeSeries {
-        #[prost(uint32, repeated, tag = "1")]
-        pub labels_refs: Vec<u32>,
-        #[prost(message, repeated, tag = "2")]
-        pub samples: Vec<Sample>,
-        #[prost(message, repeated, tag = "4")]
-        pub exemplars: Vec<Exemplar>,
-        #[prost(message, optional, tag = "5")]
-        pub metadata: Option<Metadata>,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct Sample {
-        #[prost(double, tag = "1")]
-        pub value: f64,
-        #[prost(int64, tag = "2")]
-        pub timestamp: i64,
-        #[prost(int64, tag = "3")]
-        pub start_timestamp: i64,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct Exemplar {
-        #[prost(uint32, repeated, tag = "1")]
-        pub labels_refs: Vec<u32>,
-        #[prost(double, tag = "2")]
-        pub value: f64,
-        #[prost(int64, tag = "3")]
-        pub timestamp: i64,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct Metadata {
-        #[prost(int32, tag = "1")]
-        pub r#type: i32,
-        #[prost(uint32, tag = "3")]
-        pub help_ref: u32,
-        #[prost(uint32, tag = "4")]
-        pub unit_ref: u32,
-    }
-}
-
 const REMOTE_WRITE_V2: &str = "Authorization: Bearer s3cret\r\n\
     Content-Type: application/x-protobuf;proto=io.prometheus.write.v2.Request\r\nContent-Encoding: snappy\r\n\
     X-Prometheus-Remote-Write-Version: 2.0.0\r\n";
@@ -1553,7 +1503,7 @@ fn remote_write_v2(at: SocketAddr, body: &[u8]) -> String {
 #[test]
 fn a_remote_write_2_request_is_read_as_1_0_is_and_answered_202() {
     use prost::Message;
-    use remote_write_v2::*;
+    use remote_write::v2::*;
 
     let at = free_loopback();
     let mut source = prometheus_receiver(at);
@@ -1590,12 +1540,14 @@ fn a_remote_write_2_request_is_read_as_1_0_is_and_answered_202() {
                     timestamp: 1_500,
                 }],
                 metadata: metadata.clone(),
+                ..Default::default()
             },
             TimeSeries {
                 labels_refs: vec![1, 2, 3, 5],
                 samples: vec![sample(1.0, 0)],
                 exemplars: Vec::new(),
                 metadata,
+                ..Default::default()
             },
         ],
     };
@@ -1651,7 +1603,7 @@ fn a_remote_write_2_request_is_read_as_1_0_is_and_answered_202() {
 #[test]
 fn a_remote_write_2_request_naming_a_string_past_its_table_does_not_decode() {
     use prost::Message;
-    use remote_write_v2::*;
+    use remote_write::v2::*;
 
     let at = free_loopback();
     let mut source = prometheus_receiver(at);
@@ -1666,6 +1618,7 @@ fn a_remote_write_2_request_naming_a_string_past_its_table_does_not_decode() {
             }],
             exemplars: Vec::new(),
             metadata: None,
+            ..Default::default()
         }],
     };
     let body = snap::raw::Encoder::new()
