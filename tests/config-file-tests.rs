@@ -1518,7 +1518,7 @@ fn a_missing_credential_environment_variable_is_refused_at_construction() {
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "test");
     let Err(e) = smeltr::io::build_destination(
         &destination,
-        crate::harness::tick::QUEUE_BYTES,
+        &crate::harness::queue_account(),
         metrics,
         &Default::default(),
         None,
@@ -1612,7 +1612,8 @@ fn a_destination_writes_the_format_its_kind_offers() {
     let kafka = r#""type":"kafka","brokers":"b:9092","defaultTopic":"o""#;
     let event = r#""type":"splunkHec","url":"https://hec:8088","token":{"secret":"t","version":1}"#;
     let raw = r#""type":"splunkHec","url":"https://hec:8088","token":{"secret":"t","version":1},"endpoint":"raw""#;
-    let text = |field: &str| Payload::Text { field: field.into() };
+    let text = Payload::text;
+    let hec = smeltr::plan::config::Wrap::Hec(Default::default());
     for (destination, format, writes) in [
         (kafka, "", Ok(Payload::Record)),
         (kafka, r#","format":"text""#, Ok(text("_raw"))),
@@ -1624,7 +1625,14 @@ fn a_destination_writes_the_format_its_kind_offers() {
             r#","field":"msg""#,
             Err(r#"names a field, which only the "text" and "bytes" formats read"#),
         ),
-        (event, r#","format":"text""#, Ok(text("_raw"))),
+        (event, r#","format":"text""#, Ok(text("_raw").wrapped(hec.clone()))),
+        (
+            event,
+            "",
+            Ok(Payload::Hec {
+                defaults: Default::default(),
+            }),
+        ),
         (
             event,
             r#","format":"bytes""#,
@@ -3559,48 +3567,38 @@ fn an_s3_list_source_moving_into_what_it_lists_is_refused() {
             "{prefix} -> {to}: {e}"
         );
     }
-    let e = refusal(&s3_list_config(r#","afterCommit":"move","movePrefix":"done/""#));
-    assert!(e.contains("overlaps the whole bucket"), "{e}");
+    // Every key is under an empty prefix, with a `/` or without.
+    for to in ["done/", "done"] {
+        let e = refusal(&s3_list_config(&format!(
+            r#","afterCommit":"move","movePrefix":"{to}""#
+        )));
+        assert!(e.contains("overlaps the whole bucket"), "{to}: {e}");
+    }
     let e = refusal(&s3_list_config(
         r#","prefix":"app/","afterCommit":"move","movePrefix":"done/app/""#,
     ));
     assert!(e.is_empty(), "{e}");
 }
 
-/// A moved key is `movePrefix` + what follows `prefix` in it, so the two agree on a trailing `/`.
+/// A key never starts with `/`, and a move keeps the `/` the listed key had, so neither prefix's slashes are refused.
 #[test]
-fn an_s3_list_source_moving_across_a_trailing_slash_is_refused() {
-    for (prefix, to) in [("incoming", "processed/"), ("in/", "done"), ("", "done")] {
+fn an_s3_list_source_takes_its_prefixes_with_any_slashes() {
+    for (prefix, to) in [("incoming", "processed/"), ("in/", "done"), ("/in/", "/done/")] {
         let e = refusal(&s3_list_config(&format!(
             r#","prefix":"{prefix}","afterCommit":"move","movePrefix":"{to}""#
         )));
-        assert!(e.contains("End both in \"/\" or neither"), "{prefix} -> {to}: {e}");
+        assert!(e.is_empty(), "{prefix} -> {to}: {e}");
     }
-    let e = refusal(&s3_list_config(
-        r#","prefix":"incoming","afterCommit":"move","movePrefix":"processed""#,
-    ));
-    assert!(e.is_empty(), "{e}");
 }
 
 #[test]
 fn an_s3_list_source_moving_under_no_object_path_is_refused() {
-    for to in ["done//", "a//b/", "../done/", "done/./"] {
+    for to in ["a//b/", "../done/", "done/./"] {
         let e = refusal(&s3_list_config(&format!(
             r#","prefix":"app/","afterCommit":"move","movePrefix":"{to}""#
         )));
         assert!(e.contains("which is not an object path"), "{to}: {e}");
     }
-}
-
-/// A key never starts with `/`, so such a prefix matches nothing.
-#[test]
-fn an_s3_list_source_with_a_leading_slash_is_refused() {
-    let e = refusal(&s3_list_config(r#","prefix":"/app/""#));
-    assert!(e.contains(r#"has the prefix "/app/", which starts with "/""#), "{e}");
-    let e = refusal(&s3_list_config(
-        r#","prefix":"app/","afterCommit":"move","movePrefix":"/done/""#,
-    ));
-    assert!(e.contains(r#"under "/done/", which starts with "/""#), "{e}");
 }
 
 #[test]

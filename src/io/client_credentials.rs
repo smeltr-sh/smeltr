@@ -129,6 +129,11 @@ pub(crate) fn read_answer(
     Ok((status, body, answer))
 }
 
+/// A token endpoint at `url` refused the sign-in with `status`, for `why`.
+pub(crate) fn sign_in_refused(url: &str, status: u16, why: &str) -> IoError {
+    IoError::of_status(status, format!("{url} refused the sign-in ({status}): {why}"))
+}
+
 /// Why a token endpoint refused: its `error` and `error_description`, else the start of what it said.
 pub(crate) fn why_refused(body: &[u8], answer: &Value) -> String {
     let text = |field: &str| answer.get(field).and_then(|v| v.as_str()).unwrap_or_default();
@@ -258,10 +263,7 @@ impl ClientCredentials {
             .map_err(|e| IoError::transient(format!("signing in at {url} failed: {e}")))?;
         let (status, body, answer) = read_answer(url, &mut response)?;
         if !(200..300).contains(&status) {
-            return Err(IoError::transient(format!(
-                "{url} refused the sign-in ({status}): {}",
-                why_refused(&body, &answer)
-            )));
+            return Err(sign_in_refused(url, status, &why_refused(&body, &answer)));
         }
         granted(url, &answer)
     }
@@ -420,6 +422,24 @@ pub(crate) mod tests {
         let error = credentials(&url, None).bearer().unwrap_err().to_string();
         assert!(error.contains("invalid_client: bad"), "{error}");
         assert!(!error.contains("s3cr"), "{error}");
+    }
+
+    /// A sign-in the endpoint refuses stays refused until someone changes the credential; one it cannot answer now
+    /// clears on its own.
+    #[test]
+    fn a_refused_sign_in_is_a_rejection_and_an_endpoint_that_is_down_is_not() {
+        for (status, refused) in [
+            (400, true),
+            (401, true),
+            (403, true),
+            (429, false),
+            (500, false),
+            (503, false),
+        ] {
+            let (url, _) = serve(vec![(status, json!({"error": "e"}).to_string())]);
+            let error = credentials(&url, None).bearer().unwrap_err();
+            assert_eq!(error.is_rejection(), refused, "{status}: {error}");
+        }
     }
 
     #[test]

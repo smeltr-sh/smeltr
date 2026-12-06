@@ -53,6 +53,8 @@ pub struct Ctx<'a> {
     /// the one batch per interval a deployment describes to its leader (`streams`). `None` for every other batch: a
     /// worker parses every batch and must not pay to describe each.
     pub(crate) fields: Option<&'a mut FieldTally>,
+    /// Per row, the step whose `drop()` it left the pipeline by (`noting_drops`). `None` for every other batch.
+    pub(crate) dropped_by: Option<&'a mut [Option<FunctionId>]>,
     /// The regions being run, innermost last. `None` marks where a loop's wave begins: the regions before it are the
     /// loop's batch's, and their masks are slots of that batch.
     pub(crate) regions: Vec<Option<OpenRegion>>,
@@ -95,6 +97,7 @@ impl<'a> Ctx<'a> {
             rows: 0,
             now,
             fields: None,
+            dropped_by: None,
             regions: Vec::new(),
             leaving: Vec::new(),
             caught: Vec::new(),
@@ -105,6 +108,12 @@ impl<'a> Ctx<'a> {
     /// parser did, so it rides the parse rather than reading the records a second time.
     pub fn tallying(mut self, fields: &'a mut FieldTally) -> Self {
         self.fields = Some(fields);
+        self
+    }
+
+    /// Record, per row, the step whose `drop()` the row left the pipeline by. Only a preview asks.
+    pub(crate) fn noting_drops(mut self, dropped_by: &'a mut [Option<FunctionId>]) -> Self {
+        self.dropped_by = Some(dropped_by);
         self
     }
 

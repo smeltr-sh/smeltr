@@ -238,7 +238,7 @@ fn a_body_past_its_limit_is_refused_whole() {
 }
 
 /// A request larger than a receiver keeps for one of its own is taken up to its maxRequestBytes, borrowing the rest
-/// from the sources' bank, and refused 413 when the bank can never lend it.
+/// from the sources' bank, and refused 413 when it can never be borrowed.
 #[test]
 fn a_request_past_the_inbox_borrows_up_to_its_limit() {
     let largest = smeltr::io::receiver::INBOX_BYTES + (1 << 20);

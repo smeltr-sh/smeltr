@@ -176,9 +176,8 @@ pub struct ConversationDto {
     /// Why the last turn failed, when it did.
     error: Option<String>,
     items: Vec<Value>,
-    /// Read by a range or a search, how many turns the conversation holds; each item then says which turn it is of.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    turns: Option<usize>,
+    /// How many turns the conversation holds. Read by a range or a search, each item says which turn it is of.
+    turns: usize,
     /// With `q`, how many items hold every word; the answer holds the newest [`SEARCH_HITS`] of them past `skip`.
     #[serde(skip_serializing_if = "Option::is_none")]
     found: Option<usize>,
@@ -361,7 +360,7 @@ async fn begin(
         if store.conversation(&read)?.is_none() {
             return Ok(Err(Box::new(refuse(StatusCode::NOT_FOUND, NO_CONVERSATION))));
         }
-        let turns = store.turns_of(&read)?;
+        let (turns, _) = store.turns_of(&read, 0, None)?;
         let turns: Result<Vec<Turn>, _> = turns.iter().map(|t| serde_json::from_str(t)).collect();
         let turns = match turns {
             Ok(turns) => turns,
@@ -671,7 +670,7 @@ pub async fn models(State(auth): State<Auth>) -> Response {
 }
 
 /// `GET /api/agent/conversations/:id?from=&to=&q=`: some of a conversation's turns, as its agent reads them back
-/// once it outgrows the model's context.
+/// once it outgrows the model's context. `?since=` is the GUI's: the turns after those it holds.
 #[derive(Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Reading {
@@ -688,6 +687,9 @@ pub struct Reading {
     /// With `q`, how many of the newest hits to pass over, to read the ones before them.
     #[serde(default)]
     skip: Option<usize>,
+    /// Instead of naming turns, how many the caller already holds: the read is of the turns after them.
+    #[serde(default)]
+    since: Option<usize>,
 }
 
 impl Reading {
@@ -697,8 +699,9 @@ impl Reading {
 }
 
 /// `GET /api/agent/conversations/:id`: one conversation, as what was said, asked and answered in order. Its agent
-/// reads the one conversation it works in, by a range of turns or a search; the GUI reads it whole unless it names
-/// one.
+/// reads the one conversation it works in, by a range of turns or a search; the GUI reads the turns after those it
+/// holds. Only the turns read are loaded, and the model, effort and context answered are those of the last answer
+/// among them.
 pub async fn read(
     State(auth): State<Auth>,
     actor: Extension<Actor>,
@@ -730,12 +733,19 @@ pub async fn read(
         Ok(c) => c,
         Err(refused) => return *refused,
     };
+    let (from, to) = match named {
+        true => (
+            reading.from.unwrap_or(0),
+            reading.to.or(reading.from.map(|f| f.saturating_add(1))),
+        ),
+        false => (reading.since.unwrap_or(0), None),
+    };
     let (slot, store) = (auth.chats.slot(&id), auth.store.clone());
     let read = store_call(move || {
         let run = hold(&slot);
-        Ok((store.turns_of(&id)?, run.clone()))
+        Ok((store.turns_of(&id, from, to)?, run.clone()))
     });
-    let (turns, run) = match read.await {
+    let ((turns, held), run) = match read.await {
         Ok(read) => read,
         Err(response) => return *response,
     };
@@ -743,7 +753,7 @@ pub async fn read(
     let parsed: Vec<Turn> = turns.iter().filter_map(|t| serde_json::from_str(t).ok()).collect();
     let last = last_answer(&parsed);
     let (items, found) = match named {
-        true => read_items(&turns, &reading),
+        true => read_items(&turns, from, &reading),
         false => (turns.iter().flat_map(|t| items(t)).collect(), None),
     };
     let body = ConversationDto {
@@ -755,7 +765,7 @@ pub async fn read(
             .map(|r| r.writing.clone()),
         error: run.and_then(|r| r.error),
         items,
-        turns: named.then_some(turns.len()),
+        turns: held,
         found,
         model: last.and_then(|r| r.model.clone()),
         effort: last.and_then(|r| r.effort),
@@ -764,17 +774,10 @@ pub async fn read(
     Envelope::ok(json!({"conversation": body})).into_response()
 }
 
-/// The items of `turns` that `reading` asks for, each saying which turn it is of: whole, or with `q` a snippet of
-/// each that matches, the newest [`SEARCH_HITS`] past `skip`, and how many match.
-fn read_items(turns: &[String], reading: &Reading) -> (Vec<Value>, Option<usize>) {
-    let to = match (reading.from, reading.to) {
-        (_, Some(to)) => to,
-        (Some(from), None) => from.saturating_add(1),
-        (None, None) => turns.len(),
-    }
-    .min(turns.len());
-    let from = reading.from.unwrap_or(0).min(to);
-    let numbered = turns[from..to].iter().enumerate().flat_map(|(n, t)| {
+/// The items of `turns`, read for `reading` from turn `from`, each saying which turn it is of: whole, or with `q` a
+/// snippet of each that matches, the newest [`SEARCH_HITS`] past `skip`, and how many match.
+fn read_items(turns: &[String], from: usize, reading: &Reading) -> (Vec<Value>, Option<usize>) {
+    let numbered = turns.iter().enumerate().flat_map(|(n, t)| {
         items(t).into_iter().map(move |mut item| {
             item["turn"] = json!(from + n);
             item
@@ -984,11 +987,11 @@ mod tests {
             skip,
             ..Reading::default()
         };
-        let (newest, found) = read_items(&turns, &search(None));
+        let (newest, found) = read_items(&turns, 0, &search(None));
         assert_eq!(found, Some(SEARCH_HITS + 5));
         assert_eq!(newest.len(), SEARCH_HITS);
         assert_eq!(newest[0]["turn"], 5);
-        let (older, _) = read_items(&turns, &search(Some(SEARCH_HITS)));
+        let (older, _) = read_items(&turns, 0, &search(Some(SEARCH_HITS)));
         let older: Vec<&Value> = older.iter().map(|i| &i["turn"]).collect();
         assert_eq!(older, [0, 1, 2, 3, 4]);
     }

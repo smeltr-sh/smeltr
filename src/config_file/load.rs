@@ -2417,8 +2417,8 @@ mod tests {
     fn the_gui_offers_the_bounds_a_save_enforces() {
         use crate::config_file::dto::{
             BulkBytes as Bulk, FileInterval as File, HttpRequestBytes, InFlight, MaxDeliveries as Deliveries,
-            MaxRequestBytes as Receiver, ObjectBytes as Object, PollIntervalSecs, RequestBytes, StallAfter as Stall,
-            VisibilitySecs as Visibility,
+            MaxRequestBytes as Receiver, ObjectBytes as Object, PollIntervalSecs, RequestBytes, SqlBatch,
+            StallAfter as Stall, VisibilitySecs as Visibility,
         };
         use crate::io::settings::MAX_SENDERS;
         type Request = RequestBytes;
@@ -2496,6 +2496,7 @@ mod tests {
             ),
             // The loader refuses only 0.
             ("pollIntervalSecs", 1, None, PollIntervalSecs::DEFAULT),
+            ("sqlBatch", 1, Some(SqlBatch::MAX.into()), SqlBatch::DEFAULT.into()),
         ]
         .into_iter()
         .map(|(name, min, max, default)| (name, min, max, Some(default)))
@@ -2513,14 +2514,12 @@ mod tests {
         let source = include_str!("../../gui-frontend/src/api.ts");
         let table = &source[source.find("export const LIMITS = {").expect("LIMITS")..];
         let table = &table[..table.find("} as const;").expect("the end of LIMITS")];
-        // `64 * 1024 * 1024` or `43_200`; `Number.MAX_SAFE_INTEGER` is no bound.
-        let number = |text: &str| -> Option<u64> {
+        // A number as `LIMITS` writes it: `64 * 1024 * 1024` or `43_200`.
+        let number = |text: &str| -> u64 {
             let text = text.trim();
-            (text != "Number.MAX_SAFE_INTEGER").then(|| {
-                text.split('*')
-                    .map(|n| n.trim().replace('_', "").parse::<u64>().expect(text))
-                    .product()
-            })
+            text.split('*')
+                .map(|n| n.trim().replace('_', "").parse::<u64>().expect(text))
+                .product()
         };
         let offered: Vec<(&str, u64, Option<u64>, Option<u64>)> = table
             .split("},")
@@ -2534,9 +2533,9 @@ mod tests {
                 };
                 (
                     name,
-                    field("min").expect("a min"),
-                    field("max"),
-                    entry.contains("default:").then(|| field("default").expect("a default")),
+                    field("min"),
+                    entry.contains("max:").then(|| field("max")),
+                    entry.contains("default:").then(|| field("default")),
                 )
             })
             .collect();

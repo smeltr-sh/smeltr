@@ -3258,7 +3258,10 @@ test('A10: a MySQL source takes its own port, and a Run that cannot connect says
   await dialog.getByRole('button', { name: /^Pull, one worker/ }).click();
   await dialog.getByRole('button', { name: 'MySQL / MariaDB', exact: true }).click();
   await expect(dialog.getByRole('heading', { name: 'new MySQL / MariaDB source' })).toBeVisible();
-  await expect(dialog.getByRole('spinbutton', { name: /^port/ })).toHaveValue('3306');
+  await expect(dialog.getByRole('spinbutton', { name: /^port/ })).toHaveAttribute(
+    'placeholder',
+    '3306',
+  );
   await dialog.getByRole('textbox', { name: /^id/ }).fill('orders');
   await dialog.getByRole('textbox', { name: /^host/ }).fill('127.0.0.1');
   await dialog.getByRole('spinbutton', { name: /^port/ }).fill('1');
@@ -4606,9 +4609,13 @@ test('A10: an Elasticsearch destination sends from each zone to its own address,
   await urls.last().fill('https://es-b.internal:9200');
   await expect(dialog.getByText('Name the zone this URL is for.')).toBeVisible();
   await zones.last().fill('us-east-1a');
-  await expect(dialog.getByText(/^This zone is listed twice/)).toBeVisible();
+  await expect(
+    dialog.getByText('Another zone above has this name, so this one is not saved.'),
+  ).toBeVisible();
   await zones.last().fill('us-east-1b');
-  await expect(dialog.getByText(/^This zone is listed twice/)).toBeHidden();
+  await expect(
+    dialog.getByText('Another zone above has this name, so this one is not saved.'),
+  ).toBeHidden();
   await expect(dialog.getByRole('textbox', { name: /^zone attribute/ })).toHaveCount(0);
   await dialog.getByRole('switch', { name: 'sniff nodes' }).click();
   await dialog.getByRole('textbox', { name: /^zone attribute/ }).fill('rack');

@@ -15,7 +15,7 @@ use smeltr::config_file::{
     test_path,
 };
 use smeltr::leader::envelope::{Envelope, Refusal};
-use smeltr::leader::{blocking, blocking_answer};
+use smeltr::leader::{blocking, blocking_answer, streamed};
 use smeltr::startup_config::leader_data_dir;
 
 use crate::config_api::{ConfigQuery, Reading, merged_file};
@@ -55,41 +55,12 @@ pub async fn export_pipeline(AxPath((area, id)): AxPath<(String, String)>, Query
         Ok(found) => found,
         Err(e) => return Envelope::<()>::refused(e).into_response(),
     };
-    let (tx, rx) = tokio::sync::mpsc::channel(4);
-    tokio::task::spawn_blocking(move || {
-        // Once the headers are sent, a failure can only end the body early.
-        if let Err(e) = zipped(
-            &files,
-            std::io::BufWriter::with_capacity(64 * 1024, Sending(tx.clone())),
-        ) {
-            let _ = tx.blocking_send(Err(e));
-        }
-    });
-    // A fused stream: it answers 'ended' again when asked after its end, because the compression layer asks once more.
-    let body = futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|chunk| (chunk, rx)) });
-    let body = futures_util::StreamExt::fuse(body);
     let disposition = format!("attachment; filename=\"{}.zip\"", slugify(&name));
     let headers = [
         (header::CONTENT_TYPE, "application/zip".to_string()),
         (header::CONTENT_DISPOSITION, disposition),
     ];
-    (headers, axum::body::Body::from_stream(body)).into_response()
-}
-
-/// A writer that hands what it is given to the response body, waiting while the body is behind.
-struct Sending(tokio::sync::mpsc::Sender<std::io::Result<bytes::Bytes>>);
-
-impl Write for Sending {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0
-            .blocking_send(Ok(bytes::Bytes::copy_from_slice(buf)))
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the download was cancelled"))?;
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+    (headers, streamed(move |out| zipped(&files, out))).into_response()
 }
 
 /// What pipeline `id`'s export from `area` holds, by kind and id, for a person to see before downloading it.

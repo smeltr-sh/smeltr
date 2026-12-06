@@ -8,8 +8,8 @@
 
 use serde_json::{Map, Value, json};
 
-use super::{Field, Node, Schema};
-use crate::config_file::Requirement;
+use super::{Fields, Node, Schema};
+use crate::config_file::{Requirement, SchemaDto, SchemaFieldDto};
 use crate::core::column::DataType;
 
 const DIALECT: &str = "https://json-schema.org/draft/2020-12/schema";
@@ -17,30 +17,37 @@ const DIALECT: &str = "https://json-schema.org/draft/2020-12/schema";
 /// How deep `read` follows objects before it takes one whole, as a `variant`.
 const NESTED: usize = 64;
 
-/// The schema `id` that `doc` declares. Its root is an object.
-pub(crate) fn read(id: &str, doc: &Value) -> Result<Schema, String> {
+/// The unchecked rows of the schema `doc` declares, as `id`, holding at most `most` bytes; `schema::read` checks them.
+/// `doc`'s root must be an object.
+pub(crate) fn read(id: &str, doc: &Value, most: usize) -> Result<SchemaDto, String> {
     let root = doc
         .as_object()
         .filter(|node| is_object(node))
         .ok_or_else(|| "a schema's root is an object: `\"type\": \"object\"` with its `properties`".to_string())?;
     let mut reader = Reader {
         doc,
-        fields: Vec::new(),
+        fields: Fields::new(
+            most,
+            format!(
+                "the schema's fields would hold more than {}: one definition named from many places is copied into \
+                 each place; name it from fewer places",
+                crate::config_file::bytes::exact(most)
+            ),
+        ),
         within: Vec::new(),
     };
     reader.fields_of(root, "")?;
-    let text = |key: &str| doc.get(key).and_then(Value::as_str).map(str::to_string);
-    Ok(Schema {
+    Ok(SchemaDto {
         id: id.to_string(),
-        title: text("title").unwrap_or_else(|| id.to_string()),
-        description: text("description").unwrap_or_default(),
-        fields: reader.fields,
+        title: text(doc, "title"),
+        description: text(doc, "description"),
+        fields: reader.fields.fields,
     })
 }
 
 struct Reader<'d> {
     doc: &'d Value,
-    fields: Vec<Field>,
+    fields: Fields,
     /// Each definition being read, outermost first, so one naming itself ends.
     within: Vec<String>,
 }
@@ -73,9 +80,9 @@ impl<'d> Reader<'d> {
                 format!("{prefix}.{name}")
             };
             let typed = self.ty(property, &path)?;
-            self.fields.push(Field {
-                path: path.clone(),
-                ty: typed.ty,
+            self.fields.push(SchemaFieldDto {
+                field: path.clone(),
+                ty: typed.ty.spell(),
                 requirement: match required.contains(&name.as_str()) {
                     true => Requirement::Required,
                     false => Requirement::Optional,
@@ -83,7 +90,7 @@ impl<'d> Reader<'d> {
                 description: text(property, "description"),
                 example: super::example_of(property.get("examples").and_then(|e| e.get(0))),
                 elasticsearch: None,
-            });
+            })?;
             let read = match typed.holds {
                 Some(object) => self.fields_of(object, &path),
                 None => Ok(()),
@@ -270,7 +277,15 @@ impl Node<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::to_dto;
+
+    fn read(id: &str, doc: &Value) -> Result<SchemaDto, String> {
+        super::read(id, doc, crate::schema::MOST_SCHEMA_BYTES)
+    }
+
+    /// The schema `doc` declares, checked as the leader checks a read.
+    fn checked(id: &str, doc: &Value) -> Result<Schema, String> {
+        crate::schema::read(&read(id, doc)?)
+    }
 
     fn login() -> Value {
         json!({
@@ -305,7 +320,7 @@ mod tests {
     fn a_json_schema_reads_as_a_table_of_fields() {
         let schema = read("acme-login", &login()).unwrap();
         assert_eq!(schema.title, "Acme login");
-        let rows: Vec<String> = (to_dto(&schema).fields.iter())
+        let rows: Vec<String> = (schema.fields.iter())
             .map(|r| {
                 let required = if r.requirement == Requirement::Required {
                     " required"
@@ -339,13 +354,18 @@ mod tests {
 
     #[test]
     fn what_json_schema_cannot_say_of_a_field_is_refused_with_where() {
-        let refused = |doc: Value| read("x", &doc).unwrap_err();
+        let refused = |doc: Value| checked("x", &doc).unwrap_err();
         assert!(refused(json!({ "type": "string" })).contains("root is an object"));
         assert!(refused(json!({ "properties": { "a": { "$ref": "other.json#/x" } } })).contains("`a`"));
         assert!(refused(json!({ "properties": { "a": { "$ref": "#/$defs/none" } } })).contains("no definition `none`"));
         assert!(refused(json!({ "properties": { "a": 1 } })).contains("`a`: a schema is an object"));
+        assert!(refused(json!({ "properties": { "": {} } })).contains("is no field path"));
+        assert_eq!(
+            refused(json!({ "properties": { "a.b": {}, "a": { "properties": { "b": {} } } } })),
+            "`a.b` is listed twice"
+        );
         let looped = |defs: Value| {
-            read(
+            checked(
                 "x",
                 &json!({ "properties": { "a": { "$ref": "#/$defs/x" } }, "$defs": defs }),
             )
@@ -362,12 +382,40 @@ mod tests {
         );
     }
 
+    /// Definitions `d0` to `d<levels>`, each but the last naming the next twice, with `description` on each.
+    fn doubling(levels: usize, description: &str) -> Value {
+        let mut defs = Map::new();
+        for i in 0..levels {
+            let next = json!({ "$ref": format!("#/$defs/d{}", i + 1), "description": description });
+            defs.insert(
+                format!("d{i}"),
+                json!({ "type": "object", "properties": { "a": next, "b": next } }),
+            );
+        }
+        defs.insert(format!("d{levels}"), json!({ "type": "string" }));
+        json!({ "properties": { "root": { "$ref": "#/$defs/d0" } }, "$defs": defs })
+    }
+
+    #[test]
+    fn a_schema_reads_until_its_fields_hold_the_most_it_may() {
+        let read = |levels, description: &str| super::read("x", &doubling(levels, description), 1 << 20);
+        assert_eq!(
+            read(10, "").unwrap().fields.len(),
+            (1 << 11) - 1,
+            "every path is a field"
+        );
+        assert_eq!(
+            read(10, &"d".repeat(1 << 10)).unwrap_err(),
+            "the schema's fields would hold more than 1 MiB: one definition named from many places is copied into each \
+             place; name it from fewer places"
+        );
+    }
+
     #[test]
     fn a_schema_written_and_read_back_is_the_same() {
         let login = read("acme-login", &login()).unwrap();
-        let again = read("acme-login", &write(&login)).unwrap();
-        assert_eq!(to_dto(&again), to_dto(&login));
-        let doc = write(&login);
+        let doc = write(&crate::schema::read(&login).unwrap());
+        assert_eq!(read("acme-login", &doc).unwrap(), login);
         assert_eq!(doc["properties"]["user"]["required"], json!(["name"]));
         assert_eq!(doc["properties"]["observables"]["items"]["type"], "object");
         assert_eq!(doc["properties"]["at"]["description"], "When it happened.");

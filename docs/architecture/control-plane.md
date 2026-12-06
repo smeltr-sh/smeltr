@@ -279,13 +279,23 @@ fills its buffer only while the leader still wants the capture from it. A
 credential lent for a capture stays only while the capture is wanted from that
 worker or the worker's answer to it is still owed. What the leader holds for
 one capture has a fixed ceiling, however many workers answer. Records a block
-holds fill it before any other, and a capture does not end on its total
+holds fill it before any other, the rest fill it in the order they arrive,
+and once the byte ceiling has cut a record the capture takes no more, except
+records a block holds.
+A capture does not end on its total
 before every worker that held such records when it opened has reported. A worker
 holding them takes no other record for the capture, and reports nothing, until it
 has shown them. Once a capture
 is over at the leader, what the leader holds of it is final. What it holds,
 saved, is a **sample**: a bundle file on the branch it was saved to, which
-reaches `main` when that branch deploys (`config-plane.md`).
+reaches `main` when that branch deploys (`config-plane.md`). The leader reads
+worker reports within a bank of their own, and answers busy to a report that
+finds no room; the worker sends it again. While a capture fills, a worker
+reports the records it caught since its last report. Its reports are numbered,
+and the leader takes each number once, in whatever order it arrives: a report
+sent again adds nothing, and a report that never arrives, arrives after the
+worker's last, or comes from a worker that restarted and numbered again, leaves
+only its own records out of the sample.
 
 A capture belongs to whoever opened it, and a person holds one at a time:
 opening another drops the last, running or not. Its owner may preview over it
@@ -557,19 +567,28 @@ flowchart TD
 
 ## Damaged stores
 
-Every store is checked when its process starts, before anything acts on it. A
-store that can be had again is had again; one that cannot stops the process
-with what is damaged and how to restore it. Nothing runs on the part of a
-store that still reads.
+Every store is checked when its process starts. A store that can be had
+again is had again; one that cannot stops the process with what is damaged
+and how to restore it. Nothing runs on the part of a store that still reads.
+A leader checks its stores one at a time, and each takes its steps before the
+next is checked:
 
 ```mermaid
 flowchart TD
-    start[a process starts] --> check{each store reads back whole}
-    check -->|yes| run[the steps, then serve]
-    check -->|a cache: worker clone, lookup file, registry.db| again[set aside or removed, and had again]
-    again --> run
-    check -->|config.git or leader.db| refuse[refuse to start, naming the file and the copy to restore]
+    start[a leader starts] --> L{leader.db reads back whole}
+    L -->|no| refuseL[refuse to start, naming the file and the copy to restore]
+    L -->|yes| LS[keep a copy of leader.db, then its steps]
+    LS --> R{registry.db reads back whole}
+    R -->|no| aside[set it aside and start an empty one]
+    R -->|yes| RS[registry.db's steps]
+    aside --> RS
+    RS --> G{config.git reads back whole}
+    G -->|no| refuseG[refuse to start, saying how to restore it]
+    G -->|yes| F[remove each damaged lookup file]
+    F --> GS[config.git's steps, then serve]
 ```
+
+A worker removes a damaged clone or lookup file and fetches it again.
 
 - **Reading back whole** is SQLite's own check for a database, and for a
   repository every ref, every commit in their history, and every object under
@@ -578,6 +597,18 @@ flowchart TD
 - **`leader.db` has no other copy**, so each start that finds it sound keeps
   one beside it. The refusal names that copy and its age. Restoring it loses
   what changed since, and sources resume from the positions it held.
+- **`leader.db` takes its steps before `config.git` is checked.** A start
+  refused for a damaged `config.git` has already moved `leader.db` to this
+  build, so an earlier build may refuse it. Going back to an earlier build
+  means restoring the copy kept before the steps, before any build starts
+  again, because each start that finds `leader.db` sound replaces that copy.
+- **`registry.db` is set aside, not rebuilt.** The next heartbeats fill the
+  empty one with what workers report now. These are not sent again, so they
+  start over: the leader's own log lines, the security events among them; the
+  series each source's normal is learned from; and each source's past warnings
+  and quiet spells, which teach how long it may go without a
+  record. The damaged file stays beside it, named with the time it was set
+  aside.
 - **`config.git` is not rebuilt.** A git host holds its `main` and pushed
   branches but not unpushed saves, changes or the deploy log, so what to
   restore it from is the operator's call. The refusal names the host.
