@@ -33,6 +33,11 @@ impl<I: Id, T> ById<I, T> {
         I::at(self.entries.len() - 1)
     }
 
+    /// Drops `id` and every entry after it, so `id` is the next id again; an `id` past the end drops nothing.
+    pub(crate) fn truncate(&mut self, id: I) {
+        self.entries.truncate(id.index());
+    }
+
     /// The id the next entry pushed will have.
     pub(crate) fn next_id(&self) -> I {
         I::at(self.entries.len())
