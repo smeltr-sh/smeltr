@@ -13,29 +13,22 @@ use smeltr::sync::Mutex;
 use std::sync::Arc;
 use std::time::Duration;
 
-use smeltr::io::elastic::{Elastic, PendingDoc, bulk_body, classify_response};
+use smeltr::io::elastic::{Elastic, bulk_item, classify_response};
 use smeltr::io::http::{HttpDestination, HttpDestinationBuilder, Outcome, Protocol, Response, Transport};
 use smeltr::io::settings::BulkAction;
 use smeltr::io::{Destination, IoError, OutgoingRecord, OwnedRecord, Rejection};
 
 use crate::harness::destination::{read_request, send_and_answer, send_and_wait};
 
-fn doc(index: &str, body: &str) -> PendingDoc {
-    PendingDoc {
-        index: index.to_string(),
-        id: None,
-        body: body.as_bytes().to_vec(),
-    }
+fn doc(index: &str, body: &str) -> Vec<u8> {
+    bulk_item(BulkAction::Create, index, None, body.as_bytes())
 }
 
 // --- the bulk body ------------------------------------------------------
 
 #[test]
 fn a_bulk_body_is_action_and_document_lines() {
-    let body = bulk_body(
-        &[doc("logs", r#"{"a":1}"#), doc("audit", r#"{"b":2}"#)],
-        BulkAction::Create,
-    );
+    let body = Elastic::new("logs").body(&[doc("logs", r#"{"a":1}"#), doc("audit", r#"{"b":2}"#)]);
     assert_eq!(
         String::from_utf8(body).unwrap(),
         "{\"create\":{\"_index\":\"logs\"}}\n{\"a\":1}\n\
@@ -47,8 +40,7 @@ fn a_bulk_body_is_action_and_document_lines() {
 /// is data rather than a literal and has to be escaped like any other.
 #[test]
 fn an_index_name_is_escaped_not_interpolated() {
-    let body = bulk_body(&[doc(r#"we"ird"#, "{}")], BulkAction::Create);
-    let text = String::from_utf8(body).unwrap();
+    let text = String::from_utf8(doc(r#"we"ird"#, "{}")).unwrap();
     assert!(text.starts_with(r#"{"create":{"_index":"we\"ird"}}"#), "{text}");
     // And the result is still parseable as the action line it claims to be.
     let action: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
@@ -60,13 +52,8 @@ fn an_index_name_is_escaped_not_interpolated() {
 /// first copy is kept, `index` replaces it so the last copy is.
 #[test]
 fn the_policy_chooses_the_bulk_action() {
-    let d = || PendingDoc {
-        index: "logs".into(),
-        id: Some("x".into()),
-        body: b"{}".to_vec(),
-    };
-    let create = String::from_utf8(bulk_body(&[d()], BulkAction::Create)).unwrap();
-    let index = String::from_utf8(bulk_body(&[d()], BulkAction::Index)).unwrap();
+    let d = |action| String::from_utf8(bulk_item(action, "logs", Some("x"), b"{}")).unwrap();
+    let (create, index) = (d(BulkAction::Create), d(BulkAction::Index));
     assert!(create.starts_with(r#"{"create":"#), "{create}");
     assert!(index.starts_with(r#"{"index":"#), "{index}");
 }
@@ -447,6 +434,35 @@ fn a_refused_and_a_busy_document_keep_their_positions() {
     assert_eq!(answer.refused.len(), 1);
     assert_eq!(answer.refused[0].doc, 1, "the second document handed over");
     assert_eq!(answer.undelivered.map(|u| u.rows), Some(vec![0]), "the first, busy");
+}
+
+/// A request stays within `maxBulkBytes` with every byte it carries counted: each document's action line, its index
+/// and id escaped, and its newlines, not the document alone. Small documents with a long index and id make the action
+/// lines most of the request.
+#[test]
+fn a_request_of_small_documents_stays_within_its_limit() {
+    const LIMIT: usize = 1000;
+    let (t, sent) = scripted(&[Ok(r#"{"errors":false}"#); 20]);
+    let mut d = HttpDestinationBuilder::new(Elastic::new("logs"))
+        .with_max_request_bytes(LIMIT)
+        .with_senders(vec![t], 1);
+    let index = "logs-\"application\"-2026.12.06";
+    let ids: Vec<String> = (0..40).map(|i| format!("id-{i:04}-\u{1}-0123456789")).collect();
+    let rows: Vec<_> = ids
+        .iter()
+        .map(|id| {
+            OutgoingRecord::new(b"{}")
+                .with_placement(Some(index))
+                .with_doc_id(Some(id))
+        })
+        .collect();
+    deliver(&mut d, &rows).unwrap();
+    let sent = sent.lock();
+    assert!(sent.len() > 1, "the rows need more than one request");
+    for body in sent.iter() {
+        assert!(body.len() <= LIMIT, "{} bytes past a limit of {LIMIT}", body.len());
+    }
+    assert_eq!(sent.iter().map(|b| b.lines().count()).sum::<usize>(), 2 * ids.len());
 }
 
 /// A row's `__destination.index` picks its index; a row without one goes to the

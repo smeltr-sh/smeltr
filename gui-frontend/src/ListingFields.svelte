@@ -11,9 +11,10 @@
 <script module lang="ts">
   import { LIMITS, type AfterCommit, type ListingSettings, type ListStart } from './api';
 
-  /** `new` only beside `keep`: only the ledger `keep` writes records the first listing as read. */
-  export function canStartNew(d: ListingSettings): boolean {
-    return (d.afterCommit ?? 'keep') === 'keep';
+  /** `move` only beside a prefix: every key is under an empty one, so a moved key would be listed again. The load
+   * drops a leading `/`, so `/` is empty too. */
+  export function canMove(d: ListingSettings): boolean {
+    return (d.prefix ?? '').replace(/^\/+/, '') !== '';
   }
 
   /** Absent is `everything`, so choosing it writes nothing. */
@@ -23,12 +24,11 @@
   }
 
   /** Sets what happens after commit, and unsets what the load refuses beside it: a move prefix with anything but
-   * `move`, and `new` with anything but `keep`. */
+   * `move`. */
   export function setAfterCommit(d: ListingSettings, after: AfterCommit) {
     if (after === 'keep') delete d.afterCommit;
     else d.afterCommit = after;
     if (after !== 'move') delete d.movePrefix;
-    if (!canStartNew(d)) delete d.start;
   }
 
   /** For the Advanced header's marker: whether the half under Advanced is set off its default. */
@@ -42,7 +42,7 @@
 <script lang="ts">
   import Field from './Field.svelte';
   import Nested from './Nested.svelte';
-  import { numberOrUnset } from './page';
+  import LimitedInput from './LimitedInput.svelte';
 
   let {
     value,
@@ -65,8 +65,7 @@
 {#if show === 'main'}
   <Field optional field="prefix" label="prefix">
     {#snippet help()}
-      Only {noun}s whose name in the {within} starts with it. It does not start with <code>/</code>.
-      Empty is the whole {within}.
+      Only {noun}s whose name in the {within} starts with it. Empty is the whole {within}.
     {/snippet}
     <input
       type="text"
@@ -78,9 +77,9 @@
   <Field field="afterCommit" label="after commit">
     {#snippet help()}
       What it does with {noun === 'object' ? 'an' : 'a'}
-      {noun} once every record is delivered. <code>keep</code> leaves it and records it as read,
-      which needs only read access and costs a full listing per poll. <code>delete</code> deletes
-      it.
+      {noun} once every record is delivered. <code>keep</code> leaves it, and the leader records its
+      name and version, so it is read again only if it changes. <code>keep</code> needs only read
+      access and costs a full listing per poll. <code>delete</code> deletes it.
       <code>move</code> moves it under the move prefix in place of the prefix.
     {/snippet}
     <select
@@ -89,16 +88,20 @@
     >
       <option value="keep">keep</option>
       <option value="delete">delete</option>
-      <option value="move">move</option>
+      <option value="move" disabled={!canMove(value)}>move</option>
     </select>
   </Field>
   {#if value.afterCommit === 'move'}
     <Nested>
       <Field required field="movePrefix" label="move prefix">
         {#snippet help()}
-          Where <code>move</code> puts {noun === 'object' ? 'an' : 'a'}
-          {noun}, in place of the prefix, and outside it. It does not start with <code>/</code>, and
-          ends in <code>/</code> when the prefix does or is empty, and only then.
+          Where {noun === 'object' ? 'an' : 'a'}
+          {noun} goes once it is read: its name with the prefix replaced by this. It does not start with
+          the prefix, or the {noun} would be listed again. For example, with the prefix
+          <code>incoming/</code>
+          and the move prefix
+          <code>done/</code>,
+          <code>incoming/a.log</code> moves to <code>done/a.log</code>.
         {/snippet}
         <input
           type="text"
@@ -111,15 +114,16 @@
   {/if}
   <Field field="start" label="start at">
     {#snippet help()}
-      What it reads first: <code>everything</code> its first listing finds, or only what arrives
-      after it, <code>new</code>. <code>new</code> needs after commit <code>keep</code>.
+      <code>everything</code> starts with every {noun} its first listing finds. <code>new</code> starts
+      with what arrives or changes after the source first starts. A restart reads what arrived while the
+      source was stopped.
     {/snippet}
     <select
       value={value.start ?? 'everything'}
       onchange={(e) => setStart(value, e.currentTarget.value as ListStart)}
     >
       <option value="everything">everything</option>
-      <option value="new" disabled={!canStartNew(value)}>new</option>
+      <option value="new">new</option>
     </select>
   </Field>
 {:else}
@@ -128,11 +132,10 @@
       Seconds from the start of one listing to the start of the next. At least {LIMITS
         .pollIntervalSecs.min}.
     {/snippet}
-    <input
-      type="number"
-      min={LIMITS.pollIntervalSecs.min}
-      value={value.pollIntervalSecs ?? LIMITS.pollIntervalSecs.default}
-      oninput={(e) => (value.pollIntervalSecs = numberOrUnset(e.currentTarget))}
+    <LimitedInput
+      value={value.pollIntervalSecs}
+      limit={LIMITS.pollIntervalSecs}
+      onchange={(n) => (value.pollIntervalSecs = n)}
     />
   </Field>
 {/if}

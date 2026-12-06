@@ -70,11 +70,6 @@ export function lastClosedBucket(bucketMillis: number, nowMillis: number): numbe
   return Math.floor(nowMillis / bucketMillis) * bucketMillis - bucketMillis;
 }
 
-/** Milliseconds from `nowMillis` until the bucket covering it closes, when a chart gains its next point. */
-export function untilBucketCloses(bucketMillis: number, nowMillis: number): number {
-  return bucketMillis - (nowMillis % bucketMillis);
-}
-
 /** A source's reading against its normal, as the Status page ranks it. `awayPercent` is how
  * far past its normal's nearest edge it is, in percent of that edge: 0 within its normal. */
 export type RankedSource = FlowNormalDto & { awayPercent: number };

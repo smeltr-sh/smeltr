@@ -7,6 +7,18 @@
         "title": "Before you upgrade",
         "items": [
           {
+            "text": "Avro decimals of precision over 1,000: 1.4.0 refuses a schema that has one. A Kafka source's record framed with that schema gets an `Unparsable` exception, and an object source does not read a file whose header holds it. Give the decimal a precision of 1,000 or less.",
+            "prs": [1278]
+          },
+          {
+            "text": "Lookup tables whose path was written by hand: if the path names a file outside the configuration's `lookups/` folder, or contains `./`, `//`, a trailing `/` or a `\\`, the table loses its file when the configuration loads, and each pipeline that uses the table reports that no file is uploaded for it. Before you upgrade, upload the table's file again.",
+            "prs": [1272]
+          },
+          {
+            "text": "Pipelines that read or write `__live`: writing it no longer drops rows, and reading it before writing it no longer compiles. It is now a field like any other. Like every field whose name starts with `__`, it is left out of the records smeltr sends. To drop rows, use a Drop step.",
+            "prs": [1279]
+          },
+          {
             "text": "HTTP, Log Analytics, OTLP, Prometheus, Splunk HEC and Elasticsearch destinations: a refused credential or sign-in, or another 4xx answer only a change of setup fixes, such as a 404, now refuses the records of the request instead of stalling the destination. The destination's answer to refused records decides what happens to them; under the default, block, they are kept and sent again. A Kafka or Event Hubs destination refuses a record the broker does not let it write.",
             "prs": [1271]
           },
@@ -97,6 +109,14 @@
           {
             "text": "Scripts that cut over, abandon or move the cutover of an authority rotation through the leader's API: a request without `incoming` is refused, with 415 when it has no body and 422 when its body lacks `incoming`. Send `incoming`, the open rotation's incoming fingerprint, as `/api/settings/tls` shows it. A request that names a rotation that is no longer open is refused with 409.",
             "prs": [1216]
+          },
+          {
+            "text": "A Code step with an `if` followed by more than 125 `else if`s, or a `switch` with more than 125 cases that end in `break`, is refused when saved. Before, it was saved. Each `else if`, and each case that ends in `break`, is one level of nesting. A Code step nests at most 128 levels, so each block around the `if` or `switch` lowers its limit by one. To map that many values, use a lookup table.",
+            "prs": [1234, 1235]
+          },
+          {
+            "text": "An Unroll step with `keepParentFields` off: a later step that reads one of the parent's fields no longer compiles, because the field has left the record. Before, it read null. Turn `keepParentFields` on, or remove the read.",
+            "prs": [1192]
           }
         ]
       },
@@ -165,6 +185,10 @@
             "prs": [1096]
           },
           {
+            "text": "Sources reading Avro, and PostgreSQL and MySQL sources, convert a value into its declared field's type the way a parser does: `5.0` or `\"5\"` declared `i64` is `5`, `5.5` is `6`, and `\"true\"` declared `bool` is `true`. Any value declared `str` becomes text: a time in ISO 8601, bytes in base64, a duration as its microseconds, and an array or object as JSON. Only a value that does not convert is null, with an `UnparsableField` exception. Before, any value of another type was.",
+            "prs": [1327]
+          },
+          {
             "text": "The HTTP receiver and HTTP API source take `framing`, like the other sources that read bytes, such as `lines` for one record per line. Without it, a request's body or an answer is one record, which a pipeline reads with `json` and splits with `unroll`.",
             "prs": [1062]
           },
@@ -195,6 +219,30 @@
           {
             "text": "Receivers accept requests of up to 64 MiB by default. Before, the default was 10 MiB. `maxRequestBytes` now has no upper limit. Before, it was at most 64 MiB. A request over 64 MiB borrows from the shared memory for sources, and one the shared memory can never hold is refused with 413. At the default, a receiver now keeps room for a 64 MiB request, up from 10 MiB. A syslog or S2S receiver keeps twice that, 128 MiB, up from 20 MiB. The increase comes off the memory the worker shares among everything else.",
             "prs": [1213]
+          },
+          {
+            "text": "S3, SQS/S3 and Iceberg sources and destinations can sign in to AWS as an IAM role. Each worker assumes the role with its own AWS credentials. An access key can also name a role to assume.",
+            "prs": [1296]
+          },
+          {
+            "text": "A source's or destination's client certificate and trusted authorities are now under Advanced TLS. The framing of an S3 listing, GCS listing, Azure Blob listing, SFTP, S3 via SQS, GCS via Pub/Sub or Azure Blob via Storage queue source is now under Advanced.",
+            "prs": [1296]
+          },
+          {
+            "text": "A slow delete no longer holds up an object source's reading. The source deletes the queue messages it finished, and deletes or moves the objects it read when `afterCommit` is `delete` or `move`, while it goes on reading.",
+            "prs": [1297]
+          },
+          {
+            "text": "An object source with `afterCommit` set to `delete` or `move` deletes or moves up to 16 objects at once. Before, it did one at a time.",
+            "prs": [1300]
+          },
+          {
+            "text": "An Amazon S3, Google Cloud Storage, Azure Blob Storage or SFTP source that reads by listing starts reading as soon as its listing finds something new. It holds at most one page of its listing in memory, and on SFTP one directory. Before, it listed everything first and held every new object it found.",
+            "prs": [1312]
+          },
+          {
+            "text": "Amazon S3, Google Cloud Storage, Azure Blob Storage and SFTP sources that read by listing can set `start` to `new` whatever `afterCommit` is. `new` reads only what arrives or changes after the source first starts. A source that already started from `new` keeps reading from where it is.",
+            "prs": [1326]
           }
         ]
       },
@@ -262,6 +310,14 @@
         "title": "Run a fleet",
         "items": [
           {
+            "text": "When an Anthropic model's endpoint streams an answer that the agent cannot read, the agent's turn ends with an error that says what was wrong. Before, the conversation could show its turn as running for good and refuse every new message.",
+            "prs": [1319]
+          },
+          {
+            "text": "A \"Source blocked\" or \"Source unreachable\" warning clears within three heartbeats, 4.5 seconds by default, after no worker runs that source, such as after a deploy removes it or its worker moves to another group. Before, the warning stayed until the worker stopped or the leader forgot the worker.",
+            "prs": [1318]
+          },
+          {
             "text": "One client signing in under many invented usernames no longer stops everyone else from signing in, `admin` included. Before, once 4,096 different usernames had been tried within a minute, every username not among them was refused. A username that has used its 5 attempts now gets one back every 12 seconds. Before, it waited for its oldest attempt to be a minute old. Sign-in attempts from IPv6 addresses are now limited to 30 a minute per /64 network. Before, the limit was per address, so a client could get a new allowance by switching addresses within its network. Clients that share a /64 network now share its 30 attempts.",
             "prs": [1223]
           },
@@ -288,12 +344,32 @@
           {
             "text": "In Admin › System › Leader certificate, Cut over now, Abandon rotation, Abandon switch and a new Cut over by time act only on the rotation the page shows. Before, they acted on whichever rotation was open. Pressing Cut over now on a page that still showed a replaced rotation could put in force an authority no worker held yet. Every worker then had to be enrolled again.",
             "prs": [1216]
+          },
+          {
+            "text": "On the Secrets page, New value now points every reference at the new value. Before, it stored the value and pointed nothing at it when a group held a syslog receiver saved by 1.2 or earlier, or an HTTP receiver or HTTP API source saved by 1.3 or earlier with `records` or `recordsAt` set. It showed “Stored, but nothing was pointed at it” and that the file does not load.",
+            "prs": [1324]
           }
         ]
       },
       {
         "title": "Sources and destinations",
         "items": [
+          {
+            "text": "A Kafka source or object source reading Avro holds each decimal field to its schema's [precision](https://avro.apache.org/docs/1.12.0/specification/#decimal). A decimal with more digits gets an `UnparsableField` exception, and Routes → Exceptions → `UnparsableField` decides what happens to it. Before, it was read, and a decimal of 100 KB took 80 s.",
+            "prs": [1278]
+          },
+          {
+            "text": "A Kafka source or object source reading Avro no longer crashes its worker on a value nested deeper than its decoder's 1 MiB of stack holds. A Kafka source's record gets an `Unparsable` exception, and an object source does not read the file. A schema with a record that holds itself, with no union, array or map between, is refused, since no value of it ends. Decoding a record now counts its memory against the worker's limit as it reads. Before, Avro decoding was not counted.",
+            "prs": [1323]
+          },
+          {
+            "text": "The source and destination forms mark a value that saving would refuse, beside the field that holds it. Before, only the save refused it, often naming a field that was no longer on screen. The forms also drop a setting that another choice leaves unused.",
+            "prs": [1275]
+          },
+          {
+            "text": "An S3, GCS, Azure Blob or SFTP source drops a leading `/` from `prefix` and `movePrefix`, and makes `movePrefix` end in `/` exactly when `prefix` does. Before, saving refused a leading `/` or endings that did not match.",
+            "prs": [1275]
+          },
           {
             "text": "An SFTP destination whose write fails partway, such as on a full disk, removes the partial file it was writing. Before, each failed attempt left a hidden file on the server that smeltr never removed. Its name was the file's name with a leading dot and `.tmp` at the end.",
             "prs": [1202]
@@ -389,12 +465,28 @@
           {
             "text": "A worker decoding records holds less memory between batches. Decoding a 4,000-log OTLP JSON export, it held 33.7% less between batches and 15.1% less at its peak.",
             "prs": [1219]
+          },
+          {
+            "text": "OTLP and Prometheus remote_write destinations send a NaN or an infinite value as it is, so a Prometheus staleness marker or a summary's NaN quantile arrives as it was received. Before, the OTLP destination sent a NaN quantile or summary sum as 0, and a NaN gauge or sum point with no value. The Prometheus remote_write destination refused the record.",
+            "prs": [1186]
+          },
+          {
+            "text": "A Prometheus remote_write destination refuses a delta sum, as it already refuses a delta histogram. Routes → Exceptions → `Refused` decides what happens to it. Before, it sent each interval's change as the series' value.",
+            "prs": [1186]
+          },
+          {
+            "text": "A Prometheus remote_write destination refuses a histogram with no time. Routes → Exceptions → `Refused` decides what happens to it. Before, it sent only the histogram's metadata and dropped its counts.",
+            "prs": [1186]
           }
         ]
       },
       {
         "title": "Build pipelines",
         "items": [
+          {
+            "text": "In a Code step, `$ = …` now replaces a field that has the same name as a `let` in the same block, as it replaces every other field. Before, that field came back when the block ended.",
+            "prs": [1301]
+          },
           {
             "text": "When several workers fill a capture, it keeps the records that arrive first. Before, it filled its last places with records from the worker whose id sorted first.",
             "prs": [1252]
@@ -416,6 +508,10 @@
             "prs": [954]
           },
           {
+            "text": "Inside `try`, a parse function that fails on a record leaves the record as it was. Before, it could overwrite a field it declares with what it had parsed, or add some of the keys it had parsed.",
+            "prs": [1191]
+          },
+          {
             "text": "On the Map, Escape in an open dialog closes only the dialog.",
             "prs": [1060]
           },
@@ -428,6 +524,14 @@
             "prs": [1239]
           },
           {
+            "text": "A Code step that nests more than 128 levels through `switch` cases, `else if`s, dotted field names in a type, or functions that call each other is refused when saved. Before, it could crash the leader or a worker.",
+            "prs": [1234, 1235, 1236, 1237]
+          },
+          {
+            "text": "After an Unroll step with `keepParentFields` off, a later step can use a parent field's name again, at any type.",
+            "prs": [1192]
+          },
+          {
             "text": "Reading a schema from a JSON Schema file or an OCSF class is refused when its fields would take more than 1 GiB of the leader's memory. The 10,000-field limit on OCSF classes is gone. Before, a small JSON Schema file whose definitions each named another twice could take all of the leader's memory.",
             "prs": [1222]
           },
@@ -438,12 +542,28 @@
           {
             "text": "Opening a CSV lookup table on the Lookup tables page sends it from its file, without copying it into the leader's memory. Before, the leader held two copies of the whole file while it was sent, 4 GiB for a 2 GiB table.",
             "prs": [1263]
+          },
+          {
+            "text": "When an import keeps “Both, rename imported” for a destination, the imported tests expect the destination's new id. Before, they still expected the old id and failed on their first run.",
+            "prs": [1321]
+          },
+          {
+            "text": "When an import keeps “Both, rename imported” for a grok pattern and its new id is not a pattern name, Import refuses it. A pattern name uses only letters, digits and underscores. Before, the leader answered with an internal error.",
+            "prs": [1321]
           }
         ]
       },
       {
         "title": "Security",
         "items": [
+          {
+            "text": "Turning off single sign-on, or changing its issuer or client ID, signs out everyone who signed in through it. Each is signed out at the next check of their session, every 5 minutes by default. Before, they stayed signed in until their session's idle or maximum age, up to 30 days, with the roles their groups gave them at the last check.",
+            "prs": [1308]
+          },
+          {
+            "text": "An import refuses a lookup table whose file is outside the export's `lookups/` folder, even when no pipeline uses the table. Before, an editor's import could copy any file the leader can read into the area.",
+            "prs": [1272]
+          },
           {
             "text": "A display name, a key's label or a role's name is refused when it holds a character that shows nothing on screen, such as a right-to-left override. Such a character could make the roster show a name other than the one saved. Names saved before stay as they are.",
             "prs": [1116]

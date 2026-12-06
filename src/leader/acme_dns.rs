@@ -24,6 +24,7 @@ use hickory_resolver::proto::rr::RData;
 use hickory_resolver::{Resolver, TokioResolver};
 
 use super::acme::{Progress, Prover, Settings, Step};
+use super::secrets::Secret;
 
 /// Which provider publishes the records.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -95,7 +96,8 @@ pub fn publishing(settings: &Settings) -> Result<Publishing, String> {
         Kind::Cloudflare => {
             let token = settings
                 .cloudflare_token
-                .as_deref()
+                .as_ref()
+                .map(Secret::expose)
                 .ok_or("DNS-01 through Cloudflare needs an API token")?;
             Box::new(Cloudflare::new(CLOUDFLARE_API, token)?)
         }
