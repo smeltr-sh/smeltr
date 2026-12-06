@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync } from 'svelte';
-import { Polled, type Polling } from './poll.svelte';
+import { Polled, nextRead, type PollState, type Polling } from './poll.svelte';
 
 /** A read whose answers the test settles by hand, in any order. */
 function reads() {
@@ -167,19 +167,23 @@ describe('Polled', () => {
     stop();
   });
 
-  it('with wait, reads again at once when shown if hiding dropped a read', async () => {
+  it('once shown, reads when its answer is every old, and at once if it already is', async () => {
     const { read, pending } = reads();
-    const { p, stop } = polled(read, { every: 1000, wait: true });
+    const { stop } = polled(read, { every: 1000, wait: true });
     await settle(1000);
-    expect(read).toHaveBeenCalledTimes(1);
     setHidden(true);
     pending[0].resolve(1);
-    await settle(0);
+    await settle(400);
     setHidden(false);
+    await settle(599);
+    expect(read, 'an answer 400 ms old waits out the rest').toHaveBeenCalledTimes(1);
+    await settle(1);
     expect(read).toHaveBeenCalledTimes(2);
+    setHidden(true);
     pending[1].resolve(2);
-    await settle(0);
-    expect(p.value).toBe(2);
+    await settle(5000);
+    setHidden(false);
+    expect(read, 'a stale answer reads at once').toHaveBeenCalledTimes(3);
     stop();
   });
 
@@ -212,20 +216,31 @@ describe('Polled', () => {
     stop();
   });
 
-  it('reads nothing while the tab is hidden, drops the read in flight, and reads once shown', async () => {
+  it('reads nothing while the tab is hidden, takes the read in flight, and reads once shown', async () => {
     const { read, pending } = reads();
     const apply = vi.fn();
     const { stop } = polled(read, { every: 1000, apply });
     setHidden(true);
     pending[0].resolve(1);
     await settle(10_000);
-    expect(apply).not.toHaveBeenCalled();
+    expect(apply.mock.calls).toEqual([[1]]);
     expect(read).toHaveBeenCalledTimes(1);
     setHidden(false);
     expect(read).toHaveBeenCalledTimes(2);
-    pending[1].resolve(2);
+    stop();
+  });
+
+  it('now, while the tab is hidden, reads once it is shown', async () => {
+    const { read, pending } = reads();
+    const { p, stop } = polled(read, { every: 60_000 });
+    pending[0].resolve(1);
     await settle(0);
-    expect(apply.mock.calls).toEqual([[2]]);
+    setHidden(true);
+    p.now();
+    await settle(10_000);
+    expect(read).toHaveBeenCalledTimes(1);
+    setHidden(false);
+    expect(read).toHaveBeenCalledTimes(2);
     stop();
   });
 
@@ -273,5 +288,30 @@ describe('Polled', () => {
     await settle(1000);
     expect(read).toHaveBeenCalledTimes(2);
     stop();
+  });
+});
+
+describe('nextRead', () => {
+  const at = (s: Partial<PollState>): number | null =>
+    nextRead({ shown: true, out: false, live: true, at: 1000, every: 500, now: 1200, ...s });
+
+  it('reads once its answer is every old', () => {
+    expect(at({})).toBe(300);
+    expect(at({ now: 5000 })).toBe(0);
+  });
+
+  it('reads nothing while hidden or while a read is out', () => {
+    expect(at({ shown: false })).toBeNull();
+    expect(at({ out: true })).toBeNull();
+    expect(at({ shown: false, at: null })).toBeNull();
+  });
+
+  it('with nothing current, reads at once, live or not', () => {
+    expect(at({ at: null })).toBe(0);
+    expect(at({ at: null, live: false })).toBe(0);
+  });
+
+  it('once it has an answer, reads no more while repeat is false', () => {
+    expect(at({ live: false, now: 5000 })).toBeNull();
   });
 });
