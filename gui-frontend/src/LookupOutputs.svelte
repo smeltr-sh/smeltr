@@ -52,7 +52,10 @@
   ontick={tick}
 >
   {#snippet actions()}
-    <span class="dim">{step.outputs.length} values written</span>
+    <span class="dim"
+      >{step.outputs.length}
+      {step.outputs.length === 1 ? 'value' : 'values'} written</span
+    >
   {/snippet}
   {#snippet tag(n)}
     {@const name = sources.get(n.path)}

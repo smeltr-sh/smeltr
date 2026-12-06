@@ -53,7 +53,8 @@
 {:else}
   <FieldTree all={tree.all} bind:query bind:collapsed {readOnly}>
     {#snippet actions()}
-      <Help label="Fields"
+      <span class="dim">Types</span>
+      <Help label="Types"
         >The type each value is written as. <code>variant</code> where none is set.</Help
       >
     {/snippet}

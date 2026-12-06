@@ -345,12 +345,13 @@ default, and an object there holds outputs under its key: `fields: {geo:
 true` an array of every match, and the longest match otherwise. A lookup
 output is a declared field of one value, or of an array of them under `all:
 true`: a scalar, a `datetime` or a `variant`. Its type is the one declared
-under its name, else the one its table gives the column, else `variant`. A miss writes the call's default or null and is never an
-exception. A key that is a number or a bool matches the cell that
-holds its text, so `404` finds `"404"` with no cast. A row table is read
-whole before a worker runs, so a cell or a default that does not fit the type
-is a compile error. An MMDB value is met at run time: one that does not fit
-fails only its own field, as a parser's declared field does.
+under its name, else the one its table gives the column, else `variant`. A
+miss writes the call's default or null and is never an exception. A key that
+is a number or a bool matches the cell that holds its text, so `404` finds
+`"404"` with no cast. A row table is read whole before a worker runs, so a
+cell or a default that does not fit the type is a compile error. An MMDB
+value is met at run time: one that does not fit fails only its own field, as
+a parser's declared field does.
 
 ## Every expression has a type
 
