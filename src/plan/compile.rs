@@ -3338,7 +3338,7 @@ impl Compiler<'_> {
     }
 
     /// `lookup(table, key, {…})` into `dest`, as `parse_call` writes a parse: each output a field of the target, at its
-    /// declared type or the type the field holds, else `str`.
+    /// declared type or the type the field holds, else the type its table gives the column, else `variant`.
     fn lookup_call(&mut self, call: &ParseCall, in_slot: SlotId, dest: Dest, here: Here) {
         let Here { id, .. } = here;
         let Dest { target, ty, merge } = dest;

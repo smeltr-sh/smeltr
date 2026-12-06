@@ -4,7 +4,7 @@
 import {
   dataTypeDto,
   dtoToDataType,
-  shownInto,
+  declaredPath,
   typeKey,
   withTypeKey,
   type TypeKey,
@@ -79,8 +79,8 @@ export function stepsReading(pipelines: { name: string; steps: unknown[] }[], id
         visit(pipeline, s.else);
       } else if (s?.type === 'lookup' && s.table === id) {
         const outputs = (Array.isArray(s.outputs) ? s.outputs : []) as string[];
-        const into = typeof s.into === 'string' ? shownInto(s.into) : null;
-        const reads = outputs.map((o) => `${o} → ${into ? `${into}.${o}` : o}`).join(', ');
+        const step = { into: typeof s.into === 'string' ? s.into : '' };
+        const reads = outputs.map((o) => `${o} → ${declaredPath(step, o)}`).join(', ');
         found.push([`${pipeline} › ${s.id}`, String(s.input), String(s.keyColumn ?? ''), reads]);
       }
     }

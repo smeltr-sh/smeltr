@@ -177,7 +177,8 @@ fn converted(name: &str, ty: Option<&Value>, all: bool) -> String {
     }
 }
 
-/// A `lookup` call's `fields`, each output under the objects its name nests it in.
+/// A `lookup` call's `fields`, each output under the objects its name nests it in. `plan::lower`'s `put` nests the
+/// same way, in an expression.
 #[derive(Default)]
 struct Fields(Vec<(String, Field)>);
 

@@ -661,10 +661,7 @@ export function stepsRun(steps: Step[], target: Step, includeTarget: boolean): S
 
 /** Where the field a parser declares, or a lookup writes, as `name` is in the record: under the object its `into`
  * names. */
-export function declaredPath(
-  step: Extract<Step, { type: 'parser' | 'lookup' }>,
-  name: string,
-): string {
+export function declaredPath(step: { into: string }, name: string): string {
   const into = shownInto(step.into);
   return into ? `${into}.${name}` : name;
 }
