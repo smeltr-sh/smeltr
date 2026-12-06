@@ -107,6 +107,7 @@ impl Parsed {
     pub(crate) fn new(text: &str, referenced: &[String]) -> Result<Parsed, String> {
         let (schema, referenced) = Schema::parse_str_with_list(text, referenced).map_err(|e| e.to_string())?;
         referenced.iter().chain([&schema]).try_for_each(precise)?;
+<<<<<<< HEAD
         let parsed = Parsed { schema, referenced };
         match endless(parsed.resolved()?.get_names()) {
             true => Err(concat!(
@@ -116,6 +117,9 @@ impl Parsed {
             .into()),
             false => Ok(parsed),
         }
+=======
+        Ok(Parsed { schema, referenced })
+>>>>>>> origin/main
     }
 
     /// The schema itself, without what it references.
@@ -146,6 +150,7 @@ fn precise(schema: &Schema) -> Result<(), String> {
     }
 }
 
+<<<<<<< HEAD
 /// Whether a record in `names` holds itself with no union, array or map between: decoding it would never end.
 fn endless(names: &NamesRef<'_>) -> bool {
     let mut ended = HashSet::new();
@@ -163,6 +168,8 @@ fn endless(names: &NamesRef<'_>) -> bool {
     ended.len() < names.len()
 }
 
+=======
+>>>>>>> origin/main
 /// The schema `id` names, with every schema it references, asked of `registry`.
 fn fetch(registry: &Registry, id: SchemaId) -> Result<Parsed, Unread> {
     let text = registry.schema(id)?;

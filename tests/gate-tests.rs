@@ -3646,6 +3646,56 @@ fn a_refused_refresh_ends_the_session() {
     eventually("the session ending", || !signed_in(&leader, &dana_now.session));
 }
 
+/// Signs a person in at a leader that refreshes quickly, then saves `settings` as the OIDC settings. Returns the
+/// leader, the person's session and the provider they signed in through.
+fn signed_in_then_saved(
+    label: &str,
+    settings: impl FnOnce(&Provider) -> serde_json::Value,
+) -> (Leader, Session, Provider) {
+    let (leader, op, provider) = with_west_roles_and(label, &[QUICK_REFRESH]);
+    let dana_now = provider_account(&leader, &provider, &["smeltr-west-view"]);
+    let (_, body) = leader.put_as(&op, "/api/settings/oidc", settings(&provider));
+    assert_eq!(body["ok"], true, "{body}");
+    (leader, dana_now.session, provider)
+}
+
+/// Saving the same provider and client a session was signed in through leaves it signed in.
+#[test]
+fn saving_the_same_provider_and_client_keeps_the_session() {
+    let (leader, session, _provider) = signed_in_then_saved(
+        "oidc-resaved",
+        |p| serde_json::json!({ "enabled": true, "issuer": p.base, "clientId": CLIENT_ID }),
+    );
+    std::thread::sleep(SEVERAL_REFRESHES);
+    assert!(signed_in(&leader, &session));
+}
+
+/// A grant that can never be spent again ends its session: OIDC turned off, or another provider or client
+/// configured. The provider the person signed in through is gone, so the session must end without contacting it.
+#[test]
+fn a_session_ends_when_its_provider_or_client_is_no_longer_configured() {
+    fn ends_after(label: &str, settings: impl FnOnce(&Provider) -> serde_json::Value) {
+        let (leader, session, provider) = signed_in_then_saved(label, settings);
+        drop(provider);
+        eventually(&format!("{label}: the session ending"), || {
+            !signed_in(&leader, &session)
+        });
+    }
+    ends_after(
+        "oidc-off",
+        |p| serde_json::json!({ "enabled": false, "issuer": p.base, "clientId": CLIENT_ID }),
+    );
+    ends_after(
+        "oidc-other-client",
+        |p| serde_json::json!({ "enabled": true, "issuer": p.base, "clientId": "smeltr-2", "clientSecret": CLIENT_SECRET }),
+    );
+    let other = Provider::start(ada());
+    ends_after(
+        "oidc-other-issuer",
+        |_| serde_json::json!({ "enabled": true, "issuer": other.base, "clientId": CLIENT_ID, "clientSecret": CLIENT_SECRET }),
+    );
+}
+
 /// Leaving every group a role names ends a session as surely as never holding one, and leaving only some does not.
 #[test]
 fn losing_every_group_a_role_names_ends_the_session() {

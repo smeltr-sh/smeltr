@@ -23,172 +23,27 @@ use crate::harness::fake;
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::harness::receiver::{self, Answer, Pki, Presents, Request, Tls, commit};
 
-/// The messages of remote_write 1.0 and 2.0, with prometheus/prompb's field numbers. A histogram's `oneof`s are the
-/// optional fields they are on the wire, so a request may set both halves of one.
-mod wire {
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct WriteRequest {
-        #[prost(message, repeated, tag = "1")]
-        pub timeseries: Vec<TimeSeries>,
-        #[prost(message, repeated, tag = "3")]
-        pub metadata: Vec<MetricMetadata>,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct MetricMetadata {
-        #[prost(int32, tag = "1")]
-        pub r#type: i32,
-        #[prost(string, tag = "2")]
-        pub metric_family_name: String,
-        #[prost(string, tag = "4")]
-        pub help: String,
-        #[prost(string, tag = "5")]
-        pub unit: String,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct TimeSeries {
-        #[prost(message, repeated, tag = "1")]
-        pub labels: Vec<Label>,
-        #[prost(message, repeated, tag = "2")]
-        pub samples: Vec<Sample>,
-        #[prost(message, repeated, tag = "3")]
-        pub exemplars: Vec<Exemplar>,
-        #[prost(message, repeated, tag = "4")]
-        pub histograms: Vec<Histogram>,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct Exemplar {
-        #[prost(message, repeated, tag = "1")]
-        pub labels: Vec<Label>,
-        #[prost(double, tag = "2")]
-        pub value: f64,
-        #[prost(int64, tag = "3")]
-        pub timestamp: i64,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct Label {
-        #[prost(string, tag = "1")]
-        pub name: String,
-        #[prost(string, tag = "2")]
-        pub value: String,
-    }
-    /// A sample of either version; 1.0 sends no start time.
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct Sample {
-        #[prost(double, tag = "1")]
-        pub value: f64,
-        #[prost(int64, tag = "2")]
-        pub timestamp: i64,
-        #[prost(int64, tag = "3")]
-        pub start_timestamp: i64,
-    }
-    /// A native histogram of either version; 1.0 sends no start time.
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct Histogram {
-        #[prost(uint64, optional, tag = "1")]
-        pub count_int: Option<u64>,
-        #[prost(double, optional, tag = "2")]
-        pub count_float: Option<f64>,
-        #[prost(double, tag = "3")]
-        pub sum: f64,
-        #[prost(sint32, tag = "4")]
-        pub schema: i32,
-        #[prost(double, tag = "5")]
-        pub zero_threshold: f64,
-        #[prost(uint64, optional, tag = "6")]
-        pub zero_count_int: Option<u64>,
-        #[prost(double, optional, tag = "7")]
-        pub zero_count_float: Option<f64>,
-        #[prost(message, repeated, tag = "8")]
-        pub negative_spans: Vec<BucketSpan>,
-        #[prost(sint64, repeated, tag = "9")]
-        pub negative_deltas: Vec<i64>,
-        #[prost(double, repeated, tag = "10")]
-        pub negative_counts: Vec<f64>,
-        #[prost(message, repeated, tag = "11")]
-        pub positive_spans: Vec<BucketSpan>,
-        #[prost(sint64, repeated, tag = "12")]
-        pub positive_deltas: Vec<i64>,
-        #[prost(double, repeated, tag = "13")]
-        pub positive_counts: Vec<f64>,
-        #[prost(int32, tag = "14")]
-        pub reset_hint: i32,
-        #[prost(int64, tag = "15")]
-        pub timestamp: i64,
-        #[prost(double, repeated, tag = "16")]
-        pub custom_values: Vec<f64>,
-        #[prost(int64, tag = "17")]
-        pub start_timestamp: i64,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct BucketSpan {
-        #[prost(sint32, tag = "1")]
-        pub offset: i32,
-        #[prost(uint32, tag = "2")]
-        pub length: u32,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct Request {
-        #[prost(string, repeated, tag = "4")]
-        pub symbols: Vec<String>,
-        #[prost(message, repeated, tag = "5")]
-        pub timeseries: Vec<TimeSeriesV2>,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct TimeSeriesV2 {
-        #[prost(uint32, repeated, tag = "1")]
-        pub labels_refs: Vec<u32>,
-        #[prost(message, repeated, tag = "2")]
-        pub samples: Vec<Sample>,
-        #[prost(message, repeated, tag = "3")]
-        pub histograms: Vec<Histogram>,
-        #[prost(message, repeated, tag = "4")]
-        pub exemplars: Vec<ExemplarV2>,
-        #[prost(message, optional, tag = "5")]
-        pub metadata: Option<MetadataV2>,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct ExemplarV2 {
-        #[prost(uint32, repeated, tag = "1")]
-        pub labels_refs: Vec<u32>,
-        #[prost(double, tag = "2")]
-        pub value: f64,
-        #[prost(int64, tag = "3")]
-        pub timestamp: i64,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct MetadataV2 {
-        #[prost(int32, tag = "1")]
-        pub r#type: i32,
-        #[prost(uint32, tag = "3")]
-        pub help_ref: u32,
-        #[prost(uint32, tag = "4")]
-        pub unit_ref: u32,
-    }
-}
+use crate::harness::remote_write;
 
-use wire::{BucketSpan, Histogram};
+use remote_write::{Histogram, span};
 
 /// The times of the requests built here, in milliseconds since the epoch.
 const T: i64 = 1_700_000_000_000;
 
-fn span(offset: i32, length: u32) -> BucketSpan {
-    BucketSpan { offset, length }
-}
-
-fn label(name: &str, value: &str) -> wire::Label {
-    wire::Label {
+fn label(name: &str, value: &str) -> remote_write::Label {
+    remote_write::Label {
         name: name.into(),
         value: value.into(),
     }
 }
 
-fn labels(pairs: &[(&str, &str)]) -> Vec<wire::Label> {
+fn labels(pairs: &[(&str, &str)]) -> Vec<remote_write::Label> {
     pairs.iter().map(|(n, v)| label(n, v)).collect()
 }
 
-fn floats(values: &[f64], start: i64) -> Vec<wire::Sample> {
+fn floats(values: &[f64], start: i64) -> Vec<remote_write::Sample> {
     (values.iter().zip(0..))
-        .map(|(&value, i)| wire::Sample {
+        .map(|(&value, i)| remote_write::Sample {
             value,
             timestamp: T + i * 15_000,
             start_timestamp: start,
@@ -285,13 +140,13 @@ fn histograms(start: i64) -> Vec<Histogram> {
 /// A remote_write 1.0 request holding every kind of record it reads: float samples of every edge, histograms of every
 /// kind, exemplars on samples and alone, a series of no name, and metadata of every type, an unknown one and a family
 /// of no name among them.
-fn v1_request() -> wire::WriteRequest {
-    let exemplar = |pairs: &[(&str, &str)], value, timestamp| wire::Exemplar {
+fn v1_request() -> remote_write::WriteRequest {
+    let exemplar = |pairs: &[(&str, &str)], value, timestamp| remote_write::Exemplar {
         labels: labels(pairs),
         value,
         timestamp,
     };
-    let series = |pairs: &[(&str, &str)], samples| wire::TimeSeries {
+    let series = |pairs: &[(&str, &str)], samples| remote_write::TimeSeries {
         labels: labels(pairs),
         samples,
         ..Default::default()
@@ -311,13 +166,13 @@ fn v1_request() -> wire::WriteRequest {
     latency.exemplars = vec![exemplar(&[("trace_id", "0af7651916cd43dd8448eb211c80319c")], 0.25, T)];
     let mut alone = series(&[("__name__", "requests_total"), ("path", "/")], Vec::new());
     alone.exemplars = vec![exemplar(&[("span_id", "b7ad6b7169203331")], 3.0, T + 1)];
-    let metadata = |r#type, name: &str| wire::MetricMetadata {
+    let metadata = |r#type, name: &str| remote_write::MetricMetadata {
         r#type,
         metric_family_name: name.into(),
         help: format!("{name} help"),
         unit: if r#type == 3 { "seconds".into() } else { String::new() },
     };
-    wire::WriteRequest {
+    remote_write::WriteRequest {
         timeseries: vec![
             up,
             series(&[("__name__", "temp_celsius")], floats(&[21.5], 0)),
@@ -371,22 +226,22 @@ const SYMBOLS: &[&str] = &[
 /// A remote_write 2.0 request holding every kind of record it reads, each series with its family's metadata: samples
 /// with and without start times, histograms of every kind, exemplars on samples and alone, a family two series share,
 /// a classic histogram's and a summary's series, and metadata of every type.
-fn v2_request() -> wire::Request {
-    use wire::{ExemplarV2, MetadataV2, TimeSeriesV2};
+fn v2_request() -> remote_write::v2::Request {
+    use remote_write::v2;
     let metadata = |r#type, help_ref, unit_ref| {
-        Some(MetadataV2 {
+        Some(v2::Metadata {
             r#type,
             help_ref,
             unit_ref,
         })
     };
-    let series = |labels_refs: &[u32], samples, r#type, help, unit| TimeSeriesV2 {
+    let series = |labels_refs: &[u32], samples, r#type, help, unit| v2::TimeSeries {
         labels_refs: labels_refs.to_vec(),
         samples,
         metadata: metadata(r#type, help, unit),
         ..Default::default()
     };
-    let exemplar = |labels_refs: &[u32], value, timestamp| ExemplarV2 {
+    let exemplar = |labels_refs: &[u32], value, timestamp| v2::Exemplar {
         labels_refs: labels_refs.to_vec(),
         value,
         timestamp,
@@ -400,7 +255,7 @@ fn v2_request() -> wire::Request {
     gauge.histograms = histograms(0)[3..4].to_vec();
     let mut alone = series(&[1, 23], Vec::new(), 0, 0, 0);
     alone.exemplars = vec![exemplar(&[9, 10], 4.0, T)];
-    wire::Request {
+    remote_write::v2::Request {
         symbols: SYMBOLS.iter().map(|s| s.to_string()).collect(),
         timeseries: vec![
             ok,
@@ -529,7 +384,7 @@ const V1_SPOILS: &[&str] = &[
 ];
 
 /// `request` made wrong in one way a sender could, each a message that still encodes.
-fn spoil_v1(rng: &mut Rng, request: &mut wire::WriteRequest, cov: &mut Coverage) {
+fn spoil_v1(rng: &mut Rng, request: &mut remote_write::WriteRequest, cov: &mut Coverage) {
     if rng.chance(5)
         && let Some(m) = request.metadata.first_mut()
     {
@@ -550,12 +405,12 @@ fn spoil_v1(rng: &mut Rng, request: &mut wire::WriteRequest, cov: &mut Coverage)
             .labels
             .push(series.labels.first().cloned().unwrap_or_else(|| label("a", "b"))),
         3 => series.labels.clear(),
-        4 => series.samples.push(wire::Sample {
+        4 => series.samples.push(remote_write::Sample {
             value: edge_float(rng),
             timestamp: edge_int(rng),
             start_timestamp: edge_int(rng),
         }),
-        5 => series.exemplars.push(wire::Exemplar {
+        5 => series.exemplars.push(remote_write::Exemplar {
             labels: vec![label("", "v"), label("trace_id", "\u{fffd}")],
             value: edge_float(rng),
             timestamp: edge_int(rng),
@@ -584,7 +439,7 @@ const V2_SPOILS: &[&str] = &[
 
 /// `request` made wrong in one way a 2.0 sender could: a reference past the table or an odd count of them, a table
 /// whose first string is not empty, a series of samples and histograms both, or a histogram that is not one.
-fn spoil_v2(rng: &mut Rng, request: &mut wire::Request, cov: &mut Coverage) {
+fn spoil_v2(rng: &mut Rng, request: &mut remote_write::v2::Request, cov: &mut Coverage) {
     if rng.chance(6) {
         let spoil = rng.below(TABLE_SPOILS.len());
         cov.reach(TABLE_SPOILS[spoil]);
@@ -614,7 +469,7 @@ fn spoil_v2(rng: &mut Rng, request: &mut wire::Request, cov: &mut Coverage) {
                 (m.help_ref, m.unit_ref, m.r#type) = (past, edge_int(rng) as u32, edge_int(rng) as i32);
             }
         }
-        3 => series.exemplars.push(wire::ExemplarV2 {
+        3 => series.exemplars.push(remote_write::v2::Exemplar {
             labels_refs: vec![past, 1, 2],
             value: edge_float(rng),
             timestamp: edge_int(rng),

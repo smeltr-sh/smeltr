@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, ErrorCode, OptionalExtension};
 
 use super::access::{ADMINISTRATOR, AgentPermissions, Level, Role};
-use super::secrets::{self, EncryptionKey, Sealed};
+use super::secrets::{self, EncryptionKey, Sealed, Secret};
 use super::store::{
     AccountError, AlertTold, ApiKeyRecord, AuthSource, ConversationRecord, Custody, EnrollmentCodeRecord, HeldSource,
     Issued, Kept, KeyStanding, KeyState, LocalCredentialRecord, NewApiKey, NewEnrollmentCode, NewKeyAccount,
@@ -2743,14 +2743,17 @@ impl Store {
         Ok(self.key_for_sealing()?.seal(key, value.as_bytes()).to_text())
     }
 
-    /// The setting `key`, written by [`Store::sealed_setting`], opened. `None` when unset, or sealed by a key this
-    /// leader does not hold.
-    pub fn opened_setting(&self, key: &str) -> Result<Option<String>, StoreError> {
+    /// The setting `key`, written by [`Store::sealed_setting`], opened. `None` when unset, empty, or sealed by a key
+    /// this leader does not hold.
+    pub fn opened_setting(&self, key: &str) -> Result<Option<Secret>, StoreError> {
         let (Some(text), Some(sealing)) = (self.setting(key)?, self.key_if_any()?) else {
             return Ok(None);
         };
         let opened = Sealed::from_text(&text).and_then(|sealed| sealing.open(key, &sealed));
-        Ok(opened.and_then(|value| String::from_utf8(value).ok()))
+        Ok(opened
+            .and_then(|value| String::from_utf8(value).ok())
+            .filter(|value| !value.is_empty())
+            .map(Secret::from))
     }
 
     /// Every warning an alert channel has been told of and not yet told has cleared.
@@ -4542,11 +4545,24 @@ mod tests {
             .put_settings(&[("git.remote.token", sealed.clone()), ("elsewhere", sealed)], None)
             .unwrap();
         assert_eq!(
-            store.opened_setting("git.remote.token").unwrap().as_deref(),
+            store
+                .opened_setting("git.remote.token")
+                .unwrap()
+                .as_ref()
+                .map(Secret::expose),
             Some("s3cret")
         );
-        assert_eq!(store.opened_setting("elsewhere").unwrap(), None, "bound to its name");
-        assert_eq!(store.opened_setting("unset").unwrap(), None);
+        assert!(
+            store.opened_setting("elsewhere").unwrap().is_none(),
+            "bound to its name"
+        );
+        assert!(store.opened_setting("unset").unwrap().is_none());
+        let empty = store.sealed_setting("git.remote.token", "").unwrap();
+        store.put_settings(&[("git.remote.token", empty)], None).unwrap();
+        assert!(
+            store.opened_setting("git.remote.token").unwrap().is_none(),
+            "empty reads as unset"
+        );
     }
 
     #[test]

@@ -24,6 +24,7 @@ use crate::lookup::store::{self, Pointer};
 
 use super::envelope::{Envelope, Refusal};
 use super::pkt_line::{Packet, line as pkt_line};
+use super::secrets::Secret;
 use super::store::{Actor, SecretSave, Store, StoreError};
 use super::{AppState, git, run_store, tree};
 
@@ -48,11 +49,11 @@ const MIN_POLL: Duration = Duration::from_secs(10);
 const MAX_POLL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// The remote this leader follows.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Remote {
     pub url: String,
     pub user: String,
-    pub token: Option<String>,
+    pub token: Option<Secret>,
     /// `None` is off: the remote is fetched on Sync now only.
     pub poll: Option<Duration>,
     /// Approve squashes a change here and pushes it to the host's `main`. Off, changes are merged on the host.
@@ -63,7 +64,7 @@ impl Remote {
     /// The `Authorization` header every request to the host carries, when there is a token. Basic, since that is
     /// what every git host takes a token as.
     fn authorization(&self) -> Option<String> {
-        let token = self.token.as_deref()?;
+        let token = self.token.as_ref()?.expose();
         Some(crate::io::http::basic_authorization(&self.user, token))
     }
 }
@@ -82,7 +83,7 @@ pub fn configured(store: &Store) -> Result<Option<Remote>, StoreError> {
     Ok(Some(Remote {
         url,
         user: store.setting(USER_KEY)?.unwrap_or_default(),
-        token: store.opened_setting(TOKEN_KEY)?.filter(|token| !token.is_empty()),
+        token: store.opened_setting(TOKEN_KEY)?,
         poll,
         approve_pushes: store.setting(APPROVE_KEY)?.as_deref() == Some("true"),
     }))
@@ -1641,7 +1642,7 @@ mod tests {
             Remote {
                 url: self.url.clone(),
                 user: "smeltr".to_string(),
-                token: Some(TOKEN.to_string()),
+                token: Some(Secret::from(TOKEN.to_string())),
                 poll: None,
                 approve_pushes: false,
             }
@@ -1750,6 +1751,19 @@ mod tests {
         git::init_bare_repo(&repo).unwrap();
         git::ensure_main_commit(&repo).unwrap();
         repo
+    }
+
+    #[test]
+    fn a_remote_prints_no_part_of_its_token() {
+        let remote = Remote {
+            url: "https://git.example.com/smeltr.git".to_string(),
+            user: "smeltr".to_string(),
+            token: Some(Secret::from("ghp_s3cret".to_string())),
+            poll: None,
+            approve_pushes: false,
+        };
+        let printed = format!("{remote:?}");
+        assert!(!printed.contains("s3cret"), "{printed}");
     }
 
     #[test]
@@ -2850,7 +2864,7 @@ mod tests {
         host.commit(&LOADS, "orders");
         let repo = leader("token");
         let mut remote = host.remote();
-        remote.token = Some("wrong".to_string());
+        remote.token = Some(Secret::from("wrong".to_string()));
         let (commit, why) = sync(&repo, roots(), &remote).unwrap_err();
         assert_eq!(commit, None);
         assert!(
@@ -2872,7 +2886,7 @@ mod tests {
         let repo = following(&host, "push-token");
         let main = git::main_head(&repo).unwrap();
         let mut remote = host.remote();
-        remote.token = Some("wrong".to_string());
+        remote.token = Some(Secret::from("wrong".to_string()));
         let why = push(&repo, &remote, "al/x", Some(&main), None).unwrap_err();
         assert!(
             why.ends_with("401 Unauthorized. Check that the token can push to this repository, and check the URL"),
@@ -3156,8 +3170,8 @@ mod tests {
                 .await
                 .succeeded()
         );
-        assert_eq!(run_store(state.store.clone(), configured).await.unwrap(), None);
-        assert_eq!(state.store.opened_setting(TOKEN_KEY).unwrap(), None);
+        assert!(run_store(state.store.clone(), configured).await.unwrap().is_none());
+        assert!(state.store.opened_setting(TOKEN_KEY).unwrap().is_none());
     }
 
     #[test]

@@ -1212,6 +1212,7 @@ fn decimal_fuzz() {
     });
     cov.assert_complete();
 }
+<<<<<<< HEAD
 
 /// A payload nested deeper than decoding allows is unread, with an error, on a thread with the least stack any smeltr
 /// thread starts with; a shallow one reads there.
@@ -1345,3 +1346,5 @@ fn one_payload_is_held_to_the_budget_as_it_reads() {
         .unwrap();
     assert!(asked < 4 * budget, "{over}");
 }
+=======
+>>>>>>> origin/main

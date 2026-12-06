@@ -1,4 +1,5 @@
-//! The messages of a remote_write request, with prometheus/prompb's field numbers.
+//! The messages of a remote_write 1.0 request, and in [`v2`] a 2.0 one, with prometheus/prompb's field numbers. A
+//! histogram's `oneof`s are the optional fields they are on the wire, so a request may set both halves of one.
 
 use prost::Message;
 
@@ -9,11 +10,10 @@ pub struct WriteRequest {
     #[prost(message, repeated, tag = "3")]
     pub metadata: Vec<MetricMetadata>,
 }
-/// What a sender says of a metric family. Its type is 1 for a counter, 2 a gauge, 3 a histogram, 4 a gauge
-/// histogram, 5 a summary, 6 an info and 7 a stateset.
+/// What a sender says of a metric family.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct MetricMetadata {
-    #[prost(int32, tag = "1")]
+    #[prost(enumeration = "MetricType", tag = "1")]
     pub r#type: i32,
     #[prost(string, tag = "2")]
     pub metric_family_name: String,
@@ -21,6 +21,17 @@ pub struct MetricMetadata {
     pub help: String,
     #[prost(string, tag = "5")]
     pub unit: String,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
+pub enum MetricType {
+    Unknown = 0,
+    Counter = 1,
+    Gauge = 2,
+    Histogram = 3,
+    GaugeHistogram = 4,
+    Summary = 5,
+    Info = 6,
+    Stateset = 7,
 }
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct TimeSeries {
@@ -49,14 +60,17 @@ pub struct Label {
     #[prost(string, tag = "2")]
     pub value: String,
 }
+/// A sample of either version; 1.0 sends no start time.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Sample {
     #[prost(double, tag = "1")]
     pub value: f64,
     #[prost(int64, tag = "2")]
     pub timestamp: i64,
+    #[prost(int64, tag = "3")]
+    pub start_timestamp: i64,
 }
-/// prompb's `Histogram`, its `oneof`s as the optional fields they are on the wire.
+/// A native histogram of either version; 1.0 sends no start time.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Histogram {
     #[prost(uint64, optional, tag = "1")]
@@ -77,19 +91,30 @@ pub struct Histogram {
     pub negative_spans: Vec<BucketSpan>,
     #[prost(sint64, repeated, tag = "9")]
     pub negative_deltas: Vec<i64>,
+    #[prost(double, repeated, tag = "10")]
+    pub negative_counts: Vec<f64>,
     #[prost(message, repeated, tag = "11")]
     pub positive_spans: Vec<BucketSpan>,
     #[prost(sint64, repeated, tag = "12")]
     pub positive_deltas: Vec<i64>,
     #[prost(double, repeated, tag = "13")]
     pub positive_counts: Vec<f64>,
-    /// 1 says the counter reset, 2 says it did not, 3 is a gauge histogram's.
-    #[prost(int32, tag = "14")]
+    #[prost(enumeration = "ResetHint", tag = "14")]
     pub reset_hint: i32,
     #[prost(int64, tag = "15")]
     pub timestamp: i64,
     #[prost(double, repeated, tag = "16")]
     pub custom_values: Vec<f64>,
+    #[prost(int64, tag = "17")]
+    pub start_timestamp: i64,
+}
+/// Whether a histogram's counter reset: `Gauge` is a gauge histogram's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
+pub enum ResetHint {
+    Unknown = 0,
+    Yes = 1,
+    No = 2,
+    Gauge = 3,
 }
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct BucketSpan {
@@ -117,7 +142,11 @@ pub fn series(labels: &[(&str, &str)], samples: &[(f64, i64)]) -> TimeSeries {
     TimeSeries {
         labels: self::labels(labels),
         samples: (samples.iter())
-            .map(|&(value, timestamp)| Sample { value, timestamp })
+            .map(|&(value, timestamp)| Sample {
+                value,
+                timestamp,
+                start_timestamp: 0,
+            })
             .collect(),
         exemplars: Vec::new(),
         histograms: Vec::new(),
@@ -157,4 +186,49 @@ pub fn body_with(series: Vec<TimeSeries>, metadata: Vec<MetricMetadata>) -> Vec<
     snap::raw::Encoder::new()
         .compress_vec(&request.encode_to_vec())
         .unwrap()
+}
+
+/// The messages of a remote_write 2.0 request, with prometheus/prompb's `write/v2` field numbers. Each string is an
+/// index into `symbols`.
+pub mod v2 {
+    pub use super::{Histogram, Sample};
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct Request {
+        #[prost(string, repeated, tag = "4")]
+        pub symbols: Vec<String>,
+        #[prost(message, repeated, tag = "5")]
+        pub timeseries: Vec<TimeSeries>,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct TimeSeries {
+        #[prost(uint32, repeated, tag = "1")]
+        pub labels_refs: Vec<u32>,
+        #[prost(message, repeated, tag = "2")]
+        pub samples: Vec<Sample>,
+        #[prost(message, repeated, tag = "3")]
+        pub histograms: Vec<Histogram>,
+        #[prost(message, repeated, tag = "4")]
+        pub exemplars: Vec<Exemplar>,
+        #[prost(message, optional, tag = "5")]
+        pub metadata: Option<Metadata>,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct Exemplar {
+        #[prost(uint32, repeated, tag = "1")]
+        pub labels_refs: Vec<u32>,
+        #[prost(double, tag = "2")]
+        pub value: f64,
+        #[prost(int64, tag = "3")]
+        pub timestamp: i64,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct Metadata {
+        #[prost(enumeration = "super::MetricType", tag = "1")]
+        pub r#type: i32,
+        #[prost(uint32, tag = "3")]
+        pub help_ref: u32,
+        #[prost(uint32, tag = "4")]
+        pub unit_ref: u32,
+    }
 }

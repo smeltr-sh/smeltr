@@ -79,6 +79,16 @@ impl Expr {
         Expr { span, kind }
     }
 
+    pub(crate) fn binary(span: Span, op: BinOp, lhs: Expr, rhs: Expr) -> Expr {
+        let (lhs, rhs) = (Box::new(lhs), Box::new(rhs));
+        Expr::new(span, ExprKind::Binary { op, lhs, rhs })
+    }
+
+    pub(crate) fn unary(span: Span, op: UnOp, operand: Expr) -> Expr {
+        let operand = Box::new(operand);
+        Expr::new(span, ExprKind::Unary { op, operand })
+    }
+
     /// The expressions directly inside this one, in source order: the order a rewrite hoists their statements in. An
     /// arrow's body is statements of its own, so it has none.
     fn children(&self) -> Vec<&Expr> {
