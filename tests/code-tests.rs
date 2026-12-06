@@ -6788,7 +6788,7 @@ fn a_field_a_let_hides_survives_an_unroll() {
 }
 
 /// An unroll that keeps no parent field takes a field named like a `let` out of the record, as it takes the rest:
-/// a later step may bind the name at another type and cannot read the field.
+/// a later step may bind the name at another type, and reading it is refused as not a field.
 #[test]
 fn an_unroll_releases_a_field_a_let_hides() {
     let made = code(0, "y = 7; z = 8; a = [1, 2];");
