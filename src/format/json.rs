@@ -751,6 +751,16 @@ pub(crate) fn write_json_string(s: &[u8], out: &mut Vec<u8>) {
     out.push(b'"');
 }
 
+/// The length of what [`write_json_string`] writes for `s`, quotes included.
+pub(crate) fn json_string_len(s: &str) -> usize {
+    let escaped = |b: &u8| match b {
+        b'"' | b'\\' | 0x08 | 0x0C | b'\n' | b'\r' | b'\t' => 2,
+        0x00..=0x1F => 6,
+        _ => 1,
+    };
+    2 + s.as_bytes().iter().map(escaped).sum::<usize>()
+}
+
 /// `s`'s characters as a JSON string holds them, escaped, without the quotes.
 fn write_json_chars(s: &[u8], out: &mut Vec<u8>) {
     let mut clean = 0; // start of the run of bytes that need no escape
@@ -841,6 +851,17 @@ mod tests {
     use crate::core::id::{SlotId, Slots};
     use crate::format::tag::Tag;
     use crate::plan::tree::{self, Node};
+
+    /// `json_string_len` is the length `write_json_string` writes, for every ASCII byte and one non-ASCII character.
+    #[test]
+    fn a_json_string_is_as_long_as_its_length_says() {
+        for c in (0u8..0x80).map(char::from).chain(['é']) {
+            let s = format!("a{c}b");
+            let mut out = Vec::new();
+            write_json_string(s.as_bytes(), &mut out);
+            assert_eq!(json_string_len(&s), out.len(), "{c:?}");
+        }
+    }
 
     fn i64_col(pool: &mut BufferPool, vals: &[Option<i64>]) -> Column {
         let mut c = Column::alloc(pool, &DataType::I64, vals.len());
