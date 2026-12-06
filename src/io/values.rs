@@ -289,27 +289,31 @@ fn build(
     use crate::format::typed::{self, Cell};
     use std::borrow::Cow;
     // A scalar goes in as its tag. A container is encoded, every one into one buffer at its own range, and walked.
+    enum Held<'v> {
+        Tag(Option<Tag<'v>>),
+        Encoded(std::ops::Range<usize>),
+    }
     let mut bytes = Vec::new();
-    let held: Vec<Result<Option<Tag<'_>>, std::ops::Range<usize>>> = (values.iter())
+    let held: Vec<Held> = (values.iter())
         .map(|v| match v {
-            Value::Null => Ok(None),
-            Value::Bool(x) => Ok(Some(Tag::Bool(*x))),
-            Value::Int(x) => Ok(Some(Tag::I64(*x))),
-            Value::Float(x) => Ok(Some(Tag::F64(*x))),
-            Value::Str(x) => Ok(Some(Tag::Str(Cow::Borrowed(x)))),
-            Value::Bytes(x) => Ok(Some(Tag::Bytes(Cow::Borrowed(x)))),
-            Value::Time(x) => Ok(Some(Tag::DateTime(*x))),
-            Value::Duration(x) => Ok(Some(Tag::Duration(*x))),
+            Value::Null => Held::Tag(None),
+            Value::Bool(x) => Held::Tag(Some(Tag::Bool(*x))),
+            Value::Int(x) => Held::Tag(Some(Tag::I64(*x))),
+            Value::Float(x) => Held::Tag(Some(Tag::F64(*x))),
+            Value::Str(x) => Held::Tag(Some(Tag::Str(Cow::Borrowed(x)))),
+            Value::Bytes(x) => Held::Tag(Some(Tag::Bytes(Cow::Borrowed(x)))),
+            Value::Time(x) => Held::Tag(Some(Tag::DateTime(*x))),
+            Value::Duration(x) => Held::Tag(Some(Tag::Duration(*x))),
             Value::Array(_) | Value::Json(_) => {
                 let start = bytes.len();
                 put_variant(&mut bytes, v);
-                Err(start..bytes.len())
+                Held::Encoded(start..bytes.len())
             }
         })
         .collect();
     let cells = held.iter().map(|h| match h {
-        Ok(tag) => tag.as_ref().map(Cell::Tag),
-        Err(at) => Some(Cell::Variant(Encoded::check(&bytes[at.clone()]))),
+        Held::Tag(tag) => tag.as_ref().map(Cell::Tag),
+        Held::Encoded(at) => Some(Cell::Variant(Encoded::check(&bytes[at.clone()]))),
     });
     let now = crate::core::time::DateTime::now().as_micros();
     let (column, failed) = typed::build(cells, values.len(), ty, now, pool);

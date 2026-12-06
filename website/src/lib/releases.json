@@ -181,7 +181,7 @@
             "prs": [1096]
           },
           {
-            "text": "Sources reading Avro, and PostgreSQL and MySQL sources, convert a value into its declared field's type the way a parser does: `5.0` or `\"5\"` declared `i64` is `5`, `5.5` is `6`, and `\"true\"` declared `bool` is `true`. Before, any value of another type was null with an `UnparsableField` exception; now only a value that does not convert is.",
+            "text": "Sources reading Avro, and PostgreSQL and MySQL sources, convert a value into its declared field's type the way a parser does: `5.0` or `\"5\"` declared `i64` is `5`, `5.5` is `6`, and `\"true\"` declared `bool` is `true`. Any value declared `str` becomes text: a time in ISO 8601, bytes in base64, a duration as its microseconds, and an array or object as JSON. Only a value that does not convert is null, with an `UnparsableField` exception. Before, any value of another type was.",
             "prs": [1327]
           },
           {
