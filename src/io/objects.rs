@@ -1559,6 +1559,11 @@ mod tests {
         }
         let request = requests.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(request.starts_with("POST /sessions "), "{request}");
+        assert_eq!(
+            request.to_lowercase().matches("\r\nhost: ").count(),
+            1,
+            "one host, the one signed: {request}"
+        );
         assert!(
             request.contains("AWS4-X509-ECDSA-SHA256 Credential=") && request.contains("/eu-west-2/rolesanywhere/"),
             "signed for the trust anchor's region: {request}"
