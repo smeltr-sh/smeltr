@@ -19,6 +19,10 @@
             "prs": [1272]
           },
           {
+            "text": "Log filters on the `source_unreachable` or `source_reachable` type: a source's error is now logged as `source_error`, and its end as `source_error_cleared`. Update filters and searches that match the old types. Lines logged before the upgrade keep the old types, so a filter that spans the upgrade needs both.",
+            "prs": [1352]
+          },
+          {
             "text": "Pipelines that read or write `__live`: writing it no longer drops rows, and reading it before writing it no longer compiles. It is now a field like any other. Like every field whose name starts with `__`, it is left out of the records smeltr sends. To drop rows, use a Drop step.",
             "prs": [1279]
           },
@@ -338,7 +342,7 @@
             "prs": [1319]
           },
           {
-            "text": "A \"Source blocked\" or \"Source unreachable\" warning clears within three heartbeats, 4.5 seconds by default, after no worker runs that source, such as after a deploy removes it or its worker moves to another group. Before, the warning stayed until the worker stopped or the leader forgot the worker.",
+            "text": "A \"Source blocked\" or \"Source error\" warning clears within three heartbeats, 4.5 seconds by default, after no worker runs that source, such as after a deploy removes it or its worker moves to another group. Before, the warning stayed until the worker stopped or the leader forgot the worker.",
             "prs": [1318]
           },
           {
@@ -372,6 +376,10 @@
           {
             "text": "On the Secrets page, New value now points every reference at the new value. Before, it stored the value and pointed nothing at it when a group held a syslog receiver saved by 1.2 or earlier, or an HTTP receiver or HTTP API source saved by 1.3 or earlier with `records` or `recordsAt` set. It showed “Stored, but nothing was pointed at it” and that the file does not load.",
             "prs": [1324]
+          },
+          {
+            "text": "A source's error on the Issues page and in alerts is now named “Source error” and quotes the source's own reason. Before, every source error was named “Source unreachable” and told you to check a broker's address, even for an SQL source whose query failed.",
+            "prs": [1352]
           }
         ]
       },

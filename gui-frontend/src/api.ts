@@ -3009,7 +3009,7 @@ export function conditionLabel(condition: WarningCondition): string {
     case 'sourceWaiting':
       return 'Waiting on destination';
     case 'sourceUnreachable':
-      return 'Source unreachable';
+      return 'Source error';
     case 'destinationRefusing':
       return 'Refusing writes';
     case 'destinationUnreachable':
