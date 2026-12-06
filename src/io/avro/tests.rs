@@ -307,6 +307,36 @@ fn a_payload_that_does_not_read_is_a_row_of_nulls_with_the_reason() {
     assert_eq!(rows(&meta, read)[1], serde_json::json!({}));
 }
 
+/// Refusals are kept up to `MAX_REFUSED`, then forgotten and asked again; schemas are kept, and known for good.
+#[test]
+fn refusals_past_the_most_kept_are_forgotten_and_schemas_kept() {
+    let writers = Writers::default();
+    let schema = SchemaId::new(1);
+    writers.insert(schema, Ok(Arc::new(Parsed::new(r#""long""#, &[]).unwrap())));
+    let refused = |n: u32| SchemaId::new(1_000 + n);
+    let most = u32::try_from(MAX_REFUSED).unwrap();
+    for n in 0..most {
+        writers.insert(refused(n), Err("no such schema".into()));
+    }
+    let mut known = Known::default();
+    let named = |id: SchemaId| frame(id, b"\x02");
+    assert_eq!(known.unasked(&writers, &named(refused(0))), None, "refused, and kept");
+    assert_eq!(known.unasked(&writers, &named(schema)), None);
+    writers.insert(refused(most), Err("no such schema".into()));
+    assert_eq!(
+        known.unasked(&writers, &named(refused(0))),
+        Some(refused(0)),
+        "forgotten, so asked again"
+    );
+    assert_eq!(
+        known.unasked(&writers, &named(refused(most))),
+        None,
+        "the newest is kept"
+    );
+    assert_eq!(known.unasked(&writers, &named(schema)), None, "a schema is kept");
+    assert_eq!(writers.held.read().by_id.len(), 2);
+}
+
 #[test]
 fn a_registry_that_does_not_answer_leaves_the_schema_unasked() {
     let fake = Fake::default();
@@ -1211,4 +1241,137 @@ fn decimal_fuzz() {
         Ok(())
     });
     cov.assert_complete();
+}
+
+/// A payload nested deeper than decoding allows is unread, with an error, on a thread with the least stack any smeltr
+/// thread starts with; a shallow one reads there.
+#[test]
+fn a_value_nested_too_deep_is_unread() {
+    let text = r#"{"type":"record","name":"Node","fields":[{"name":"next","type":["null","Node"]}]}"#;
+    let id = SchemaId::new(1);
+    let parsed = Arc::new(Parsed::new(text, &[]).unwrap());
+    let meta = SourceMeta::KAFKA
+        .declaring(vec![("next".to_string(), DataType::Variant)])
+        .unwrap();
+    let read = |depth: usize| {
+        // Each level is the union's branch 1 (0x02); the last is branch 0, null.
+        let mut body = vec![0x02; depth];
+        body.push(0);
+        let payload = frame(id, &body);
+        let (meta, parsed) = (meta.clone(), parsed.clone());
+        let decoded = move || {
+            let mut pool = crate::core::buffer::BufferPool::new();
+            let once = std::iter::once((id, parsed));
+            let read = decode(
+                meta.record(),
+                &Writers::default(),
+                once,
+                std::iter::once(payload.as_slice()),
+                &mut pool,
+            );
+            read.columns.into_iter().for_each(|c| c.reclaim(&mut pool));
+            read.unread
+        };
+        std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(decoded)
+            .unwrap()
+            .join()
+            .unwrap()
+    };
+    let shallow = read(3);
+    assert!(shallow.is_empty(), "{shallow:?}");
+    let unread = read(100_000);
+    assert!(unread[0].1.contains("an Avro value nested too deep"), "{unread:?}");
+}
+
+/// A value in a container file nested deeper than decoding allows is not read: the file fails with an error.
+#[test]
+fn a_container_value_nested_too_deep_does_not_read() {
+    let text = r#"{"type":"record","name":"Node","fields":[{"name":"next","type":["null","Node"]}]}"#;
+    let sync = [7; 16];
+    let mut file = container::header(text, "null", &[], &sync);
+    let mut value = vec![0x02; 100_000];
+    value.push(0);
+    container::put_long(&mut file, 1);
+    container::put_long(&mut file, i64::try_from(value.len()).unwrap());
+    file.extend_from_slice(&value);
+    file.extend_from_slice(&sync);
+    let values = move || container_values(&file);
+    let read = std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(values)
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(read.unwrap_err().contains("an Avro value nested too deep"));
+}
+
+/// A schema with a record that holds itself, directly or through other records, with no union, array or map between is
+/// refused, since no value of it ends. A union, array or map between, and a record held twice, are kept.
+#[test]
+fn a_record_that_holds_itself_is_refused() {
+    let refused = [
+        r#"{"type":"record","name":"R","fields":[{"name":"r","type":"R"}]}"#,
+        r#"{"type":"record","name":"A","fields":[{"name":"b","type":
+            {"type":"record","name":"B","fields":[{"name":"a","type":"A"}]}}]}"#,
+        r#"{"type":"record","name":"T","fields":[{"name":"r","type":
+            {"type":"record","name":"R","fields":[{"name":"r","type":"R"}]}}]}"#,
+    ];
+    for text in refused {
+        assert!(Parsed::new(text, &[]).err().unwrap().contains("holds itself"), "{text}");
+    }
+    let kept = [
+        r#"{"type":"record","name":"R","fields":[{"name":"r","type":["null","R"]}]}"#,
+        r#"{"type":"record","name":"R","fields":[{"name":"r","type":{"type":"array","items":"R"}}]}"#,
+        r#"{"type":"record","name":"R","fields":[{"name":"r","type":{"type":"map","values":"R"}}]}"#,
+        r#"{"type":"record","name":"A","fields":[{"name":"b","type":
+            {"type":"record","name":"B","fields":[{"name":"e","type":{"type":"enum","name":"E","symbols":["x"]}}]}},
+            {"name":"c","type":"B"}]}"#,
+    ];
+    for text in kept {
+        assert!(Parsed::new(text, &[]).is_ok(), "{text}");
+    }
+}
+
+/// Decoding a payload checks the memory budget as it reads, so a payload that decodes to far more than the budget is
+/// refused by an allocation of under four times the budget, not after all of it is read.
+#[test]
+fn one_payload_is_held_to_the_budget_as_it_reads() {
+    let text = r#"{"type":"record","name":"R","fields":[{"name":"bs","type":{"type":"array","items":"boolean"}}]}"#;
+    let id = SchemaId::new(1);
+    let parsed = Arc::new(Parsed::new(text, &[]).unwrap());
+    // 4,000 blocks of 1,000 booleans: 4 MB of payload, which decodes to 4 million `Value`s, many times the budget.
+    let mut body = Vec::new();
+    for _ in 0..4000 {
+        container::put_long(&mut body, 1000);
+        body.extend_from_slice(&[1; 1000]);
+    }
+    body.push(0);
+    let payload = frame(id, &body);
+    let meta = SourceMeta::KAFKA
+        .declaring(vec![("bs".to_string(), DataType::Variant)])
+        .unwrap();
+    let budget = 16 << 20;
+    let mut pool = crate::core::buffer::BufferPool::with_budget(crate::core::buffer::MemoryBudget::new(budget));
+    let over = crate::core::buffer::catch_over_budget(|| {
+        let once = std::iter::once((id, parsed));
+        decode(
+            meta.record(),
+            &Writers::default(),
+            once,
+            std::iter::once(payload.as_slice()),
+            &mut pool,
+        );
+    })
+    .unwrap_err()
+    .to_string();
+    let asked: usize = over
+        .split(' ')
+        .skip_while(|w| *w != "for")
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(asked < 4 * budget, "{over}");
 }
