@@ -88,8 +88,9 @@ struct Handed {
 /// The rows an attempt read before the grant refused the next as [`TooLarge`]: the rows it held, and the one refused.
 #[derive(Clone, Copy, Debug)]
 struct Refused {
+    /// The rows counted, the refused one included.
     rows: usize,
-    refused: TooLarge,
+    too_large: TooLarge,
 }
 
 impl DriverGrant {
@@ -119,8 +120,8 @@ impl DriverGrant {
         }
     }
 
-    /// Returns the grant, once the driver is done with it and no attempt holds it, and why the last attempt stopped
-    /// reading if the grant could never hold its rows.
+    /// Returns the grant, once the driver is done with it and no attempt holds it, and, if the grant could never hold
+    /// the rows, why the last attempt stopped reading.
     fn give_back(self) -> (MemoryGrant, Option<Refused>) {
         let handed = Rc::try_unwrap(self.0)
             .expect("the driver keeps no attempt")
@@ -137,14 +138,14 @@ pub(crate) struct Attempt {
     grant: MemoryGrant,
     /// What the grant held before the attempt.
     base: usize,
-    /// The rows it holds.
+    /// The rows the attempt has taken so far.
     rows: usize,
     answered: bool,
 }
 
 impl Attempt {
     /// Takes what `row` holds, by [`held`], waiting while the sources' bank has no room. Err once the result is larger
-    /// than its source could ever hold.
+    /// than its source could ever hold. The refusal is also kept for the source ([`Attempt::refuse`]).
     pub(crate) async fn hold(&mut self, row: &[Value]) -> Result<(), String> {
         if let Err(refused) = self.grant.grow(held(row)).await {
             return Err(self.refuse(self.rows + 1, refused));
@@ -153,9 +154,13 @@ impl Attempt {
         Ok(())
     }
 
-    /// Keeps why the grant could never hold `rows` rows, for the source, and says it as the driver does.
+    /// Records for the source that the grant could never hold `rows` rows, and returns the message a driver gives for
+    /// it.
     fn refuse(&mut self, rows: usize, refused: TooLarge) -> String {
-        self.from.0.borrow_mut().refused = Some(Refused { rows, refused });
+        self.from.0.borrow_mut().refused = Some(Refused {
+            rows,
+            too_large: refused,
+        });
         too_large(&refused)
     }
 
@@ -510,7 +515,7 @@ impl Failed {
     fn said(self) -> String {
         match self {
             Failed::Said(text) => text,
-            Failed::TooLarge(refused) => too_large(&refused.refused),
+            Failed::TooLarge(refused) => too_large(&refused.too_large),
         }
     }
 }
@@ -738,7 +743,7 @@ impl<D: Driver + 'static> SqlSource<D> {
         let result = match result {
             Ok(rows) => rows,
             Err(Failed::TooLarge(refused)) if matches!(self.config.mode, Mode::Comparing { .. }) => {
-                return Err(too_many(Counted::First(refused.rows), &refused.refused));
+                return Err(too_many(Counted::First(refused.rows), &refused.too_large));
             }
             Err(failed) => return Err(failed.said()),
         };
@@ -1182,7 +1187,8 @@ impl<D: Driver + 'static> Source for SqlSource<D> {
 enum Counted {
     /// Every row: a poll's whole result, or on resume the rows its ledger remembered.
     All(usize),
-    /// The rows a statement had read when the next could not be held, the rest still unread.
+    /// The first rows of a result: those read when the next could not be held, that one included, the rest still
+    /// unread.
     First(usize),
 }
 
@@ -1483,7 +1489,7 @@ mod tests {
         drop(result);
         assert_eq!(account.held(), 0);
         let refused = handed.give_back().1.expect("the refusal is kept");
-        assert_eq!((refused.rows, refused.refused.bytes), (2, 2 * held(&a)));
+        assert_eq!((refused.rows, refused.too_large.bytes), (2, 2 * held(&a)));
     }
 
     /// An attempt that does not answer, such as one retried on a new connection, gives back what its rows took; one
@@ -1895,7 +1901,7 @@ mod tests {
         assert_eq!((s.ledger.held(), s.account.held()), (kept, kept));
     }
 
-    /// A source reading by position remembers no ledger, so a result it could never hold says to read fewer rows a poll.
+    /// A source reading by position remembers no ledger, so a result it could never hold says to make `batch` smaller.
     #[test]
     fn a_result_too_large_for_a_position_source_says_to_make_the_batch_smaller() {
         let driver = Scripted::default();
