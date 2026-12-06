@@ -344,7 +344,7 @@
         <LimitedInput
           value={fields(value).port as number | undefined}
           limit={{ min: 1, max: 65535, default: SFTP_PORT }}
-          onchange={(n) => setField(store, value, 'port', n === SFTP_PORT ? undefined : n)}
+          onchange={(n) => setField(store, value, 'port', n)}
         />
       </Field>
     </div>
