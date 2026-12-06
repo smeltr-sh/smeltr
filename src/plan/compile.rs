@@ -2347,6 +2347,10 @@ impl Compiler<'_> {
     fn assign_root(&mut self, value: &Expr, here: Here) {
         let Here { guard, id } = here;
         let blended = guard.is_some() || self.in_loop();
+        if !blended {
+            // The record goes, with the fields its locals hide, so no block's end puts one back.
+            self.syms.take_hidden_fields();
+        }
         // `$ = f(text)`: the text is read, the record goes, and the parse writes a new one.
         if let Some(call) = ParseCall::of(value) {
             if blended {
@@ -3781,22 +3785,27 @@ impl Compiler<'_> {
         // `__`-prefixed names are control state, and a local is the step's own: neither is a parent field. A field a
         // local hides is a parent field too, and the block's end does not put it back.
         let syms = &self.syms;
-        let hidden = syms.hidden(syms.field_hiders().filter(|_| !keep_parent_fields));
         let places = syms.root().places();
         let (kept, leaving): (Vec<_>, Vec<_>) = places
             .iter()
             .cloned()
             .partition(|(p, _)| keep_parent_fields || p.name().starts_with("__") || syms.is_local(p.name()));
-        let mut clear: Vec<SlotId> = leaving.iter().map(|(_, s)| *s).chain(hidden).collect();
-        clear.sort();
-        clear.dedup();
-        // A name the unroll keeps takes a slot of its own where it shares one the unroll empties: the array
-        // it consumes, or a parent field it clears.
+        // A name the unroll keeps takes a slot of its own where it shares one the unroll may empty: the array it
+        // consumes, a parent field, or a field a local hides.
+        let hidden = syms.hidden_slots();
         for (place, slot) in &kept {
-            if (*slot == array_slot || clear.contains(slot)) && *place != Place::Leaf(field.to_string()) {
+            let emptied = *slot == array_slot || hidden.contains(slot) || leaving.iter().any(|(_, s)| s == slot);
+            if emptied && *place != Place::Leaf(field.to_string()) {
                 self.unshare(place, id);
             }
         }
+        let hidden = match keep_parent_fields {
+            true => Vec::new(),
+            false => self.syms.take_hidden_fields(),
+        };
+        let mut clear: Vec<SlotId> = leaving.iter().map(|(_, s)| *s).chain(hidden).collect();
+        clear.sort();
+        clear.dedup();
         // A slot past the prefix that no name holds, nor a local hides, is dead, so no row copies it: a staging slot a
         // parse wrote, a temporary.
         let held: HashSet<SlotId> = places
@@ -3824,9 +3833,6 @@ impl Compiler<'_> {
             .filter(|h| !h.is_empty())
         {
             self.syms.unbind(head);
-        }
-        if !keep_parent_fields {
-            self.syms.forget_hidden_fields();
         }
         let write = vec![(Place::Leaf(field.to_string()), Resolved::Slot(out_slot))];
         self.bind_writes(field, write, false, Here { guard: None, ..here });

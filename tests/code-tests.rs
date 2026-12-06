@@ -6775,6 +6775,15 @@ fn a_copy_of_an_unrolled_array_stays_whole() {
     assert_eq!(cols(&rows, &["items", "copy"]), rows![[1, [1, 2]], [2, [1, 2]]]);
 }
 
+/// `$ = …` replaces the record, a field a `let` hides too: the block's end does not put it back.
+#[test]
+fn replacing_the_record_drops_a_field_a_let_hides() {
+    for replace in ["$ = {z: 1};", "$ = json(_raw);"] {
+        let plan = ok(vec![code(0, "y = 7;"), code(1, &format!("let y = 0; {replace}"))]);
+        assert_eq!(run(&plan, &[r#"{"z": 1}"#]), vec![json!({"z": 1})], "{replace}");
+    }
+}
+
 /// A field a `let` hides is not dead to an unroll: the block's end puts it back, and every row the unroll makes keeps
 /// it.
 #[test]
