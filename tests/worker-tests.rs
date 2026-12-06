@@ -1120,6 +1120,11 @@ struct Reach {
     test: &'static str,
     /// `SMELTR_WORKER_LISTEN_ADDRESS`, where its worker's receivers listen; `None` leaves it unset.
     receivers: Option<&'static str>,
+    /// Whether the leader's and worker's roles, `bind` and the port are written to `smeltr.toml` rather than set in the
+    /// environment.
+    in_file: bool,
+    /// `HTTPS_PROXY`; `None` leaves it unset.
+    proxy: Option<&'static str>,
 }
 
 impl Reach {
@@ -1128,6 +1133,8 @@ impl Reach {
         worker: None,
         test: "127.0.0.1",
         receivers: None,
+        in_file: false,
+        proxy: None,
     };
 }
 
@@ -1151,13 +1158,44 @@ impl Standalone {
             Some(address) => command.env("SMELTR_WORKER_LISTEN_ADDRESS", address),
             None => command.env_remove("SMELTR_WORKER_LISTEN_ADDRESS"),
         };
+        if reach.in_file {
+            let toml = format!(
+                "[leader]\nenabled = true\n[leader.http]\nbind = \"{}\"\nport = {port}\n[worker]\nenabled = true\n",
+                reach.bind
+            );
+            std::fs::write(data_dir.join("smeltr.toml"), toml).unwrap();
+            for var in [
+                "SMELTR_LEADER_ENABLED",
+                "SMELTR_WORKER_ENABLED",
+                "SMELTR_GUI_BIND",
+                "SMELTR_GUI_PORT",
+            ] {
+                command.env_remove(var);
+            }
+        } else {
+            command
+                .env("SMELTR_LEADER_ENABLED", "1")
+                .env("SMELTR_WORKER_ENABLED", "1")
+                .env("SMELTR_GUI_BIND", reach.bind)
+                .env("SMELTR_GUI_PORT", port.to_string());
+        }
+        for var in [
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "NO_PROXY",
+            "no_proxy",
+        ] {
+            command.env_remove(var);
+        }
+        if let Some(proxy) = reach.proxy {
+            command.env("HTTPS_PROXY", proxy);
+        }
         let mut process = command
-            .env("SMELTR_LEADER_ENABLED", "1")
-            .env("SMELTR_WORKER_ENABLED", "1")
             .env("SMELTR_WORKER_GROUP", "standalone")
             .env("SMELTR_LEADER_DATA_DIR", &data_dir)
-            .env("SMELTR_GUI_BIND", reach.bind)
-            .env("SMELTR_GUI_PORT", port.to_string())
+            .env_remove("SMELTR_CONFIG_FILE")
             .current_dir(&data_dir)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1301,6 +1339,52 @@ fn a_runtime_that_dies_is_replaced_without_restarting_the_worker_or_the_leader()
         )
         .map_err(|late| format!("{late} (still incarnation {first})"))
     })();
+    standalone.finish(outcome);
+}
+
+/// A leader whose role and address are set in `smeltr.toml` alone is never reached through a proxy: its own worker
+/// calls it directly at that address, though `HTTPS_PROXY` names a proxy. The address is not loopback, as a loopback
+/// address is never proxied whatever the leader's settings.
+#[test]
+fn a_leader_set_in_its_config_file_is_never_reached_through_a_proxy() {
+    // An address of this host that is not loopback, found without sending anything.
+    let probe = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    let address = probe
+        .connect("198.51.100.1:9")
+        .and_then(|()| probe.local_addr())
+        .map(|a| a.ip());
+    let Ok(address) = address
+        .map_err(drop)
+        .and_then(|ip| if ip.is_loopback() { Err(()) } else { Ok(ip) })
+    else {
+        eprintln!("a_leader_set_in_its_config_file_is_never_reached_through_a_proxy: skipped, no address but loopback");
+        return;
+    };
+    let address: &'static str = Box::leak(address.to_string().into_boxed_str());
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxied = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let url: &'static str = Box::leak(format!("http://{}", proxy.local_addr().unwrap()).into_boxed_str());
+    let counted = proxied.clone();
+    std::thread::spawn(move || {
+        for _ in proxy.incoming() {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let reach = Reach {
+        bind: address,
+        test: address,
+        in_file: true,
+        proxy: Some(url),
+        ..Reach::LOOPBACK
+    };
+    let standalone = Standalone::start_reaching("config-file-no-proxy", &reach);
+    let outcome = standalone
+        .running_runtime(Duration::from_secs(40))
+        .ok_or_else(|| "the worker never reported a running runtime".to_string())
+        .and_then(|_| match proxied.load(std::sync::atomic::Ordering::SeqCst) {
+            0 => Ok(()),
+            n => Err(format!("{n} connection(s) went through the proxy")),
+        });
     standalone.finish(outcome);
 }
 
@@ -1782,6 +1866,8 @@ fn a_worker_pulls_and_is_pushed_to_dual_stack() {
         worker: Some("[::1]"),
         test: "127.0.0.1",
         receivers: None,
+        in_file: false,
+        proxy: None,
     };
     a_worker_pulls_and_is_pushed_to("dual", &reach, "::1", "127.0.0.1", &["127.0.0.1", "::1"]);
 }
@@ -1796,7 +1882,7 @@ fn a_worker_pulls_and_is_pushed_to_over_ipv6() {
         bind: "::1",
         worker: None,
         test: "[::1]",
-        receivers: None,
+        ..Reach::LOOPBACK
     };
     a_worker_pulls_and_is_pushed_to("ipv6", &reach, "::1", "::1", &["::1"]);
 }
@@ -1813,7 +1899,7 @@ fn a_worker_told_nothing_reaches_a_leader_off_127_0_0_1() {
         bind: "127.0.0.2",
         worker: None,
         test: "127.0.0.2",
-        receivers: None,
+        ..Reach::LOOPBACK
     };
     a_worker_pulls_and_is_pushed_to("off-loopback-one", &reach, "127.0.0.1", "127.0.0.1", &["127.0.0.1"]);
 }
