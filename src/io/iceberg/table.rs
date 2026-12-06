@@ -43,13 +43,13 @@ use crate::io::files::{
     CommitError, Committer, DataFile, FileConfig, FileDestination, Lost, MAX_CONFLICT_RETRIES, ParquetFormat,
     Partition, wait,
 };
-use crate::io::objects::{self, RENEW_BEFORE, Signing};
+use crate::io::objects::{self, Objects, RENEW_BEFORE, Signing};
 use crate::io::parquet;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{CatalogSignIn, Compression, DestinationConfig, IcebergDestinationConfig, Records, S3Access};
 use crate::io::table::{ROW_GROUP_BYTES, one_record};
 use crate::io::vended::Vended;
-use crate::memory_bank::{MemoryAccount, MemoryGrant};
+use crate::memory_bank::MemoryGrant;
 use crate::plan::config::OtherKeys;
 
 /// The schemes of an S3 location.
@@ -737,15 +737,6 @@ struct IcebergCommitter {
     lost: Lost<i64>,
 }
 
-/// The bucket the table's files are in: each call is bounded by `stall_after`, and what each read holds is counted on
-/// `memory`, the destination's egress queue's account.
-struct Objects {
-    store: Arc<dyn ObjectStore>,
-    runtime: Arc<tokio::runtime::Runtime>,
-    stall_after: Duration,
-    memory: Arc<MemoryAccount>,
-}
-
 /// The longest name a data file takes under the table's data location: a partition's digest folder, then the file.
 const LONGEST_DATA_NAME: usize = "partition-".len() + 32 + 1 + 32 + ".parquet".len();
 
@@ -1032,7 +1023,7 @@ impl IcebergCommitter {
     fn carried(&self, parent: &Snapshot, snapshot_id: i64) -> Result<Vec<ManifestFile>, String> {
         let mut held = self.objects.memory.grant();
         let mut list = manifest::read_manifest_list(&self.get(&parent.manifest_list, &mut held)?)?;
-        held.resize(held.bytes() + size_of_val(list.as_slice()))?;
+        held.add(size_of_val(list.as_slice()))?;
         // A list written before format version 2 may lack counts a version 2 list must carry: they are counted from
         // the manifest itself.
         for m in &mut list {
@@ -1087,7 +1078,7 @@ impl IcebergCommitter {
             let read = manifest::read_manifest(&self.get(&list[i].manifest_path, &mut held)?, &list[i])?;
             // The entries' own size. The manifest's bytes, still counted after they are let go, stand in for the
             // strings the entries copied from them.
-            held.resize(held.bytes() + size_of_val(read.as_slice()))?;
+            held.add(size_of_val(read.as_slice()))?;
             entries.extend(read);
         }
         self.put_manifest(spec, snapshot_id, &manifest::merge(entries, snapshot_id))
@@ -1118,7 +1109,7 @@ impl IcebergCommitter {
                 return Ok::<_, object_store::Error>(Err(too_large));
             }
             // `size as usize` is exact: it is at most MAX_METADATA_BYTES.
-            if let Err(why) = held.resize(held.bytes() + got.meta.size as usize) {
+            if let Err(why) = held.add(got.meta.size as usize) {
                 return Ok(Err(why));
             }
             got.bytes().await.map(Ok)

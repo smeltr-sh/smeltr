@@ -84,7 +84,7 @@ pub(crate) fn write(log: &Log, snapshot: &Snapshot) -> Result<Checkpoint, String
     let (mut touched, mut held, mut at) = (HashMap::new(), log.grant(), 0);
     each_since(log, snapshot, |f, ours| {
         if !ours && touched.insert(f.key.clone(), at).is_none() {
-            held.resize(held.bytes() + f.key.len() + size_of::<(String, usize)>())?;
+            held.add(f.key.len() + size_of::<(String, usize)>())?;
         }
         at += 1;
         Ok(())
@@ -904,7 +904,7 @@ mod tests {
 
     use super::*;
     use crate::io::delta::log::commit_name;
-    use crate::io::objects::runtime;
+    use crate::io::objects::{Objects, runtime};
 
     const ME: &str = "me";
 
@@ -987,7 +987,16 @@ mod tests {
 
     /// The log of the table in `store`, counting what it holds on `memory`.
     fn on(store: &Arc<Aged>, memory: Arc<crate::memory_bank::MemoryAccount>) -> Log {
-        Log::new(store.clone(), runtime().unwrap(), Duration::from_secs(5), "t", memory)
+        let (store, runtime) = (store.clone(), runtime().unwrap());
+        Log::new(
+            Objects {
+                store,
+                runtime,
+                stall_after: Duration::from_secs(5),
+                memory,
+            },
+            "t",
+        )
     }
 
     fn metadata_json(config: &[(&str, &str)]) -> Value {

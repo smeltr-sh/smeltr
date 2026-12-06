@@ -6,7 +6,6 @@
 
 use crate::core::time::millis;
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
@@ -19,7 +18,8 @@ use tokio_util::bytes::Bytes;
 
 use super::checkpoint;
 use crate::io::files::{Upload, wait};
-use crate::memory_bank::{MemoryAccount, MemoryGrant};
+use crate::io::objects::Objects;
+use crate::memory_bank::MemoryGrant;
 
 /// The most a JSON object read whole from the log may hold.
 const MAX_JSON_BYTES: u64 = 64 * 1024 * 1024;
@@ -31,11 +31,7 @@ const MAX_HELD_BYTES: usize = 16 * 1024 * 1024;
 /// A table's `_delta_log` in its store. Every call is bounded by `stall_after`, so a store that goes quiet is an error.
 #[derive(Clone, Debug)]
 pub(crate) struct Log {
-    store: Arc<dyn ObjectStore>,
-    runtime: Arc<tokio::runtime::Runtime>,
-    stall_after: Duration,
-    /// The destination's egress queue's account, which counts what reading and writing the log holds.
-    memory: Arc<MemoryAccount>,
+    objects: Objects,
     /// The log's key, `<table>/_delta_log`.
     dir: String,
     /// The destination as its author named it, for the log's lines. The table's key until [`Log::named`].
@@ -53,20 +49,11 @@ pub(crate) struct Entry {
 }
 
 impl Log {
-    /// The log of the table whose root is `table`, a key in `store`: empty for the bucket's root.
-    pub(crate) fn new(
-        store: Arc<dyn ObjectStore>,
-        runtime: Arc<tokio::runtime::Runtime>,
-        stall_after: Duration,
-        table: &str,
-        memory: Arc<MemoryAccount>,
-    ) -> Log {
+    /// The log of the table whose root is `table`, a key in the bucket of `objects`: empty for the bucket's root.
+    pub(crate) fn new(objects: Objects, table: &str) -> Log {
         let table = table.trim_matches('/');
         Log {
-            store,
-            runtime,
-            stall_after,
-            memory,
+            objects,
             subject: table.to_string(),
             dir: if table.is_empty() {
                 "_delta_log".to_string()
@@ -89,12 +76,12 @@ impl Log {
 
     /// How long a call may take.
     pub(crate) fn stall_after(&self) -> Duration {
-        self.stall_after
+        self.objects.stall_after
     }
 
     /// A grant of nothing yet on the destination's account, for what reading or writing the log holds.
     pub(crate) fn grant(&self) -> MemoryGrant {
-        self.memory.grant()
+        self.objects.memory.grant()
     }
 
     fn path(&self, name: &str) -> Result<Path, String> {
@@ -105,9 +92,9 @@ impl Log {
     /// JSON object of the log may be, or the destination has no memory for it now.
     pub(crate) fn get(&self, name: &str) -> Result<Option<(Bytes, MemoryGrant)>, String> {
         let path = self.path(name)?;
-        let store = self.store.clone();
+        let store = self.objects.store.clone();
         let mut held = self.grant();
-        let got = wait(&self.runtime, self.stall_after, async {
+        let got = wait(&self.objects.runtime, self.objects.stall_after, async {
             let got = match store.get(&path).await {
                 Ok(got) => got,
                 Err(object_store::Error::NotFound { .. }) => return Ok(None),
@@ -133,9 +120,9 @@ impl Log {
     /// its longest line. Ok(false) when there is no such object.
     pub(crate) fn lines(&self, name: &str, mut each: impl FnMut(&str) -> Result<(), String>) -> Result<bool, String> {
         let path = self.path(name)?;
-        let store = self.store.clone();
+        let store = self.objects.store.clone();
         let reading = |e: String| format!("reading _delta_log/{name}: {e}");
-        let got = wait(&self.runtime, self.stall_after, async move {
+        let got = wait(&self.objects.runtime, self.objects.stall_after, async move {
             match store.get(&path).await {
                 Ok(got) => Ok(Some(got)),
                 Err(object_store::Error::NotFound { .. }) => Ok(None),
@@ -158,7 +145,7 @@ impl Log {
             Ok(())
         };
         loop {
-            let chunk = wait(&self.runtime, self.stall_after, async {
+            let chunk = wait(&self.objects.runtime, self.objects.stall_after, async {
                 stream.next().await.transpose()
             })
             .map_err(reading)?;
@@ -196,7 +183,12 @@ impl Log {
         // What does not fit `usize` is more than any account holds.
         held.resize(usize::try_from(bytes).unwrap_or(usize::MAX))
             .map_err(reading)?;
-        wait(&self.runtime, self.stall_after, self.store.get_ranges(&path, ranges)).map_err(|e| reading(e.to_string()))
+        wait(
+            &self.objects.runtime,
+            self.objects.stall_after,
+            self.objects.store.get_ranges(&path, ranges),
+        )
+        .map_err(|e| reading(e.to_string()))
     }
 
     /// Writes `name` only where there is none. Ok(false) when there is one; Err when the answer is lost and it may or
@@ -204,9 +196,10 @@ impl Log {
     pub(crate) fn create(&self, name: &str, bytes: Vec<u8>) -> Result<bool, String> {
         let path = self.path(name)?;
         let put = self
+            .objects
             .store
             .put_opts(&path, PutPayload::from(bytes), PutMode::Create.into());
-        match wait(&self.runtime, self.stall_after, async {
+        match wait(&self.objects.runtime, self.objects.stall_after, async {
             match put.await {
                 Ok(_) => Ok(true),
                 Err(object_store::Error::AlreadyExists { .. }) => Ok(false),
@@ -222,9 +215,9 @@ impl Log {
     pub(crate) fn put(&self, name: &str, bytes: Vec<u8>) -> Result<(), String> {
         let path = self.path(name)?;
         wait(
-            &self.runtime,
-            self.stall_after,
-            self.store.put(&path, PutPayload::from(bytes)),
+            &self.objects.runtime,
+            self.objects.stall_after,
+            self.objects.store.put(&path, PutPayload::from(bytes)),
         )
         .map(|_| ())
         .map_err(|e| format!("writing _delta_log/{name}: {e}"))
@@ -235,9 +228,9 @@ impl Log {
         let path = self.path(name)?;
         // One part uploads while the next is made.
         Upload::new(
-            self.store.clone(),
-            self.runtime.clone(),
-            self.stall_after,
+            self.objects.store.clone(),
+            self.objects.runtime.clone(),
+            self.objects.stall_after,
             1,
             Default::default(),
             &self.subject,
@@ -247,8 +240,8 @@ impl Log {
 
     pub(crate) fn delete(&self, name: &str) -> Result<(), String> {
         let path = self.path(name)?;
-        wait(&self.runtime, self.stall_after, async {
-            match self.store.delete(&path).await {
+        wait(&self.objects.runtime, self.objects.stall_after, async {
+            match self.objects.store.delete(&path).await {
                 Err(object_store::Error::NotFound { .. }) => Ok(()),
                 other => other,
             }
@@ -263,14 +256,14 @@ impl Log {
         let mut stream = match after {
             Some(after) => {
                 let offset = self.path(after)?;
-                self.store.list_with_offset(Some(&prefix), &offset)
+                self.objects.store.list_with_offset(Some(&prefix), &offset)
             }
-            None => self.store.list(Some(&prefix)),
+            None => self.objects.store.list(Some(&prefix)),
         };
         let mut ended = false;
         while !ended {
             // A listing comes a page at a time; the entries of one page are taken in order before the next is asked.
-            let page = wait(&self.runtime, self.stall_after, async {
+            let page = wait(&self.objects.runtime, self.objects.stall_after, async {
                 let mut page = Vec::new();
                 while page.len() < 1000 {
                     match stream.next().await {
@@ -574,13 +567,21 @@ pub(crate) struct Checkpoint {
 /// The file actions of the commits since the last checkpoint, in commit order.
 #[derive(Debug)]
 pub(crate) struct Since {
-    /// Every action, with whether this writer's commit made it, unless `spilled`.
-    pub(crate) actions: Vec<(FileAction, bool)>,
+    /// Every action, unless `spilled`.
+    pub(crate) actions: Vec<SinceAction>,
     /// The bytes of `actions`, counted on the destination's account.
     held: MemoryGrant,
     /// The actions were more than [`MAX_HELD_BYTES`], or more than the destination's memory could hold, so they were
     /// let go; the next checkpoint reads them from the commits again.
     pub(crate) spilled: bool,
+}
+
+/// A file action since the last checkpoint.
+#[derive(Debug)]
+pub(crate) struct SinceAction {
+    pub(crate) action: FileAction,
+    /// This writer's commit made it.
+    pub(crate) ours: bool,
 }
 
 impl Since {
@@ -599,10 +600,11 @@ impl Since {
         if self.spilled {
             return;
         }
-        let each = |a: &FileAction| a.key.len() + a.json.get().len() + size_of::<(FileAction, bool)>();
-        let held = self.held.bytes() + actions.iter().map(each).sum::<usize>();
-        self.actions.extend(actions.into_iter().map(|a| (a, ours)));
-        if held > MAX_HELD_BYTES || self.held.resize(held).is_err() {
+        let each = |a: &FileAction| a.key.len() + a.json.get().len() + size_of::<SinceAction>();
+        let bytes = actions.iter().map(each).sum::<usize>();
+        self.actions
+            .extend(actions.into_iter().map(|action| SinceAction { action, ours }));
+        if self.held.bytes() + bytes > MAX_HELD_BYTES || self.held.add(bytes).is_err() {
             self.spilled = true;
             self.let_go();
         }
@@ -623,7 +625,7 @@ pub(crate) fn each_since(
     mut each: impl FnMut(&FileAction, bool) -> Result<(), String>,
 ) -> Result<(), String> {
     if !snapshot.since.spilled {
-        return snapshot.since.actions.iter().try_for_each(|(f, ours)| each(f, *ours));
+        return snapshot.since.actions.iter().try_for_each(|a| each(&a.action, a.ours));
     }
     for version in snapshot.checkpoint.as_ref().map_or(0, |c| c.version + 1)..=snapshot.version {
         let (mut state, mut actions) = (State::default(), Vec::new());
@@ -1092,6 +1094,7 @@ pub(crate) fn uuid() -> String {
 mod tests {
     use object_store::memory::InMemory;
     use serde_json::json;
+    use std::sync::Arc;
 
     use super::*;
 
@@ -1101,13 +1104,16 @@ mod tests {
         log_on(crate::memory_bank::ample())
     }
 
-    fn log_on(memory: Arc<MemoryAccount>) -> Log {
+    fn log_on(memory: Arc<crate::memory_bank::MemoryAccount>) -> Log {
+        let runtime = crate::io::objects::runtime().unwrap();
         Log::new(
-            Arc::new(InMemory::new()),
-            crate::io::objects::runtime().unwrap(),
-            Duration::from_secs(5),
+            Objects {
+                store: Arc::new(InMemory::new()),
+                runtime,
+                stall_after: Duration::from_secs(5),
+                memory,
+            },
             "t",
-            memory,
         )
     }
 
@@ -1459,7 +1465,7 @@ mod tests {
         assert_eq!(s.txns["other"].version, 1);
         // The checkpoint's own add is not among the commits since it.
         assert_eq!(s.since.actions.len(), 1);
-        assert_eq!(s.since.actions[0].0.key, "x");
+        assert_eq!(s.since.actions[0].action.key, "x");
     }
 
     #[test]
@@ -1523,7 +1529,7 @@ mod tests {
             .since
             .actions
             .iter()
-            .map(|(f, ours)| (f.key.as_str(), *ours))
+            .map(|a| (a.action.key.as_str(), a.ours))
             .collect();
         assert_eq!(
             since,
@@ -1551,7 +1557,7 @@ mod tests {
         assert_eq!(s.version, 2);
         assert_eq!(s.metadata.id, "later");
         assert!(s.domains.contains_key("d"));
-        assert_eq!(s.since.actions[0].0.key, "a");
+        assert_eq!(s.since.actions[0].action.key, "a");
     }
 
     #[test]
@@ -1578,6 +1584,6 @@ mod tests {
         assert_eq!(s.metadata.id, "new");
         assert!(s.domains.contains_key("d"));
         assert_eq!(s.since.actions.len(), 1);
-        assert!(s.since.actions[0].1);
+        assert!(s.since.actions[0].ours);
     }
 }

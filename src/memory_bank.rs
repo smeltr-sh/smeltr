@@ -346,17 +346,24 @@ impl MemoryGrant {
         })
     }
 
-    /// Sets what it holds to `bytes`: takes more as [`MemoryGrant::try_add`] does, or gives back the excess. Err says
-    /// why it cannot take more: its bank has no room now, or never could.
-    pub(crate) fn resize(&mut self, bytes: usize) -> Result<(), String> {
-        let Some(more) = bytes.checked_sub(self.bytes()) else {
-            drop(self.split(self.bytes() - bytes));
-            return Ok(());
-        };
-        match self.try_add(more) {
+    /// Takes `bytes` more, as [`MemoryGrant::try_add`] does. Err says why it cannot: its bank has no room now, or never
+    /// could.
+    pub(crate) fn add(&mut self, bytes: usize) -> Result<(), String> {
+        match self.try_add(bytes) {
             Ok(true) => Ok(()),
-            Ok(false) => Err(format!("this worker has no memory free for {more} more bytes now")),
+            Ok(false) => Err(format!("this worker has no memory free for {bytes} more bytes now")),
             Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Sets what it holds to `bytes`: takes more as [`MemoryGrant::add`] does, or gives back the excess.
+    pub(crate) fn resize(&mut self, bytes: usize) -> Result<(), String> {
+        match bytes.checked_sub(self.bytes()) {
+            Some(more) => self.add(more),
+            None => {
+                drop(self.split(self.bytes() - bytes));
+                Ok(())
+            }
         }
     }
 

@@ -127,14 +127,13 @@ pub(crate) fn destination(
         secrets,
         &runtime,
     )?;
-    let log = Log::new(
-        store.clone(),
-        runtime.clone(),
-        d.stall_after,
-        &root.key,
-        account.clone(),
-    );
-    let log = log.named(&d.name);
+    let objects = objects::Objects {
+        store: store.clone(),
+        runtime: runtime.clone(),
+        stall_after: d.stall_after,
+        memory: account.clone(),
+    };
+    let log = Log::new(objects, &root.key).named(&d.name);
     let committer =
         DeltaCommitter::open(log, root, &config.partition_by, record, &config.other_keys).map_err(refused)?;
     let partitioner = committer.partitioner().map_err(refused)?;
@@ -1458,12 +1457,20 @@ mod tests {
         }
 
         pub(super) fn log(&self) -> Log {
+            self.log_on(crate::memory_bank::ample())
+        }
+
+        /// The log, counting what it holds on `memory`.
+        pub(super) fn log_on(&self, memory: Arc<crate::memory_bank::MemoryAccount>) -> Log {
+            let (store, runtime) = (self.store.clone(), self.runtime.clone());
             Log::new(
-                self.store.clone(),
-                self.runtime.clone(),
-                Duration::from_secs(10),
+                objects::Objects {
+                    store,
+                    runtime,
+                    stall_after: Duration::from_secs(10),
+                    memory,
+                },
                 "tbl",
-                crate::memory_bank::ample(),
             )
         }
 
@@ -2537,13 +2544,7 @@ mod tests {
         table.put(1, &other_writers_commit());
         let files = [file(&committer, &[], &[], None)];
         let none = crate::memory_bank::MemoryBank::new(0).open(0);
-        committer.log = Log::new(
-            table.store.clone(),
-            table.runtime.clone(),
-            Duration::from_secs(10),
-            "tbl",
-            none,
-        );
+        committer.log = table.log_on(none);
 
         let Err(CommitError::Transient(why)) = committer.commit(&files) else {
             panic!("a commit with no memory to read the commit it lost to is transient");

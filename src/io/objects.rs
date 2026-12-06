@@ -59,6 +59,16 @@ use crate::io::settings::{
 };
 use crate::plan::config::OtherKeys;
 
+/// The bucket a table's files are in: each call is bounded by `stall_after`, and what each read holds is counted on
+/// `memory`, the destination's egress queue's account.
+#[derive(Clone, Debug)]
+pub(crate) struct Objects {
+    pub(crate) store: Arc<dyn ObjectStore>,
+    pub(crate) runtime: Arc<tokio::runtime::Runtime>,
+    pub(crate) stall_after: Duration,
+    pub(crate) memory: Arc<crate::memory_bank::MemoryAccount>,
+}
+
 /// The placeholders a configured prefix may hold, each filled from the write time.
 const PLACEHOLDERS: [char; 5] = ['Y', 'm', 'd', 'H', 'M'];
 
