@@ -125,9 +125,23 @@ fn check<C: Fuzzed>(case: &C, json: &str) -> Result<Verdict, String> {
         }
     }
     match loaded {
-        Ok(system) => case.built(&system).map(|()| Verdict::Accepted),
+        Ok(system) => {
+            unchanged_by_every_step::<C>(case.item())?;
+            case.built(&system).map(|()| Verdict::Accepted)
+        }
         Err(_) => Ok(Verdict::Refused),
     }
+}
+
+/// A step leaves a current item as it is, and an accepted item is current. Every item is checked because `shared/`
+/// names no version, so it takes every step each time it is read.
+fn unchanged_by_every_step<C: Fuzzed>(item: &Value) -> Result<(), String> {
+    let mut upgraded = [item.clone()];
+    super::upgrade::array(&format!("{}.json", C::SECTION), 0, &mut upgraded);
+    if &upgraded[0] != item {
+        return Err(format!("the steps changed a current {} to {}", C::NOUN, upgraded[0]));
+    }
+    Ok(())
 }
 
 fn messages(errors: &[ValidationError]) -> Vec<String> {
