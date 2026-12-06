@@ -690,6 +690,7 @@ impl<D: Driver + 'static> SqlSource<D> {
                     .collect::<Result<_, _>>()
                     .map_err(|name| format!("the result has no column `{name}`, which is this source's key"))?;
                 let declared = self.columns.clone().expect("matched above");
+                let rows = result.rows.len();
                 let generation = self.generation.next();
                 self.generation = generation;
                 for row in result.rows {
@@ -716,7 +717,7 @@ impl<D: Driver + 'static> SqlSource<D> {
                 // `stamp` does not see a new key twice, as it stamps a key only once kept: sort the new keys and look for a
                 // pair.
                 let sorting = pending.entries.len() * std::mem::size_of::<&str>();
-                pending.held.grow_blocking(sorting).map_err(|e| too_large(&e))?;
+                pending.held.grow_blocking(sorting).map_err(|e| too_many(rows, &e))?;
                 let mut new: Vec<&str> = pending.entries.iter().map(|e| e.item.as_str()).collect();
                 new.sort_unstable();
                 if let Some(pair) = new.windows(2).find(|pair| pair[0] == pair[1]) {
@@ -732,7 +733,7 @@ impl<D: Driver + 'static> SqlSource<D> {
                     .collect();
                 self.ledger
                     .keep(kept, generation, &mut pending.held)
-                    .map_err(|e| too_large(&e))?;
+                    .map_err(|e| too_many(rows, &e))?;
                 pending.removed = self.ledger.gone(generation);
             }
             Mode::EveryPoll => {
@@ -1028,12 +1029,27 @@ impl<D: Driver + 'static> Source for SqlSource<D> {
         for item in from.removed {
             self.ledger.remove(&item);
         }
+        let rows = from.added.len();
         let added = from.added.into_iter().map(|e| (e.item, e.entry)).collect();
         self.ledger
             .keep(added, self.generation, &mut self.account.grant())
-            .map_err(|e| IoError::rejected(too_large(&e)))?;
+            .map_err(|e| IoError::rejected(too_many(rows, &e)))?;
         Ok(())
     }
+}
+
+/// Why a source comparing values cannot go on with `rows` rows: holding them and what it remembers of them is
+/// [`TooLarge`].
+fn too_many(rows: usize, e: &TooLarge) -> String {
+    format!(
+        "Comparing values reads and remembers every row the query returns, and its {} rows need {}, more than the {} \
+         this worker can hold for this source, so none are sent until it fits. Select fewer rows in the query, give the \
+         worker more memory, or choose By an incrementing column or By updated at.",
+        // A count of rows is far inside the integers an f64 holds exactly.
+        crate::leader::throughput::grouped(rows as f64),
+        crate::worker::memory::mib(e.bytes as u64),
+        crate::worker::memory::mib(e.most as u64),
+    )
 }
 
 /// Why a poll that found `key` on two rows failed.
@@ -1650,6 +1666,20 @@ mod tests {
         assert_eq!(s.account.held(), s.ledger.held());
     }
 
+    #[test]
+    fn too_many_rows_to_compare_says_what_to_do() {
+        let refused = TooLarge {
+            bytes: 412_000_000,
+            most: 268_435_456,
+        };
+        assert_eq!(
+            too_many(1_000_000, &refused),
+            "Comparing values reads and remembers every row the query returns, and its 1,000,000 rows need 393 MiB, \
+             more than the 256 MiB this worker can hold for this source, so none are sent until it fits. Select fewer \
+             rows in the query, give the worker more memory, or choose By an incrementing column or By updated at."
+        );
+    }
+
     /// How many rows make a result that fits the source's reserve, while the ledger held with it does not.
     const PAST_THE_RESERVE: i64 = 400_000;
 
@@ -1660,11 +1690,8 @@ mod tests {
         driver.answer(COLUMNS, vec![row(1, "a")]);
         let mut s = source(&driver, Mode::Comparing { key: vec!["id".into()] }, 100);
         assert!(poll(&mut s, 10).is_empty());
-        assert!(
-            s.connection_error().unwrap().contains("too large"),
-            "{:?}",
-            s.connection_error()
-        );
+        let error = s.connection_error().unwrap();
+        assert!(error.contains("its 400,000 rows need"), "{error}");
         assert_eq!((s.ledger.held(), s.account.held()), (0, 0));
         s.pacer.retry_now();
         s.next_poll = Instant::now();
