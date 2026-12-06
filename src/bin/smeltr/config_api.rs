@@ -23,8 +23,8 @@ use axum::extract::Query;
 use axum::extract::State;
 use axum::extract::{FromRequestParts, RawPathParams};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::IntoResponse;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 
 use smeltr::config_file::{
     self, DestinationDto, FileConfig, FileSet, LookupSourceDto, LookupTableDto, PipelineDto, RawBundle, RouteDto,
@@ -33,7 +33,7 @@ use smeltr::config_file::{
 use smeltr::leader::envelope::{ApiError, Envelope, Refusal};
 use smeltr::leader::store::Actor;
 use smeltr::leader::tree::TreeFiles;
-use smeltr::leader::{blocking, blocking_answer, git};
+use smeltr::leader::{blocking, blocking_answer, git, streamed};
 use smeltr::lookup::mmdb::{MmdbTable, Survey};
 use smeltr::plan::config::LookupFile;
 use smeltr::startup_config::leader_data_dir;
@@ -1180,8 +1180,8 @@ fn moved_since_you_loaded_it(base: &str, now: Option<&str>) -> NotWritten {
 ///
 /// A branch is allowed to be broken, and has to be: bringing `main` in can leave a reference dangling, and the edit
 /// that repairs it names what only `main` held, so a rule of "no errors at all" leaves the author unable to merge
-/// and unable to fix. What must always run is `main`, and the deploy refuses a tree that does not load
-/// (`leader::git::groups_that_do_not_load`), which is where that belongs.
+/// and unable to fix. A deploy keeps the same rule for what runs: it refuses a commit that breaks a group the fleet
+/// runs now (`leader::git::worse_than_running`).
 fn refuse_worse(
     new_errors: Vec<config_file::ValidationError>,
     old_errors: Vec<config_file::ValidationError>,
@@ -1610,32 +1610,42 @@ pub struct LookupFileQuery {
     at: Option<String>,
 }
 
-/// Runs `read` off the executor, since it reads git's files, and answers its fields or why not.
-async fn lookup_read(
-    area: String,
-    q: LookupFileQuery,
-    read: fn(&Path, &str, &LookupFileQuery) -> Result<serde_json::Value, Refusal>,
-) -> Envelope<serde_json::Value> {
-    blocking_answer(move || read(&leader_data_dir(), &area, &q).into()).await
+/// A CSV lookup file's text, for the editor to page, search and change, and the commit it was read at. The text is
+/// written into the answer from the mapped file as it is sent, so the leader holds no copy of it.
+pub async fn get_lookup_file(AxPath(area): AxPath<String>, Query(q): Query<LookupFileQuery>) -> Response {
+    lookup_file_in(leader_data_dir(), area, q).await
 }
 
-/// A CSV lookup file's text, for the editor to page, search and change, and the commit it was read at.
-pub async fn get_lookup_file(
-    AxPath(area): AxPath<String>,
-    Query(q): Query<LookupFileQuery>,
-) -> Envelope<serde_json::Value> {
-    lookup_read(area, q, lookup_text_in).await
+async fn lookup_file_in(data_dir: PathBuf, area: String, q: LookupFileQuery) -> Response {
+    let (map, commit) = match blocking(move || lookup_text_in(&data_dir, &area, &q)).await {
+        Ok(found) => found,
+        Err(e) => return Envelope::<()>::refused(e).into_response(),
+    };
+    let body = streamed(move |out| {
+        let text = std::str::from_utf8(&map).map_err(std::io::Error::other)?;
+        Ok(Envelope::ok(LookupFileText { commit: &commit, text }).write_json(out)?)
+    });
+    ([(header::CONTENT_TYPE, "application/json")], body).into_response()
 }
 
-fn lookup_text_in(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Result<serde_json::Value, Refusal> {
+/// A lookup file's text and the commit it was read at: the data of the answer.
+#[derive(serde::Serialize)]
+struct LookupFileText<'a> {
+    text: &'a str,
+    commit: &'a str,
+}
+
+/// A CSV lookup file, mapped and checked to be UTF-8, and the commit it was read at.
+fn lookup_text_in(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Result<(memmap2::Mmap, String), Refusal> {
     let (file, commit) = read_lookup_file_in(data_dir, area, q)?;
-    let text = String::from_utf8(file.map().map_err(|e| Refusal::internal(e.to_string()))?.to_vec()).map_err(|e| {
+    let map = file.map().map_err(|e| Refusal::internal(e.to_string()))?;
+    std::str::from_utf8(&map).map_err(|e| {
         Refusal::invalid(format!(
             "`{}` is not UTF-8 text, so it cannot be edited as a table: {e}",
             q.path
         ))
     })?;
-    Ok(serde_json::json!({ "text": text, "commit": commit }))
+    Ok((map, commit))
 }
 
 /// A lookup file at the branch's current commit or at `at`, and that commit. Only a path in `lookups/` is read.
@@ -1666,7 +1676,7 @@ pub async fn get_lookup_mmdb(
     AxPath(area): AxPath<String>,
     Query(q): Query<LookupFileQuery>,
 ) -> Envelope<serde_json::Value> {
-    lookup_read(area, q, mmdb_info_in).await
+    blocking_answer(move || mmdb_info_in(&leader_data_dir(), &area, &q).into()).await
 }
 
 /// Surveys by the stored file's hash. A survey walks the whole trie, so each file is walked once per process.
@@ -4311,8 +4321,48 @@ mod tests {
         };
         lookup_text_in(&data, config_file::SHARED_DIR, &work(None)).expect_err("gone at the tip");
         assert_eq!(
-            lookup_text_in(&data, config_file::SHARED_DIR, &work(Some(&held))).unwrap()["text"],
-            "ip,host\n"
+            lookup_text_in(&data, config_file::SHARED_DIR, &work(Some(&held)))
+                .unwrap()
+                .0[..],
+            *b"ip,host\n"
+        );
+        std::fs::remove_dir_all(&data).ok();
+    }
+
+    /// The answer is the whole file's text and the commit it was read at, with `ok` and `errors` as every answer has;
+    /// a file that is not text is refused with 422 instead of answered 200.
+    #[tokio::test]
+    async fn a_lookup_file_answers_its_text_and_commit() {
+        let data = a_repo_holding(
+            "lookup-answer",
+            &[
+                ("lookups/a.csv", b"ip,host\n10.0.0.1,\"a \\\"b\\\"\"\n"),
+                ("lookups/b.bin", b"\xff"),
+            ],
+        );
+        let commit = Reading::open_in(&data, "work", "shared").unwrap().commit;
+        let answer = lookup_file_in(
+            data.clone(),
+            config_file::SHARED_DIR.to_string(),
+            query("lookups/a.csv", None),
+        )
+        .await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({"ok": true, "errors": [], "text": "ip,host\n10.0.0.1,\"a \\\"b\\\"\"\n", "commit": commit})
+        );
+        let refused = lookup_file_in(
+            data.clone(),
+            config_file::SHARED_DIR.to_string(),
+            query("lookups/b.bin", None),
+        )
+        .await;
+        assert_eq!(
+            refused.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "refused before the answer starts"
         );
         std::fs::remove_dir_all(&data).ok();
     }
@@ -4324,8 +4374,10 @@ mod tests {
             &[("lookups/a.csv", b"ip,host\n"), ("lookups/b.bin", b"\xff")],
         );
         assert_eq!(
-            lookup_text_in(&data, config_file::SHARED_DIR, &query("lookups/a.csv", None)).unwrap()["text"],
-            "ip,host\n"
+            lookup_text_in(&data, config_file::SHARED_DIR, &query("lookups/a.csv", None))
+                .unwrap()
+                .0[..],
+            *b"ip,host\n"
         );
         for refused in ["system.json", "lookups/../system.json", "/etc/passwd", "lookups/b.bin"] {
             lookup_text_in(&data, config_file::SHARED_DIR, &query(refused, None)).expect_err(refused);

@@ -315,7 +315,7 @@ fn the_conditional_source_split_resolves_correctly_end_to_end() {
 
 #[test]
 fn reserved_control_fields_never_appear_in_output() {
-    // `__live`/`__source.offset` are pure routing/control state with no
+    // `__source.offset` is pure routing/control state with no
     // meaningful value to a caller, unlike `_raw` (a real value, and
     // ordinarily present -- see `a_parser_or_eval_pipeline_still_carries_raw`).
     let plan = compile_ok(vec![code(0, "x = 1;"), code(1, "if (false) drop()")]);
@@ -325,9 +325,7 @@ fn reserved_control_fields_never_appear_in_output() {
 
     let rows = env.run(&plan, &mut b);
     let text = json(&rows[0]);
-    for reserved in ["__live", "__source.offset"] {
-        assert!(!text.contains(reserved), "{text} leaked {reserved}");
-    }
+    assert!(!text.contains("__source.offset"), "{text} leaked __source.offset");
     b.reclaim(&mut env.pool);
 }
 

@@ -102,8 +102,8 @@
     </table>
   </div>
   <p>
-    If the token's acknowledgement setting does not match, the destination reports it and delivers
-    nothing until one of them changes. If Splunk refuses one event in a request, only that event is
+    If the token's acknowledgement setting does not match, the destination refuses every record,
+    saying which setting to change. If Splunk refuses one event in a request, only that event is
     refused.
     <a href="/docs/delivery#refused">Choose what happens to it →</a>
   </p>

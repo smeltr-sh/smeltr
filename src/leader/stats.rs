@@ -177,7 +177,7 @@ struct PipelineStats {
     /// the pipeline is run over (`plan::exec::run_scoped`'s `initial_live`).
     rows_in: f64,
     /// Rows still live when it finished: `rows_in` less what every step dropped. Exact for the same reason -- a row
-    /// leaves a pipeline only through a step that redefines `__live`, which is what a step's `dropped` counts.
+    /// leaves a pipeline only through a `drop()`, which is what a step's `dropped` counts.
     rows_out: f64,
     /// Microseconds spent per row over the window, which is what compares between pipelines and between windows. A
     /// total only says how much traffic there was. `None` when no row reached it, where a rate would be a division

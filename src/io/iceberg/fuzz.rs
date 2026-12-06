@@ -756,7 +756,8 @@ fn writer(
         runtime.clone(),
     )
     .map_err(refused)?;
-    assemble(config, d, record, committer, store.clone(), runtime.clone())
+    let account = crate::memory_bank::MemoryBank::new(1 << 30).open(1 << 30);
+    assemble(config, d, &account, record, committer, store.clone(), runtime.clone())
 }
 
 fn stored(name: &str) -> SecretRef {

@@ -227,6 +227,8 @@ fn is_rejection(e: &KafkaError) -> bool {
             | RDKafkaErrorCode::InvalidMessage
             | RDKafkaErrorCode::InvalidMessageSize
             | RDKafkaErrorCode::InvalidRecord
+            | RDKafkaErrorCode::TopicAuthorizationFailed
+            | RDKafkaErrorCode::ClusterAuthorizationFailed
     )
 }
 
@@ -1103,12 +1105,7 @@ impl Completion {
                     })
                     .rows
                     .push(row),
-                Failure::Refused(reason) => failed.refused.push(Rejection {
-                    doc: row,
-                    reason,
-                    kind: crate::io::RejectionKind::Refused,
-                    record: None,
-                }),
+                Failure::Refused(reason) => failed.refused.push(Rejection::of(&[], row, reason)),
             }
         }
     }
@@ -1675,11 +1672,11 @@ fn request_sizes(ceiling: usize) -> (usize, usize) {
 }
 
 impl KafkaDestination {
-    /// Destination `d`, its producer's queue bounded at `queue_budget`, counting into `metrics` as `d`. Panics when `d`
+    /// Destination `d`, its producer's queue bounded at `queue_most`, counting into `metrics` as `d`. Panics when `d`
     /// is not a Kafka destination.
     pub fn new(
         d: &DestinationConfig,
-        queue_budget: usize,
+        queue_most: usize,
         metrics: MetricsHandle,
         secrets: &HeldSecrets,
         records: Option<&crate::io::settings::Records>,
@@ -1701,11 +1698,11 @@ impl KafkaDestination {
             )
             .set("acks", config.delivery.acks().as_property())
             // The egress queue in front of this one takes what librdkafka holds of each record with its row
-            // (`sending_cost`), so it keeps this queue within `queue_budget`, the most the egress queue may hold.
+            // (`sending_cost`), so it keeps this queue within `queue_most`, the most the egress queue may hold.
             // `queue.buffering.max.kbytes` only keeps librdkafka's own 1 GB
             // default from being the bound if egress's charge ever falls short; a full producer queue fails the
             // hand-over (`produce`).
-            .set("queue.buffering.max.kbytes", (queue_budget / 1024).to_string())
+            .set("queue.buffering.max.kbytes", (queue_most / 1024).to_string())
             // The egress queue bounds the records by their bytes, so librdkafka's limit on their count, 100,000 by
             // default, is never what stops a link with a long round trip from having as many records in flight as the
             // buffer has room for.
@@ -3619,11 +3616,11 @@ mod tests {
 
     use crate::metrics::{MetricValue, Metrics};
 
-    /// A Kafka destination of `topic` on `mock` with a queue budget of `buffer_bytes`, its metrics in `registry`.
+    /// A Kafka destination of `topic` on `mock`, its queue bounded at `queue_most`, its metrics in `registry`.
     fn full_queue_destination(
         mock: &rdkafka::mocking::MockCluster<'static, rdkafka::producer::DefaultProducerContext>,
         topic: &str,
-        buffer_bytes: usize,
+        queue_most: usize,
         registry: &Arc<Metrics>,
     ) -> KafkaDestination {
         KafkaDestination::new(
@@ -3637,7 +3634,7 @@ mod tests {
                 props: Default::default(),
                 avro: None,
             }),
-            buffer_bytes,
+            queue_most,
             MetricsHandle::new(registry.clone(), "egress-7"),
             &Default::default(),
             None,
@@ -4570,6 +4567,20 @@ mod tests {
             KafkaError::MessageProduction(RDKafkaErrorCode::MessageSizeTooLarge),
         ] {
             assert!(!is_stale_commit(&e), "{e} should stay an error");
+        }
+    }
+
+    /// A producer the broker does not let write to the topic stays refused until someone changes its ACLs, so the
+    /// record is refused; a broker it cannot reach, or that is busy, is waited for.
+    #[test]
+    fn a_record_the_broker_does_not_authorize_is_refused() {
+        for (code, refused) in [
+            (RDKafkaErrorCode::TopicAuthorizationFailed, true),
+            (RDKafkaErrorCode::ClusterAuthorizationFailed, true),
+            (RDKafkaErrorCode::MessageTimedOut, false),
+            (RDKafkaErrorCode::NotEnoughReplicas, false),
+        ] {
+            assert_eq!(is_rejection(&KafkaError::MessageProduction(code)), refused, "{code:?}");
         }
     }
 

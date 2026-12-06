@@ -53,6 +53,14 @@ impl<T> Envelope<T> {
         (!self.succeeded()).then(|| messages().join("; "))
     }
 
+    /// The answer into `out` as a response carries it, written as it is serialized, so it is never held whole.
+    pub fn write_json(&self, out: impl std::io::Write) -> serde_json::Result<()>
+    where
+        T: serde::Serialize,
+    {
+        serde_json::to_writer(out, &Wire::of(self))
+    }
+
     /// The answer as its JSON object, as a response carries it.
     pub fn to_json(&self) -> serde_json::Value
     where
@@ -429,6 +437,18 @@ impl From<super::git::GitError> for Refusal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An answer written as it is serialized is the same answer a response carries.
+    #[test]
+    fn an_answer_written_out_is_the_answer() {
+        let answer = Envelope::ok(serde_json::json!({ "text": "a,\"b\"\r\nc\\d,\u{1}é€😀", "commit": "c0ffee" }));
+        let mut out = Vec::new();
+        answer.write_json(&mut out).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&out).unwrap(),
+            answer.to_json()
+        );
+    }
 
     #[test]
     fn a_refused_answer_carries_its_reason_and_a_good_one_does_not() {

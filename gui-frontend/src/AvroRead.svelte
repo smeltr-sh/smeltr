@@ -3,16 +3,18 @@
   names the schema registry its messages' schemas are in; an object is an Avro file, which holds its own.
 -->
 <script module lang="ts">
-  import type { AvroField, CaptureStatus, SqlField, StreamReadFormat } from './api';
+  import type {
+    AvroField,
+    CaptureStatus,
+    FramingSettings,
+    SqlField,
+    StreamReadFormat,
+  } from './api';
   import { valueAt } from './capture';
 
   /** What a source reading payloads holds that its format decides: Avro refuses an encoding and a framing beside
    * it. */
-  export type Read = StreamReadFormat & {
-    encoding?: string;
-    framing?: string;
-    lineBreaker?: string;
-  };
+  export type Read = StreamReadFormat & FramingSettings & { encoding?: string };
 
   /** Sets `value`'s format. Absent is text, so choosing it writes nothing and drops what only Avro takes; choosing
    * Avro drops what it refuses and starts a stream's registry. */
@@ -27,6 +29,8 @@
     delete value.encoding;
     delete value.framing;
     delete value.lineBreaker;
+    delete value.lengthPrefix;
+    delete value.fixedBytes;
     if (stream) value.schemaRegistry ??= { url: '' };
     value.fields ??= [];
   }
