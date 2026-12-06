@@ -221,7 +221,7 @@ mod tests {
         // every seed waits on it at once, so this passes only if the seeds run at once; otherwise it hangs.
         let threads = hardware_threads() + 8;
         let together = std::sync::Barrier::new(threads);
-        run_parallel_on(threads, 0..threads as u64, |_| Ok(together.wait()));
+        parallel(threads, 0..threads as u64, |_| Ok(together.wait()));
     }
 
     #[test]
