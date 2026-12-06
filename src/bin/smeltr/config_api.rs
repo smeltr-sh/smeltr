@@ -4286,7 +4286,8 @@ mod tests {
         }
     }
 
-    /// A lookup file's address names its branch and commit as any config read's does.
+    /// A lookup file's query and its columns' query read `branch` and `at` as any config read does, and `path`; the
+    /// file query also reads `ip`.
     #[test]
     fn a_lookup_files_address_names_its_branch_and_commit() {
         let uri: axum::http::Uri = "/x?branch=work&at=c0ffee&path=lookups%2Fa.csv&ip=10.0.0.1"
