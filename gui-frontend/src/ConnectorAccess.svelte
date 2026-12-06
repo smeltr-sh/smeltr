@@ -454,7 +454,7 @@
               (n) => setField(store, value, f.key, n ?? '')
             }
             label={f.name}
-            usableAs="client"
+            usableAs="signing"
             required={!f.optional}
             field={f.key}
             help={about ? fieldHelp : undefined}

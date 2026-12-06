@@ -17,6 +17,7 @@ use rustls::sign::Signer;
 
 use super::IoError;
 use super::secrets::HeldSecrets;
+use super::trust::Unsigned;
 use crate::ops::hashops::to_hex;
 
 /// How long a session is asked to last, as for a role assumed through STS.
@@ -65,6 +66,17 @@ impl Certificate {
             .expect("`held_certificate` refuses a chain with no certificate");
         let (_, parsed) = x509_parser::parse_x509_certificate(leaf.as_ref())
             .map_err(|e| refused(format!("is not a certificate: {e}")))?;
+        // Roles Anywhere requires it of the end-entity certificate
+        // (<https://docs.aws.amazon.com/rolesanywhere/latest/userguide/trust-model.html#signature-validation>).
+        super::trust::may_sign(&parsed).map_err(|why| {
+            refused(match why {
+                Unsigned::NotPermitted => {
+                    "has a Key Usage that does not permit a digital signature, which IAM Roles Anywhere requires"
+                        .to_string()
+                }
+                Unsigned::Unreadable(e) => format!("has a Key Usage that could not be read: {e}"),
+            })
+        })?;
         let base64 = |der: &[u8]| base64::engine::general_purpose::STANDARD.encode(der);
         Ok(Certificate {
             leaf: base64(leaf.as_ref()),
@@ -370,6 +382,26 @@ mod tests {
         let (held, _) = holding(&rcgen::PKCS_ECDSA_P384_SHA384, 1);
         let e = Certificate::held("source \"in\"", "acme", &held).unwrap_err();
         assert!(e.message.contains("not RSA, ECDSA P-256 or ML-DSA"), "{}", e.message);
+    }
+
+    /// A certificate's Extended Key Usage does not matter to Roles Anywhere, but its Key Usage must permit signing.
+    #[test]
+    fn a_certificate_whose_key_usage_leaves_out_signing_is_refused() {
+        use rcgen::KeyUsagePurpose::{DigitalSignature, KeyEncipherment};
+        let held = |usages| {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let mut params = rcgen::CertificateParams::new(vec!["worker-1".to_string()]).unwrap();
+            params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+            params.key_usages = usages;
+            holding_certificate(params.self_signed(&key).unwrap().pem(), key.serialize_pem())
+        };
+        Certificate::held("source \"in\"", "acme", &held(vec![DigitalSignature])).expect("signs");
+        let e = Certificate::held("source \"in\"", "acme", &held(vec![KeyEncipherment])).unwrap_err();
+        assert!(
+            e.message.contains("does not permit a digital signature"),
+            "{}",
+            e.message
+        );
     }
 
     #[test]

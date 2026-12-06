@@ -2691,6 +2691,8 @@ struct CertificateOut {
     for_servers: bool,
     /// Whether the newest version can be presented by a client, to a server enforcing them.
     for_clients: bool,
+    /// Whether the newest version's key may sign, as its Key Usage permits.
+    for_signing: bool,
     /// How this leader keeps it up to date, `issued` or `acme`, where it does.
     #[serde(skip_serializing_if = "Option::is_none")]
     kept: Option<&'static str>,
@@ -2769,6 +2771,7 @@ pub async fn list_certificates(State(state): State<AppState>) -> Result<Envelope
                 usable(crate::io::trust::Side::Server),
                 usable(crate::io::trust::Side::Client),
             );
+            let for_signing = !chain.is_empty() && crate::io::trust::signs(&pem).is_ok();
             let SecretOut {
                 name,
                 description,
@@ -2788,6 +2791,7 @@ pub async fn list_certificates(State(state): State<AppState>) -> Result<Envelope
                 served,
                 for_servers,
                 for_clients,
+                for_signing,
                 kept,
             });
         }
@@ -6409,6 +6413,33 @@ mod certificate_list_tests {
             certificate: params.self_signed(&key).unwrap().pem(),
             private_key: key.serialize_pem(),
         }
+    }
+
+    /// A key may sign whatever its Extended Key Usage names, and only where its Key Usage permits a digital signature.
+    #[tokio::test]
+    async fn the_list_says_whether_a_certificate_may_sign() {
+        use rcgen::KeyUsagePurpose::{DigitalSignature, KeyEncipherment};
+        let state = issuing("list-signing");
+        for (name, usages) in [("signs", vec![DigitalSignature]), ("encrypts", vec![KeyEncipherment])] {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let mut params = rcgen::CertificateParams::new(vec!["receiver.example.com".to_string()]).unwrap();
+            params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+            params.key_usages = usages;
+            let request = CertificateRequest {
+                name: name.to_string(),
+                description: String::new(),
+                certificate: params.self_signed(&key).unwrap().pem(),
+                private_key: key.serialize_pem(),
+            };
+            let out = create_certificate(State(state.clone()), None, Json(NewCertificate::Supplied(request))).await;
+            assert!(out.succeeded(), "{:?}", out.errors);
+        }
+        let signs = listed(&state, "signs").await;
+        assert!(
+            signs.for_signing && !signs.for_clients,
+            "signs without client authentication"
+        );
+        assert!(!listed(&state, "encrypts").await.for_signing);
     }
 
     /// The kind says which fields a new certificate has, and a field the kind does not have is refused.

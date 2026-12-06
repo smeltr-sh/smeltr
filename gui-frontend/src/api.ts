@@ -4142,6 +4142,8 @@ export type CertificateDto = {
   forServers: boolean;
   /** Whether the newest version can be presented by a connector connecting out. */
   forClients: boolean;
+  /** Whether the newest version's key may sign, which IAM Roles Anywhere requires. */
+  forSigning: boolean;
   /** How this leader keeps it up to date, where it renews it. */
   kept?: 'issued' | 'acme';
 };
