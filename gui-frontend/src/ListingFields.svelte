@@ -1,15 +1,21 @@
 <!--
   What a listing source (S3, GCS, Azure Blob or SFTP) takes besides
   where it lists and how it signs in: which keys it reads, what it reads
-  first, what it does with an object once it is committed, and how often it
-  lists. Every listing source draws the same block, so the four read alike.
+  first, what it does with an object once it is committed, how often it
+  lists and when it reads what it lists. Every listing source draws the same block, so the four read alike.
 
   Mutates `value` in place, as `ConnectorAccess` does; the page's Save
-  commits. `show` picks the half: what every form shows, or the poll interval,
-  which sits under the form's Advanced.
+  commits. `show` picks the half: what every form shows, or the poll interval
+  and when it reads, which sit under the form's Advanced.
 -->
 <script module lang="ts">
-  import { LIMITS, type AfterCommit, type ListingSettings, type ListStart } from './api';
+  import {
+    LIMITS,
+    type AfterCommit,
+    type ListingSettings,
+    type ListStart,
+    type ReadWhen,
+  } from './api';
 
   /** `move` only beside a prefix: every key is under an empty one, so a moved key would be listed again. The load
    * drops a leading `/`, so `/` is empty too. */
@@ -31,10 +37,24 @@
     if (after !== 'move') delete d.movePrefix;
   }
 
-  /** For the Advanced header's marker: whether the half under Advanced is set off its default. */
-  export function listingModified(d: ListingSettings): boolean {
+  /** Every `ReadWhen`, `byDefault` first, as the form offers them. */
+  export function readWhenOrder(byDefault: ReadWhen): ReadWhen[] {
+    const all: ReadWhen[] = ['immediately', 'unchanged', 'settled'];
+    return [byDefault, ...all.filter((w) => w !== byDefault)];
+  }
+
+  /** Choosing `byDefault` writes nothing: absent is the kind's default. */
+  export function setReadWhen(d: ListingSettings, when: ReadWhen, byDefault: ReadWhen) {
+    if (when === byDefault) delete d.readWhen;
+    else d.readWhen = when;
+  }
+
+  /** For the Advanced header's marker: whether the half under Advanced is set off its default, for a kind whose
+   * default read time is `readWhen`. */
+  export function listingModified(d: ListingSettings, readWhen: ReadWhen): boolean {
     return (
-      (d.pollIntervalSecs ?? LIMITS.pollIntervalSecs.default) !== LIMITS.pollIntervalSecs.default
+      (d.pollIntervalSecs ?? LIMITS.pollIntervalSecs.default) !== LIMITS.pollIntervalSecs.default ||
+      (d.readWhen ?? readWhen) !== readWhen
     );
   }
 </script>
@@ -48,6 +68,7 @@
     value,
     noun,
     within,
+    readWhen,
     show,
   }: {
     /** The source the listing settings sit in, flattened. */
@@ -56,10 +77,13 @@
     noun: string;
     /** What is listed: `bucket`, `container` or `directory`. */
     within: string;
+    /** When the kind reads what it lists by default. */
+    readWhen: ReadWhen;
     show: 'main' | 'advanced';
   } = $props();
 
   const optional = (v: string) => (v === '' ? undefined : v);
+  const article = $derived(noun === 'object' ? 'an' : 'a');
 </script>
 
 {#if show === 'main'}
@@ -137,6 +161,33 @@
       limit={LIMITS.pollIntervalSecs}
       onchange={(n) => (value.pollIntervalSecs = n)}
     />
+  </Field>
+  <Field field="readWhen" label="read when">
+    {#snippet help()}
+      When the source reads {article}
+      {noun} it lists. Pick by how {noun}s are written, so that none is read part-written.
+      {#each readWhenOrder(readWhen) as when (when)}
+        {' '}{#if when === 'immediately'}
+          <code>immediately</code> fits a writer that uploads each {noun} whole or renames it into place
+          when done.
+        {:else if when === 'unchanged'}
+          <code>unchanged</code> fits a writer that may still be writing: it reads {article}
+          {noun} once two listings in a row find it the same.
+        {:else}
+          <code>settled</code> fits many new {noun}s at once: it keeps no list of those waiting, and
+          reads {article}
+          {noun} once a poll interval has passed since its last-modified time.
+        {/if}
+      {/each}
+    {/snippet}
+    <select
+      value={value.readWhen ?? readWhen}
+      onchange={(e) => setReadWhen(value, e.currentTarget.value as ReadWhen, readWhen)}
+    >
+      {#each readWhenOrder(readWhen) as when (when)}
+        <option value={when}>{when}</option>
+      {/each}
+    </select>
   </Field>
 {/if}
 

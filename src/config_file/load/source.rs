@@ -75,6 +75,20 @@ pub(super) trait SourceSpec {
     fn dials(&self) -> Vec<String> {
         self.urls().into_iter().map(|(_, url)| url.to_string()).collect()
     }
+    /// Every certificate from Admin -> Certificates this source names, by the field naming it: its TLS's, and
+    /// any its access signs in with.
+    fn certificates(&self) -> Vec<(&'static str, String)> {
+        let tls = self.tls().and_then(|t| t.certificate).map(|c| ("certificate", c));
+        let access = self.access_certificates().into_iter();
+        tls.into_iter()
+            .chain(access.map(|(field, c)| (field, c.to_string())))
+            .collect()
+    }
+    /// The certificates from Admin -> Certificates this source's access signs in with, by the field naming each.
+    /// Empty from a kind whose access names none.
+    fn access_certificates(&self) -> Vec<(&'static str, &str)> {
+        Vec::new()
+    }
     /// The TLS this source connects out or serves under. `None` from a kind that speaks none.
     fn tls(&self) -> Option<TlsDto>;
     /// `tls` as it loads (`SourceConfig::tls`): a client's, for a kind that connects out. `of` names the source, as
@@ -232,6 +246,11 @@ impl SourceDto {
     /// Every address this source connects out to, over HTTP or not. Empty for a kind that only listens.
     pub fn dials(&self) -> Vec<String> {
         self.kind.spec().dials()
+    }
+
+    /// Every certificate from Admin -> Certificates this source names, by the field naming it.
+    pub fn certificates(&self) -> Vec<(&'static str, String)> {
+        self.kind.spec().certificates()
     }
 
     /// The TLS this source connects out or serves under. `None` from a kind that speaks none.

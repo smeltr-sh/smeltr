@@ -17,6 +17,7 @@ use std::time::Duration;
 
 pub mod api;
 mod app_sign_in;
+mod arn;
 pub mod avro;
 mod batch_wait;
 pub(crate) mod client_credentials;
@@ -66,6 +67,7 @@ pub mod raw;
 mod reads;
 pub mod receiver;
 pub mod remote_write;
+pub(crate) mod roles_anywhere;
 pub mod s2s;
 mod s2s_receiver;
 pub mod secrets;
