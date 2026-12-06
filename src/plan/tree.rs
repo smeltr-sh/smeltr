@@ -3,7 +3,6 @@
 //! tree to the serializer, which writes at every object its fields, then its unclaimed fields a field does not name.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 
 use crate::core::id::SlotId;
 
@@ -48,7 +47,7 @@ impl std::fmt::Display for Place {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Object {
-    pub(crate) fields: BTreeMap<String, Node>,
+    pub(crate) fields: rpds::RedBlackTreeMapSync<String, Node>,
     /// The keys a spread laid here that no field takes: a variant object per row. An object that has them is open
     /// (`DataType::Struct`'s second field): a read reaches them, each value a variant, and a write by key puts one
     /// there. One that has none is closed.
@@ -432,29 +431,38 @@ impl Object {
     /// Remove the node at `name`. The objects above it stay, empty or not: each still claims its key.
     pub(crate) fn take(&mut self, name: &str) -> Option<Node> {
         let (parent, key) = parent(name);
-        self.object_mut(parent)?.fields.remove(key.as_ref())
+        let fields = &mut self.object_mut(parent)?.fields;
+        let node = fields.get(key.as_ref()).cloned();
+        fields.remove_mut(key.as_ref());
+        node
     }
 
-    /// Put `node` at `name`, making each object on the way, and return what was there. A leaf on the way becomes an
-    /// object: a write under a leaf is refused before it gets here.
-    pub(crate) fn put(&mut self, name: &str, node: Node) -> Option<Node> {
+    /// Put `node` at `name`, making each object on the way. A leaf on the way becomes an object: a write under a leaf
+    /// is refused before it gets here.
+    pub(crate) fn put(&mut self, name: &str, node: Node) {
         let segs: Vec<Cow<str>> = segments(name).collect();
         let (last, path) = segs.split_last().expect("a name has a segment");
         let mut at = self;
         for seg in path {
-            let entry = at
-                .fields
-                .entry(seg.to_string())
-                .or_insert_with(|| Node::Object(Object::default()));
-            if let Node::Leaf(_) = entry {
-                *entry = Node::Object(Object::default());
+            if !matches!(at.fields.get(seg.as_ref()), Some(Node::Object(_))) {
+                at.fields.insert_mut(seg.to_string(), Node::Object(Object::default()));
             }
-            let Node::Object(o) = entry else {
+            let Some(Node::Object(o)) = at.fields.get_mut(seg.as_ref()) else {
                 unreachable!("made an object above")
             };
             at = o;
         }
-        at.fields.insert(last.to_string(), node)
+        at.fields.insert_mut(last.to_string(), node);
+    }
+
+    /// This object without its top-level fields whose names start with `__` (`is_internal`): the engine's own and the
+    /// open locals.
+    pub(crate) fn without_internal(&self) -> Object {
+        let mut o = self.clone();
+        for key in self.fields.keys().filter(|k| is_internal(k)) {
+            o.fields.remove_mut(key);
+        }
+        o
     }
 
     /// Every leaf under this object, with its name, sorted by name.
@@ -530,6 +538,42 @@ impl Object {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A copy of a tree keeps what it held when copied, whatever is put in or taken from the tree after.
+    #[test]
+    fn a_copy_keeps_the_tree_as_it_was() {
+        let mut tree = Object::default();
+        tree.put("a.b", Node::Leaf(SlotId::new(0)));
+        tree.put("c", Node::Leaf(SlotId::new(1)));
+        let copy = tree.clone();
+        tree.put("a.d", Node::Leaf(SlotId::new(2)));
+        tree.put("c.e", Node::Leaf(SlotId::new(3)));
+        assert_eq!(tree.take("a.b"), Some(Node::Leaf(SlotId::new(0))));
+        assert_eq!(
+            tree.leaves(),
+            [("a.d".into(), SlotId::new(2)), ("c.e".into(), SlotId::new(3))]
+        );
+        assert_eq!(
+            copy.leaves(),
+            [("a.b".into(), SlotId::new(0)), ("c".into(), SlotId::new(1))]
+        );
+    }
+
+    /// `without_internal` drops the top-level fields whose names start with `__`, keeps a nested one, and leaves the
+    /// original as it was.
+    #[test]
+    fn without_internal_leaves_out_the_top_level_internal_fields() {
+        let mut tree = Object::default();
+        tree.put("__engine", Node::Leaf(SlotId::new(0)));
+        tree.put("a.__kept", Node::Leaf(SlotId::new(1)));
+        tree.put("b", Node::Leaf(SlotId::new(2)));
+        let leaves = tree.without_internal().leaves();
+        assert_eq!(
+            leaves,
+            [("a.__kept".into(), SlotId::new(1)), ("b".into(), SlotId::new(2))]
+        );
+        assert_eq!(tree.leaves().len(), 3, "the tree itself keeps them");
+    }
 
     /// Every key a name can hold is spelled once and read back as itself.
     #[test]
