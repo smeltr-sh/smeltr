@@ -132,6 +132,7 @@ impl Ledger {
         let more = (tables + most).saturating_sub(self.held.bytes());
         room.grow_blocking(more)?;
         self.held.join(room.split(more));
+        self.entries.reserve(added);
         for (key, entry) in entries {
             let kept = Kept {
                 entry: entry.to_string(),
