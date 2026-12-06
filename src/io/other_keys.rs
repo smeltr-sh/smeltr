@@ -25,7 +25,7 @@ use crate::core::variant::{self, Encoded, Value};
 use crate::format::row_value::RowValue;
 use crate::io::OwnedRecord;
 use crate::io::files::{FileRow, Partition, admit_line};
-use crate::io::parquet::at;
+use crate::io::parquet::{OTHER_KEYS, at};
 use crate::plan::config::{OtherKeys, Payload};
 use crate::sync::Mutex;
 
@@ -42,9 +42,9 @@ impl Seen {
         (self.at.iter().find(|(p, _)| p == path)).map_or(&[], |(_, keys)| keys)
     }
 
-    /// Adds `key` at `path`. False where it was seen, or starts with `__`, which is never written.
+    /// Adds `key` at `path`; false if it was added there, or is never written: a `__` key at the top, or `OTHER_KEYS`.
     pub(crate) fn add(&mut self, path: &str, key: &str) -> bool {
-        if key.starts_with("__") || self.keys(path).iter().any(|k| k == key) {
+        if (path.is_empty() && key.starts_with("__")) || key == OTHER_KEYS || self.keys(path).iter().any(|k| k == key) {
             return false;
         }
         match self.at.iter_mut().find(|(p, _)| p == path) {
@@ -371,14 +371,29 @@ mod tests {
         assert!(seen.add("", "b"));
         assert!(!seen.add("", "z"));
         assert!(!seen.add("", "__hidden"));
+        assert!(!seen.add("o", OTHER_KEYS));
         assert!(seen.add("o", "m"));
+        assert!(
+            seen.add("o", "__trace"),
+            "below the record itself, a `__` key is a key like any other"
+        );
         assert!(seen.add("l[]", "e"));
         assert_eq!(
             widened(&record, &seen),
             st(
                 &[
                     ("a", DataType::Str),
-                    ("o", st(&[("k", DataType::I64), ("m", DataType::Variant)], true)),
+                    (
+                        "o",
+                        st(
+                            &[
+                                ("k", DataType::I64),
+                                ("m", DataType::Variant),
+                                ("__trace", DataType::Variant)
+                            ],
+                            true,
+                        ),
+                    ),
                     ("l", DataType::Array(Box::new(st(&[("e", DataType::Variant)], true)))),
                     ("z", DataType::Variant),
                     ("b", DataType::Variant),
