@@ -753,17 +753,21 @@ fn writer(
             "the table holds {held:?} for the other keys, not {column:?}"
         )));
     }
+    let account = crate::memory_bank::MemoryBank::new(1 << 30).open(1 << 30);
     let committer = IcebergCommitter::new(
         catalog,
         d,
         config,
         loaded.metadata,
         schema,
-        store.clone(),
-        runtime.clone(),
+        Objects {
+            store: store.clone(),
+            runtime: runtime.clone(),
+            stall_after: d.stall_after,
+            memory: account.clone(),
+        },
     )
     .map_err(refused)?;
-    let account = crate::memory_bank::MemoryBank::new(1 << 30).open(1 << 30);
     assemble(config, d, &account, record, committer, store.clone(), runtime.clone())
 }
 

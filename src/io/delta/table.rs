@@ -127,7 +127,14 @@ pub(crate) fn destination(
         secrets,
         &runtime,
     )?;
-    let log = Log::new(store.clone(), runtime.clone(), d.stall_after, &root.key).named(&d.name);
+    let log = Log::new(
+        store.clone(),
+        runtime.clone(),
+        d.stall_after,
+        &root.key,
+        account.clone(),
+    );
+    let log = log.named(&d.name);
     let committer =
         DeltaCommitter::open(log, root, &config.partition_by, record, &config.other_keys).map_err(refused)?;
     let partitioner = committer.partitioner().map_err(refused)?;
@@ -1447,7 +1454,13 @@ mod tests {
         }
 
         pub(super) fn log(&self) -> Log {
-            Log::new(self.store.clone(), self.runtime.clone(), Duration::from_secs(10), "tbl")
+            Log::new(
+                self.store.clone(),
+                self.runtime.clone(),
+                Duration::from_secs(10),
+                "tbl",
+                crate::memory_bank::ample(),
+            )
         }
 
         pub(super) fn open(&self, record: &DataType, partition_by: &[&str]) -> Result<DeltaCommitter, String> {
