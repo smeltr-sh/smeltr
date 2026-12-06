@@ -74,7 +74,7 @@ impl Api for HttpApi {
 }
 
 /// What [`stamp`] wrote.
-fn parse_time(text: &str) -> Option<SystemTime> {
+pub(crate) fn parse_time(text: &str) -> Option<SystemTime> {
     at_micros(parse_with_format(text, "%Y-%m-%dT%H:%M:%S.%fZ")?)
 }
 

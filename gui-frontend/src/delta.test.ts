@@ -57,11 +57,11 @@ describe('a Delta destination', () => {
       render(DeltaFields, { props: { value: d, secrets: [] } }).body;
     const host = shown(delta());
     expect(host).toContain('location');
-    expect(host).not.toContain('access key id');
-    expect(host).toContain("the host's credentials");
+    expect(host).not.toContain('access key ID');
+    expect(host).toContain("each worker's credentials");
     expect(host).not.toContain('s3://bucket/path');
     const keyed = shown({ ...delta(), accessKeyId: 'AWS_ACCESS_KEY_ID', secretAccessKey: '' });
-    expect(keyed).toContain('access key id');
+    expect(keyed).toContain('access key ID');
     expect(shown({ ...delta(), location: 'lake/web' })).toContain('s3://bucket/path');
   });
 });
@@ -170,7 +170,7 @@ describe('a Unity Catalog Delta destination', () => {
       expect(body).toContain(label);
     expect(body).toContain('main.web.access_log');
     expect(body).not.toContain('s3://lake');
-    expect(body).not.toContain("the host's credentials");
+    expect(body).not.toContain("each worker's credentials");
     expect(body).not.toContain('role ARN');
     expect(body).not.toContain("Name the bucket's region");
     const { region: _, ...regionless } = catalogued();
