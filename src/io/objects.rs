@@ -1095,8 +1095,6 @@ impl Signing for Azure {
     }
 }
 
-/// The DNS domain of the AWS partition `region` is in. Any other name, such as an S3-compatible store's own region, is
-/// taken as commercial AWS's, and needs its endpoint named.
 /// The address and the region of the S3 access point `arn`, `arn:{partition}:s3:{region}:{account}:accesspoint/{name}`.
 fn access_point_address(arn: &str) -> Result<(String, String), String> {
     let refused = || format!("{arn:?} is not an S3 access point's ARN");
@@ -1133,6 +1131,8 @@ fn access_point_address(arn: &str) -> Result<(String, String), String> {
     ))
 }
 
+/// The DNS domain of the AWS partition `region` is in. Any other name, such as an S3-compatible store's own region, is
+/// taken as commercial AWS's, and needs its endpoint named.
 fn aws_domain(region: &str) -> &'static str {
     const PARTITIONS: &[(&str, &str)] = &[
         ("cn-", "amazonaws.com.cn"),
