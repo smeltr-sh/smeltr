@@ -4151,7 +4151,7 @@ test('A10: an Event Hubs destination signs in as a service principal or the host
   const credential = dialog.getByRole('combobox', { name: /^credential/ });
   await expect(credential).toHaveValue('connectionString');
   await expect(credential.locator('option')).toHaveText([
-    "the host's managed identity",
+    "each worker's managed identity",
     'a user-assigned managed identity',
     'a connection string',
     'a service principal',
@@ -4544,7 +4544,7 @@ test('A10: a Log Analytics workspace destination is added from its form, signed 
   const credential = dialog.getByRole('combobox', { name: /^credential/ });
   await expect(credential).toHaveValue('host');
   await expect(credential.locator('option')).toHaveText([
-    "the host's managed identity",
+    "each worker's managed identity",
     'a user-assigned managed identity',
     'a service principal',
   ]);

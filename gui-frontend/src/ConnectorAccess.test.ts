@@ -82,6 +82,37 @@ describe('an SFTP credential', () => {
   });
 });
 
+describe('an AWS role', () => {
+  const role = 'arn:aws:iam::1:role/w';
+
+  it('is the credential when it is named alone, and is assumed with an access key named beside it', () => {
+    expect(credentialOf('s3', { ...sqs(), roleArn: role })).toBe('role');
+    const keyed = { ...sqs(), accessKeyId: 'k', secretAccessKey: 's', roleArn: role };
+    expect(credentialOf('s3', keyed)).toBe('accessKey');
+    expect(credentialOf('iceberg', { roleArn: role })).toBe('role');
+  });
+
+  it('is kept across a switch between an IAM role and an access key, and dropped with the host', () => {
+    const d = sqs();
+    setCredential('s3', d, 'role');
+    expect(d).toEqual({ ...sqs(), roleArn: '' });
+    setField('s3', d, 'roleArn', role);
+    setField('s3', d, 'externalId', 'x');
+    setCredential('s3', d, 'accessKey');
+    expect(d).toEqual({
+      ...sqs(),
+      accessKeyId: '',
+      secretAccessKey: '',
+      roleArn: role,
+      externalId: 'x',
+    });
+    setCredential('s3', d, 'role');
+    expect(d).toEqual({ ...sqs(), roleArn: role, externalId: 'x' });
+    setCredential('s3', d, 'host');
+    expect(d).toEqual(sqs());
+  });
+});
+
 describe('a field that needs another', () => {
   it('is shown only once that one is set, and unset with it', () => {
     const d = sqs();
@@ -111,7 +142,7 @@ describe('an Event Hubs sign-in', () => {
     consumerGroup: 'smeltr',
   });
 
-  it("is the host's managed identity when the config names none", () => {
+  it("is each worker's managed identity when the config names none", () => {
     expect(credentialOf('eventHubs', hubs())).toBe('host');
   });
 

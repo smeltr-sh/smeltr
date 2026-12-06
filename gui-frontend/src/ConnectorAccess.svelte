@@ -54,13 +54,19 @@
   }
 
   /** One field a credential is made of: a secret reference, or a plain name, with what to know about it wherever
-   * it is drawn. */
-  export type CredentialField = { key: string; name: string; secret: boolean; help?: string };
+   * it is drawn. An optional one does not name the credential: two can share it. */
+  export type CredentialField = {
+    key: string;
+    name: string;
+    secret: boolean;
+    help?: string;
+    optional?: boolean;
+  };
 
   type Credential = { label: string; fields: CredentialField[] };
 
   /** The Azure credentials beyond a store's own keys, alike wherever Entra signs a client in. */
-  const AZURE_HOST: Credential = { label: "the host's managed identity", fields: [] };
+  const AZURE_HOST: Credential = { label: "each worker's managed identity", fields: [] };
   const AZURE_MANAGED_IDENTITY: Credential = {
     label: 'a user-assigned managed identity',
     fields: [
@@ -80,6 +86,31 @@
       { key: 'clientSecret', name: 'client secret', secret: true },
     ],
   };
+  /** An AWS role to assume, and the external ID its trust policy may require. */
+  const awsRole = (help: string, optional = false): CredentialField[] => [
+    { key: 'roleArn', name: 'role ARN', secret: false, optional, help },
+    {
+      key: 'externalId',
+      name: 'external ID',
+      secret: false,
+      optional: true,
+      help: "The external ID the role's trust policy requires, if it has one.",
+    },
+  ];
+  const AWS_ACCESS_KEY: Credential = {
+    label: 'an access key',
+    fields: [
+      { key: 'accessKeyId', name: 'access key ID', secret: true },
+      { key: 'secretAccessKey', name: 'secret access key', secret: true },
+      ...awsRole('A role to assume with the key, for resources in another account.', true),
+    ],
+  };
+  const AWS_AUTH_ENDPOINT = {
+    key: 'authEndpoint',
+    name: 'auth endpoint',
+    placeholder: "the region's STS",
+    help: "Where the role is assumed: an STS address. Left empty, the region's own.",
+  };
   const AZURE_AUTH_ENDPOINT = {
     key: 'authEndpoint',
     name: 'auth endpoint',
@@ -93,17 +124,15 @@
    * credential, so its config always names one. */
   export const CREDENTIALS: Record<AccessKind, Record<string, Credential>> = {
     s3: {
-      host: { label: "the host's credentials", fields: [] },
-      accessKey: {
-        label: 'an access key',
-        fields: [
-          { key: 'accessKeyId', name: 'access key id', secret: true },
-          { key: 'secretAccessKey', name: 'secret access key', secret: true },
-        ],
+      host: { label: "each worker's credentials", fields: [] },
+      role: {
+        label: 'an IAM role',
+        fields: awsRole("The role to assume, with each worker's credentials."),
       },
+      accessKey: AWS_ACCESS_KEY,
     },
     gcs: {
-      host: { label: "the host's Application Default Credentials", fields: [] },
+      host: { label: "each worker's Application Default Credentials", fields: [] },
       serviceAccountKey: {
         label: 'a service account key',
         fields: [{ key: 'serviceAccountKey', name: 'service account key', secret: true }],
@@ -113,7 +142,7 @@
       host: AZURE_HOST,
       managedIdentity: AZURE_MANAGED_IDENTITY,
       accessKey: {
-        label: 'an account key',
+        label: 'an account access key',
         fields: [{ key: 'accessKey', name: 'account key', secret: true }],
       },
       sasToken: {
@@ -161,32 +190,35 @@
       servicePrincipal: AZURE_SERVICE_PRINCIPAL,
     },
     iceberg: {
-      catalog: { label: "what the catalog vends, else the host's", fields: [] },
-      accessKey: {
-        label: 'an access key',
-        fields: [
-          { key: 'accessKeyId', name: 'access key id', secret: true },
-          { key: 'secretAccessKey', name: 'secret access key', secret: true },
-        ],
+      catalog: { label: "what the catalog vends, else each worker's credentials", fields: [] },
+      role: {
+        label: 'an IAM role',
+        fields: awsRole(
+          "The role to assume, with each worker's credentials, in place of what the catalog vends.",
+        ),
       },
+      accessKey: AWS_ACCESS_KEY,
     },
   };
 
-  /** The credential `d` names: the first whose fields it carries any of, or the first entry when it names none. */
+  /** The credential `d` names: the one whose required fields it carries the most of, the first on a tie, so a
+   * config naming none has the first entry. */
   export function credentialOf(store: AccessKind, d: object): string {
+    const carried = (c: Credential) =>
+      c.fields.filter((f) => !f.optional && fields(d)[f.key] !== undefined).length;
     const choices = Object.entries(CREDENTIALS[store]);
-    const named = choices.find(([, c]) => c.fields.some((f) => fields(d)[f.key] !== undefined));
-    return (named ?? choices[0])[0];
+    return choices.reduce((best, c) => (carried(c[1]) > carried(best[1]) ? c : best))[0];
   }
 
-  /** Unsets every other credential's fields and names `choice`'s, empty until they are filled in. */
+  /** Unsets every field `choice` has not, and names its required ones, empty until they are filled in. */
   export function setCredential(store: AccessKind, d: object, choice: string) {
-    for (const [name, c] of Object.entries(CREDENTIALS[store])) {
-      if (name === choice) continue;
-      for (const f of c.fields) setField(store, d, f.key, undefined);
+    const kept = CREDENTIALS[store][choice]?.fields ?? [];
+    for (const c of Object.values(CREDENTIALS[store])) {
+      for (const f of c.fields)
+        if (!kept.some((k) => k.key === f.key)) setField(store, d, f.key, undefined);
     }
-    for (const f of CREDENTIALS[store][choice]?.fields ?? []) {
-      if (fields(d)[f.key] === undefined) setField(store, d, f.key, '');
+    for (const f of kept) {
+      if (!f.optional && fields(d)[f.key] === undefined) setField(store, d, f.key, '');
     }
   }
 
@@ -199,8 +231,8 @@
       {
         key: 'region',
         name: 'region',
-        placeholder: "the host's",
-        help: "The AWS region. Left empty, the host's own configuration names it.",
+        placeholder: "each worker's region",
+        help: "The AWS region. Left empty, each worker's own configuration names it.",
       },
       {
         key: 'endpoint',
@@ -208,24 +240,7 @@
         placeholder: 'https://s3.amazonaws.com',
         help: "An S3-compatible service's address. Left empty, AWS.",
       },
-      {
-        key: 'roleArn',
-        name: 'role ARN',
-        placeholder: '',
-        help: 'A role to assume with the credential, for resources in another account.',
-      },
-      {
-        key: 'externalId',
-        name: 'external id',
-        placeholder: '',
-        help: "The external id the role's trust policy asks for.",
-      },
-      {
-        key: 'authEndpoint',
-        name: 'auth endpoint',
-        placeholder: "the region's STS",
-        help: "Where the role is assumed: an STS address. Left empty, the region's own.",
-      },
+      AWS_AUTH_ENDPOINT,
     ],
     gcs: [
       {
@@ -252,8 +267,8 @@
       {
         key: 'region',
         name: 'region',
-        placeholder: "the catalog's, else the host's",
-        help: "The bucket's region, and with AWS signatures the catalog's when its address names none. Left empty, the region the catalog gives the table, else the one its AWS address names, else the host's.",
+        placeholder: "the catalog's, else each worker's region",
+        help: "The bucket's region, and with AWS signatures the catalog's when its address names none. Left empty, the region the catalog gives the table, else the one its AWS address names, else each worker's region.",
       },
       {
         key: 'endpoint',
@@ -261,24 +276,7 @@
         placeholder: "the catalog's, else AWS",
         help: "An S3-compatible service's address. Left empty, the one the catalog gives the table, else AWS.",
       },
-      {
-        key: 'roleArn',
-        name: 'role ARN',
-        placeholder: '',
-        help: 'A role to assume, for a bucket in another account, in place of what the catalog vends.',
-      },
-      {
-        key: 'externalId',
-        name: 'external id',
-        placeholder: '',
-        help: "The external id the role's trust policy asks for.",
-      },
-      {
-        key: 'authEndpoint',
-        name: 'auth endpoint',
-        placeholder: "the region's STS",
-        help: "Where the role is assumed: an STS address. Left empty, the region's own.",
-      },
+      AWS_AUTH_ENDPOINT,
     ],
   };
 
@@ -361,11 +359,15 @@
       {:else if store === 'elasticsearch'}
         What the client signs in with. A cluster with security off needs none.
       {:else if store === 'iceberg'}
-        What the table's storage is signed with. A catalog that vends credentials needs nothing
-        named here, nor does the host's own. A role ARN is assumed in place of what the catalog
-        vends.
+        What signs in to the table's storage. A catalog that vends credentials needs nothing named
+        here; without them, each worker's own credentials sign in. A role ARN is assumed in place of
+        what the catalog vends.
+      {:else if store === 's3'}
+        How each worker signs in to AWS. Where each worker has AWS credentials (an EC2, ECS or EKS
+        role, or environment variables), keep each worker's credentials and name nothing. Pick an
+        IAM role to assume a role with them, or an access key where a worker has none.
       {:else}
-        What the client signs in with. The host's own needs nothing named here.
+        What each worker signs in with. Its own credentials need nothing named here.
         {#if store === 'logAnalytics'}See Microsoft's <a
             class="link"
             href="https://learn.microsoft.com/azure/azure-monitor/logs/logs-ingestion-api-overview"
@@ -382,11 +384,17 @@
   </Field>
   {#if credentialFields.length > 0}
     <Nested>
-      {#each credentialFields as f (f.key)}
+      {#each credentialFields.filter((f) => shown(store, value, f.key)) as f (f.key)}
         {@const v = fields(value)[f.key]}
         {@const about = help[f.key] ?? f.help}
         {#snippet fieldHelp()}{about}{/snippet}
-        <Field required field={f.key} label={f.name} help={about ? fieldHelp : undefined}>
+        <Field
+          required={!f.optional}
+          optional={f.optional}
+          field={f.key}
+          label={f.name}
+          help={about ? fieldHelp : undefined}
+        >
           {#if f.secret}
             <SecretRefInput
               value={v as SecretRef | undefined}
@@ -398,7 +406,13 @@
             <input
               type="text"
               value={(v as string | undefined) ?? ''}
-              oninput={(e) => setField(store, value, f.key, e.currentTarget.value)}
+              oninput={(e) =>
+                setField(
+                  store,
+                  value,
+                  f.key,
+                  f.optional ? optional(e.currentTarget.value) : e.currentTarget.value,
+                )}
             />
           {/if}
         </Field>
