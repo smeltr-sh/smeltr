@@ -139,7 +139,7 @@
       source="feed-health-alerts"
       height={5080}
       crop={{ x: 472, y: 1731, width: 1664, height: 1357 }}
-      alt="What each channel gets: a row for each kind of issue, in sections, and a column for each channel. Network on-call takes Source unreachable, Destination unreachable and Rows below normal; #siem-pipelines takes Rows below normal, Rows above normal and Stream unrouted."
+      alt="What each channel gets: a row for each kind of issue, in sections, and a column for each channel. Network on-call takes Source error, Destination unreachable and Rows below normal; #siem-pipelines takes Rows below normal, Rows above normal and Stream unrouted."
       caption="A row for each kind of issue, a column for each channel."
     />
     <p>

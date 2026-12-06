@@ -2,6 +2,7 @@
 // `metrics` source into a fake Elasticsearch the test stands up (`sinks.ts`), which accepts, refuses or is down.
 import type { Locator, Page } from '@playwright/test';
 import dgram from 'node:dgram';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { test as base, expect, goto, type Api } from '../fleet';
@@ -290,6 +291,53 @@ test("the Issues page filters by severity, and tells a stalled destination's log
   await admin.getByRole('button', { name: /^Warning\s*\d/ }).click();
   await expect(admin.getByText('Destination unreachable', { exact: true })).toHaveCount(0);
   await expect(admin.getByText('east-1')).toHaveCount(0);
+});
+
+/** A port on this host that nothing listens on: a connection to it is refused. */
+async function closedPort(): Promise<number> {
+  const server = net.createServer();
+  await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
+  const { port } = server.address() as net.AddressInfo;
+  await new Promise((done) => server.close(done));
+  return port;
+}
+
+test('a source that cannot reach its database is a source error that quotes its reason', async ({
+  admin,
+  api,
+  fleet,
+  leader,
+  sink,
+}) => {
+  const es = await sink();
+  await deploy(api, 'sql', ['east'], {
+    east: {
+      destinations: [{ id: 'search', type: 'elasticsearch', url: es.url, defaultIndex: 'rows' }],
+      pipelines: [PASS],
+      sources: [
+        {
+          id: 'orders',
+          type: 'postgres',
+          host: '127.0.0.1',
+          port: await closedPort(),
+          database: 'shop',
+          user: 'reader',
+          tls: 'disable',
+          query: 'SELECT id FROM orders',
+          mode: { type: 'everyPoll' },
+          fields: [{ name: 'id', type: 'i64' }],
+        },
+      ],
+      routes: [{ id: 'all', source: 'orders', pipeline: PASS.id, deliver: [{ to: ['search'] }] }],
+    },
+  });
+  await fleet.startWorker(leader, api, 'east', 'east-1');
+
+  await goto(admin, leader, '#/status/issues');
+  const error = issue(admin, 'Source error', 'orders', 'east');
+  await expect(error).toContainText('source orders fails: ', { timeout: 30_000 });
+  await expect(error).not.toContainText('broker');
+  await shoot(admin, error, 'source-error');
 });
 
 test('rows in and out are charted over the window the engineer picks', async ({

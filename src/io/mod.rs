@@ -992,11 +992,10 @@ pub trait Source: Send {
         Ok(())
     }
 
-    /// This source's most recent client-connectivity error, if it has not proven itself reachable since (E4): a
-    /// broker that does not resolve, refuses the connection, or is unreachable behind a firewall -- the failure a
-    /// source with nothing to read is otherwise indistinguishable from. `None` for a source kind that cannot
-    /// observe this at the client level, or one that is currently healthy; the common case, so this costs nothing
-    /// for most polls and for every source kind that has not overridden it.
+    /// Why this source cannot read, if it has not read since the failure (E4): what it reads from could not be
+    /// reached, or was reached and failed. A source with nothing to read looks the same without it. The reason is shown
+    /// as it is. `None` for a source kind that cannot observe this, or one that is healthy; the common case, so this
+    /// costs nothing for most polls and for every source kind that has not overridden it.
     fn connection_error(&self) -> Option<String> {
         None
     }
