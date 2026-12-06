@@ -518,7 +518,7 @@ mod tests {
                                {"target": "hit", "expr": "grok(_raw, [\"%{FW_IP:ip}\"])"}]}]},
                 {"id": "common", "name": "common", "steps": [
                     {"type": "lookup", "id": "site", "input": "_raw", "table": "sites", "matchKind": "exact",
-                     "multiplicity": "first", "keyColumn": "ip", "outputs": [{"source": "site", "field": "site"}]},
+                     "multiplicity": "first", "keyColumn": "ip", "outputs": ["site"]},
                     {"id": "line", "type": "parser", "input": "_raw",
                      "kind": {"type": "grok", "patterns": ["%{FW_LINE} %{WORD}"]}}]}],
             "routes": [{"id": "r-fw", "source": "fw", "pipeline": "fw-normalize", "deliver": [{"to": ["es-net"]}]}],

@@ -408,7 +408,9 @@ fn convert_outputs(outputs: &[Output], batch: &mut Batch, ctx: &mut Ctx) {
 /// checked the table's cells and defaults by; a datetime is read as `parseTime` reads it.
 fn convert_text(ctx: &mut Ctx, text: &Column, ty: &DataType, time_source: Option<&TimeSource>) -> Column {
     match ty {
-        DataType::I64 | DataType::F64 | DataType::Bool => convert::coerce_with_refusals(ctx, text, ty).0,
+        DataType::I64 | DataType::F64 | DataType::Bool | DataType::Variant => {
+            convert::coerce_with_refusals(ctx, text, ty).0
+        }
         DataType::DateTime => match time_source {
             Some(TimeSource::Format(fmt)) => convert::parse_time_with_format(ctx, text, fmt),
             _ => convert::parse_time(ctx, &[text]),

@@ -117,6 +117,10 @@
           {
             "text": "An Unroll step with `keepParentFields` off: a later step that reads one of the parent's fields no longer compiles, because the field has left the record. Before, it read null. Turn `keepParentFields` on, or remove the read.",
             "prs": [1192]
+          },
+          {
+            "text": "Lookup steps: a step saved before this release becomes a Code step that does what it did. Its outputs are text unless it gave them a type. In a Code step, a `lookup` output whose column the table gives no type is now a `variant`. Before, it was text. Convert it where your code needs text.",
+            "prs": [1333]
           }
         ]
       },
@@ -158,6 +162,10 @@
           {
             "text": "A lookup step on an MMDB table lets you pick each output's path from a list of the paths the file holds. Before, you typed it.",
             "prs": [1182]
+          },
+          {
+            "text": "Lookup steps: tick the values to write in a tree of the table's fields, and choose the object they are written into. Each lookup table gives its columns their types, in a type row on Rows, or on an MMDB table's Fields. To rename an output, or give it a value on a miss, follow the step with a Rename or Eval step.",
+            "prs": [1333]
           }
         ]
       },

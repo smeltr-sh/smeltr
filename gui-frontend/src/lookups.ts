@@ -1,6 +1,15 @@
 // A lookup table's rows as the editor holds them: a CSV file read into a grid and written back,
 // what each column holds, and which pipeline steps read a table.
 
+import {
+  dataTypeDto,
+  dtoToDataType,
+  declaredPath,
+  typeKey,
+  withTypeKey,
+  type TypeKey,
+} from './pipeline';
+
 /** Records of `text`, split on `delimiter` with RFC 4180 quoting: a quoted field may hold the
  * delimiter, a line break, or a doubled `""` for one quote; a record ends at LF or CRLF. A
  * blank line is skipped rather than read as a record, as the leader's own loader does. */
@@ -69,12 +78,44 @@ export function stepsReading(pipelines: { name: string; steps: unknown[] }[], id
         visit(pipeline, s.then);
         visit(pipeline, s.else);
       } else if (s?.type === 'lookup' && s.table === id) {
-        const outputs = (Array.isArray(s.outputs) ? s.outputs : []) as Record<string, unknown>[];
-        const reads = outputs.map((o) => `${o.source} → ${o.field}`).join(', ');
+        const outputs = (Array.isArray(s.outputs) ? s.outputs : []) as string[];
+        const step = { into: typeof s.into === 'string' ? s.into : '' };
+        const reads = outputs.map((o) => `${o} → ${declaredPath(step, o)}`).join(', ');
         found.push([`${pipeline} › ${s.id}`, String(s.input), String(s.keyColumn ?? ''), reads]);
+      } else if (s?.type === 'code' && codeLookups(String(s.body)).includes(id)) {
+        found.push([`${pipeline} › ${s.id}`, '', '', '']);
       }
     }
   };
   for (const p of pipelines) visit(p.name, p.steps);
   return found;
+}
+
+/** Every table a `lookup("<id>", …)` in `code` names. A lookup names its table as a string literal, so a search of the
+ * text finds it; one in a comment or a string is found too, as `config_file::links` does. */
+function codeLookups(code: string): string[] {
+  return [...code.matchAll(/lookup\(\s*"([^"]*)"/g)].map((m) => m[1]);
+}
+
+type Typed = { name: string; type: unknown }[];
+
+/** The type `fields`, a table's own, gives `name`: `variant` where `fields` has no entry for `name`. */
+export function typeOf(fields: Typed | undefined, name: string): TypeKey {
+  const field = fields?.find((f) => f.name === name);
+  return field ? typeKey(dtoToDataType(field.type, name)) : 'variant';
+}
+
+/** `fields` with the type of column `from` moved to `to`; with no `to`, the column is gone and its type is dropped. */
+export function renamed(fields: Typed | undefined, from: string, to?: string): Typed | undefined {
+  return fields?.flatMap((f) =>
+    f.name !== from ? [f] : to === undefined ? [] : [{ ...f, name: to }],
+  );
+}
+
+/** `fields` with `name` typed `key`. A `variant` is the type of a name `fields` leaves out, so it is left out. */
+export function typed(fields: Typed | undefined, name: string, key: TypeKey): Typed {
+  const rest = (fields ?? []).filter((f) => f.name !== name);
+  return key === 'variant'
+    ? rest
+    : [...rest, { name, type: dataTypeDto(withTypeKey({ kind: 'named', name: 'str' }, key)) }];
 }
