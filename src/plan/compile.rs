@@ -4917,6 +4917,22 @@ mod tests {
         assert!(error("Object.assign($, json(f)); x = z.trim()").starts_with("`z` is a variant"));
     }
 
+    /// The tag field is typed where the record writer puts it: a quoted key is one key, dots and all.
+    #[test]
+    fn the_tag_field_is_typed_at_the_keys_its_name_spells() {
+        let plan = compile(&code_pipeline("x = 1"), &SourceMeta::NONE).unwrap();
+        let tag = crate::plan::output::tag_type();
+        let at = |name: &str| {
+            let DataType::Struct(fields, _) = crate::plan::dictionary::record_type(&plan, name) else {
+                unreachable!("a record is a struct")
+            };
+            fields.into_iter().find(|(k, _)| k == "a").map(|(_, ty)| ty)
+        };
+        let st = |key: &str, ty| DataType::Struct(vec![(key.to_string(), ty)], false);
+        assert_eq!(at(r#"a["b.c"]"#), Some(st("b.c", tag.clone())));
+        assert_eq!(at("a.b.c"), Some(st("b", st("c", tag))));
+    }
+
     /// A filter of `true` runs the step on every row, as no filter does: what it deletes leaves the record, and it
     /// computes no guard.
     #[test]
