@@ -54,12 +54,12 @@
   }
 
   /** One field a credential is made of: a secret reference, a certificate from Admin -> Certificates whose key may
-   * sign, or a plain name, with what the form needs to draw it. An optional one does not tell which credential is
+   * sign, or plain text, with what the form needs to draw it. An optional one does not tell which credential is
    * chosen, since another credential can hold the same field. */
   export type CredentialField = {
     key: string;
     name: string;
-    /** What the field holds: a secret reference, a certificate's name, or text where it is left out. */
+    /** What the field holds: a secret reference or a certificate's name. Left out, it holds text. */
     kind?: 'secret' | 'certificate';
     placeholder?: string;
     help?: string;
