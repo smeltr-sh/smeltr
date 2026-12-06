@@ -23,9 +23,9 @@ use std::sync::Arc;
 use crate::core::column::DataType;
 use crate::core::variant::{self, Encoded, Value};
 use crate::format::row_value::RowValue;
-use crate::io::OwnedRecord;
 use crate::io::files::{FileRow, Partition, admit_line};
 use crate::io::parquet::at;
+use crate::io::{IoError, OwnedRecord};
 use crate::plan::config::{OtherKeys, Payload};
 use crate::sync::Mutex;
 
@@ -110,17 +110,22 @@ pub(crate) struct Widening<T> {
     current: Result<Arc<T>, String>,
     /// How many times it has widened.
     version: usize,
+    /// Each set of new keys a build refused for good (`IoError::is_rejection`), with the reason. More keys never make a
+    /// record writable that a set refused, so a row whose new keys include every key of a set here is refused without a
+    /// build. A refusal for now is not kept.
+    refused: Vec<(Vec<(String, String)>, String)>,
 }
 
 impl<T> Widening<T> {
     /// `record` before any key arrives, built by `build`.
-    pub(crate) fn new(record: &DataType, build: impl FnOnce(&DataType) -> Result<T, String>) -> Widening<T> {
+    pub(crate) fn new(record: &DataType, build: impl FnOnce(&DataType) -> Result<T, IoError>) -> Widening<T> {
         let seen = Seen::default();
         Widening {
-            current: build(&widened(record, &seen)).map(Arc::new),
+            current: build(&widened(record, &seen)).map(Arc::new).map_err(|e| e.message),
             record: record.clone(),
             seen,
             version: 0,
+            refused: Vec::new(),
         }
     }
 
@@ -135,17 +140,29 @@ impl<T> Widening<T> {
     pub(crate) fn take<'k>(
         &mut self,
         keys: impl IntoIterator<Item = (&'k str, &'k str)>,
-        build: impl FnOnce(&DataType) -> Result<T, String>,
+        build: impl FnOnce(&DataType) -> Result<T, IoError>,
     ) -> Result<(usize, Arc<T>), String> {
         let mut seen = self.seen.clone();
-        let mut new = false;
+        let mut new = Vec::new();
         for (path, key) in keys {
-            new |= seen.add(path, key);
+            if seen.add(path, key) {
+                new.push((path.to_string(), key.to_string()));
+            }
         }
-        if !new {
+        if new.is_empty() {
             return self.current();
         }
-        let schema = Arc::new(build(&widened(&self.record, &seen))?);
+        if let Some((_, why)) = (self.refused.iter()).find(|(keys, _)| keys.iter().all(|k| new.contains(k))) {
+            return Err(why.clone());
+        }
+        let schema = match build(&widened(&self.record, &seen)) {
+            Ok(schema) => Arc::new(schema),
+            Err(e) if e.is_rejection() => {
+                self.refused.push((new, e.message.clone()));
+                return Err(e.message);
+            }
+            Err(e) => return Err(e.message),
+        };
         self.seen = seen;
         self.current = Ok(schema.clone());
         self.version += 1;
@@ -172,7 +189,7 @@ impl<T> Parts<T> {
     pub(crate) fn new(
         records: &[&DataType],
         widens: bool,
-        mut build: impl FnMut(&DataType) -> Result<T, String>,
+        mut build: impl FnMut(&DataType) -> Result<T, IoError>,
     ) -> Parts<T> {
         let mut schemas = Vec::with_capacity(records.len());
         let mut types = Vec::with_capacity(records.len());
@@ -184,7 +201,7 @@ impl<T> Parts<T> {
                     types.push(Some((widening, part)));
                 }
                 false => {
-                    schemas.push(build(record).map(Arc::new));
+                    schemas.push(build(record).map(Arc::new).map_err(|e| e.message));
                     types.push(None);
                 }
             }
@@ -225,7 +242,7 @@ impl<T> Parts<T> {
         &self,
         record: usize,
         keys: &[(String, String)],
-        build: impl FnOnce(&DataType) -> Result<T, String>,
+        build: impl FnOnce(&DataType) -> Result<T, IoError>,
     ) -> Result<(usize, Arc<T>), String> {
         let mut held = self.held.lock();
         let held = &mut *held;
@@ -285,8 +302,8 @@ impl<T> RowParts<T> {
     ) -> Result<RowParts<T>, String> {
         let each = *other_keys == OtherKeys::Each;
         let parts = Parts::new(records, each, |record| match each && writes_nothing(record) {
-            true => Err(NOTHING.to_string()),
-            false => build(record, other_keys),
+            true => Err(IoError::rejected(NOTHING)),
+            false => build(record, other_keys).map_err(IoError::rejected),
         });
         // A record type with no field writes once its first key arrives.
         for (part, record) in records.iter().enumerate() {
@@ -338,8 +355,8 @@ impl<T> RowParts<T> {
         let (part, schema) = self
             .parts
             .place(partition.part, &keys, |widened| match writes_nothing(widened) {
-                true => Err(NOTHING.to_string()),
-                false => build(widened),
+                true => Err(IoError::rejected(NOTHING)),
+                false => build(widened).map_err(IoError::rejected),
             })?;
         let line = write(&schema, RowValue::Variant(value))?;
         partition.part = part;
@@ -409,14 +426,18 @@ mod tests {
         assert_eq!(found, [("", "z"), ("o", "m"), ("l[]", "e"), ("l[]", "f")]);
     }
 
+    /// A key refused for good is refused again without a build, alone or with other new keys; a key refused for now
+    /// gets a new build from the next row that brings it.
     #[test]
-    fn a_widening_builds_once_for_each_new_key_and_keeps_none_it_could_not_build() {
+    fn a_widening_builds_each_new_key_once_and_a_key_refused_for_good_never_again() {
         let record = st(&[("a", DataType::Str)], true);
         let built = std::cell::Cell::new(0);
+        let has = |ty: &DataType, key: &str| matches!(ty, DataType::Struct(fields, _) if fields.iter().any(|(n, _)| n == key));
         let build = |ty: &DataType| {
             built.set(built.get() + 1);
             match ty {
-                DataType::Struct(fields, _) if fields.iter().any(|(name, _)| name == "bad") => Err("no".to_string()),
+                ty if has(ty, "bad") => Err(IoError::rejected("no")),
+                ty if has(ty, "down") => Err(IoError::transient("later")),
                 ty => Ok(ty.clone()),
             }
         };
@@ -428,9 +449,18 @@ mod tests {
             (1, &st(&[("a", DataType::Str), ("z", DataType::Variant)], true))
         );
         assert_eq!(widening.take([("", "z")], build).unwrap().0, 1);
+        assert_eq!(built.get(), 2);
+
         assert_eq!(widening.take([("", "bad")], build), Err("no".to_string()));
+        assert_eq!(widening.take([("", "bad")], build), Err("no".to_string()));
+        assert_eq!(widening.take([("", "y"), ("", "bad")], build), Err("no".to_string()));
+        assert_eq!(built.get(), 3, "a key refused for good is built once");
+
+        assert_eq!(widening.take([("", "down")], build), Err("later".to_string()));
+        assert_eq!(widening.take([("", "down")], build), Err("later".to_string()));
+        assert_eq!(built.get(), 5, "a key refused for now is built again");
+
         assert_eq!(widening.current().unwrap().0, 1);
         assert_eq!(widening.take([("", "y"), ("", "z")], build).unwrap().0, 2);
-        assert_eq!(built.get(), 4);
     }
 }

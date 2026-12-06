@@ -151,6 +151,8 @@ const COVERED: &[&str] = &[
     "widened",
     "type changes kept",
     "other widen",
+    "key refused for good",
+    "key refused for now",
     "identity generated",
     "identity written",
     "identity written refused",
@@ -1552,6 +1554,7 @@ fn run(seed: u64) -> Result<(), String> {
             9 | 10 => run.land(),
             11..=15 => run.other_commit()?,
             16 => run.other_checkpoint()?,
+            17 => run.widen_by_key()?,
             _ => {
                 reach("restart");
                 run.open()?;
@@ -2249,6 +2252,48 @@ impl Run {
         let version = snapshot.version + 1;
         self.put(version, &lines);
         Ok(())
+    }
+
+    /// Under `each`, adds a key as a row that brings it does: a key the table holds as a column of another type, or,
+    /// while the table does not fit, any key. The key is refused for now while the table does not fit, and for good
+    /// otherwise; either way the table's log is left as it was.
+    fn widen_by_key(&mut self) -> Result<(), String> {
+        let before = self.latest();
+        let (OtherKeys::Each, DataType::Struct(fields, true), Some(committer)) =
+            (&self.other_keys, &self.record, self.committer.as_mut())
+        else {
+            return Ok(());
+        };
+        // While the table does not fit, any key is refused for now, so a new one will do.
+        let unfit = committer.advance().is_ok() && committer.unfit.is_some();
+        let clash = (committer.schema.fields.iter()).find(|c| {
+            !fields.iter().any(|(n, _)| *n == c.name)
+                && !matches!(&c.data_type, schema::Type::Primitive(p) if p == "string")
+        });
+        let Some(key) = clash.map(|c| c.name.clone()).or(unfit.then(|| "a new key".to_string())) else {
+            return Ok(());
+        };
+        let mut widened = fields.clone();
+        widened.push((key.clone(), DataType::Variant));
+        let refused = committer.widen(&DataType::Struct(widened, true));
+        let for_now = committer.unfit.is_some();
+        self.harvest()?;
+        match refused {
+            Ok(_) => return Err(format!("a key {key} the table holds as another type was added")),
+            Err(why) if why.is_rejection() == for_now => {
+                return Err(format!(
+                    "key {key} refused for good: {}, while the table fits: {}: {why}",
+                    why.is_rejection(),
+                    !for_now
+                ));
+            }
+            Err(_) if for_now => reach("key refused for now"),
+            Err(_) => reach("key refused for good"),
+        }
+        match self.latest() == before {
+            true => Ok(()),
+            false => Err(format!("refusing key {key} appended to the log")),
+        }
     }
 
     /// Another writer's checkpoint of the table as it reads it now.

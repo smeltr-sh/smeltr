@@ -360,7 +360,7 @@ pub struct ParquetFormat {
 }
 
 /// Builds the schema of a record type, by its index, widened to the record given.
-type Widen = Box<dyn Fn(usize, &DataType) -> Result<Schema, String> + Send + Sync>;
+type Widen = Box<dyn Fn(usize, &DataType) -> Result<Schema, IoError> + Send + Sync>;
 
 impl ParquetFormat {
     /// The format of `schemas`, one for each record type, which never widen.
