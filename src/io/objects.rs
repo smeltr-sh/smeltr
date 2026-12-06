@@ -533,7 +533,7 @@ impl Aws {
     ) -> Result<Aws, IoError> {
         // With no access key named, the host's settings, credentials among them, and then what the bundle says over
         // them. With one, nothing of the host's but its region: a host's session token belongs to the host's key.
-        let host = match &access.access_key {
+        let host = match access.access_key() {
             None => AmazonS3Builder::from_env(),
             Some(_) => match ["AWS_REGION", "AWS_DEFAULT_REGION"]
                 .iter()
@@ -575,7 +575,7 @@ impl Aws {
                 .with_endpoint(&endpoint)
                 .with_config(AmazonS3ConfigKey::S3Endpoint, endpoint);
         }
-        if let Some(key) = &access.access_key {
+        if let Some(key) = access.access_key() {
             builder = builder
                 .with_access_key_id(super::held(secrets, &key.id, "the destination", "access key id")?)
                 .with_secret_access_key(super::held(
@@ -593,14 +593,14 @@ impl Aws {
             .map_err(|e| IoError::transient(format!("s3: {e}")))?
             .credentials()
             .clone();
-        let credentials: AwsCredentialProvider = match &access.role {
+        let credentials: AwsCredentialProvider = match access.role() {
             None => found,
             Some(role) => {
                 // The endpoint is the bundle's, else the host's for STS, else the region's own, as set on the builder
                 // above.
                 let (grant, endpoint, signing_region) = match &role.by {
                     // The base credentials sign the AssumeRole call; everything else is signed with what it returns.
-                    AssumedBy::Sts { external_id } => (
+                    AssumedBy::Sts { external_id, .. } => (
                         Grant::Sts {
                             base: found,
                             external_id: external_id.clone(),
@@ -1334,7 +1334,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::io::settings::SecretRef;
+    use crate::io::settings::{AwsSignIn, SecretRef};
 
     #[test]
     fn a_prefix_fills_its_placeholders_from_the_write_time() {
@@ -1541,7 +1541,7 @@ mod tests {
         let access = S3Access {
             region: Some("us-east-1".to_string()),
             auth_endpoint: Some(address),
-            role: Some(crate::io::settings::AssumedRole {
+            sign_in: AwsSignIn::Role(crate::io::settings::AssumedRole {
                 arn: "arn:aws:iam::123456789012:role/writer".to_string(),
                 by: AssumedBy::RolesAnywhere {
                     certificate: "acme".to_string(),

@@ -20,7 +20,7 @@ use super::fuzz_loader::{
 };
 use super::test_fixtures::example_json;
 use crate::fuzz::Rng;
-use crate::io::settings::{DestinationKind, MAX_SENDERS};
+use crate::io::settings::{AwsSignIn, DestinationKind, MAX_SENDERS};
 
 /// The destination's id in every generated file.
 const LAKE: &str = "lake";
@@ -593,7 +593,7 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
             if c.storage.region.as_deref().is_none_or(|r| r.trim().is_empty()) {
                 return Err("built a Unity Catalog table with no region".to_string());
             }
-            if c.storage.access_key.is_some() || c.storage.role.is_some() || c.storage.auth_endpoint.is_some() {
+            if !matches!(c.storage.sign_in, AwsSignIn::Host) || c.storage.auth_endpoint.is_some() {
                 return Err(format!(
                     "built storage credentials beside Unity Catalog: {:?}",
                     c.storage

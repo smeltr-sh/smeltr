@@ -549,14 +549,14 @@ pub fn compare_s3(c: &mut Compare, d: &Map<String, Value>, a: &S3Access) {
     c.expect("region", text(d, "region"), &a.region);
     c.expect("endpoint", text(d, "endpoint"), &a.endpoint);
     c.expect("authEndpoint", text(d, "authEndpoint"), &a.auth_endpoint);
-    c.expect("accessKey", d.contains_key("accessKeyId"), a.access_key.is_some());
-    c.expect("roleArn", text(d, "roleArn"), a.role.as_ref().map(|r| r.arn.clone()));
+    c.expect("accessKey", d.contains_key("accessKeyId"), a.access_key().is_some());
+    c.expect("roleArn", text(d, "roleArn"), a.role().map(|r| r.arn.clone()));
     c.expect(
         "externalId",
         text(d, "externalId"),
-        a.role.as_ref().and_then(|r| r.external_id().map(str::to_string)),
+        a.role().and_then(|r| r.external_id().map(str::to_string)),
     );
-    let roles_anywhere = a.role.as_ref().and_then(|r| match &r.by {
+    let roles_anywhere = a.role().and_then(|r| match &r.by {
         AssumedBy::RolesAnywhere {
             certificate,
             trust_anchor_arn,
