@@ -232,7 +232,7 @@ fn upgrade_repo_with(repo_path: &Path, steps: &[RepoStep]) -> Result<(), String>
         return Ok(());
     }
     let store = repo_path.display().to_string();
-    let repo = gix::open(repo_path).map_err(|e| format!("opening {store}: {e}"))?;
+    let repo = super::git::open(repo_path).map_err(|e| e.message)?;
     // The repository's own file alone: a key in the user's or the system's git config, or the environment, would
     // otherwise stand in for one the repository never recorded.
     let config = gix::config::File::from_path_no_includes(repo_path.join("config"), gix::config::Source::Local)

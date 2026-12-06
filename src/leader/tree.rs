@@ -136,12 +136,8 @@ pub(crate) fn lookup_pointers(
             let Ok(crate::plan::config::LookupAt::InCommit { path, .. }) = at.lookup(path).map(|f| f.at) else {
                 continue;
             };
-            let blob = git::read_blobs(repo, rev, std::slice::from_ref(&path)).map_err(|e| e.message)?;
-            for blob in blob.into_iter().flatten() {
-                pointers.insert(
-                    crate::lookup::store::pointer_in(&blob, &path).map_err(|e| e.0)?,
-                    path.clone(),
-                );
+            if let Some(pointer) = crate::lookup::store::pointer_at(repo, rev, &path, &path).map_err(|e| e.0)? {
+                pointers.insert(pointer, path);
             }
         }
     }
