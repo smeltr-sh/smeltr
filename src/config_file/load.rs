@@ -138,26 +138,25 @@ impl std::fmt::Display for BundleAt {
 }
 
 impl BundleAt {
-    /// Where `path`, named relative to this bundle, actually is.
-    ///
-    /// A commit needs no confinement check beyond the relative one: a tree path is looked up, never walked, so
-    /// `../` names an entry no tree holds rather than reaching a parent.
-    pub fn lookup(&self, path: &str) -> Result<LookupAt, crate::lookup::LookupError> {
-        match self {
-            BundleAt::Dir(dir) => crate::lookup::resolve_lookup_path(path, dir).map(LookupAt::Path),
-            BundleAt::Commit { repo, commit, prefix } => {
-                crate::lookup::check_relative(path)?;
-                Ok(LookupAt::InCommit {
-                    repo: repo.clone(),
-                    commit: commit.clone(),
-                    path: if prefix.is_empty() {
-                        path.to_string()
-                    } else {
-                        format!("{prefix}/{path}")
-                    },
-                })
-            }
-        }
+    /// The file `path`, named relative to this bundle, and where it actually is. On disk it is resolved, so that a
+    /// link out of `lookups/` is refused; a path in a commit is read from its tree, which follows no link.
+    pub fn lookup(&self, path: &LookupPath) -> Result<LookupFile, crate::lookup::LookupError> {
+        let at = match self {
+            BundleAt::Dir(dir) => LookupAt::Path(crate::lookup::resolve_lookup_path(path, dir)?),
+            BundleAt::Commit { repo, commit, prefix } => LookupAt::InCommit {
+                repo: repo.clone(),
+                commit: commit.clone(),
+                path: if prefix.is_empty() {
+                    path.to_string()
+                } else {
+                    format!("{prefix}/{path}")
+                },
+            },
+        };
+        Ok(LookupFile {
+            text: path.to_string(),
+            at,
+        })
     }
 }
 
@@ -897,44 +896,19 @@ fn to_parser_kind(dto: &ParserKindDto, declared: &[FieldDto]) -> Result<(ParserK
     Ok((kind, to_declared_fields(declared)?))
 }
 
-/// Resolve a lookup path and confine it: a table's contents come back out through its output fields, so an unchecked
-/// path turns "can edit a pipeline" into "can read any file this process can". Checked here because this is where
-/// config enters; a `PipelineConfig` built in Rust is trusted.
-///
-/// `at` is the directory the table's own `lookup-tables.json` was read from, which is what a relative path resolves
-/// against. `None` is a configuration that came from no directory.
-fn resolve_lookup_file(path: &str, at: Option<&BundleAt>, what: &str) -> Result<LookupFile, String> {
-    // Ahead of the bundle, because an absolute path is wrong whether or not there is one to resolve against, and
-    // saying so is more use than saying there is no bundle.
-    crate::lookup::check_relative(path).map_err(|e| format!("{what}: {e}"))?;
-    refuse_outside_lookups(path).map_err(|e| format!("{what}: {e}"))?;
+/// Where a table's lookup file is, resolved against `at`, the directory its `lookup-tables.json` was read from (`None`
+/// for a configuration from no directory). A table with no path has no file to resolve.
+fn resolve_lookup_file(path: &Option<LookupPath>, at: Option<&BundleAt>, what: &str) -> Result<LookupFile, String> {
+    let Some(path) = path else {
+        return Err(format!("{what}: no file is uploaded for this table: upload one"));
+    };
     let Some(at) = at else {
         return Err(format!(
             "{what}: lookup file `{path}` is named relative to the bundle that declared the table, and this \
              configuration came from no bundle"
         ));
     };
-    Ok(LookupFile {
-        text: path.to_string(),
-        at: at.lookup(path).map_err(|e| format!("{what}: {e}"))?,
-    })
-}
-
-/// A lookup file sits in its bundle's `lookups/` folder, where an upload puts one. One folder holds them all, so none
-/// sits among the files only the leader reads, `samples/` and `tests/`.
-pub fn refuse_outside_lookups(path: &str) -> Result<(), String> {
-    use std::path::Component;
-    let mut parts = std::path::Path::new(path).components();
-    let in_lookups = matches!(parts.next(), Some(Component::Normal(first)) if first == std::ffi::OsStr::new(super::LOOKUPS_DIR))
-        && parts.clone().next().is_some()
-        && parts.all(|c| matches!(c, Component::Normal(_)));
-    if in_lookups {
-        return Ok(());
-    }
-    Err(format!(
-        "lookup file `{path}` is not in `{dir}/`, where a bundle keeps its lookup files -- name it `{dir}/<name>`",
-        dir = super::LOOKUPS_DIR
-    ))
+    at.lookup(path).map_err(|e| format!("{what}: {e}"))
 }
 
 fn to_lookup_source(dto: &LookupSourceDto, at: Option<&BundleAt>) -> Result<LookupSource, String> {
@@ -1877,7 +1851,7 @@ mod tests {
           "version": 1,
           "lookupTables": [
             { "id": "t", "type": "inline", "headers": [], "rows": [] },
-            { "id": "t", "type": "mmdb", "path": "/tmp/x.mmdb" }
+            { "id": "t", "type": "mmdb", "path": "lookups/x.mmdb" }
           ]
         }"#;
         let err = load_str(json).unwrap_err();

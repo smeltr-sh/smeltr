@@ -806,96 +806,50 @@ fn the_guis_array_of_objects_declared_type_loads_compiles_and_survives_a_save() 
         .unwrap_or_else(|e| panic!("must compile: {}", e[0].message));
 }
 
-/// A readable file somewhere on the host, as a JSON string literal ready to substitute into a config. It exists so
-/// the refusal is about the path being absolute rather than about the file being absent, which would fail earlier and
-/// say so.
-fn a_readable_file_outside_every_root(tag: &str) -> (std::path::PathBuf, String) {
-    let dir = std::env::temp_dir().join(format!("smeltr-cfg-{}-{tag}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("secret");
-    std::fs::write(&file, "root:x\n").unwrap();
-    let literal = serde_json::Value::String(file.to_string_lossy().into_owned()).to_string();
-    (file, literal)
-}
-
-/// An absolute lookup path would let anyone who can edit a pipeline read any file the process can, and a table's
-/// file is committed beside the config that names it, so there is no honest use for one. Refused where a step's
-/// table is compiled, which every save runs.
+/// A bundle keeps its lookup files in `lookups/`, so a table naming a file anywhere else does not parse -- an absolute
+/// path, one at the root, one in `samples/`, or one reached out of `lookups/` by `..` -- whether or not a pipeline
+/// uses the table. A path has one spelling, so a part that is `.` or empty, and a `\`, are refused too.
 #[test]
-fn an_absolute_lookup_table_path_is_refused_at_load() {
-    let (file, path) = a_readable_file_outside_every_root("csv");
-    let json = r#"{
-      "version": 1,
-      "lookupTables": [
-        {"id":"t1","type":"csv","path":"@PATH@","delimiter":":"}
-      ],
-      "pipelines": [{
-        "id":"p1","name":"p1",
-        "steps":[{"type":"lookup","id":"s1","input":"_raw","table":"t1",
-                  "matchKind":"exact","multiplicity":"first","keyColumn":"root",
-                  "outputs":[{"source":"root","field":"shell"}]}]
-      }]
-    }"#
-    .replace("\"@PATH@\"", &path);
-    let err = refusal(&json);
-    std::fs::remove_file(&file).ok();
-    assert!(err.contains("is an absolute path"), "got: {err}");
-}
-
-#[test]
-fn an_absolute_mmdb_lookup_path_is_refused_at_load() {
-    let (file, path) = a_readable_file_outside_every_root("mmdb");
-    let json = r#"{
-      "version": 1,
-      "lookupTables": [{"id":"t1","type":"mmdb","path":"@PATH@"}],
-      "pipelines": [{
-        "id":"p1","name":"p1",
-        "steps":[{"type":"lookup","id":"s1","input":"_raw","table":"t1",
-                  "matchKind":"cidr","multiplicity":"best",
-                  "outputs":[{"source":"country","field":"c"}]}]
-      }]
-    }"#
-    .replace("\"@PATH@\"", &path);
-    let err = refusal(&json);
-    std::fs::remove_file(&file).ok();
-    assert!(err.contains("is an absolute path"), "got: {err}");
-}
-
-/// A bundle keeps its lookup files in `lookups/`, so a table naming a file anywhere else is refused -- at the root,
-/// in `samples/`, or reached out of `lookups/` by `..`.
-#[test]
-fn a_lookup_file_outside_lookups_is_refused_at_load() {
-    let json = |path: &str| {
-        r#"{
-          "version": 1,
-          "lookupTables": [
-            {"id":"t1","type":"csv","path":"@PATH@","delimiter":","}
-          ],
-          "pipelines": [{
-            "id":"p1","name":"p1",
-            "steps":[{"type":"lookup","id":"s1","input":"_raw","table":"t1",
-                      "matchKind":"exact","multiplicity":"first","keyColumn":"name",
-                      "outputs":[{"source":"shell","field":"shell"}]}]
-          }]
-        }"#
-        .replace("@PATH@", path)
+fn a_lookup_file_outside_lookups_does_not_parse() {
+    let parsed = |table: String| {
+        serde_json::from_str::<smeltr::config_file::FileConfig>(&format!(
+            r#"{{"version": {}, "lookupTables": [{table}]}}"#,
+            smeltr::config_file::CURRENT_VERSION
+        ))
     };
+    let csv = |path: &str| format!(r#"{{"id":"t1","type":"csv","path":"{path}","delimiter":","}}"#);
+    let mmdb = |path: &str| format!(r#"{{"id":"t1","type":"mmdb","path":"{path}"}}"#);
     for path in [
+        "/etc/passwd",
+        "/dev/zero",
+        "../../tls/ca-key.pem",
+        "lookups/../../tls/ca-key.pem",
         "users.csv",
         "samples/users.csv",
         "lookups/../samples/users.csv",
         "./lookups/users.csv",
         "lookups",
+        "lookups/",
+        "lookups/./users.csv",
+        "lookups//users.csv",
+        "lookups/users.csv/",
+        r"lookups/..\\users.csv",
+        r"lookups\\users.csv",
     ] {
-        let err = refusal(&json(path));
-        assert!(err.contains("is not in `lookups/`"), "{path}: {err}");
+        for table in [csv(path), mmdb(path)] {
+            let err = parsed(table).expect_err(path).to_string();
+            assert!(err.contains("is not in `lookups/`"), "{path}: {err}");
+        }
     }
-    // In the folder, the path is fine; what stops this one is that a string came from no bundle to find it in.
     for path in ["lookups/users.csv", "lookups/geo/cities.csv"] {
-        let err = refusal(&json(path));
-        assert!(!err.is_empty(), "{path}: no bundle to resolve against");
-        assert!(!err.contains("is not in `lookups/`"), "{path}: {err}");
+        parsed(csv(path)).expect(path);
+    }
+    // A table whose file is not uploaded yet names none, and is written back the same way.
+    for table in [csv(""), mmdb("")] {
+        let file = parsed(table).expect("a table with no file yet");
+        assert!(file.lookup_tables[0].source.file().is_none());
+        let written = serde_json::to_value(&file.lookup_tables[0]).unwrap();
+        assert_eq!(written["path"], "");
     }
 }
 
@@ -915,6 +869,12 @@ fn a_relative_lookup_path_with_no_bundle_says_so() {
     }"#;
     let err = refusal(json);
     assert!(err.contains("came from no bundle"), "got: {err}");
+    // A table whose file is not uploaded yet is refused where a pipeline uses it, and says what to do.
+    let err = refusal(&json.replace("lookups/geo.csv", ""));
+    assert!(
+        err.contains("no file is uploaded for this table: upload one"),
+        "got: {err}"
+    );
 }
 
 const ROUTE: &str = r#"{"id":"r","source":"s","pipeline":"p"}"#;

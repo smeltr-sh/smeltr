@@ -1221,7 +1221,6 @@ test('a sample of more than 100 records shows the first 100 until Show all', asy
   await api.put(`/api/areas/shared/samples/many${ON}`, {
     id: 'many',
     name: 'many records',
-    columns: [{ name: '_raw', type: 'str' }],
     ...pasted(Array.from({ length: 150 }, (_, i) => ({ _raw: `record ${i}` }))),
   });
   await goto(admin, leader, '#/build');
