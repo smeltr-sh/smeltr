@@ -946,16 +946,24 @@ pub fn open_tree(repo_path: &Path, commit: &str) -> Result<OpenTree, GitError> {
 impl OpenTree {
     /// The blob at `path`, `None` when the commit does not hold it.
     pub fn read(&self, path: &str) -> Result<Option<Vec<u8>>, GitError> {
-        let commit = &self.commit;
+        let read = |id| self.repo.find_object(id).map(|object| object.detach().data);
+        (self.id(path)?.map(read).transpose())
+            .map_err(|e| GitError::failed(format!("reading {path:?} of {}: {e}", self.commit)))
+    }
+
+    /// The size in bytes of the blob at `path`, learned without reading it; `None` when the commit does not hold it.
+    pub(crate) fn size(&self, path: &str) -> Result<Option<u64>, GitError> {
+        let size = |id| self.repo.find_header(id).map(|header| header.size());
+        (self.id(path)?.map(size).transpose())
+            .map_err(|e| GitError::failed(format!("reading {path:?} of {}: {e}", self.commit)))
+    }
+
+    /// The id of the blob at `path`, `None` when the commit does not hold it.
+    fn id(&self, path: &str) -> Result<Option<gix::ObjectId>, GitError> {
         self.root.as_ref().map_err(|e| GitError::failed(e.clone()))?;
         let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
         let dir = self.dir(parent)?;
-        let Some(&at) = dir.by_name.get(name) else {
-            return Ok(None);
-        };
-        let object = (self.repo.find_object(dir.entries[at].2))
-            .map_err(|e| GitError::failed(format!("reading {path:?} of {commit}: {e}")))?;
-        Ok(Some(object.detach().data))
+        Ok(dir.by_name.get(name).map(|&at| dir.entries[at].2))
     }
 
     /// The entries of the directory at `path`, the root when empty. A path that is not a directory here is
