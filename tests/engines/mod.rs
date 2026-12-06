@@ -888,6 +888,13 @@ fn again(run: &str, tries: usize, reached: f64, case: Case, rows: u64) -> Result
     }
 }
 
+/// The speed a run whose input ran out reports: its fastest window (`reached`), or if more, the records it delivered
+/// per second over the whole run (`records` over `took`). An input can run out before its first window starts, as when
+/// one stored object holds it all.
+fn ran_out_at(reached: f64, records: f64, took: Duration) -> f64 {
+    reached.max(records / took.as_secs_f64())
+}
+
 /// How a run ended: timed for `TIMED`, or out of input before its clock stopped, which leaves no speed to report.
 enum Ran {
     Timed(Timed),
@@ -2618,9 +2625,8 @@ fn time(
     std::thread::sleep(Duration::from_secs(2));
     assert_eq!(count(), want, "{run}: records delivered, against records taken");
     if ran_out {
-        // An input can run out before its first window starts, as when one stored object holds it all.
         Ran::RanOut {
-            reached: reached.max(count() as f64 / kept / began.elapsed().as_secs_f64()),
+            reached: ran_out_at(reached, count() as f64 / kept, began.elapsed()),
         }
     } else {
         Ran::Timed(Timed {
@@ -3955,6 +3961,14 @@ mod tests {
         assert_eq!(
             why,
             "r's input of 100000 records ran out again before its clock stopped"
+        );
+        // An input that ran out before its first window still reruns, on its speed over the whole run.
+        let ten = Duration::from_secs(10);
+        assert_eq!(ran_out_at(0.0, 100_000.0, ten), 10_000.0);
+        assert_eq!(ran_out_at(50_000.0, 100_000.0, ten), 50_000.0);
+        assert_eq!(
+            again("r", 1, ran_out_at(0.0, 100_000.0, ten), one, FIRST_ROWS),
+            Ok(1_937_500)
         );
         let timed = Timed {
             documents: 300_000,
