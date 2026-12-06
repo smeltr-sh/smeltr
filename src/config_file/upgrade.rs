@@ -227,11 +227,13 @@ impl Fields {
     }
 }
 
-/// A name's `keys` as code writes them: joined by dots where each is an identifier, else each in brackets under `$`.
+/// A name's `keys` as code writes them: joined by dots where each is an identifier and no keyword, else each in
+/// brackets under `$`.
 fn code_name<K: AsRef<str>>(keys: &[K]) -> String {
     let ident = |k: &str| {
         k.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
             && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && !crate::expr::lex::KEYWORDS.iter().any(|(word, _)| *word == k)
     };
     match keys.iter().all(|k| ident(k.as_ref())) {
         true => keys.iter().map(AsRef::as_ref).collect::<Vec<_>>().join("."),

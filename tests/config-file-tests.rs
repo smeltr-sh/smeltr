@@ -6834,3 +6834,20 @@ fn an_other_keys_column_a_declared_field_takes_does_not_compile() {
         "{errors:?}"
     );
 }
+
+/// An old Lookup step whose input or output is named like a keyword upgrades to code that compiles.
+#[test]
+fn an_old_lookup_step_with_keyword_names_upgrades_to_code_that_compiles() {
+    let json = r#"{
+      "version": 1,
+      "lookupTables": [{"id":"t1","type":"inline","headers":["k","v"],"rows":[["a","1"]]}],
+      "pipelines": [{
+        "id":"p1","name":"p1",
+        "steps":[
+          {"type":"code","id":"s0","body":"$[\"null\"] = \"a\";"},
+          {"type":"lookup","id":"s1","input":"$[\"null\"]","table":"t1","matchKind":"exact","multiplicity":"first",
+           "keyColumn":"k","outputs":[{"source":"v","field":"if","type":"i64"}]}]
+      }]
+    }"#;
+    assert_eq!(refusal(json), "");
+}
