@@ -44,7 +44,10 @@ impl Seen {
 
     /// Adds `key` at `path`; false if it was added there, or is never written: a `__` key at the top, or `OTHER_KEYS`.
     pub(crate) fn add(&mut self, path: &str, key: &str) -> bool {
-        if (path.is_empty() && key.starts_with("__")) || key == OTHER_KEYS || self.keys(path).iter().any(|k| k == key) {
+        if (path.is_empty() && crate::plan::tree::is_internal(key))
+            || key == OTHER_KEYS
+            || self.keys(path).iter().any(|k| k == key)
+        {
             return false;
         }
         match self.at.iter_mut().find(|(p, _)| p == path) {
