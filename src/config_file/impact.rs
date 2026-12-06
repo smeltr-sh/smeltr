@@ -536,7 +536,7 @@ mod tests {
         let table = |delimiter: &str| LookupTableDto {
             id: "geo".to_string(),
             source: LookupSourceDto::Csv {
-                path: "lookups/geo.csv".to_string(),
+                path: Some("lookups/geo.csv".to_string().try_into().unwrap()),
                 delimiter: delimiter.to_string(),
             },
         };
@@ -728,7 +728,7 @@ mod tests {
         let table = |delimiter: &str| LookupTableDto {
             id: "geo".to_string(),
             source: LookupSourceDto::Csv {
-                path: "lookups/geo.csv".to_string(),
+                path: Some("lookups/geo.csv".to_string().try_into().unwrap()),
                 delimiter: delimiter.to_string(),
             },
         };
@@ -754,7 +754,7 @@ mod tests {
         let table = LookupTableDto {
             id: "geo".to_string(),
             source: LookupSourceDto::Csv {
-                path: "lookups/geo.csv".to_string(),
+                path: Some("lookups/geo.csv".to_string().try_into().unwrap()),
                 delimiter: ",".to_string(),
             },
         };

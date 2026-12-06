@@ -1,11 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import type { SqlColumn } from './api';
+import type { SqlColumn, SqlMode } from './api';
 import {
   afterRun,
   bindNotes,
   highlightSql,
   positionFor,
   roleOf,
+  setPosition,
   suggestMode,
   switchMode,
   tieBreak,
@@ -69,6 +70,50 @@ describe('a position', () => {
 
   it('is told apart by a unique column where it repeats', () => {
     expect(tieBreak(events, 'occurred_at')).toBe('event_id');
+  });
+
+  it('drops the wait for late commits when its column is not a time', () => {
+    const mode: SqlMode = {
+      type: 'updatedAt',
+      position: ['occurred_at', 'event_id'],
+      settleSecs: 60,
+    };
+    setPosition(mode, events, 'event_id');
+    expect(mode).toEqual({ type: 'updatedAt', position: ['event_id'] });
+  });
+
+  it('keeps the wait for late commits on another time', () => {
+    const columns = [...events, col('updated_at', 'datetime', true)];
+    const mode: SqlMode = {
+      type: 'updatedAt',
+      position: ['occurred_at', 'event_id'],
+      settleSecs: 60,
+    };
+    setPosition(mode, columns, 'updated_at');
+    expect(mode).toEqual({ type: 'updatedAt', position: ['updated_at'], settleSecs: 60 });
+  });
+
+  it('starts from now when its start value was written for the other kind of column', () => {
+    const mode: SqlMode = {
+      type: 'incrementing',
+      position: ['occurred_at', 'event_id'],
+      start: 'from',
+      startFrom: '2026-10-01T00:00:00Z',
+    };
+    setPosition(mode, events, 'event_id');
+    expect(mode).toEqual({ type: 'incrementing', position: ['event_id'] });
+  });
+
+  it('keeps its start value on a column of the same kind', () => {
+    const columns = [...events, col('seq', 'i64', true)];
+    const mode: SqlMode = {
+      type: 'incrementing',
+      position: ['event_id'],
+      start: 'from',
+      startFrom: 5,
+    };
+    setPosition(mode, columns, 'seq');
+    expect(mode).toEqual({ type: 'incrementing', position: ['seq'], start: 'from', startFrom: 5 });
   });
 });
 

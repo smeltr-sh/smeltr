@@ -378,7 +378,21 @@ cases! {
     a_catch_that_continues_leaves_the_next_catch_its_kinds: r#"a: i64; k: str = null; m: str = null; for (let x of [1]) { try { Object.assign($, json(_raw)) } catch (e: NaN) { k = e.kind; continue; } catch (f: UnparsableField) { m = f.kind; } }"#,
         [r#"{"a": "x", "v": NaN}"#], Rows(&[(r#"{"k": "NaN"}"#, Some(r#"_raw.a is "x", which could not parse as i64 in a"#))]);
     a_typed_catch_binds_the_first_kind_it_names: r#"k: str = null; b: bool = false; try { Object.assign($, json(_raw)) } catch (e: KeyContradiction) { k = e.kind; b = test(e.message, /^_raw\.a contradicts/); }"#,
-        [r#"{"a": 1, "a": 2, "v": NaN}"#], Rows(&[(r#"{"a": 2, "k": "KeyContradiction", "b": true}"#, Some("_raw held a number no f64 holds"))]);
+        [r#"{"a": 1, "a": 2, "v": NaN}"#], Rows(&[(r#"{"k": "KeyContradiction", "b": true}"#, Some("_raw held a number no f64 holds"))]);
+    // With no prior value, `a` stays unwritten on the record the parse fails on.
+    a_failed_parse_writes_no_declared_field: r#"a: i64; try { Object.assign($, json(_raw)) } catch (e) { c = 1; }"#,
+        [r#"{"a": 5,"#], Rows(&[(r#"{"c": 1}"#, None)]);
+    a_failed_parse_merges_no_undeclared_key: r#"try { Object.assign($, json(_raw)) } catch (e) { c = 1; }"#,
+        [r#"{"b": 5,"#, r#"{"b": 5}"#], Rows(&[(r#"{"c": 1}"#, None), (r#"{"b": 5}"#, None)]);
+    a_failed_parse_keeps_a_deleted_key_out: r#"Object.assign($, json(_raw)) s: str = s; delete(b); try { Object.assign($, json(s)) } catch (e) { c = 1; }"#,
+        [r#"{"s": "{\"b\": 5,", "b": 1}"#, r#"{"s": "{\"b\": 5}", "b": 1}"#],
+        Rows(&[(r#"{"s": "{\"b\": 5,", "c": 1}"#, None), (r#"{"s": "{\"b\": 5}", "b": 5}"#, None)]);
+    a_failed_parse_in_a_loop_merges_no_undeclared_key: r#"for (let x of [1]) { try { Object.assign($, json(_raw)) } catch (e) { c = 1; } }"#,
+        [r#"{"b": 5,"#, r#"{"b": 5}"#], Rows(&[(r#"{"c": 1}"#, None), (r#"{"b": 5}"#, None)]);
+    a_failed_parse_in_a_tried_loop_merges_no_undeclared_key: r#"try { for (let x of [1]) { Object.assign($, json(_raw)) } } catch (e) { c = 1; }"#,
+        [r#"{"b": 5,"#, r#"{"b": 5}"#], Rows(&[(r#"{"c": 1}"#, None), (r#"{"b": 5}"#, None)]);
+    a_failed_parse_leaves_a_declared_field_its_prior: r#"a: i64 = 0; try { Object.assign($, json(_raw)) } catch (e) { c = 1; }"#,
+        [r#"{"a": 5,"#, r#"{"a": 5}"#], Rows(&[(r#"{"a": 0, "c": 1}"#, None), (r#"{"a": 5}"#, None)]);
     a_caught_exception_is_not_written: r#"s: str; Object.assign($, json(_raw)) try { n: i64 = parseInt(s); } catch (e) { e.kind = "x"; }"#,
         [r#"{}"#], Error(&["`e.kind`"]);
     a_name_that_shadows_a_caught_exception_is_written: r#"s: str; Object.assign($, json(_raw)) m: i64 = 0; try { n: i64 = parseInt(s); } catch (e) { m = map([1], (e) => { e = e + 1; e })[0]; }"#,

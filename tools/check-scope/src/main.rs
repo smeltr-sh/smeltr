@@ -8,8 +8,8 @@
 //!   its name (`src/io/kafka.rs` picks `kafka_tests`), and the tests whose source names its path. One under
 //!   `src/bin/` picks the binaries' tests and the tests that launch the binary.
 //! - A `tests/` file picks its integration module or its own test target. One the targets share picks all of them.
-//! - The GUI picks its own checks. The site picks its own and the tests that hold it to the engine; a site path the GUI
-//!   or `tools/frontends.json` names runs everything.
+//! - The GUI and its Playwright tests under `tests/gui/` pick the GUI's checks. The site picks its own and the tests
+//!   that hold it to the engine; a site path the GUI or `tools/frontends.json` names runs everything.
 //! - A crate under `tools/` picks its own tests.
 //! - `Cargo.toml`, `Cargo.lock`, `deny.toml`, `build.rs` and `tools/frontends.json` pick every Rust test; the first
 //!   three add `cargo deny`.
@@ -295,7 +295,7 @@ impl Tree {
             why(plan, "the citation checks");
             return true;
         }
-        if path.starts_with("gui-frontend/") {
+        if path.starts_with("gui-frontend/") || path.starts_with("tests/gui/") {
             plan.frontend = true;
             let mut readers = self.readers(path);
             if self.site_importers.contains(path) {
@@ -698,6 +698,12 @@ mod tests {
         assert!(p.frontend && !p.all);
         assert!(p.tests.contains("binary_id(=smeltr) & test(/^ops::stdfuncs::/)"));
         assert!(plan(&["gui-frontend/src/App.svelte"]).tests.is_empty());
+    }
+
+    #[test]
+    fn the_guis_own_tests_pick_the_guis_checks() {
+        let p = plan(&["tests/gui/moves/journey.ts"]);
+        assert!(p.frontend && !p.all);
     }
 
     #[test]
