@@ -73,7 +73,7 @@ const PROVIDER_LIFE: Duration = Duration::from_secs(60 * 60);
 const FAILURE_LIFE: Duration = Duration::from_secs(10);
 
 /// The provider this leader is configured for.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Settings {
     pub enabled: bool,
     pub issuer: String,

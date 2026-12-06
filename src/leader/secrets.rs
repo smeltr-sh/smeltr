@@ -19,7 +19,7 @@ use crate::disk::{self, Readers, write_whole};
 
 /// A secret's value in memory, in the clear. Its `Debug` prints none of the value, so a log line or a panic
 /// message that carries a `Secret` does not carry the secret. [`Secret::expose`] reads the value.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct Secret(String);
 
 impl Secret {
