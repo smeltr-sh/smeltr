@@ -887,7 +887,7 @@ pub struct S3Access {
 }
 
 impl S3Access {
-    /// The access key requests are signed with, or that assumes the role through STS.
+    /// The access key the requests are signed with, or with which the role is assumed through STS.
     pub fn access_key(&self) -> Option<&AccessKey> {
         match &self.sign_in {
             AwsSignIn::Key(key) => Some(key),
@@ -899,7 +899,7 @@ impl S3Access {
         }
     }
 
-    /// The role assumed, if one is.
+    /// The role assumed, if the sign-in names one.
     pub fn role(&self) -> Option<&AssumedRole> {
         match &self.sign_in {
             AwsSignIn::Role(role) => Some(role),
