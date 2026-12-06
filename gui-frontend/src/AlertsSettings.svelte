@@ -71,11 +71,12 @@
     replacingPassword = false;
   }
 
-  /** Puts what `saved`'s save answered on its form. The other form keeps what was typed in it, still unsaved. */
-  function answer(result: AlertSettingsResult, saved: Baseline<AlertSettingsDto>): boolean {
+  /** Takes the leader's answer to a save of `baseline`'s form as what that form has saved. The other form keeps what
+   * was typed in it, unsaved. */
+  function answer(result: AlertSettingsResult, baseline: Baseline<AlertSettingsDto>): boolean {
     if (!result.ok || !result.settings) return false;
-    saved.adopt(result.settings);
-    const other = saved === mailForm ? ticksForm : mailForm;
+    baseline.adopt(result.settings);
+    const other = baseline === mailForm ? ticksForm : mailForm;
     other.settled(result.settings, other.saved);
     return true;
   }

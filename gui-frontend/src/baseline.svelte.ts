@@ -15,7 +15,7 @@ export class Baseline<T> {
   loadFailed = $state(false);
   /** What `text` rendered when `value` went on screen. */
   saved = $state('');
-  /** The form as it would be saved. */
+  /** What `text` renders of the form now. */
   text = $derived.by(() => this.#text());
   /** Whether the form is dirty: never while loading or after a failed load. */
   isDirty = $derived.by(() => !this.loading && !this.loadFailed && this.text !== this.saved);
@@ -38,8 +38,8 @@ export class Baseline<T> {
     this.settled(value, this.#text());
   }
 
-  /** Takes `value` as what is saved, and `text` as the form's text for it, leaving the form as it is: what was typed
-   * while a save was under way stays on screen, and stays unsaved. */
+  /** Takes `value` as what is saved, and `text` as what the form rendered for it, and leaves the form as it is: what
+   * was typed while a save was under way stays on the form, unsaved. */
   settled(value: T, text: string): void {
     this.value = value;
     this.saved = text;

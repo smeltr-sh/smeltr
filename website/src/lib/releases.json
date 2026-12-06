@@ -352,6 +352,10 @@
           {
             "text": "On the Secrets page, New value now points every reference at the new value. Before, it stored the value and pointed nothing at it when a group held a syslog receiver saved by 1.2 or earlier, or an HTTP receiver or HTTP API source saved by 1.3 or earlier with `records` or `recordsAt` set. It showed “Stored, but nothing was pointed at it” and that the file does not load.",
             "prs": [1324]
+          },
+          {
+            "text": "In Admin › System › Alerts, saving the Mail server or What each channel gets panel keeps the other panel's unsaved changes. Before, either save discarded them.",
+            "prs": [1332]
           }
         ]
       },
