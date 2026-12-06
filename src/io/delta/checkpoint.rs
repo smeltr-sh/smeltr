@@ -40,7 +40,7 @@ use serde_json::{Map, Value, json};
 use tokio_util::bytes::{Buf, Bytes};
 
 use super::log::{
-    Action, Checkpoint, DeletionVector, Entry, FileAction, Log, Metadata, Name, Snapshot, commit_name, file_key,
+    Action, Checkpoint, DeletionVector, Entry, FileAction, Log, Metadata, Name, Snapshot, each_since, file_key,
     last_checkpoint, now_ms,
 };
 
@@ -81,15 +81,14 @@ pub(crate) fn write(log: &Log, snapshot: &Snapshot) -> Result<Checkpoint, String
         Ok(retention) => now.saturating_sub(retention.unwrap_or(7 * DAY_MS)),
         Err(_) => i64::MIN,
     };
-    let mut held = log.grant();
-    let rebuilt;
-    let touched = match snapshot.since.spilled {
-        true => {
-            rebuilt = super::log::touched(log, snapshot, &mut held)?;
-            &rebuilt
+    let (mut touched, mut held, mut at) = (HashMap::new(), log.grant(), 0);
+    each_since(log, snapshot, |f, ours| {
+        if !ours && touched.insert(f.key.clone(), at).is_none() {
+            held.hold(held.bytes() + f.key.len() + size_of::<(String, usize)>())?;
         }
-        false => &snapshot.since.touched,
-    };
+        at += 1;
+        Ok(())
+    })?;
     let keep = Keep {
         touched,
         expired_before,
@@ -167,14 +166,14 @@ pub(crate) fn write(log: &Log, snapshot: &Snapshot) -> Result<Checkpoint, String
 }
 
 /// Which earlier file actions a checkpoint keeps.
-struct Keep<'a> {
+struct Keep {
     /// Keys acted on since the last checkpoint by a writer not this one, each with the place of its last action.
-    touched: &'a HashMap<String, usize>,
+    touched: HashMap<String, usize>,
     /// A remove of a file deleted before this, in milliseconds since the epoch, has expired.
     expired_before: i64,
 }
 
-impl Keep<'_> {
+impl Keep {
     /// Whether a file action of `key`, a remove of a file deleted at `deleted`, stays. `at` is its place among the
     /// actions since the last checkpoint, or None when it is in the checkpoint, before all of them.
     fn keeps(&self, key: &str, deleted: Option<i64>, at: Option<usize>) -> bool {
@@ -406,39 +405,17 @@ fn checkpoint_schema() -> Arc<ArrowSchema> {
 
 /// The file actions of the commits since the last checkpoint.
 fn write_since(log: &Log, snapshot: &Snapshot, keep: &Keep, out: &mut Out) -> Result<(), String> {
-    let since = &snapshot.since;
-    let mut rows = Rows::default();
-    let mut at = 0usize;
-    let mut take = |f: &FileAction, rows: &mut Rows| -> Result<(), String> {
-        let place = at;
-        at += 1;
-        if keep.keeps(&f.key, f.deleted, Some(place)) {
+    let (mut rows, mut at) = (Rows::default(), 0);
+    each_since(log, snapshot, |f, _| {
+        if keep.keeps(&f.key, f.deleted, Some(at)) {
             rows.push_file(f)?;
             if rows.len() == ROWS_PER_BATCH {
                 out.write(&rows.take()?)?;
             }
         }
+        at += 1;
         Ok(())
-    };
-    if since.spilled {
-        let first = snapshot.checkpoint.as_ref().map_or(0, |c| c.version + 1);
-        for version in first..=snapshot.version {
-            let found = log.lines(&commit_name(version), |text| match Action::parse(text)? {
-                Action::File(f) => take(&f, &mut rows),
-                _ => Ok(()),
-            })?;
-            if !found {
-                return Err(format!(
-                    "commit {version} is gone, and the checkpoint at {} needs it",
-                    snapshot.version
-                ));
-            }
-        }
-    } else {
-        for f in &since.actions {
-            take(f, &mut rows)?;
-        }
-    }
+    })?;
     out.write(&rows.take()?)
 }
 
@@ -926,6 +903,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::io::delta::log::commit_name;
     use crate::io::objects::runtime;
 
     const ME: &str = "me";
@@ -1228,7 +1206,7 @@ mod tests {
         assert_eq!(reloaded.metadata, snapshot.metadata);
         assert_eq!(reloaded.txns, snapshot.txns);
         assert_eq!(reloaded.domains, snapshot.domains);
-        assert_eq!(reloaded.since.count, 0);
+        assert!(reloaded.since.actions.is_empty());
     }
 
     #[test]
@@ -1350,7 +1328,6 @@ mod tests {
         let mut spilled = load(&log);
         spilled.since.spilled = true;
         spilled.since.actions.clear();
-        spilled.since.touched.clear();
 
         let from_held = write(&log, &held).unwrap();
         let held_rows = file_rows(&log, &from_held);
@@ -1492,7 +1469,7 @@ mod tests {
 
         assert!(mine.rebase(&log).unwrap());
         assert_eq!(mine.checkpoint.as_ref().unwrap().files[0].name, theirs.files[0].name);
-        assert_eq!((mine.version, mine.since.count), (2, 1));
+        assert_eq!((mine.version, mine.since.actions.len()), (2, 1));
         let mut same = load(&log);
         write(&log, &mine).unwrap();
         assert!(!same.rebase(&log).unwrap());

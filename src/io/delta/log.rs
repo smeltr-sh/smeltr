@@ -5,7 +5,7 @@
 //! the commits since the last checkpoint, which the next checkpoint writes after the last checkpoint's.
 
 use crate::core::time::millis;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -572,18 +572,13 @@ pub(crate) struct Checkpoint {
 /// The file actions of the commits since the last checkpoint, in commit order.
 #[derive(Debug)]
 pub(crate) struct Since {
-    /// Every action, unless `spilled`.
-    pub(crate) actions: Vec<FileAction>,
-    /// Counts `actions` and `touched`.
+    /// Every action, with whether this writer's commit made it, unless `spilled`.
+    pub(crate) actions: Vec<(FileAction, bool)>,
+    /// Counts `actions`.
     held: MemoryGrant,
-    /// They were more than [`MAX_HELD_BYTES`] or the destination's memory could hold, so `actions` and `touched` were
-    /// let go, and the next checkpoint reads them from the commits again.
+    /// They were more than [`MAX_HELD_BYTES`] or the destination's memory could hold, so they were let go, and the
+    /// next checkpoint reads them from the commits again.
     pub(crate) spilled: bool,
-    /// How many there are.
-    pub(crate) count: usize,
-    /// Unless `spilled`, for each key a commit not this writer's acted on, the place in order of its last action. Every
-    /// earlier action on the key, here or in a checkpoint, has lost to that one.
-    pub(crate) touched: HashMap<String, usize>,
 }
 
 impl Since {
@@ -593,29 +588,18 @@ impl Since {
             actions: Vec::new(),
             held: log.grant(),
             spilled: false,
-            count: 0,
-            touched: HashMap::new(),
         }
     }
 
     /// Takes one commit's file actions. `ours` when this writer made the commit: then each adds a file of its own, new
     /// to the table, and no earlier action is touched.
     fn take(&mut self, actions: Vec<FileAction>, ours: bool) {
-        let start = self.count;
-        self.count += actions.len();
         if self.spilled {
             return;
         }
-        let mut bytes = if ours {
-            0
-        } else {
-            touch(&mut self.touched, &actions, start)
-        };
-        for action in actions {
-            bytes += action.json.get().len() + size_of::<FileAction>();
-            self.actions.push(action);
-        }
-        let held = self.held.bytes() + bytes;
+        let each = |a: &FileAction| a.key.len() + a.json.get().len() + size_of::<(FileAction, bool)>();
+        let held = self.held.bytes() + actions.iter().map(each).sum::<usize>();
+        self.actions.extend(actions.into_iter().map(|a| (a, ours)));
         if held > MAX_HELD_BYTES || self.held.hold(held).is_err() {
             self.spilled = true;
             self.let_go();
@@ -625,32 +609,20 @@ impl Since {
     /// Lets go of what it holds.
     fn let_go(&mut self) {
         self.actions = Vec::new();
-        self.touched = HashMap::new();
         drop(self.held.split(self.held.bytes()));
     }
 }
 
-/// Notes in `touched` that `actions`, the first at place `start` in order, are the last on their keys. Gives the bytes
-/// the keys new to it hold.
-fn touch(touched: &mut HashMap<String, usize>, actions: &[FileAction], start: usize) -> usize {
-    let mut bytes = 0;
-    for (i, action) in actions.iter().enumerate() {
-        if touched.insert(action.key.clone(), start + i).is_none() {
-            bytes += action.key.len() + size_of::<(String, usize)>();
-        }
-    }
-    bytes
-}
-
-/// `snapshot.since.touched`, read from the commits since its checkpoint again, for a snapshot whose `since` was
-/// spilled. `held` counts it.
-pub(crate) fn touched(
+/// Gives `each` every file action since `snapshot`'s checkpoint, in commit order, with whether this writer's commit
+/// made it: from `snapshot.since`, or from the commits read again when it spilled.
+pub(crate) fn each_since(
     log: &Log,
     snapshot: &Snapshot,
-    held: &mut MemoryGrant,
-) -> Result<HashMap<String, usize>, String> {
-    let mut touched = HashMap::new();
-    let mut count = 0;
+    mut each: impl FnMut(&FileAction, bool) -> Result<(), String>,
+) -> Result<(), String> {
+    if !snapshot.since.spilled {
+        return snapshot.since.actions.iter().try_for_each(|(f, ours)| each(f, *ours));
+    }
     for version in snapshot.checkpoint.as_ref().map_or(0, |c| c.version + 1)..=snapshot.version {
         let (mut state, mut actions) = (State::default(), Vec::new());
         let apply = |line: &str| state.apply(Action::parse(line)?, &mut actions, &snapshot.app_id);
@@ -660,13 +632,9 @@ pub(crate) fn touched(
                 snapshot.version
             ));
         }
-        if !state.ours {
-            let bytes = touch(&mut touched, &actions, count);
-            held.hold(held.bytes() + bytes)?;
-        }
-        count += actions.len();
+        actions.iter().try_for_each(|f| each(f, state.ours))?;
     }
-    Ok(touched)
+    Ok(())
 }
 
 /// The table at one version, but for its file list.
@@ -860,7 +828,7 @@ impl Snapshot {
     pub(crate) fn checkpointed(&mut self, checkpoint: Checkpoint) {
         self.checkpoint = Some(checkpoint);
         self.since.let_go();
-        (self.since.spilled, self.since.count) = (false, 0);
+        self.since.spilled = false;
     }
 
     /// Reads the table again from the newest checkpoint in the log before this version, when another writer wrote
@@ -1151,8 +1119,8 @@ mod tests {
 
         since.take(vec![action], false);
 
-        assert!(since.spilled && since.actions.is_empty() && since.touched.is_empty());
-        assert_eq!((since.count, account.held()), (1, 0));
+        assert!(since.spilled && since.actions.is_empty());
+        assert_eq!(account.held(), 0);
     }
 
     #[test]
@@ -1390,7 +1358,7 @@ mod tests {
         assert_eq!(s.protocol.min_reader_version, 4);
         assert_eq!(s.metadata.id, "second");
         assert!(s.checkpoint.is_none());
-        assert_eq!(s.since.count, 1);
+        assert_eq!(s.since.actions.len(), 1);
     }
 
     #[test]
@@ -1488,8 +1456,8 @@ mod tests {
         assert_eq!(s.our_version(), Some(7));
         assert_eq!(s.txns["other"].version, 1);
         // The checkpoint's own add is not among the commits since it.
-        assert_eq!(s.since.count, 1);
-        assert_eq!(s.since.actions[0].key, "x");
+        assert_eq!(s.since.actions.len(), 1);
+        assert_eq!(s.since.actions[0].0.key, "x");
     }
 
     #[test]
@@ -1529,7 +1497,7 @@ mod tests {
         v2_checkpoint(&log, 5);
         let s = load(&log);
         assert_eq!(s.version, 5);
-        assert_eq!(s.since.count, 0);
+        assert!(s.since.actions.is_empty());
     }
 
     #[test]
@@ -1541,19 +1509,30 @@ mod tests {
     }
 
     #[test]
-    fn our_commits_touch_nothing_and_others_touch_their_keys_at_their_last_position() {
+    fn since_holds_each_file_action_with_whether_this_writer_made_it() {
         let log = new_log();
         commit(&log, 0, &[protocol(3), metadata("m"), add("mine0"), txn(APP, 1)]);
         commit(&log, 1, &[add("a"), remove("b")]);
         commit(&log, 2, &[txn(APP, 2), add("mine2")]);
         commit(&log, 3, &[remove("a"), txn("other", 1)]);
         let s = load(&log);
-        assert_eq!(s.since.count, 5);
-        assert_eq!(s.since.actions.len(), 5);
         assert!(!s.since.spilled);
-        let mut touched: Vec<_> = s.since.touched.iter().map(|(k, v)| (k.as_str(), *v)).collect();
-        touched.sort();
-        assert_eq!(touched, [("a", 4), ("b", 2)]);
+        let since: Vec<_> = s
+            .since
+            .actions
+            .iter()
+            .map(|(f, ours)| (f.key.as_str(), *ours))
+            .collect();
+        assert_eq!(
+            since,
+            [
+                ("mine0", true),
+                ("a", false),
+                ("b", false),
+                ("mine2", true),
+                ("a", false)
+            ]
+        );
         assert_eq!(s.our_version(), Some(2));
     }
 
@@ -1570,7 +1549,7 @@ mod tests {
         assert_eq!(s.version, 2);
         assert_eq!(s.metadata.id, "later");
         assert!(s.domains.contains_key("d"));
-        assert_eq!(s.since.touched.get("a"), Some(&0));
+        assert_eq!(s.since.actions[0].0.key, "a");
     }
 
     #[test]
@@ -1596,7 +1575,7 @@ mod tests {
         assert_eq!(s.our_version(), Some(3));
         assert_eq!(s.metadata.id, "new");
         assert!(s.domains.contains_key("d"));
-        assert_eq!(s.since.count, 1);
-        assert!(s.since.touched.is_empty());
+        assert_eq!(s.since.actions.len(), 1);
+        assert!(s.since.actions[0].1);
     }
 }
