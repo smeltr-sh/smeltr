@@ -133,8 +133,9 @@ fn check<C: Fuzzed>(case: &C, json: &str) -> Result<Verdict, String> {
     }
 }
 
-/// A step leaves a current item as it is, and an accepted item is current. Every item is checked because `shared/`
-/// names no version, so it takes every step each time it is read.
+/// Err when an upgrade step changes `item`: a step leaves a current item as it is, and an accepted item is current.
+/// `shared/` names no version, so its items take every step each time they are read: a step that changed a current
+/// item would change it on every read.
 fn unchanged_by_every_step<C: Fuzzed>(item: &Value) -> Result<(), String> {
     let mut upgraded = [item.clone()];
     super::upgrade::array(&format!("{}.json", C::SECTION), 0, &mut upgraded);
