@@ -1971,7 +1971,7 @@ async fn enroll(State(state): State<AppState>, Json(req): Json<EnrollRequest>) -
                 .to_string(),
         );
     };
-    let code_hash = auth::hash_secret(&code.secret);
+    let code_hash = auth::hash_secret(code.secret.expose());
     let token = auth::generate_secret();
     let token_hash = auth::hash_secret(&token);
     // Kept for the rollback below, which may only take back the row this call created.
@@ -3199,26 +3199,29 @@ fn point_secret_references(
     let mut groups = Vec::new();
     let mut references = 0;
     for prefix in bundles {
+        let raw = crate::config_file::read_raw_from(&mut tree::TreeFiles::new(&repo, &parent, &prefix));
+        // The files edited must load, and so must the manifest, which names the version they are brought up from.
+        if let Some((path, error)) = raw
+            .unreadable
+            .iter()
+            .find(|(path, _)| ["system.json", "sources.json", "destinations.json"].contains(&path.as_str()))
+        {
+            return Err(Refusal::internal(format!(
+                "{prefix}/{path} does not load, so it cannot be edited: {error}"
+            )));
+        }
+        let mut file = raw.file;
         let mut moved_here = 0;
-        for (file, moved) in [
-            repoint_array::<crate::config_file::SourceDto>(&repo, &parent, &prefix, "sources.json", name, version)
-                .map_err(Refusal::internal)?,
-            repoint_array::<crate::config_file::DestinationDto>(
-                &repo,
-                &parent,
-                &prefix,
-                "destinations.json",
-                name,
-                version,
-            )
-            .map_err(Refusal::internal)?,
+        for (edit, moved) in [
+            repointed(&prefix, "sources.json", &mut file.sources, name, version),
+            repointed(&prefix, "destinations.json", &mut file.destinations, name, version),
         ]
         .into_iter()
         .flatten()
         {
             moved_here += moved;
-            files.push(file.path.clone());
-            edits.push(file);
+            files.push(edit.path.clone());
+            edits.push(edit);
         }
         if moved_here > 0 {
             references += moved_here;
@@ -3257,41 +3260,26 @@ fn point_secret_references(
     }
 }
 
-/// One bundle file rewritten, or `None` when it holds no reference that moved. The file is re-serialized from the
-/// DTOs it was parsed into, so nothing else in it moves.
-fn repoint_array<T>(
-    repo: &std::path::Path,
-    commit: &str,
+/// Points each of `items`' references to the secret `name` at `version`, in place. Returns the edit that writes them
+/// to `{prefix}/{file}` and how many moved; `None` where none moved, so the file keeps its bytes.
+fn repointed<T: serde::Serialize + PointsAtSecret>(
     prefix: &str,
     file: &str,
+    items: &mut [T],
     name: &str,
     version: i64,
-) -> Result<Option<(git::FileEdit, usize)>, String>
-where
-    T: serde::de::DeserializeOwned + serde::Serialize + PointsAtSecret,
-{
-    let path = format!("{prefix}/{file}");
-    let Some(bytes) = git::read_blobs(repo, commit, std::slice::from_ref(&path))
-        .map_err(|e| e.to_string())?
-        .pop()
-        .flatten()
-    else {
-        return Ok(None);
-    };
-    let mut items: Vec<T> =
-        serde_json::from_slice(&bytes).map_err(|e| format!("{path} does not load, so it cannot be edited: {e}"))?;
+) -> Option<(git::FileEdit, usize)> {
     let moved: usize = items.iter_mut().map(|i| i.point_secret_at(name, version)).sum();
-    if moved == 0 {
-        return Ok(None);
-    }
-    let content = serde_json::to_vec_pretty(&items).map_err(|e| format!("{path}: {e}"))?;
-    Ok(Some((
-        git::FileEdit {
-            path,
-            content: Some(content),
-        },
-        moved,
-    )))
+    (moved > 0).then(|| {
+        let content = serde_json::to_vec_pretty(items).expect("a config_file DTO always serializes");
+        (
+            git::FileEdit {
+                path: format!("{prefix}/{file}"),
+                content: Some(content),
+            },
+            moved,
+        )
+    })
 }
 
 /// What every bundle array has in common: somewhere inside, a credential names a secret at a version.
@@ -3492,15 +3480,20 @@ async fn forget_secret_version(
     }
 }
 
-/// A roster row. Never carries the token hash.
+/// A roster row: the worker, where it stands, and its threads. Never carries the token hash.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkerOut {
     pub worker_id: String,
     pub revoked: bool,
-    /// `permanent` or `ephemeral`: what its being gone means, from the enrollment code that brought it in.
-    pub kind: String,
-    /// What it can be asked now: empty unless it is heartbeating to this leader.
+    /// `permanent` or `ephemeral`: what its being gone means, from the enrollment code that brought it in. Absent for
+    /// a worker heartbeating with no roster entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    pub(crate) status: registry::WorkerStatus,
+    /// Its threads in the groups the caller views, by thread id.
+    pub(crate) threads: Vec<ThreadHealth>,
+    /// What it can be asked now: empty unless it is online.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     accepts: Vec<crate::heartbeat::DirectiveAction>,
     /// What it has been asked and has not yet taken.
@@ -3508,63 +3501,69 @@ pub struct WorkerOut {
     asked: Option<crate::heartbeat::DirectiveAction>,
 }
 
-impl From<store::WorkerCredentialRecord> for WorkerOut {
-    fn from(c: store::WorkerCredentialRecord) -> WorkerOut {
-        WorkerOut {
-            worker_id: c.worker_id,
-            revoked: c.revoked,
-            kind: c.kind.as_str().to_string(),
-            accepts: Vec::new(),
-            asked: None,
-        }
-    }
-}
-
 /// What `GET /api/workers` serves: every worker that has ever enrolled, heartbeating or not, less the ephemeral
-/// workers gone long enough to be forgotten. A store error is returned, not an empty list.
-async fn worker_credentials_snapshot(state: &AppState) -> Result<Vec<WorkerOut>, StoreError> {
+/// workers silent past `workers.ephemeral_forget_after_seconds` and so forgotten, and every worker heartbeating
+/// without a roster entry. A worker is the
+/// caller's when one of its threads heartbeats in a group they view; one that has never heartbeated has named no
+/// group, and only an administrator sees it. A store error is returned, not an empty list.
+async fn worker_list(state: &AppState, access: &access::Access) -> Result<WorkerList, StoreError> {
     let creds = run_store(state.store.clone(), |s| s.list_worker_credentials()).await?;
-    Ok(creds
+    let health = health_snapshot(state, access);
+    let mut roster: std::collections::BTreeMap<String, Option<store::WorkerCredentialRecord>> =
+        creds.into_iter().map(|c| (c.worker_id.clone(), Some(c))).collect();
+    let mut threads_of: std::collections::HashMap<String, Vec<ThreadHealth>> = std::collections::HashMap::new();
+    for t in health.threads {
+        roster.entry(t.worker_id.clone()).or_default();
+        threads_of.entry(t.worker_id.clone()).or_default().push(t);
+    }
+    let workers = roster
         .into_iter()
-        .map(|c| {
-            let id = c.worker_id.clone();
-            let heartbeating = state.registry.heartbeating(&id, heartbeat_window());
-            WorkerOut {
-                accepts: if heartbeating {
-                    state.directives.accepts(&id)
+        .filter_map(|(worker_id, credential)| {
+            let mut threads = threads_of.remove(&worker_id).unwrap_or_default();
+            if threads.is_empty() && !access.is_administrator() {
+                return None;
+            }
+            threads.sort_by(|a, b| a.report.thread_id.cmp(&b.report.thread_id));
+            let revoked = credential.as_ref().is_some_and(|c| c.revoked);
+            let freshest = threads.iter().min_by_key(|t| t.last_seen_millis_ago);
+            let status = registry::WorkerStatus::of(revoked, freshest, heartbeat_window());
+            Some(WorkerOut {
+                accepts: if status == registry::WorkerStatus::Online {
+                    state.directives.accepts(&worker_id)
                 } else {
                     Vec::new()
                 },
-                asked: state.directives.pending(&id),
-                ..WorkerOut::from(c)
-            }
+                asked: state.directives.pending(&worker_id),
+                kind: credential.map(|c| c.kind.as_str().to_string()),
+                revoked,
+                status,
+                threads,
+                worker_id,
+            })
         })
-        .collect())
+        .collect();
+    Ok(WorkerList {
+        workers,
+        silent_after_ms: heartbeat_window().as_millis() as u64,
+    })
 }
 
-/// The roster of the workers `access` may see. A worker is the caller's when one of its threads heartbeats in a
-/// group they view; one that has never heartbeated has named no group, and only an administrator sees it.
 async fn list_workers(
     State(state): State<AppState>,
     Extension(access): Extension<access::Access>,
 ) -> Result<Envelope<WorkerList>, Refusal> {
-    let mut workers = worker_credentials_snapshot(&state)
+    worker_list(&state, &access)
         .await
-        .map_err(|e| Refusal::internal(e.to_string()))?;
-    if !access.is_administrator() {
-        let theirs: std::collections::HashSet<String> = health_snapshot(&state, &access)
-            .threads
-            .into_iter()
-            .map(|t| t.worker_id)
-            .collect();
-        workers.retain(|w| theirs.contains(&w.worker_id));
-    }
-    Ok(Envelope::ok(WorkerList { workers }))
+        .map(Envelope::ok)
+        .map_err(|e| Refusal::internal(e.to_string()))
 }
 
 #[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 struct WorkerList {
     workers: Vec<WorkerOut>,
+    /// How long a worker may go without a heartbeat before it is silent: the window `workerSilent` is raised on.
+    silent_after_ms: u64,
 }
 
 /// The worker a presented token was issued to, put on the request by [`require_worker_auth`].
@@ -4759,6 +4758,96 @@ mod secrets_delivery_tests {
         assert!(change.title.contains("version 2"), "kept its title: {}", change.title);
     }
 
+    /// `main` gains `edits` on top of what [`state`] deployed.
+    fn commit_to_main(state: &AppState, edits: &[(&str, &str)]) {
+        let repo = git::repo_path(&state.data_dir);
+        let parent = git::main_head(&repo).unwrap();
+        let edits: Vec<git::FileEdit> = edits
+            .iter()
+            .map(|(path, content)| git::FileEdit {
+                path: path.to_string(),
+                content: Some(content.as_bytes().to_vec()),
+            })
+            .collect();
+        git::commit_edits(
+            &repo,
+            git::MAIN_BRANCH,
+            &parent,
+            Some(&parent),
+            &edits,
+            "older files",
+            &store::Actor::system(),
+        )
+        .unwrap();
+    }
+
+    /// Files written at an older version are read through that version's upgrade steps, so a key a step removed
+    /// fails no parse. A file that names the secret is rewritten as this build writes it; one that does not keeps its
+    /// bytes, and the group still loads under the manifest's old version.
+    #[tokio::test]
+    async fn pointing_reads_files_written_at_an_older_version() {
+        let state = state("point-older");
+        state.store.add_secret_version("es-auth", "ApiKey def", None).unwrap();
+        let syslog = r#"[{"id":"fw","type":"syslogReceiver","port":6514,"allowFrom":["10.0.0.0/8"]}]"#;
+        commit_to_main(
+            &state,
+            &[
+                (
+                    "shared/sources.json",
+                    r#"[{"id":"api","type":"httpApi","url":"https://api.example.com/events","records":"array","recordsAt":"/data"}]"#,
+                ),
+                ("groups/old/system.json", r#"{"version":1}"#),
+                ("groups/old/sources.json", syslog),
+                ("groups/old/destinations.json", &destinations(1)),
+            ],
+        );
+
+        let out = point(&state, "es-auth", 2, "rotate-es").await;
+        assert!(out.succeeded(), "{:?}", out.errors);
+        assert_eq!(
+            out.files,
+            vec![
+                "groups/g/destinations.json".to_string(),
+                "groups/old/destinations.json".to_string()
+            ]
+        );
+
+        let repo = git::repo_path(&state.data_dir);
+        let tip = git::branch_tip(&repo, "rotate-es").unwrap();
+        let untouched = git::read_blobs(
+            &repo,
+            &tip,
+            &["shared/sources.json".to_string(), "groups/old/sources.json".to_string()],
+        )
+        .unwrap();
+        assert!(
+            String::from_utf8(untouched[0].clone().unwrap())
+                .unwrap()
+                .contains(r#""recordsAt":"/data""#)
+        );
+        assert_eq!(untouched[1].as_deref(), Some(syslog.as_bytes()));
+        let loaded = tree::load_group_at(&repo, &tip, "old");
+        assert!(loaded.is_ok(), "{:?}", loaded.err());
+    }
+
+    /// A file that does not load cannot be rewritten without losing what is in it, so pointing refuses, names it
+    /// and writes nothing.
+    #[tokio::test]
+    async fn pointing_refuses_a_file_that_does_not_load() {
+        let state = state("point-unreadable");
+        state.store.add_secret_version("es-auth", "ApiKey def", None).unwrap();
+        commit_to_main(&state, &[("groups/old/sources.json", "[{")]);
+
+        let out = point(&state, "es-auth", 2, "rotate-es").await;
+        assert!(!out.succeeded());
+        assert!(
+            out.errors[0].message.contains("groups/old/sources.json does not load"),
+            "{:?}",
+            out.errors
+        );
+        assert!(git::branch_tip(&git::repo_path(&state.data_dir), "rotate-es").is_none());
+    }
+
     /// Retention keeps the newest few. The second clause is the one that matters: a version the fleet is running
     /// is kept whatever the count says, or the next redeploy of a bundle nobody touched would find a credential
     /// the leader cannot produce.
@@ -5054,6 +5143,45 @@ mod warnings_endpoint_tests {
         assert_eq!(ids(access::Access::Administrator).await, ["w-new", "w-pay", "w-search"]);
     }
 
+    /// Each worker comes with its own threads and where it stands, and a worker heartbeating with no roster entry is
+    /// listed too.
+    #[tokio::test]
+    async fn the_roster_says_where_each_worker_stands_with_its_threads() {
+        let state = state("roster-status");
+        for worker in ["w-on", "w-new", "w-gone"] {
+            run_store(state.store.clone(), move |s| {
+                s.store_worker_credential(worker, &format!("hash-{worker}"))
+            })
+            .await
+            .unwrap();
+        }
+        run_store(state.store.clone(), |s| s.revoke_worker_credential("w-gone", None))
+            .await
+            .unwrap();
+        heard_from(&state, "w-on", "g");
+        heard_from(&state, "w-gone", "g");
+        heard_from(&state, "w-unlisted", "g");
+
+        let workers = worker_list(&state, &access::Access::Administrator)
+            .await
+            .unwrap()
+            .workers;
+        let seen: Vec<_> = workers
+            .iter()
+            .map(|w| (w.worker_id.as_str(), w.status, w.kind.as_deref(), w.threads.len()))
+            .collect();
+        use registry::WorkerStatus::*;
+        assert_eq!(
+            seen,
+            [
+                ("w-gone", Revoked, Some("permanent"), 1),
+                ("w-new", NeverHeartbeated, Some("permanent"), 0),
+                ("w-on", Online, Some("permanent"), 1),
+                ("w-unlisted", Online, None, 1),
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn a_healthy_registry_and_roster_serve_no_warnings() {
         let state = state("healthy");
@@ -5121,7 +5249,10 @@ mod warnings_endpoint_tests {
         .unwrap();
 
         housekeeping::tick(&state, warnings::now_millis()).await;
-        let roster = worker_credentials_snapshot(&state).await.unwrap();
+        let roster = worker_list(&state, &access::Access::Administrator)
+            .await
+            .unwrap()
+            .workers;
         assert!(
             roster.is_empty(),
             "{:?}",

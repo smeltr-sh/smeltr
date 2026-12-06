@@ -103,7 +103,7 @@ fn holds_what_it_is_counted_at(destination: impl Fn(&str) -> String, row: impl F
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([("hec".to_string(), 1, "token".to_string())]);
     let d =
-        smeltr::io::build_destination(destination, crate::harness::tick::QUEUE_BYTES, metrics, &secrets, None).unwrap();
+        smeltr::io::build_destination(destination, &crate::harness::queue_account(), metrics, &secrets, None).unwrap();
     let mut seed = 0x9e37_79b9_7f4a_7c15;
     let mut rows = Vec::new();
     let mut bytes = 0;
@@ -143,7 +143,7 @@ fn holds_what_it_is_counted_at(destination: impl Fn(&str) -> String, row: impl F
     let copies = d
         .sending_cost()
         .expect("a destination that sends requests counts their copies")(&rows);
-    let counted = smeltr::worker::sender_bytes(destination) + copies / SENDERS;
+    let counted = smeltr::worker::SENDER_BYTES + copies / SENDERS;
     println!("each sender held {} MiB, counted at {} MiB", each >> 20, counted >> 20);
     assert!(
         each <= counted,
@@ -214,6 +214,15 @@ fn an_elasticsearch_sender() {
 fn an_elasticsearch_sender_of_small_documents() {
     holds_what_it_is_counted_at(
         |u| sized(u, "elasticsearch", r#","defaultIndex":"i""#),
+        |s| format!(r#"{{"m":"{}"}}"#, noise(8, s)),
+    );
+}
+
+/// Under a long index, each small document's action line is most of what it holds.
+#[test]
+fn an_elasticsearch_sender_of_small_documents_under_a_long_index() {
+    holds_what_it_is_counted_at(
+        |u| sized(u, "elasticsearch", r#","defaultIndex":"logs-application-2026.12.06""#),
         |s| format!(r#"{{"m":"{}"}}"#, noise(8, s)),
     );
 }

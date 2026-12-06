@@ -530,9 +530,8 @@ fn lookup_files_changed(
         .lookup_tables
         .iter()
         .filter(|t| {
-            let path = match &t.source {
-                config_file::LookupSourceDto::Csv { path, .. } | config_file::LookupSourceDto::Mmdb { path } => path,
-                config_file::LookupSourceDto::Inline { .. } => return false,
+            let Some(path) = t.source.file() else {
+                return false;
             };
             match shared_ids.contains(t.id.as_str()) {
                 true => file_differs(&mut shared_before, &mut shared_after, path),
@@ -934,7 +933,7 @@ mod tests {
                 id: "geo".to_string(),
                 fields: Vec::new(),
                 source: LookupSourceDto::Csv {
-                    path: "lookups/geo.csv".to_string(),
+                    path: Some("lookups/geo.csv".to_string().try_into().unwrap()),
                     delimiter: delimiter.to_string(),
                 },
             }],
@@ -1050,7 +1049,7 @@ mod tests {
                 id: "geo".to_string(),
                 fields: Vec::new(),
                 source: LookupSourceDto::Csv {
-                    path: "lookups/geo.csv".to_string(),
+                    path: Some("lookups/geo.csv".to_string().try_into().unwrap()),
                     delimiter: ",".to_string(),
                 },
             }],

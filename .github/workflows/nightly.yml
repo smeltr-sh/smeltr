@@ -109,7 +109,7 @@ jobs:
           path: tests/gui/report
           retention-days: 14
 
-  kerberos:
+  kerberos-and-tls:
     needs: moved
     if: needs.moved.outputs.run == 'true'
     runs-on: ubuntu-26.04
@@ -121,6 +121,7 @@ jobs:
       # The KDC and its tools; the runner has the JRE the broker needs.
       - run: sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y krb5-kdc krb5-admin-server krb5-user
       - run: just check-kerberos
+      - run: just check-tls
 
   # The crate's checks on each other platform a release is built for. Windows checks out with CRLF line endings, as a
   # Windows clone does.

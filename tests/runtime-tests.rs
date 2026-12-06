@@ -2108,7 +2108,7 @@ fn a_row_two_kinds_deliver_reaches_both_targets() {
 // -- unmatched rows -----------------------------------------------------------
 
 /// Under deliver, a row no route took goes to the unmatched destination as it arrived, and is counted either way.
-/// Routing leaves `__live` holding every row: what makes a row unmatched is the union of the routes' own masks.
+/// Routing leaves the pipeline's mask holding every row: what makes a row unmatched is the union of the routes' own masks.
 #[test]
 fn a_row_no_route_took_reaches_the_unmatched_destination_as_source_bytes() {
     let routes = vec![route_cfg(

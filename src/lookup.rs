@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use ipnetwork::IpNetwork;
 use regex::{Regex, RegexSet, RegexSetBuilder};
 
+use crate::config_file::LookupPath;
 use crate::core::batch::Batch;
 use crate::core::bits;
 use crate::core::buffer::BufferPool;
@@ -730,28 +731,11 @@ fn check_width(row: usize, fields: usize, width: usize) -> Result<(), LookupErro
     )))
 }
 
-/// Resolve a lookup table's `path` as its config wrote it, against the bundle that declared it.
-///
-/// A lookup table's `path` is an arbitrary string in the config file, and the file's contents come straight back out
-/// through the table's output fields. Without this, anyone who can write a pipeline could read any file the process
-/// can — `/etc/passwd` parses as a perfectly good colon-delimited table — turning "can edit a pipeline" into "can
-/// read the secrets encryption key, the TLS key, and every other tenant's config".
-///
-/// The file travels in the repository beside the config naming it, so the same text has to work at whatever absolute
-/// path the leader and each worker checked the commit out to. It resolves against `at` -- the directory of the
-/// `lookup-tables.json` that declared this table, so a table in `shared/` names a file in `shared/` and a group's
-/// names one in its own subtree -- and must stay inside that bundle's `lookups/`, where the GUI's upload endpoint
-/// writes these files.
-///
-/// Both sides are canonicalized before comparing, so `..` segments and symlinks out of `lookups/` are resolved away
-/// rather than trusted — the same reason `leader::git::repo_path` validates before joining. A missing file is
-/// "couldn't read", not a policy error: the author's mistake is a typo.
-///
-/// An absolute path is refused: a table's file is committed beside the config that names it, so there is no lookup
-/// file a deployment holds and the commit does not.
-pub(crate) fn resolve_lookup_path(path: &str, at: &Path) -> Result<PathBuf, LookupError> {
-    check_relative(path)?;
-    let real = std::fs::canonicalize(at.join(path))
+/// Resolve a lookup table's `path` as its config wrote it, against `at`, the directory of the `lookup-tables.json` that
+/// declared the table. The file is canonicalized and must stay inside `at`'s `lookups/`, so a link there cannot lead
+/// out of it. A missing file is reported as unreadable, not as a refused path: the likeliest cause is a typo.
+pub(crate) fn resolve_lookup_path(path: &LookupPath, at: &Path) -> Result<PathBuf, LookupError> {
+    let real = std::fs::canonicalize(at.join(&**path))
         .map_err(|e| LookupError(format!("couldn't read lookup file `{path}`: {e}")))?;
     let root = std::fs::canonicalize(at)
         .map_err(|e| LookupError(format!("couldn't read the bundle directory {}: {e}", at.display())))?;
@@ -765,18 +749,6 @@ pub(crate) fn resolve_lookup_path(path: &str, at: &Path) -> Result<PathBuf, Look
         crate::config_file::LOOKUPS_DIR,
         folder.display()
     )))
-}
-
-/// A lookup path names a file inside the bundle that declared the table, so an absolute one names a file that
-/// travels with nothing. Checked wherever a path is resolved, on disk or in a commit.
-pub(crate) fn check_relative(path: &str) -> Result<(), LookupError> {
-    if Path::new(path).is_absolute() {
-        return Err(LookupError(format!(
-            "lookup file `{path}` is an absolute path. A table's file is committed beside the config that names \
-             it, so name it relative to that bundle -- `lookups/<name>` is what an upload hands back"
-        )));
-    }
-    Ok(())
 }
 
 /// A lookup table file's headers, every row checked and none kept: what an upload needs to know of a table that may
@@ -1614,6 +1586,10 @@ mod tests {
 
     // -- allowed roots -------------------------------------------------------
 
+    fn in_lookups(path: &str) -> LookupPath {
+        LookupPath::try_from(path.to_string()).unwrap()
+    }
+
     fn temp_dir_for(tag: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("smeltr-roots-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -1630,7 +1606,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("the upload endpoint creates this directory the same way");
         let file = dir.join("allowed-roots-probe.csv");
         std::fs::write(&file, "a\n1\n").unwrap();
-        let resolved = resolve_lookup_path("lookups/allowed-roots-probe.csv", &bundle);
+        let resolved = resolve_lookup_path(&in_lookups("lookups/allowed-roots-probe.csv"), &bundle);
         std::fs::remove_file(&file).ok();
         resolved.expect("a lookup file where uploads land must resolve");
     }
@@ -1641,23 +1617,9 @@ mod tests {
     fn a_missing_file_reports_that_rather_than_a_policy_error() {
         let bundle = temp_dir_for("missing");
         std::fs::create_dir_all(&bundle).unwrap();
-        let err = resolve_lookup_path("lookups/nope.csv", &bundle).expect_err("a missing file is an error");
+        let err =
+            resolve_lookup_path(&in_lookups("lookups/nope.csv"), &bundle).expect_err("a missing file is an error");
         assert!(err.0.contains("couldn't read lookup file"), "{}", err.0);
-    }
-
-    /// A table's file is committed beside the config that names it, so there is no lookup file a deployment holds
-    /// and the commit does not.
-    #[test]
-    fn an_absolute_path_is_refused() {
-        let bundle = temp_dir_for("absolute");
-        std::fs::create_dir_all(&bundle).unwrap();
-        let file = bundle.join("geo.csv");
-        std::fs::write(&file, "a\n1\n").unwrap();
-
-        let err = resolve_lookup_path(file.to_str().unwrap(), &bundle)
-            .expect_err("absolute is refused however readable the file is");
-        assert!(err.0.contains("absolute path"), "{}", err.0);
-        assert!(err.0.contains("lookups/<name>"), "{}", err.0);
     }
 
     /// A stored file's index is built once and kept beside it; a later table maps it, and one that does not read
@@ -1728,28 +1690,11 @@ mod tests {
             std::fs::write(root.join("lookups").join("geo.csv"), "a\n1\n").unwrap();
         }
 
-        let on_leader = resolve_lookup_path("lookups/geo.csv", &leader).unwrap();
-        let on_worker = resolve_lookup_path("lookups/geo.csv", &worker).unwrap();
+        let on_leader = resolve_lookup_path(&in_lookups("lookups/geo.csv"), &leader).unwrap();
+        let on_worker = resolve_lookup_path(&in_lookups("lookups/geo.csv"), &worker).unwrap();
         assert_ne!(on_leader, on_worker, "two checkouts, two files");
         assert!(on_leader.starts_with(std::fs::canonicalize(&leader).unwrap()));
         assert!(on_worker.starts_with(std::fs::canonicalize(&worker).unwrap()));
-    }
-
-    /// The confinement a relative path gets: the `lookups/` of its own bundle, the `at` directory `resolve_lookup_path`
-    /// was given. A shared table naming `../groups/west/secret.csv` is refused even though both are inside the same
-    /// repository.
-    #[test]
-    fn a_relative_path_that_climbs_out_of_its_bundle_is_refused() {
-        let repo = temp_dir_for("climb");
-        let shared = repo.join("shared");
-        let group = repo.join("groups").join("west");
-        std::fs::create_dir_all(&shared).unwrap();
-        std::fs::create_dir_all(&group).unwrap();
-        std::fs::write(group.join("secret.csv"), "a\n1\n").unwrap();
-
-        let err = resolve_lookup_path("../groups/west/secret.csv", &shared)
-            .expect_err("a relative path is confined by the bundle that declared it");
-        assert!(err.0.contains("outside the `lookups/` folder"), "{}", err.0);
     }
 
     /// A file in `lookups/` that is a link to one elsewhere in the bundle -- among the samples, say -- is refused:
@@ -1765,7 +1710,8 @@ mod tests {
         std::fs::remove_file(&link).ok();
         std::os::unix::fs::symlink("../samples/users.csv", &link).unwrap();
 
-        let err = resolve_lookup_path("lookups/users.csv", &bundle).expect_err("the link leads out of lookups/");
+        let err =
+            resolve_lookup_path(&in_lookups("lookups/users.csv"), &bundle).expect_err("the link leads out of lookups/");
         assert!(err.0.contains("outside the `lookups/` folder"), "{}", err.0);
     }
 }

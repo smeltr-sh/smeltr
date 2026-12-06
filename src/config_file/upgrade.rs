@@ -52,6 +52,7 @@ fn destinations(version: u32, destinations: &mut [Value]) {
 fn lookup_tables(version: u32, tables: &mut [Value]) {
     if version < 5 {
         tables.iter_mut().for_each(columns_come_from_the_file);
+        tables.iter_mut().for_each(files_are_in_lookups);
     }
 }
 
@@ -303,6 +304,18 @@ fn columns_come_from_the_file(table: &mut Value) {
     }
 }
 
+/// Version 5: a table's path names a file in `lookups/`, so a path elsewhere, which no pipeline could read, becomes
+/// `""`: the table's file is not uploaded yet.
+fn files_are_in_lookups(table: &mut Value) {
+    let outside = |path: &&mut Value| {
+        path.as_str()
+            .is_some_and(|p| super::dto::no_file_yet::parse(p).is_err())
+    };
+    if let Some(path) = table.get_mut("path").filter(outside) {
+        *path = "".into();
+    }
+}
+
 /// Version 5: a worker sizes every destination's queue budget and every Kafka source's fetches to its memory
 /// (`worker::memory::fit`), so `bufferBytes` and `fetchBytes` are removed.
 fn sized_by_the_worker(item: &mut Value, field: &str) {
@@ -391,6 +404,21 @@ mod tests {
                 {"id": "b", "type": "inline", "headers": ["k", "v"], "rows": [["x", "y"]]},
                 {"id": "c", "type": "mmdb", "path": "lookups/c.mmdb"}]})
         );
+    }
+
+    #[test]
+    fn a_version_4_lookup_table_naming_a_file_outside_lookups_has_no_file_yet() {
+        let table = |path: &str| json!({"id": "a", "type": "mmdb", "path": path});
+        for path in ["/etc/passwd", "../x.mmdb", "x.mmdb", "lookups/../x.mmdb"] {
+            let mut tables = [table(path)];
+            array("lookup-tables.json", 4, &mut tables);
+            assert_eq!(tables, [table("")], "{path}");
+        }
+        for path in ["", "lookups/x.mmdb"] {
+            let mut tables = [table(path)];
+            array("lookup-tables.json", 4, &mut tables);
+            assert_eq!(tables, [table(path)], "{path}");
+        }
     }
 
     /// A bundle's `lookup-tables.json` takes the same step as a whole file's `lookupTables`.

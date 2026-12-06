@@ -13,9 +13,11 @@
 //! asked for, so egress sends them again after it and the model counts them lost within the round trip that drew it.
 //! Not for Kafka: librdkafka pipelines on its own threads.
 
+use crate::memory_bank::{MemoryAccount, MemoryGrant};
 use crate::sync::{Condvar, Mutex};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -97,6 +99,29 @@ impl<J> Jobs<J> {
 pub struct Pool<S: Sender> {
     jobs: Arc<Jobs<S::Job>>,
     state: Mutex<PoolState<S>>,
+    /// What the senders spawned past those spawned at the start hold of the account they are charged to.
+    senders_held: Arc<AtomicUsize>,
+}
+
+/// Where a sender spawned past those spawned at the start takes its memory: `bytes` of `account`, held for as long as
+/// the pool lives.
+struct Charge {
+    account: Arc<MemoryAccount>,
+    bytes: usize,
+    held: MemoryGrant,
+    senders_held: Arc<AtomicUsize>,
+}
+
+impl Charge {
+    /// Takes what one more sender holds, if the account has room for it now.
+    fn take(&mut self) -> bool {
+        let Ok(Some(grant)) = self.account.try_take(self.bytes) else {
+            return false;
+        };
+        self.held.join(grant);
+        self.senders_held.store(self.held.bytes(), Ordering::Relaxed);
+        true
+    }
 }
 
 /// What submitting and polling change.
@@ -110,9 +135,9 @@ struct PoolState<S: Sender> {
     make: Box<dyn FnMut() -> S + Send>,
     /// Senders not yet made: the senders spawned have not all been busy at once.
     unspawned: usize,
-    /// What the pool asks before it makes a sender past those spawned at the start. A refusal leaves that sender
-    /// unspawned, and a batch waits for a spawned sender to come free. `None` spawns freely.
-    lend: Option<std::sync::Arc<dyn crate::io::Lender>>,
+    /// What a sender past those spawned at the start takes before it is made. A refusal leaves that sender unspawned,
+    /// and a batch waits for a spawned sender to come free. `None` spawns freely.
+    charge: Option<Charge>,
     /// Senders spawned at the start, which nothing is asked for.
     started: usize,
     /// Requests submitted and not yet answered, waiting for a sender or with one.
@@ -156,7 +181,7 @@ impl<S: Sender> Pool<S> {
             handles: Vec::new(),
             make: Box::new(make),
             unspawned: most,
-            lend: None,
+            charge: None,
             started: 0,
             outstanding: 0,
             batches: HashMap::new(),
@@ -169,12 +194,26 @@ impl<S: Sender> Pool<S> {
         Pool {
             jobs,
             state: Mutex::new(pool),
+            senders_held: Arc::default(),
         }
     }
 
-    /// Ask `lend` before each sender spawned past those spawned at the start.
-    pub fn lend_senders(&self, lend: std::sync::Arc<dyn crate::io::Lender>) {
-        self.state.lock().lend = Some(lend);
+    /// The pool, each sender it spawns past those spawned at the start taking `bytes` of `account` first.
+    pub fn charging(self, account: Arc<MemoryAccount>, bytes: usize) -> Pool<S> {
+        let senders_held = self.senders_held.clone();
+        let held = account.grant();
+        self.state.lock().charge = Some(Charge {
+            account,
+            bytes,
+            held,
+            senders_held,
+        });
+        self
+    }
+
+    /// What the senders spawned past those spawned at the start hold of the account they are charged to.
+    pub fn senders_held(&self) -> usize {
+        self.senders_held.load(Ordering::Relaxed)
     }
 
     /// Senders given a thread so far.
@@ -222,11 +261,11 @@ impl<S: Sender> Pool<S> {
 }
 
 impl<S: Sender> PoolState<S> {
-    /// Make one more sender and give it its thread, taking from `jobs`, if the pool has room for one and, past those
-    /// spawned at the start, `lend` allows it.
+    /// Makes one more sender and gives it its thread, taking from `jobs`, if the pool has room for one and, past those
+    /// spawned at the start, its charge is taken.
     fn spawn_one(&mut self, jobs: &Arc<Jobs<S::Job>>) {
         if self.unspawned == 0
-            || (self.handles.len() >= self.started && self.lend.as_ref().is_some_and(|lend| !lend.take_sender()))
+            || (self.handles.len() >= self.started && self.charge.as_mut().is_some_and(|c| !c.take()))
         {
             return;
         }

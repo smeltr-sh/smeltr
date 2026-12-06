@@ -635,7 +635,7 @@ fn run(s3: &str, seed: u64, case: &Case) -> Seen {
     let build = || {
         smeltr::io::build_destination(
             &crate::harness::destination(DestinationKind::Delta(config.clone())),
-            crate::harness::tick::QUEUE_BYTES,
+            &crate::harness::queue_account(),
             metrics.clone(),
             &secrets,
             Some(&records),

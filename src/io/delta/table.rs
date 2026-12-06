@@ -102,6 +102,7 @@ const NULL_PARTITION: &str = "__HIVE_DEFAULT_PARTITION__";
 pub(crate) fn destination(
     config: &DeltaDestinationConfig,
     d: &DestinationConfig,
+    account: &Arc<crate::memory_bank::MemoryAccount>,
     records: Option<&Records>,
     secrets: &HeldSecrets,
 ) -> Result<FileDestination, IoError> {
@@ -152,7 +153,6 @@ pub(crate) fn destination(
         commit_interval: config.file_interval,
         max_file_bytes: file_bytes,
         take_bytes: ROW_GROUP_BYTES,
-        buffer_bytes: crate::io::settings::FILE_BUFFER_BYTES,
         stall_after: d.stall_after,
         attributes: Attributes::new(),
         parts_in_flight: config.in_flight,
@@ -165,6 +165,7 @@ pub(crate) fn destination(
         store,
         runtime,
         Box::new(committer),
+        account.clone(),
     ))
 }
 
@@ -279,7 +280,8 @@ struct DeltaCommitter {
     txn_version: i64,
     /// Lost commits, by their transactions' versions.
     lost: Lost<i64>,
-    /// The table's version this writer is to checkpoint before its next commit.
+    /// A schema change at open or at widening made a checkpoint due; it is written right after this writer's next
+    /// commit.
     checkpoint_due: bool,
     /// Why the files this destination writes do not fit the table as last read. Each commit reads the log again
     /// until they do.
@@ -294,17 +296,6 @@ impl Committer for DeltaCommitter {
     fn commit(&mut self, files: &[DataFile]) -> Result<(), CommitError> {
         if files.is_empty() {
             return Ok(());
-        }
-        if self.checkpoint_due {
-            self.checkpoint_due = false;
-            match self.checkpoint() {
-                Ok(()) => {}
-                // A checkpoint is upkeep, and no reason to hold rows back: the log reads without it.
-                Err(why) => {
-                    tracing::warn!(name: "checkpoint_failed", target: "destinations", subject = self.log.subject(), error = %why, version = self.snapshot.version,
-                        "a Delta table could not be checkpointed, so its log is read whole until a checkpoint lands")
-                }
-            }
         }
         let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
         if self.lost.same_files(&paths) {
@@ -377,7 +368,14 @@ impl Committer for DeltaCommitter {
                     self.sequences.reserved(raised);
                 }
                 self.lost.clear();
-                self.checkpoint_due = checkpoint::due(&self.snapshot.metadata, version);
+                // After the commit is made, so the time a checkpoint takes counts against no retry of the commit. A
+                // checkpoint is upkeep: the log reads without it, so a checkpoint that fails fails no commit.
+                if std::mem::take(&mut self.checkpoint_due) | checkpoint::due(&self.snapshot.metadata, version)
+                    && let Err(why) = self.checkpoint()
+                {
+                    tracing::warn!(name: "checkpoint_failed", target: "destinations", subject = self.log.subject(), error = %why, version = self.snapshot.version,
+                        "a Delta table could not be checkpointed, so its log is read whole until a checkpoint lands")
+                }
                 Ok(())
             }
             Ok(false) => {
@@ -1344,6 +1342,8 @@ mod tests {
         pub(super) inner: InMemory,
         faults: Mutex<VecDeque<Fault>>,
         pub(super) late: Mutex<Option<(Path, PutPayload)>>,
+        /// While set, a put that may overwrite, such as a checkpoint's, fails.
+        pub(super) refuse_overwrites: std::sync::atomic::AtomicBool,
     }
 
     impl fmt::Display for Faulty {
@@ -1369,6 +1369,8 @@ mod tests {
         ) -> object_store::Result<PutResult> {
             let fault = if matches!(opts.mode, PutMode::Create) {
                 self.faults.lock().pop_front()
+            } else if self.refuse_overwrites.load(std::sync::atomic::Ordering::Relaxed) {
+                Some(Fault::Dropped)
             } else {
                 None
             };
@@ -2567,7 +2569,7 @@ mod tests {
     }
 
     #[test]
-    fn the_commit_after_a_due_version_writes_a_checkpoint_first() {
+    fn a_commit_that_lands_on_a_due_version_is_followed_by_its_checkpoint() {
         let table = Table::new();
         let record = st(&[("a", DataType::Str)]);
         let first = table.open(&record, &[]).unwrap();
@@ -2583,12 +2585,30 @@ mod tests {
 
         committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
         assert!(table.commit(2).is_some());
-        assert!(checkpoints(&table).is_empty());
-        committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
         let written = checkpoints(&table);
         assert_eq!(written, ["00000000000000000002.checkpoint.parquet"]);
-        assert!(table.commit(3).is_some());
         assert!(table.names().contains(&"_last_checkpoint".to_string()));
+    }
+
+    #[test]
+    fn a_checkpoint_that_fails_fails_no_commit() {
+        let table = Table::new();
+        let record = st(&[("a", DataType::Str)]);
+        let first = table.open(&record, &[]).unwrap();
+        let mut meta = first.snapshot.metadata.clone();
+        meta.configuration.insert("delta.checkpointInterval".into(), "2".into());
+        table.put(1, &[json!({"metaData": meta})]);
+        let mut committer = table.open(&record, &[]).unwrap();
+        (table.store.refuse_overwrites).store(true, std::sync::atomic::Ordering::Relaxed);
+
+        committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
+        assert!(
+            table.commit(2).is_some(),
+            "the commit lands before its checkpoint is tried"
+        );
+        assert!(!table.names().iter().any(|n| n.contains(".checkpoint.")));
+        committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
+        assert!(table.commit(3).is_some(), "the next commit lands too");
     }
 
     #[test]

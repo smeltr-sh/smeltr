@@ -16,6 +16,7 @@
 //! leader behind a proxy or a port-forward cannot know it. It travels beside the enrollment code, where it can be read
 //! and edited.
 
+use crate::leader::secrets::Secret;
 use std::fmt;
 use std::str::FromStr;
 
@@ -36,10 +37,10 @@ pub enum Authority {
 }
 
 /// A pasted enrollment code, parsed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct EnrollmentCode {
     pub authority: Authority,
-    pub secret: String,
+    pub secret: Secret,
 }
 
 impl fmt::Display for EnrollmentCode {
@@ -48,7 +49,7 @@ impl fmt::Display for EnrollmentCode {
             Authority::System => "system",
             Authority::Pinned(fingerprint) => fingerprint,
         };
-        write!(f, "{PREFIX}-{VERSION}-{authority}-{}", self.secret)
+        write!(f, "{PREFIX}-{VERSION}-{authority}-{}", self.secret.expose())
     }
 }
 
@@ -107,7 +108,7 @@ impl FromStr for EnrollmentCode {
 
         Ok(EnrollmentCode {
             authority,
-            secret: (*secret).to_string(),
+            secret: Secret::from((*secret).to_string()),
         })
     }
 }
@@ -143,14 +144,23 @@ mod tests {
     fn pinned() -> EnrollmentCode {
         EnrollmentCode {
             authority: Authority::Pinned(FINGERPRINT.to_string()),
-            secret: SECRET.to_string(),
+            secret: Secret::from(SECRET.to_string()),
         }
+    }
+
+    #[test]
+    fn a_code_prints_no_part_of_its_secret() {
+        let printed = format!("{:?}", pinned());
+        assert!(!printed.contains(SECRET), "{printed}");
     }
 
     #[test]
     fn an_enrollment_code_survives_being_written_down_and_read_back() {
         let written = pinned().to_string();
-        assert_eq!(written.parse::<EnrollmentCode>().expect("reads back"), pinned());
+        assert_eq!(
+            written.parse::<EnrollmentCode>().expect("reads back").to_string(),
+            pinned().to_string()
+        );
         assert_eq!(written, format!("smeltrenroll-1-{FINGERPRINT}-{SECRET}"));
     }
 
@@ -171,30 +181,43 @@ mod tests {
     fn a_leader_verified_by_the_platform_says_so_rather_than_leaving_it_out() {
         let code = EnrollmentCode {
             authority: Authority::System,
-            secret: SECRET.to_string(),
+            secret: Secret::from(SECRET.to_string()),
         };
         let written = code.to_string();
         assert_eq!(written, format!("smeltrenroll-1-system-{SECRET}"));
-        assert_eq!(written.parse::<EnrollmentCode>().expect("reads back"), code);
+        assert_eq!(
+            written.parse::<EnrollmentCode>().expect("reads back").to_string(),
+            code.to_string()
+        );
     }
 
     /// Pasting drags whitespace along with it.
     #[test]
     fn surrounding_whitespace_is_not_part_of_the_enrollment_code() {
         let padded = format!("  {}\n", pinned());
-        assert_eq!(padded.parse::<EnrollmentCode>().expect("reads back"), pinned());
+        assert_eq!(
+            padded.parse::<EnrollmentCode>().expect("reads back").to_string(),
+            pinned().to_string()
+        );
     }
 
     #[test]
     fn a_fingerprint_reads_back_the_same_whatever_case_it_arrived_in() {
         let shouted = format!("smeltrenroll-1-{}-{SECRET}", FINGERPRINT.to_ascii_uppercase());
-        assert_eq!(shouted.parse::<EnrollmentCode>().expect("reads back"), pinned());
+        assert_eq!(
+            shouted.parse::<EnrollmentCode>().expect("reads back").to_string(),
+            pinned().to_string()
+        );
     }
 
     #[test]
     fn a_secret_may_hold_the_dash_that_would_have_split_it() {
         let code: EnrollmentCode = "smeltrenroll-1-system-aaaa-bbbb".parse().expect("reads back");
-        assert_eq!(code.secret, "aaaa-bbbb", "the fourth field is the whole of the rest");
+        assert_eq!(
+            code.secret.expose(),
+            "aaaa-bbbb",
+            "the fourth field is the whole of the rest"
+        );
     }
 
     #[test]

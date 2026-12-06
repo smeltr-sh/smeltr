@@ -2,8 +2,9 @@
 //! `Plan` type.
 //!
 //! Conditionals are predication, not control flow. A guard is a Bool column; an `Eval` of `x` under it compiles to `x'
-//! = guard ? f(y) : x`, a `Drop` to `live' = live && !(c && guard)`, and a `Parser`'s declared fields the same way an
-//! `Eval` assignment's are -- parsed unconditionally into fresh slots, then blended into each name's prior value.
+//! = guard ? f(y) : x`, a `drop()` to a `Leave` of the rows where `c && guard` holds, and a `Parser`'s declared fields
+//! the same way an `Eval` assignment's are -- parsed unconditionally into fresh slots, then blended into each name's
+//! prior value.
 //! `Unroll` is a compile error inside a conditional: it changes how many rows there are, and a row the guard does not
 //! take has no element.
 
@@ -67,14 +68,8 @@ pub(crate) fn ingest_fields(meta: &SourceMeta) -> Vec<(Place, DataType)> {
 /// `core::batch`'s prefix names, in slot order. The array length is `PREFIX_SLOTS`, so the prefix and its layout
 /// cannot drift.
 fn prefix_names() -> impl Iterator<Item = (&'static str, DataType)> {
-    const NAMES: [&str; crate::core::batch::PREFIX_SLOTS] = ["__live"];
+    const NAMES: [&str; crate::core::batch::PREFIX_SLOTS] = ["<live>"];
     NAMES.into_iter().zip(crate::core::batch::prefix_layout())
-}
-
-/// The reserved names, each with its layout's type. The runtime reads each back after the run at that type, so each
-/// stays bound, and at that type, to the end of a pipeline.
-fn reserved_names() -> impl Iterator<Item = (&'static str, DataType)> {
-    prefix_names().take(crate::core::batch::RESERVED_SLOTS)
 }
 
 #[derive(Clone, Debug)]
@@ -95,17 +90,13 @@ pub struct Instr {
     /// reader set `reuse` rests on; a slot liveness did not see read is already a slot it would hand away.
     pub constant_ok: bool,
     pub function: FunctionId,
-    /// The `__live` binding in force as the instruction runs. A row dropped before it takes no step, so a kernel
-    /// visits only the rows this keeps, and what the instruction raises on any other row is retracted
-    /// (`plan::exec::retract_masked`). `None` in a loop's body, whose rows are its wave's.
-    pub(crate) live: Option<SlotId>,
 }
 
 impl Instr {
     /// Every slot this instruction reads from the batch it runs on, its guard included, a slot possibly more than
     /// once. A loop's body runs on the loop's wave, so what it reads counts here, less the slots the loop fills itself.
     fn reads(&self, f: &mut impl FnMut(SlotId)) {
-        self.guard.iter().chain(&self.live).copied().for_each(&mut *f);
+        self.guard.iter().copied().for_each(&mut *f);
         match &self.op {
             Op::Eval { ir } => walk_slots(ir, f),
             Op::Call { input, guard, call, .. } => {
@@ -130,10 +121,7 @@ impl Instr {
                 l.element_reads().into_iter().for_each(f);
             }
             // `clear` slots are released here, not read.
-            Op::Unroll { array, live, .. } => {
-                f(*array);
-                f(*live);
-            }
+            Op::Unroll { array, .. } => f(*array),
             Op::Try(TryStep::Throw { caught, rows, .. }) => {
                 f(*caught);
                 rows.iter().copied().for_each(f);
@@ -228,11 +216,10 @@ pub enum Op {
     Loop(Loop),
     /// A `for` whose trips do not depend on one another, vectorized.
     ArrayFold(ArrayFold),
-    /// Replace the batch with one row per element of `array`. `live` is the `__live` binding at this point; `clear`
-    /// names the user-visible slots released instead of duplicated (`keep_parent_fields: false`).
+    /// Replace the batch's live rows with one row per element of `array`. `clear` names the user-visible slots
+    /// released instead of duplicated (`keep_parent_fields: false`).
     Unroll {
         array: SlotId,
-        live: SlotId,
         clear: Vec<SlotId>,
     },
     /// Opens a region on the rows `mask` selects, every row without one, and writes its mask: the guard of what the
@@ -369,8 +356,6 @@ pub struct Plan {
     /// The name tree at the end of compilation (`plan::tree`): the record the serializer writes. Ingest names and
     /// `__`-prefixed control fields are in it; the serializer hides them.
     pub tree: Object,
-    /// `__live`'s final slot.
-    pub live_slot: SlotId,
     /// Each `Placement`'s final slot, in `Placement::ALL` order, if the pipeline binds it.
     pub placement_slots: [Option<SlotId>; Placement::ALL.len()],
     /// `__destination.id`'s final slot, if the pipeline binds it.
@@ -483,7 +468,8 @@ struct Compiler<'p> {
     ingest: Vec<String>,
     /// How many `try` bodies are being compiled: an `unroll` inside one would renumber the rows its exceptions are on.
     tries: usize,
-    /// The regions open where the compiler is, innermost last: what a `break`, a `continue` or a `return` can leave.
+    /// The regions open where the compiler is, innermost last: what a `drop()`, a `break`, a `continue` or a `return`
+    /// can leave.
     regions: Vec<Region>,
     /// The step's names first written `null` or `[]`, while `settle` compiles it.
     untyped: Option<Untyped>,
@@ -601,7 +587,7 @@ impl<'p> Compiler<'p> {
             produces: &p.produces,
             ingest: ingest.iter().map(|(n, _)| n.to_string()).collect(),
             tries: 0,
-            regions: Vec::new(),
+            regions: vec![Region::Pipeline],
             untyped: None,
             folding: Vec::new(),
             syms: SymbolTable::new(ingest),
@@ -622,7 +608,7 @@ impl<'p> Compiler<'p> {
     /// Answer the probe, where `step` is the one it asks about.
     fn answer_probe(&self, step: FunctionId) {
         if let Some(probe) = self.probe.as_ref().filter(|p| p.step == step) {
-            self.answer(probe);
+            self.answer(probe, &probe.expr);
         }
     }
 
@@ -635,14 +621,18 @@ impl<'p> Compiler<'p> {
     /// Answer the probe again, where `e`, in step `step`, is the statement its cut put there.
     fn answer_cut(&self, e: &Expr, step: FunctionId) {
         let probe = self.probe.as_ref().filter(|p| p.step == step);
-        if let Some(probe) = probe.filter(|p| p.cut.as_ref().is_some_and(|c| c.at == e.span.start)) {
-            self.answer(probe);
+        // The statement reads what the dot follows, with the step's locals renamed as the step's own code is.
+        if let Some(probe) = probe.filter(|p| p.cut.as_ref().is_some_and(|c| c.at == e.span.start))
+            && let ExprKind::Call { args, .. } = &e.kind
+            && let Some(arg) = args.first()
+        {
+            self.answer(probe, arg);
         }
     }
 
-    fn answer(&self, probe: &Probe) {
+    fn answer(&self, probe: &Probe, expr: &Expr) {
         let mut syms = self.syms.clone();
-        let ty = resolve(&probe.expr, &mut syms, &mut ResourceBuilder::default())
+        let ty = resolve(expr, &mut syms, &mut ResourceBuilder::default())
             .ok()
             .map(|ir| ir.ty);
         *probe.found.borrow_mut() = ty;
@@ -664,19 +654,6 @@ pub fn compile(p: &PipelineConfig, meta: &SourceMeta) -> Result<Plan, Vec<Compil
 
     c.block(&p.body, None);
 
-    // Whatever removed or rebound one on the way -- a `delete`, a Rename, a `move` -- the runtime reads it here.
-    for (name, held) in reserved_names() {
-        let kept = c.syms.lookup(name).is_some_and(|slot| *c.syms.type_of(slot) == held);
-        if !kept {
-            c.errors.push(CompileError::new(
-                None,
-                format!(
-                    "`{name}` is smeltr's own and must stay {} to the end of the pipeline",
-                    held.spell()
-                ),
-            ));
-        }
-    }
     if !c.errors.is_empty() {
         tracing::trace!(name: "compile_failed", target: "pipelines", errors = c.errors.len(), "a pipeline did not compile");
         return Err(c.errors);
@@ -684,7 +661,6 @@ pub fn compile(p: &PipelineConfig, meta: &SourceMeta) -> Result<Plan, Vec<Compil
 
     let tree = c.syms.root().clone();
     let leaves: Vec<(String, SlotId)> = tree.leaves();
-    let live_slot = c.syms.lookup("__live").expect("a reserved name is bound to the end");
     let compiled_patterns = match compile_patterns(&c.res.patterns) {
         Ok(p) => p,
         Err(e) => return Err(vec![e]),
@@ -723,7 +699,6 @@ pub fn compile(p: &PipelineConfig, meta: &SourceMeta) -> Result<Plan, Vec<Compil
         warnings: c.syms.warnings,
         barriers,
         tree,
-        live_slot,
         reads_meta,
         ingest_slots: ingest.len(),
         compiled_patterns,
@@ -749,21 +724,8 @@ pub fn compile(p: &PipelineConfig, meta: &SourceMeta) -> Result<Plan, Vec<Compil
     // them comes twice.
     let mut seen = HashSet::new();
     plan.warnings.retain(|w| seen.insert((w.function, w.message.clone())));
-    stamp_live(&mut plan);
     liveness(&mut plan);
     Ok(plan)
-}
-
-/// Each top-level instruction's `Instr::live`: the `__live` binding before it. A `Drop` step's instruction is the
-/// one whose output is named `__live`.
-fn stamp_live(plan: &mut Plan) {
-    let mut live = SLOT_LIVE;
-    for instr in &mut plan.instrs {
-        instr.live = Some(live);
-        if plan.provenance.get(instr.out).is_some_and(|o| o.name == "__live") {
-            live = instr.out;
-        }
-    }
 }
 
 /// What a `while`'s condition is called where it is not a `bool`.
@@ -840,7 +802,10 @@ fn unread_writes(
         .chain(plan.tree.unclaimed_slots())
         .map(|(_, s)| s)
         .collect();
-    let spelled = |n: &str| !n.is_empty() && !n.starts_with(['<', '#']) && !tree::is_internal(n) && !n.contains('*');
+    let spelled = |n: &str| {
+        let n = crate::expr::inline::user_names(n);
+        !n.is_empty() && !n.starts_with(['<', '#']) && !tree::is_internal(&n) && !n.contains('*')
+    };
     let mut written = Vec::new();
     every_eval(&plan.instrs, &mut |s| written.push(s));
     let mut out: Vec<CompileError> = Vec::new();
@@ -1396,7 +1361,6 @@ impl Compiler<'_> {
             guard: None,
             reuse: None,
             constant_ok: false,
-            live: None,
             function: id,
         });
         self.hoisted.insert(out, depth);
@@ -1430,10 +1394,7 @@ impl Compiler<'_> {
         let Some(slot) = self.syms.slot_of(place) else {
             return;
         };
-        // A slot a local hides is shared too: the block's end puts it back.
-        if !self.syms.root().places().iter().any(|(p, s)| *s == slot && p != place)
-            && !self.syms.hidden_slots().contains(&slot)
-        {
+        if !self.syms.root().places().iter().any(|(p, s)| *s == slot && p != place) {
             return;
         }
         let ty = self.syms.type_of(slot).clone();
@@ -1646,7 +1607,6 @@ impl Compiler<'_> {
             guard: None,
             reuse: None,
             constant_ok: false,
-            live: None,
             function,
         });
     }
@@ -1717,7 +1677,6 @@ impl Compiler<'_> {
             guard: reach,
             reuse: None,
             constant_ok: false,
-            live: None,
             function: f,
         });
     }
@@ -1729,10 +1688,13 @@ impl Compiler<'_> {
         let key = tree::segments(rest).next().unwrap_or_default();
         let u = object.unclaimed.filter(|u| !self.syms.is_null(*u))?;
         // A local's own object holds keys; the record's unclaimed fields hold none of a local's.
-        let held = !name.starts_with("__")
-            && (!at.is_empty() || !self.syms.is_local(name))
-            && self.syms.leaf_above(name).is_none()
-            && !object.removed.iter().any(|k| *k == key);
+        let local = self.syms.is_local(name);
+        let keyed = if local {
+            !at.is_empty()
+        } else {
+            !tree::is_internal(name)
+        };
+        let held = keyed && self.syms.leaf_above(name).is_none() && !object.removed.iter().any(|k| *k == key);
         held.then(|| (u, member(u, rest, span)))
     }
 
@@ -2040,7 +2002,7 @@ impl Compiler<'_> {
         }
         // `move`'s write replaces what `to` held, whatever its type, as a Rename does.
         if let ExprKind::Field(from) = &value.kind
-            && from.starts_with(crate::expr::parse::MOVE_TEMP)
+            && crate::expr::inline::user_names(from).starts_with(crate::expr::parse::MOVE_TEMP)
             && guard.is_none()
             && !self.in_loop()
             && self.syms.node(target).is_some()
@@ -2064,7 +2026,6 @@ impl Compiler<'_> {
         if let Pass::Typing(typing) = &self.pass
             && !declares
             && (guard.is_some() || self.in_loop())
-            && !self.syms.is_local(target)
             && !tree::is_internal(target)
         {
             let tracked = typing.iter().position(|(n, _)| n == target);
@@ -2098,21 +2059,6 @@ impl Compiler<'_> {
                 format!(
                     "`{target}: {to}` is inside an `if` or a loop, and a declaration types every row; write \
                      `{target}: {to} = {target} as {to};` before it, and `{target} = …` here"
-                ),
-            );
-        }
-        // A `let` binds a local, which leaves the reserved slot as it was.
-        if typed
-            && !declares
-            && let Some((_, held)) = reserved_names().find(|(n, _)| *n == target)
-            && let Some(to) = stated.as_ref().filter(|to| **to != held)
-        {
-            return self.err(
-                Some(id),
-                format!(
-                    "`{target}` is smeltr's own and stays {}; it cannot be declared {}",
-                    held.spell(),
-                    to.spell()
                 ),
             );
         }
@@ -2449,7 +2395,7 @@ impl Compiler<'_> {
             );
         }
         // A local and a field of the record cannot share a name.
-        if let Some((p, _)) = writes.iter().find(|(p, _)| self.syms.is_local(p.name())) {
+        if let Some((p, _)) = writes.iter().find(|(p, _)| self.syms.names_a_local(p.name())) {
             let local = tree::head(p.name());
             return self.err(
                 Some(id),
@@ -2645,13 +2591,6 @@ impl Compiler<'_> {
     /// scope to put back when the block ends.
     fn bind_writes(&mut self, target: &str, writes: Vec<(Place, Resolved)>, declares: bool, here: Here) {
         let Here { guard, id } = here;
-        // A `let` of the name binds a local and leaves the field as it was.
-        if !declares && target == "__live" {
-            self.warn(
-                id,
-                "writing `__live` drops each row where it is false; to drop rows, use a Drop step",
-            );
-        }
         let blended = guard.is_some() || self.in_loop();
         let mut writes = self.split_objects(writes, here);
         // `null` over an object nulls its leaves and unclaimed fields, and the name stays the object it was, each leaf
@@ -3040,11 +2979,18 @@ impl Compiler<'_> {
             id,
         );
 
-        // Each object the parse laid keys into holds them now. A new one is a write of the object: its
-        // unclaimed fields and those of each object under it.
+        // Each object the parse laid keys into holds them now, on the rows the parse succeeds on. Binding an object
+        // for the first time writes it: its unclaimed fields and those of each object under it.
         let named: Vec<(String, &ParseObject)> = objects.iter().map(|o| (tree::join(target, &o.name), o)).collect();
         for (name, o) in named.iter().filter(|(n, _)| !new.contains(&n)) {
-            self.syms.set_unclaimed(name, Some(o.out));
+            // The parse runs before a row it fails on leaves the `try`'s guard, so that row has laid its keys in the
+            // object by then: they go back to what the object held before, as a write whose value fails does not
+            // happen. Outside a `try` the guard is the step's own, and the parser keeps the object as it was on the rows
+            // the guard leaves out.
+            match self.tries > 0 {
+                true => self.bind_resolved(&Place::Unclaimed(name.clone()), Resolved::Slot(o.out), here),
+                false => self.syms.set_unclaimed(name, Some(o.out)),
+            }
         }
         for name in new.iter().filter(|o| !new.iter().any(|p| binding::is_under(o, p))) {
             let write = named
@@ -3275,8 +3221,8 @@ impl Compiler<'_> {
         self.end(mask, id);
     }
 
-    /// `break`, `continue` or an inlined `return`: the rows `here`'s guard selects leave every region out to the
-    /// nearest `to`.
+    /// `drop()`, `break`, `continue` or an inlined `return`: the rows `here`'s guard selects leave every region out to
+    /// the nearest `to`.
     fn leave(&mut self, to: Region, here: Here) {
         let Here { guard, id } = here;
         match guard {
@@ -3464,7 +3410,7 @@ impl Compiler<'_> {
         if !target.is_empty() {
             return false;
         }
-        let local = keys.into_iter().find(|k| self.syms.is_local(k));
+        let local = keys.into_iter().find(|k| self.syms.names_a_local(k));
         if let Some(name) = &local {
             self.err(Some(id), local_declared(name));
         }
@@ -3559,7 +3505,7 @@ impl Compiler<'_> {
             .into_iter()
             .filter(|(name, _)| {
                 let head = tree::head(name);
-                !tree::is_internal(head) && !self.ingest.iter().any(|n| n == head) && !self.syms.is_local(name)
+                !tree::is_internal(head) && !self.ingest.iter().any(|n| n == head)
             })
             .map(|(name, slot)| (name, self.syms.type_of(slot).clone()))
             .filter(|(_, ty)| *ty != DataType::Null)
@@ -3781,27 +3727,22 @@ impl Compiler<'_> {
     }
 
     /// `slot`, a call's output, written for `name` under `here`'s guard, over `prior` on the rows it holds null:
-    /// `slot ?? prior`. The call leaves a row the guard masks null, so over a prior the blend keeps the prior there
-    /// already and the guard is not needed. `false` means an error was recorded.
+    /// `slot ?? prior`. A row the call fails on inside a `try` may still hold a value from the call, and the guard no
+    /// longer takes that row, so the write stays under the guard whether or not there is a prior. `false` means an
+    /// error was recorded.
     fn write_over(&mut self, name: &str, slot: SlotId, prior: Option<Ir>, here: Here) -> bool {
-        let Here { guard, .. } = here;
         let blends = prior.is_some();
-        let (value, guard) = match prior {
-            None => (Resolved::Slot(slot), guard),
+        let value = match prior {
+            None => Resolved::Slot(slot),
             Some(prior) => {
                 let raw = Ir::new(self.syms.type_of(slot).clone(), prior.span, IrKind::Field(slot));
                 let Some(ir) = self.blended(blend(None, raw, prior)) else {
                     return false;
                 };
-                (Resolved::Ir(ir), None)
+                Resolved::Ir(ir)
             }
         };
-        self.bind_writes(
-            name,
-            vec![(Place::Leaf(name.to_string()), value)],
-            false,
-            Here { guard, ..here },
-        );
+        self.bind_writes(name, vec![(Place::Leaf(name.to_string()), value)], false, here);
         if blends {
             self.syms.blends.extend(self.syms.lookup(name));
         }
@@ -3811,23 +3752,6 @@ impl Compiler<'_> {
     /// `ir` flattened, or `None` with its error recorded.
     fn blended(&mut self, ir: Result<Ir, CompileError>) -> Option<Ir> {
         ir.map(flatten).map_err(|e| self.errors.push(e)).ok()
-    }
-
-    /// `__live` false on the rows `dropped` is true on.
-    fn drop_where(&mut self, dropped: Ir, id: FunctionId) {
-        let span = dropped.span;
-        let live = self.syms.field_lookup("__live").unwrap();
-        let ir = Ir::new(
-            DataType::Bool,
-            span,
-            IrKind::Binary {
-                op: BinOp::And,
-                lhs: Box::new(Ir::new(DataType::Bool, span, IrKind::Field(live))),
-                rhs: Box::new(negate(dropped)),
-            },
-        );
-        let out = self.syms.field_bind("__live", DataType::Bool, Origin::Function(id));
-        self.emit(Op::Eval { ir: flatten(ir) }, out, DataType::Bool, id);
     }
 
     /// `unroll(field, keep_parent_fields)`: one row per element of `field`, which is rebound to the element.
@@ -3841,82 +3765,69 @@ impl Compiler<'_> {
             );
         }
         if guard.is_some() || self.in_loop() {
-            self.err(
+            return self.err(
                 Some(id),
                 "Unroll cannot appear inside a conditional or a loop: it changes how many rows there are, and a \
                  row the condition does not take would have no value for the field it unrolls. Unroll first, \
                  then filter or drop the rows",
             );
-            return;
         }
         let Some(array_slot) = self.syms.lookup(field) else {
-            self.err(Some(id), format!("unroll field `{field}` is not bound"));
-            return;
+            return self.err(Some(id), format!("unroll field `{field}` is not bound"));
         };
         let array_ty = self.syms.layout[array_slot].clone();
         let DataType::Array(element_ty) = array_ty else {
-            self.err(
+            return self.err(
                 Some(id),
                 format!("unroll field `{field}` has type {array_ty:?}, expected Array(_)"),
             );
-            return;
         };
         let element_ty = *element_ty;
 
         let out_slot = self
             .syms
             .alloc(field.to_string(), element_ty.clone(), Origin::Function(id));
-        let live_slot = self.syms.field_lookup("__live").unwrap();
 
-        // `__`-prefixed names are control state, and a local is the step's own: neither is a parent field. A field a
-        // local hides is one, though the block's end puts the name back.
-        let syms = &self.syms;
-        let kept = |p: &Place| keep_parent_fields || p.name().starts_with("__") || syms.is_local(p.name());
-        let places = syms.root().places();
-        let parent: Vec<SlotId> = match keep_parent_fields {
-            true => Vec::new(),
-            false => places
-                .iter()
-                .filter(|(p, _)| !kept(p))
-                .map(|(_, s)| *s)
-                .chain(syms.hidden_field_slots())
-                .collect(),
-        };
-        let kept: Vec<Place> = places.iter().filter(|(p, _)| kept(p)).map(|(p, _)| p.clone()).collect();
+        // A `__`-prefixed name is control state, or a local of the step: neither is a parent field.
+        let places = self.syms.root().places();
+        let (kept, leaving): (Vec<_>, Vec<_>) = places
+            .iter()
+            .cloned()
+            .partition(|(p, _)| keep_parent_fields || tree::is_internal(p.name()));
         // A name the unroll keeps takes a slot of its own where it shares one the unroll empties: the array
         // it consumes, or a parent field it clears.
-        let emptied: HashSet<SlotId> = parent.iter().copied().chain([array_slot]).collect();
-        for (place, slot) in &places {
-            if kept.contains(place) && emptied.contains(slot) && *place != Place::Leaf(field.to_string()) {
+        for (place, slot) in &kept {
+            let emptied = *slot == array_slot || leaving.iter().any(|(_, s)| s == slot);
+            if emptied && *place != Place::Leaf(field.to_string()) {
                 self.unshare(place, id);
             }
         }
-        let mut clear: Vec<SlotId> = Vec::new();
-        for slot in parent {
-            if !clear.contains(&slot) {
-                clear.push(slot);
-            }
-        }
-        // A slot no name holds, nor a local hides, is dead, so no row copies it: a staging slot a parse wrote, a
+        let mut clear: Vec<SlotId> = leaving.iter().map(|(_, s)| *s).collect();
+        clear.sort();
+        clear.dedup();
+        // A slot past the prefix that no name holds is dead, so no row copies it: a staging slot a parse wrote, a
         // temporary.
-        let live: HashSet<SlotId> = places
-            .iter()
-            .map(|(_, s)| *s)
-            .chain(self.syms.hidden_slots())
-            .chain(clear.iter().copied())
-            .collect();
-        clear.extend((0..out_slot.index()).map(SlotId::at).filter(|s| !live.contains(s)));
+        let held: HashSet<SlotId> = places.iter().map(|(_, s)| *s).collect();
+        let past_prefix = crate::core::batch::PREFIX_SLOTS..out_slot.index();
+        clear.extend(past_prefix.map(SlotId::at).filter(|s| !held.contains(s)));
         self.emit(
             Op::Unroll {
                 array: array_slot,
-                live: live_slot,
                 clear,
             },
             out_slot,
             element_ty,
             id,
         );
-        // `field` is rebound to the element.
+        // Every other field leaves the record, the object over `field` too, and `field` is bound afresh. The record's
+        // own unclaimed fields, at `""`, stay open, emptied: a key a row does not hold reads null.
+        for head in leaving
+            .iter()
+            .map(|(p, _)| tree::head(p.name()))
+            .filter(|h| !h.is_empty())
+        {
+            self.syms.unbind(head);
+        }
         let write = vec![(Place::Leaf(field.to_string()), Resolved::Slot(out_slot))];
         self.bind_writes(field, write, false, Here { guard: None, ..here });
     }
@@ -3944,8 +3855,9 @@ impl Compiler<'_> {
         let mut scopes: Vec<Scope> = Vec::new();
         for stmt in stmts {
             if let Stmt::Let { name, .. } = stmt {
-                if !self.syms.is_local(name) && self.syms.node(name).is_some() {
-                    self.warn(id, format!("the local `{name}` hides the field `{name}`"));
+                let field = crate::expr::inline::user_names(name);
+                if self.syms.node(&field).is_some() {
+                    self.warn(id, format!("the local `{field}` hides the field `{field}`"));
                 }
                 scopes.push(self.syms.open_scope(name));
             }
@@ -4017,7 +3929,7 @@ impl Compiler<'_> {
                     let first_writes = spreads.is_some()
                         || names
                             .iter()
-                            .any(|n| self.syms.node(n).is_none() && !self.syms.is_local(n) && !tree::is_internal(n));
+                            .any(|n| self.syms.node(n).is_none() && !tree::is_internal(n));
                     match first_writes {
                         true => self.construct(here, |c| c.construct_stmt(stmt, here)),
                         false => self.construct_stmt(stmt, here),
@@ -4059,7 +3971,7 @@ impl Compiler<'_> {
                         self.delete(name, *clears, here);
                     }
                 }
-                Stmt::Drop(span) => {
+                Stmt::Drop(_) => {
                     if self.in_loop() {
                         return self.err(
                             Some(id),
@@ -4067,11 +3979,9 @@ impl Compiler<'_> {
                              in the loop and `if (flag) drop()` after it",
                         );
                     }
-                    let dropped = match guard {
-                        Some(g) => Ir::new(DataType::Bool, *span, IrKind::Field(g)),
-                        None => Ir::new(DataType::Bool, *span, IrKind::Literal(Value::Bool(true))),
-                    };
-                    self.drop_where(dropped, id);
+                    // Unguarded, every row still in the pipeline leaves it.
+                    let rows = guard.unwrap_or(SLOT_LIVE);
+                    self.leave(Region::Pipeline, Here { guard: Some(rows), id });
                 }
                 Stmt::Unroll { field, keep, .. } => self.unroll(field, *keep, here),
                 Stmt::Throw(e) => self.throw(e, here),
@@ -4183,7 +4093,6 @@ impl Compiler<'_> {
             guard,
             reuse: None,
             constant_ok: false,
-            live: None,
             function: id,
         });
     }
@@ -4277,7 +4186,6 @@ impl Compiler<'_> {
                     guard,
                     reuse: None,
                     constant_ok: false,
-                    live: None,
                     function: id,
                 });
             }
@@ -4335,7 +4243,6 @@ impl Compiler<'_> {
             guard,
             reuse: None,
             constant_ok: false,
-            live: None,
             function: id,
         });
         true
@@ -4832,18 +4739,13 @@ fn liveness(plan: &mut Plan) {
     }
 
     // A literal may stay one value only where the serializer is the last reader, because the serializer is the one
-    // reader that takes the value instead of the rows. Two things have to hold.
-    //
-    // No instruction reads the slot, a loop body included: `usize::MAX` still means that here, before the forced
-    // entries below. `reuse` never offers an unread slot, so it survives a reader it did not see. This does not: an
-    // unread slot is the permission. Every reader of the outer batch must mark here.
-    //
-    // And the slot is not `__live`, the one the runtime reads on its own, outside the instruction stream and outside
-    // `tree`: it becomes a bitmap walked a word at a time, through an accessor that refuses an unexpanded constant.
-    // The text slots it reads, each `Placement` and `__destination.id`, take a constant as the value in every row.
-    for i in 0..n {
-        let out = plan.instrs[i].out;
-        plan.instrs[i].constant_ok = last_read[out] == usize::MAX && out != plan.live_slot;
+    // reader that takes the value instead of the rows: no instruction reads the slot, a loop body included.
+    // `usize::MAX` still means that here, before the forced entries below. `reuse` never offers an unread slot, so it
+    // survives a reader it did not see. This does not: an unread slot is the permission. Every reader of the outer
+    // batch must mark here. The text slots the runtime reads, each `Placement` and `__destination.id`, take a
+    // constant as the value in every row.
+    for instr in &mut plan.instrs {
+        instr.constant_ok = last_read[instr.out] == usize::MAX;
     }
 
     // `__source.bytes` is the record as read, as large as the record. A destination reads it from the record a row
@@ -4866,10 +4768,9 @@ fn liveness(plan: &mut Plan) {
     // rest of the step leaves alone is not copied.
     for (i, instr) in plan.instrs.iter_mut().enumerate().take(n) {
         let out = instr.out;
-        if let Op::Unroll { clear, live, .. } = &mut instr.op {
-            let live = *live;
+        if let Op::Unroll { clear, .. } = &mut instr.op {
             for (s, &lr) in last_read.entries().take_while(|(s, _)| *s < out) {
-                if (lr <= i || lr == usize::MAX) && s != live && !clear.contains(&s) {
+                if (lr <= i || lr == usize::MAX) && !clear.contains(&s) {
                     clear.push(s);
                 }
             }
@@ -5027,6 +4928,22 @@ mod tests {
         assert!(error("Object.assign($, json(f)); x = z.trim()").starts_with("`z` is a variant"));
     }
 
+    /// The tag field is typed where the record writer puts it: a quoted key is one key, dots and all.
+    #[test]
+    fn the_tag_field_is_typed_at_the_keys_its_name_spells() {
+        let plan = compile(&code_pipeline("x = 1"), &SourceMeta::NONE).unwrap();
+        let tag = crate::plan::output::tag_type();
+        let at = |name: &str| {
+            let DataType::Struct(fields, _) = crate::plan::dictionary::record_type(&plan, name) else {
+                unreachable!("a record is a struct")
+            };
+            fields.into_iter().find(|(k, _)| k == "a").map(|(_, ty)| ty)
+        };
+        let st = |key: &str, ty| DataType::Struct(vec![(key.to_string(), ty)], false);
+        assert_eq!(at(r#"a["b.c"]"#), Some(st("b.c", tag.clone())));
+        assert_eq!(at("a.b.c"), Some(st("b", st("c", tag))));
+    }
+
     /// A filter of `true` runs the step on every row, as no filter does: what it deletes leaves the record, and it
     /// computes no guard.
     #[test]
@@ -5089,19 +5006,6 @@ mod tests {
     fn warnings(body: &str) -> Vec<String> {
         let plan = compile(&code_pipeline(body), &SourceMeta::KAFKA).unwrap_or_else(|e| panic!("{body}: {e:?}"));
         plan.warnings.into_iter().map(|w| w.message).collect()
-    }
-
-    /// A write of `__live`, by code or a parser, drops rows as a Drop step would, so it warns; a Drop does not.
-    #[test]
-    fn a_write_of_live_is_a_warning() {
-        let live = "writing `__live` drops each row where it is false; to drop rows, use a Drop step";
-        assert!(warnings("__live = false").iter().any(|w| w == live));
-        assert!(
-            warnings(r#"Object.assign($, grok(_raw, ["%{WORD:__live}"]))"#)
-                .iter()
-                .any(|w| w == live)
-        );
-        assert!(!warnings("if (_raw == \"x\") { drop(); }").iter().any(|w| w == live));
     }
 
     /// What compiles but is likely a mistake is a warning; what is read, or what the record holds at the end, is not.
@@ -5271,39 +5175,6 @@ mod tests {
         }
     }
 
-    /// The runtime reads each reserved slot back at its layout's type, so a pipeline that ends with one removed or
-    /// at another type is refused, however it got there, for every reserved slot there is.
-    #[test]
-    fn a_reserved_slot_stays_at_its_type() {
-        for (name, held) in reserved_names() {
-            let (other, value) = match held {
-                DataType::I64 => ("str", r#""x""#),
-                _ => ("i64", "1"),
-            };
-            for body in [
-                format!("{name}: {other} = {value}"),
-                format!("delete({name})"),
-                format!("delete({name}); {name} = {value}"),
-                format!("move({name}, x)"),
-                format!("x = {value}; move(x, {name})"),
-            ] {
-                let errors = compile(&code_pipeline(&body), &SourceMeta::KAFKA).unwrap_err();
-                assert!(
-                    errors
-                        .iter()
-                        .any(|e| e.message.contains(&format!("`{name}` is smeltr's own"))),
-                    "{body}: {errors:?}"
-                );
-            }
-            for body in [
-                format!("{name}: {} = {name}", held.spell()),
-                format!("let {name}: {other} = {value}"),
-            ] {
-                assert!(compile(&code_pipeline(&body), &SourceMeta::KAFKA).is_ok(), "{body}");
-            }
-        }
-    }
-
     /// An unroll copies what it keeps to every row it makes, so a local nothing reads after it is released, not
     /// copied; one read after it stays.
     #[test]
@@ -5357,23 +5228,39 @@ mod tests {
         }
     }
 
-    /// `__live` is read by the runtime itself as a bitmap, through an accessor that refuses an unexpanded constant. No
-    /// instruction reads it, so a literal assigned to it must still be rows. The serializer reads `__live` as a bitmap
-    /// too, so `run_rows` itself fails if `__live` kept its constant.
+    /// The pipeline's mask is the runtime's own: a pipeline's `__live` is an ordinary field, so it drops no row,
+    /// keeps a literal as its value, and is not there to read until a step writes it.
     #[test]
-    fn the_live_slot_never_keeps_a_constant() {
-        let p = eval_pipeline(&[("__live", "true"), ("kept", r#""x""#)]);
-        let plan = compile(&p, &SourceMeta::KAFKA).unwrap();
+    fn a_pipelines_own_live_is_an_ordinary_field() {
+        for body in [
+            "__live = false",
+            "__live: i64 = 1",
+            "__live = false; delete(__live)",
+            "x = false; move(x, __live)",
+            "__live = false; move(__live, x)",
+            "let __live = false; x = __live",
+            r#"Object.assign($, grok(_raw, ["%{WORD:__live}"]))"#,
+        ] {
+            let plan = compile(&code_pipeline(body), &SourceMeta::KAFKA).unwrap_or_else(|e| panic!("{body}: {e:?}"));
+            assert!(!plan.warnings.iter().any(|w| w.message.contains("__live")), "{body}");
+            let mut pool = BufferPool::new();
+            let (_, batch) = run_rows(&plan, 2, &mut pool);
+            let live = batch.peek(SLOT_LIVE).bool().expect("the mask is a bitmap");
+            assert_eq!(crate::core::bits::popcount(live.values), 2, "{body}: every row stays");
+            batch.reclaim(&mut pool);
+        }
+        let unbound = compile(&code_pipeline("if (!__live) { drop(); }"), &SourceMeta::KAFKA).unwrap_err();
+        assert!(
+            unbound.iter().any(|e| e.message == "`__live` is not a field"),
+            "{unbound:?}"
+        );
+        let plan = compile(&code_pipeline("__live = true"), &SourceMeta::KAFKA).unwrap();
         let mut pool = BufferPool::new();
         let (_, batch) = run_rows(&plan, 2, &mut pool);
+        let own = plan.tree.leaf("__live").unwrap();
         assert!(
-            batch.peek(plan.live_slot).bool().is_ok(),
-            "`__live` is read as a bitmap"
-        );
-        let kept = plan.tree.leaf("kept").unwrap();
-        assert!(
-            batch.peek(kept).constant_value().is_some(),
-            "an ordinary output field still keeps its value"
+            batch.peek(own).constant_value().is_some(),
+            "an ordinary field keeps its literal"
         );
         batch.reclaim(&mut pool);
     }

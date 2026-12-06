@@ -1819,4 +1819,65 @@ mod tests {
         };
         assert_eq!((offset, shown(&counts)), (3, json!([2.0])));
     }
+
+    /// The point a destination makes of a row of `fields`, as `export::payload` reads them.
+    fn point_of(fields: &[(&str, RowValue)]) -> Result<(Metric, DataPoint), String> {
+        let mut row = PointRow::default();
+        for (key, value) in fields {
+            assert!(row.field(key, *value).unwrap(), "{key} is a point's field");
+        }
+        row.point()
+    }
+
+    /// A NaN or an infinity is sent as it is, a NaN with its bits: a summary of no observations has NaN quantiles.
+    #[test]
+    fn a_nan_or_an_infinity_is_sent_as_it_is() {
+        use crate::core::column::Scalar;
+        use crate::core::variant::Encoded;
+        let stale = crate::io::prometheus::STALE;
+        let (nan, inf, time) = (Scalar::F64(stale), Scalar::F64(f64::NEG_INFINITY), Scalar::DateTime(1));
+        let name = Scalar::Str("m".into());
+        let is_stale = |d: f64| d.to_bits() == stale.to_bits();
+
+        for (kind, value, sent) in [("gauge", &nan, stale), ("sum", &inf, f64::NEG_INFINITY)] {
+            let kind = Scalar::Str(kind.into());
+            let point = point_of(&[
+                ("name", RowValue::Scalar(&name)),
+                ("type", RowValue::Scalar(&kind)),
+                ("time", RowValue::Scalar(&time)),
+                ("value", RowValue::Scalar(value)),
+            ]);
+            let Ok((_, DataPoint::Number(p))) = point else {
+                panic!("{point:?}")
+            };
+            assert!(
+                matches!(p.value, Some(PointValue::AsDouble(d)) if d.to_bits() == sent.to_bits()),
+                "{p:?}"
+            );
+        }
+
+        let quantiles = variant_of(|out| {
+            let list = begin_array(out);
+            let q = begin_object(out);
+            put_key(out, "quantile");
+            put_f64(out, 0.5);
+            put_key(out, "value");
+            put_f64(out, stale);
+            end(out, q, 2);
+            end(out, list, 1);
+        });
+        let summary = Scalar::Str("summary".into());
+        let point = point_of(&[
+            ("name", RowValue::Scalar(&name)),
+            ("type", RowValue::Scalar(&summary)),
+            ("time", RowValue::Scalar(&time)),
+            ("sum", RowValue::Scalar(&nan)),
+            ("quantileValues", RowValue::Variant(Encoded::check(&quantiles))),
+        ]);
+        let Ok((_, DataPoint::Summary(p))) = point else {
+            panic!("{point:?}")
+        };
+        assert!(is_stale(p.sum), "{p:?}");
+        assert!(is_stale(p.quantile_values[0].value), "{p:?}");
+    }
 }

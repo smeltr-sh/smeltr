@@ -538,7 +538,7 @@ mod tests {
             id: "geo".to_string(),
             fields: Vec::new(),
             source: LookupSourceDto::Csv {
-                path: "lookups/geo.csv".to_string(),
+                path: Some("lookups/geo.csv".to_string().try_into().unwrap()),
                 delimiter: delimiter.to_string(),
             },
         };
@@ -731,7 +731,7 @@ mod tests {
             id: "geo".to_string(),
             fields: Vec::new(),
             source: LookupSourceDto::Csv {
-                path: "lookups/geo.csv".to_string(),
+                path: Some("lookups/geo.csv".to_string().try_into().unwrap()),
                 delimiter: delimiter.to_string(),
             },
         };
@@ -758,7 +758,7 @@ mod tests {
             id: "geo".to_string(),
             fields: Vec::new(),
             source: LookupSourceDto::Csv {
-                path: "lookups/geo.csv".to_string(),
+                path: Some("lookups/geo.csv".to_string().try_into().unwrap()),
                 delimiter: ",".to_string(),
             },
         };

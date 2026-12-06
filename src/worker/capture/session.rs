@@ -1111,14 +1111,14 @@ pub(crate) mod tests {
         captures.charge_to(&bank, 0);
         let s1 = captures.admit(&[invitation("s1", 1000, 1_000_000, 60)]).remove(0);
         offer(&captures, &s1, &records(0, &["12345", "67890"]), &["12345", "67890"]);
-        assert_eq!(bank.lent(), one.size(), "the session holds what it took");
+        assert_eq!(bank.borrowed(), one.size(), "the session holds what it took");
 
         let reports = captures.reports("w1");
         assert_eq!(rows(&reports[0].batches), 1, "the second had no room");
         assert_eq!(reports[0].finished, Some(CaptureEnd::Bytes));
         drop(reports);
         captures.sent("s1");
-        assert_eq!(bank.lent(), 0, "a session gone and its report sent hold nothing");
+        assert_eq!(bank.borrowed(), 0, "a session gone and its report sent hold nothing");
     }
 
     /// A report gives back its rows' share of the session's memory; the session keeps what its column list weighs.
@@ -1130,11 +1130,11 @@ pub(crate) mod tests {
         captures.charge_to(&bank, 0);
         let s1 = captures.admit(&[invitation("s1", 1000, 1_000_000, 60)]).remove(0);
         offer(&captures, &s1, &records(0, &["12345"]), &["12345"]);
-        assert_eq!(bank.lent(), one.size(), "the row and its column list, once");
+        assert_eq!(bank.borrowed(), one.size(), "the row and its column list, once");
 
         captures.reports("w1");
         assert_eq!(
-            bank.lent(),
+            bank.borrowed(),
             one.size() - one.rows[0].size(),
             "the column list stays with the session"
         );

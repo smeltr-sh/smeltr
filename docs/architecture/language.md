@@ -208,7 +208,7 @@ take the value's, a field the value lacks is null, a key of the value that an
 open object has no field for joins the object's unclaimed fields, and an open
 value does not fit a closed object. `expr as type` converts the value, whatever it is, by the same
 table. Only `name: type = expr` changes a leaf's type, and it converts only a
-variant: `x: i64 = $.v`, `y: array<str> = []`, `x: str = x as str`. `__live`, which the runtime reads back after the run, stays bound and stays `bool` to the end of a pipeline: a step that removes it or changes its type is a compile error. An object converted to an object type
+variant: `x: i64 = $.v`, `y: array<str> = []`, `x: str = x as str`. An object converted to an object type
 takes each field from the value's field of that name, else from a key of its
 unclaimed fields; an open type keeps the value's other keys, and a closed one
 drops each. A name is bound at the top level. A first write inside an `if`

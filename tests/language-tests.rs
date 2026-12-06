@@ -387,7 +387,21 @@ cases! {
     a_catch_that_continues_leaves_the_next_catch_its_kinds: r#"a: i64; k: str = null; m: str = null; for (let x of [1]) { try { Object.assign($, json(_raw)) } catch (e: NaN) { k = e.kind; continue; } catch (f: UnparsableField) { m = f.kind; } }"#,
         [r#"{"a": "x", "v": NaN}"#], Rows(&[(r#"{"k": "NaN"}"#, Some(r#"_raw.a is "x", which could not parse as i64 in a"#))]);
     a_typed_catch_binds_the_first_kind_it_names: r#"k: str = null; b: bool = false; try { Object.assign($, json(_raw)) } catch (e: KeyContradiction) { k = e.kind; b = test(e.message, /^_raw\.a contradicts/); }"#,
-        [r#"{"a": 1, "a": 2, "v": NaN}"#], Rows(&[(r#"{"a": 2, "k": "KeyContradiction", "b": true}"#, Some("_raw held a number no f64 holds"))]);
+        [r#"{"a": 1, "a": 2, "v": NaN}"#], Rows(&[(r#"{"k": "KeyContradiction", "b": true}"#, Some("_raw held a number no f64 holds"))]);
+    // With no prior value, `a` stays unwritten on the record the parse fails on.
+    a_failed_parse_writes_no_declared_field: r#"a: i64; try { Object.assign($, json(_raw)) } catch (e) { c = 1; }"#,
+        [r#"{"a": 5,"#], Rows(&[(r#"{"c": 1}"#, None)]);
+    a_failed_parse_merges_no_undeclared_key: r#"try { Object.assign($, json(_raw)) } catch (e) { c = 1; }"#,
+        [r#"{"b": 5,"#, r#"{"b": 5}"#], Rows(&[(r#"{"c": 1}"#, None), (r#"{"b": 5}"#, None)]);
+    a_failed_parse_keeps_a_deleted_key_out: r#"Object.assign($, json(_raw)) s: str = s; delete(b); try { Object.assign($, json(s)) } catch (e) { c = 1; }"#,
+        [r#"{"s": "{\"b\": 5,", "b": 1}"#, r#"{"s": "{\"b\": 5}", "b": 1}"#],
+        Rows(&[(r#"{"s": "{\"b\": 5,", "c": 1}"#, None), (r#"{"s": "{\"b\": 5}", "b": 5}"#, None)]);
+    a_failed_parse_in_a_loop_merges_no_undeclared_key: r#"for (let x of [1]) { try { Object.assign($, json(_raw)) } catch (e) { c = 1; } }"#,
+        [r#"{"b": 5,"#, r#"{"b": 5}"#], Rows(&[(r#"{"c": 1}"#, None), (r#"{"b": 5}"#, None)]);
+    a_failed_parse_in_a_tried_loop_merges_no_undeclared_key: r#"try { for (let x of [1]) { Object.assign($, json(_raw)) } } catch (e) { c = 1; }"#,
+        [r#"{"b": 5,"#, r#"{"b": 5}"#], Rows(&[(r#"{"c": 1}"#, None), (r#"{"b": 5}"#, None)]);
+    a_failed_parse_leaves_a_declared_field_its_prior: r#"a: i64 = 0; try { Object.assign($, json(_raw)) } catch (e) { c = 1; }"#,
+        [r#"{"a": 5,"#, r#"{"a": 5}"#], Rows(&[(r#"{"a": 0, "c": 1}"#, None), (r#"{"a": 5}"#, None)]);
     a_caught_exception_is_not_written: r#"s: str; Object.assign($, json(_raw)) try { n: i64 = parseInt(s); } catch (e) { e.kind = "x"; }"#,
         [r#"{}"#], Error(&["`e.kind`"]);
     a_name_that_shadows_a_caught_exception_is_written: r#"s: str; Object.assign($, json(_raw)) m: i64 = 0; try { n: i64 = parseInt(s); } catch (e) { m = map([1], (e) => { e = e + 1; e })[0]; }"#,
@@ -592,6 +606,14 @@ cases! {
             (r#"{"c": "b", "x": 0, "y": 2}"#, None),
             (r#"{"c": "z", "x": 9, "y": 0}"#, None),
         ]);
+    a_switch_falls_into_default: r#"Object.assign($, json(_raw)) c: str = $.c; x: i64 = 0; y: i64 = 0; switch (c) { case "a": x = 1; default: y = 2; }"#,
+        [r#"{"c": "a"}"#, r#"{"c": "z"}"#],
+        Rows(&[(r#"{"c": "a", "x": 1, "y": 2}"#, None), (r#"{"c": "z", "x": 0, "y": 2}"#, None)]);
+    a_switch_takes_the_first_case_that_matches: r#"Object.assign($, json(_raw)) c: str = $.c; x: i64 = 0; switch (c) { case "a": x = 1; break; case "a": x = 2; break; }"#,
+        [r#"{"c": "a"}"#], Rows(&[(r#"{"c": "a", "x": 1}"#, None)]);
+    a_switch_where_every_case_returns_is_a_value: r#"Object.assign($, json(_raw)) c: str = $.c; function f(c: str): i64 { switch (c) { case "a": case "b": return 1; case "c": return 2; default: return 3; } } x = f(c);"#,
+        [r#"{"c": "b"}"#, r#"{"c": "c"}"#, r#"{"c": "z"}"#],
+        Rows(&[(r#"{"c": "b", "x": 1}"#, None), (r#"{"c": "c", "x": 2}"#, None), (r#"{"c": "z", "x": 3}"#, None)]);
     an_else_takes_one_statement_without_braces: r#"Object.assign($, json(_raw)) n: i64 = $.n; if (n > 1) x = "big"; else x = "small";"#,
         [r#"{"n": 2}"#, r#"{"n": 0}"#], Rows(&[(r#"{"n": 2, "x": "big"}"#, None), (r#"{"n": 0, "x": "small"}"#, None)]);
     kv_takes_its_separators: r#"Object.assign($, kv(_raw, {pairSep: ";", kvSep: ":"}))"#,

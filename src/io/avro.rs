@@ -106,6 +106,7 @@ impl Parsed {
     /// `text` and the texts of what it references, which may reference each other.
     pub(crate) fn new(text: &str, referenced: &[String]) -> Result<Parsed, String> {
         let (schema, referenced) = Schema::parse_str_with_list(text, referenced).map_err(|e| e.to_string())?;
+        referenced.iter().chain([&schema]).try_for_each(precise)?;
         Ok(Parsed { schema, referenced })
     }
 
@@ -119,6 +120,21 @@ impl Parsed {
         // What it references first: each is resolved against those before it.
         let all = self.referenced.iter().chain(std::iter::once(&self.schema)).collect();
         ResolvedSchema::new_with_schemata(all).map_err(|e| e.to_string())
+    }
+}
+
+/// Err names a decimal in `schema`, at any depth, whose precision is over `MAX_PRECISION`.
+fn precise(schema: &Schema) -> Result<(), String> {
+    match schema {
+        Schema::Decimal(d) if d.precision > MAX_PRECISION => Err(format!(
+            "a decimal of precision {}, past the {MAX_PRECISION} digits a decimal may have",
+            d.precision
+        )),
+        Schema::Record(r) => r.fields.iter().try_for_each(|f| precise(&f.schema)),
+        Schema::Array(a) => precise(&a.items),
+        Schema::Map(m) => precise(&m.types),
+        Schema::Union(u) => u.variants().iter().try_for_each(precise),
+        _ => Ok(()),
     }
 }
 
@@ -340,8 +356,9 @@ pub(crate) fn decode<'p>(
     }
 }
 
-/// The record's fields of one payload, in their order, and the id of the schema it was read with. Err is a field
-/// that sits under a value that is no object, with that value as JSON text.
+/// The record's fields of one payload, in their order, and the id of the schema it was read with. A field that is
+/// itself a decimal is held to its precision; a decimal nested in an object, to `MAX_PRECISION`. Err is a field that
+/// sits under a value that is no object, with that value as JSON text.
 fn read_one<'s>(
     fields: &[Field],
     schemas: &'s HashMap<SchemaId, Result<Arc<Parsed>, String>>,
@@ -379,10 +396,15 @@ fn read_one<'s>(
         match field.unclaimed {
             true => unclaimed(fields, &field.keys, held, names),
             false => match held {
-                Ok(Some((value, schema))) => Ok(to_value(value, schema, names)),
+                Ok(Some((value, schema))) => match unwrapped(value, schema, names) {
+                    (Avro::Decimal(d), Schema::Decimal(s)) => {
+                        decimal(d.clone().into(), s.precision, s.scale).map(Value::Str)
+                    }
+                    _ => to_value(value, schema, names),
+                },
                 Ok(None) => Ok(Value::Null),
                 Err((below, value, schema)) => {
-                    values::at(&to_value(value, schema, names), below).map_err(values::spell)
+                    values::at(&to_value(value, schema, names)?, below).map_err(values::spell)
                 }
             },
         }
@@ -401,14 +423,14 @@ fn unclaimed(fields: &[Field], keys: &[String], held: Held<'_, '_, '_>, names: &
         Ok(Some((value, schema))) => unwrapped(value, schema, names),
         Ok(None) => return Ok(Value::Null),
         Err((below, value, schema)) => {
-            let object = to_value(value, schema, names);
+            let object = to_value(value, schema, names)?;
             let object = values::at(&object, below).map_err(values::spell)?;
             return values::rest(&object, claimed).map_err(values::spell);
         }
     };
     // A map, or any other value that reads as an object, is an object from here on.
     let (Avro::Record(members), Schema::Record(record)) = (value, schema) else {
-        return values::rest(&to_value(value, schema, names), claimed).map_err(values::spell);
+        return values::rest(&to_value(value, schema, names)?, claimed).map_err(values::spell);
     };
     let mut out = Vec::new();
     let open = variant::begin_object(&mut out);
@@ -418,7 +440,7 @@ fn unclaimed(fields: &[Field], keys: &[String], held: Held<'_, '_, '_>, names: &
             continue;
         }
         variant::put_key(&mut out, name);
-        put(v, &field.schema, names, &mut out);
+        put(v, &field.schema, names, &mut out)?;
         count += 1;
     }
     variant::end(&mut out, open, count);
@@ -478,27 +500,29 @@ fn resolve<'s>(schema: &'s Schema, names: &NamesRef<'s>) -> &'s Schema {
     }
 }
 
-/// An Avro value as a source's value: a record or a map is an object, a union the value it holds.
-fn to_value(value: &Avro, schema: &Schema, names: &NamesRef<'_>) -> Value {
+/// An Avro value as a source's value: a record or a map is an object, a union the value it holds. Err is the text of
+/// a decimal with more than `MAX_PRECISION` digits, or says how many bits a decimal too long to spell has.
+fn to_value(value: &Avro, schema: &Schema, names: &NamesRef<'_>) -> Result<Value, String> {
     let schema = resolve(schema, names);
-    match value {
+    Ok(match value {
         Avro::Union(i, inner) => match schema {
             Schema::Union(u) => u
                 .variants()
                 .get(*i as usize)
-                .map_or(Value::Null, |s| to_value(inner, s, names)),
-            _ => to_value(inner, &Schema::Null, names),
+                .map_or(Ok(Value::Null), |s| to_value(inner, s, names))?,
+            _ => to_value(inner, &Schema::Null, names)?,
         },
         Avro::Array(items) => {
             let item = match schema {
                 Schema::Array(a) => &*a.items,
                 _ => &Schema::Null,
             };
-            Value::Array(items.iter().map(|v| to_value(v, item, names)).collect())
+            let items: Result<_, _> = items.iter().map(|v| to_value(v, item, names)).collect();
+            Value::Array(items?)
         }
         Avro::Record(_) | Avro::Map(_) | Avro::Duration(_) => {
             let mut out = Vec::new();
-            put(value, schema, names, &mut out);
+            put(value, schema, names, &mut out)?;
             values::from_variant(Encoded::check(&out))
         }
         Avro::Null => Value::Null,
@@ -511,11 +535,8 @@ fn to_value(value: &Avro, schema: &Schema, names: &NamesRef<'_>) -> Value {
         Avro::String(s) | Avro::Enum(_, s) => Value::Str(s.clone()),
         Avro::Uuid(u) => Value::Str(u.as_hyphenated().to_string()),
         Avro::Decimal(d) => {
-            let scale = match schema {
-                Schema::Decimal(s) => s.scale,
-                _ => 0,
-            };
-            Value::Str(decimal(&Vec::<u8>::try_from(d).unwrap_or_default(), scale))
+            let scale = if let Schema::Decimal(s) = schema { s.scale } else { 0 };
+            Value::Str(decimal(d.clone().into(), MAX_PRECISION, scale)?)
         }
         Avro::BigDecimal(d) => Value::Str(d.to_string()),
         Avro::Date(days) => Value::Time(*days as i64 * MICROS_PER_DAY),
@@ -524,10 +545,14 @@ fn to_value(value: &Avro, schema: &Schema, names: &NamesRef<'_>) -> Value {
         Avro::TimestampMillis(ms) | Avro::LocalTimestampMillis(ms) => Value::Time(ms.saturating_mul(1000)),
         Avro::TimestampMicros(us) | Avro::LocalTimestampMicros(us) => Value::Time(*us),
         Avro::TimestampNanos(ns) | Avro::LocalTimestampNanos(ns) => Value::Time(ns.div_euclid(1000)),
-    }
+    })
 }
 
 const MICROS_PER_DAY: i64 = 86_400 * 1_000_000;
+
+/// The most digits a schema may give a decimal. A decimal's text is at least its scale long and its scale is at most
+/// its precision, so this bounds the text.
+const MAX_PRECISION: usize = 1000;
 
 /// How deep `fields_of` follows nested records before it declares one whole, as a variant.
 const NESTED_RECORDS: usize = 64;
@@ -655,8 +680,8 @@ fn spelled(schema: &Schema) -> String {
 }
 
 /// An Avro value in `core::variant`'s encoding, as `to_value` reads each kind. A null member of a record or map is
-/// no entry.
-fn put(value: &Avro, schema: &Schema, names: &NamesRef<'_>, out: &mut Vec<u8>) {
+/// no entry. Err as `to_value`'s.
+fn put(value: &Avro, schema: &Schema, names: &NamesRef<'_>, out: &mut Vec<u8>) -> Result<(), String> {
     // What a part of the value is read under where the schema does not say: nothing a decoded value can meet, since
     // it was decoded with this schema, but a mismatch reads on rather than failing the row.
     let any = Schema::Null;
@@ -667,7 +692,7 @@ fn put(value: &Avro, schema: &Schema, names: &NamesRef<'_>, out: &mut Vec<u8>) {
                 Schema::Union(u) => u.variants().get(*i as usize).unwrap_or(&any),
                 _ => &any,
             };
-            put(inner, s, names, out);
+            put(inner, s, names, out)?;
         }
         Avro::Record(members) => {
             let open = variant::begin_object(out);
@@ -681,7 +706,7 @@ fn put(value: &Avro, schema: &Schema, names: &NamesRef<'_>, out: &mut Vec<u8>) {
                     _ => &any,
                 };
                 variant::put_key(out, name);
-                put(v, s, names, out);
+                put(v, s, names, out)?;
                 count += 1;
             }
             variant::end(out, open, count);
@@ -697,7 +722,7 @@ fn put(value: &Avro, schema: &Schema, names: &NamesRef<'_>, out: &mut Vec<u8>) {
             let open = variant::begin_object(out);
             for (key, v) in &sorted {
                 variant::put_key(out, key);
-                put(v, s, names, out);
+                put(v, s, names, out)?;
             }
             variant::end(out, open, sorted.len());
         }
@@ -708,7 +733,7 @@ fn put(value: &Avro, schema: &Schema, names: &NamesRef<'_>, out: &mut Vec<u8>) {
             };
             let open = variant::begin_array(out);
             for item in items {
-                put(item, s, names, out);
+                put(item, s, names, out)?;
             }
             variant::end(out, open, items.len());
         }
@@ -724,7 +749,7 @@ fn put(value: &Avro, schema: &Schema, names: &NamesRef<'_>, out: &mut Vec<u8>) {
             }
             variant::end(out, open, 3);
         }
-        scalar => match to_value(scalar, schema, names) {
+        scalar => match to_value(scalar, schema, names)? {
             Value::Null => variant::put_null(out),
             Value::Bool(b) => variant::put_bool(out, b),
             Value::Int(i) => variant::put_i64(out, i),
@@ -736,6 +761,7 @@ fn put(value: &Avro, schema: &Schema, names: &NamesRef<'_>, out: &mut Vec<u8>) {
             Value::Json(_) | Value::Array(_) => unreachable!("a container is put above"),
         },
     }
+    Ok(())
 }
 
 fn is_null(value: &Avro) -> bool {
@@ -746,48 +772,22 @@ fn is_null(value: &Avro) -> bool {
     }
 }
 
-/// A decimal's text, exact: `unscaled`, its two's complement digits big-endian, over ten to the `scale`.
-fn decimal(unscaled: &[u8], scale: usize) -> String {
-    let negative = unscaled.first().is_some_and(|b| b & 0x80 != 0);
-    // The magnitude, base 256, most significant first.
-    let mut magnitude: Vec<u8> = if negative {
-        let mut m: Vec<u8> = unscaled.iter().map(|b| !b).collect();
-        for b in m.iter_mut().rev() {
-            let (sum, carry) = b.overflowing_add(1);
-            *b = sum;
-            if !carry {
-                break;
-            }
-        }
-        m
-    } else {
-        unscaled.to_vec()
-    };
-    // Base 10, least significant first, by long division.
-    let mut digits = Vec::new();
-    while magnitude.iter().any(|b| *b != 0) {
-        let mut rest = 0u32;
-        for b in magnitude.iter_mut() {
-            let n = (rest << 8) | *b as u32;
-            *b = (n / 10) as u8;
-            rest = n % 10;
-        }
-        digits.push(b'0' + rest as u8);
+/// A decimal's text, exact: `unscaled` over ten to the `scale`. Err is the text of a decimal with more digits than
+/// `precision`, or says how many bits a decimal too long to spell has.
+fn decimal(unscaled: num_bigint::BigInt, precision: usize, scale: usize) -> Result<String, String> {
+    // Ten to the `precision` is below two to the `4 * precision`, so a value of more bits is refused unspelled.
+    if unscaled.bits() > 4 * precision as u64 {
+        return Err(format!("a decimal of {} bits", unscaled.bits()));
     }
-    while digits.len() <= scale {
-        digits.push(b'0');
+    let digits = format!("{:0>width$}", unscaled.magnitude(), width = scale + 1);
+    let (whole, fraction) = digits.split_at(digits.len() - scale);
+    let negative = unscaled.sign() == num_bigint::Sign::Minus;
+    let (sign, point) = (if negative { "-" } else { "" }, if scale == 0 { "" } else { "." });
+    let text = format!("{sign}{whole}{point}{fraction}");
+    match digits.trim_start_matches('0').len() > precision {
+        true => Err(text),
+        false => Ok(text),
     }
-    let mut text = String::with_capacity(digits.len() + 2);
-    if negative {
-        text.push('-');
-    }
-    for (i, d) in digits.iter().rev().enumerate() {
-        if i == digits.len() - scale {
-            text.push('.');
-        }
-        text.push(*d as char);
-    }
-    text
 }
 
 /// Why `name` cannot name an Avro field, if it cannot: Avro's names are a letter or `_`, then letters, digits and `_`.
