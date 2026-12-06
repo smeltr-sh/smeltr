@@ -1285,7 +1285,11 @@ pub async fn put_sources(
     Json(sources): Json<Vec<SourceDto>>,
 ) -> Envelope<Save> {
     let named = (sources.iter())
-        .flat_map(|s| s.certificates().into_iter().map(|(_, name)| (format!("source {:?}", s.id), name)))
+        .flat_map(|s| {
+            s.certificates()
+                .into_iter()
+                .map(|(_, name)| (format!("source {:?}", s.id), name))
+        })
         .collect();
     if let Some(refused) = refuse_unlisted_certificates(&state, named).await {
         return refused;
@@ -1303,7 +1307,11 @@ pub async fn put_destinations(
     Json(destinations): Json<Vec<DestinationDto>>,
 ) -> Envelope<Save> {
     let named = (destinations.iter())
-        .flat_map(|d| d.certificates().into_iter().map(|(_, name)| (format!("destination {:?}", d.id), name)))
+        .flat_map(|d| {
+            d.certificates()
+                .into_iter()
+                .map(|(_, name)| (format!("destination {:?}", d.id), name))
+        })
         .collect();
     if let Some(refused) = refuse_unlisted_certificates(&state, named).await {
         return refused;

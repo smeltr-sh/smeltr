@@ -16,8 +16,7 @@ use serde_json::{Value, json};
 
 use super::dto::{ObjectBytes, StallAfter};
 use super::fuzz_loader::{
-    self, Fuzzed, Pool, ROLES_ANYWHERE, Verdict, garbage_value, parse, random_text, random_value,
-    refuse_roles_anywhere,
+    self, Fuzzed, Pool, ROLES_ANYWHERE, Verdict, garbage_value, parse, random_text, random_value, refuse_roles_anywhere,
 };
 use super::test_fixtures::example_json;
 use crate::fuzz::Rng;
@@ -391,7 +390,8 @@ fn known(rng: &mut Rng) -> Case {
     {
         refused.insert("authEndpoint");
     }
-    // A Roles Anywhere sign-in, each of its fields left out of an unclean case one time in four.
+    // A Roles Anywhere sign-in. Unless the case is clean, keeping every value within its field's rules, each of its
+    // fields is left out one time in four.
     let mut roles_anywhere = Vec::new();
     if rng.chance(3) {
         for (field, pool) in ROLES_ANYWHERE {
@@ -400,7 +400,9 @@ fn known(rng: &mut Rng) -> Case {
             }
         }
     }
-    let drawn: Vec<_> = (roles_anywhere.iter()).map(|(field, (_, bad))| (*field, *bad)).collect();
+    let drawn: Vec<_> = (roles_anywhere.iter())
+        .map(|(field, (_, bad))| (*field, *bad))
+        .collect();
     let beside = [
         ("accessKeyId", key_id.is_some()),
         ("secretAccessKey", secret_key.is_some()),

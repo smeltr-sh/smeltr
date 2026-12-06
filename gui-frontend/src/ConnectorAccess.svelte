@@ -54,13 +54,14 @@
   }
 
   /** One field a credential is made of: a secret reference, a certificate from Admin -> Certificates, or a plain
-   * name, with what to know about it wherever it is drawn. An optional one does not name the credential: two can
-   * share it. */
+   * name, with what the form needs to draw it. An optional one does not tell which credential is chosen, since
+   * another credential can hold the same field. */
   export type CredentialField = {
     key: string;
     name: string;
     secret: boolean;
     certificate?: boolean;
+    placeholder?: string;
     help?: string;
     optional?: boolean;
   };
@@ -117,8 +118,18 @@
         certificate: true,
         help: 'The certificate each worker signs in with. It must chain to the trust anchor.',
       },
-      { key: 'trustAnchorArn', name: 'trust anchor ARN', secret: false },
-      { key: 'profileArn', name: 'profile ARN', secret: false },
+      {
+        key: 'trustAnchorArn',
+        name: 'trust anchor ARN',
+        secret: false,
+        placeholder: 'arn:aws:rolesanywhere:region:account:trust-anchor/id',
+      },
+      {
+        key: 'profileArn',
+        name: 'profile ARN',
+        secret: false,
+        placeholder: 'arn:aws:rolesanywhere:region:account:profile/id',
+      },
       { key: 'roleArn', name: 'role ARN', secret: false },
     ],
   };
@@ -126,7 +137,7 @@
     key: 'authEndpoint',
     name: 'auth endpoint',
     placeholder: "AWS's own",
-    help: "Where the role is assumed: an STS or IAM Roles Anywhere address. Left empty, the region's STS, or IAM Roles Anywhere in the trust anchor's region.",
+    help: "Where the role is assumed: an STS or IAM Roles Anywhere address. Left empty, a role is assumed at the region's STS, and with IAM Roles Anywhere at that service in the trust anchor's region.",
   };
   const AZURE_AUTH_ENDPOINT = {
     key: 'authEndpoint',
@@ -413,7 +424,7 @@
         {@const about = help[f.key] ?? f.help}
         {#snippet fieldHelp()}{about}{/snippet}
         {#if f.certificate}
-          <!-- Named empty while none is chosen, so the choice stays this credential. -->
+          <!-- The field holds '' until a certificate is chosen, so the form still shows this credential. -->
           <CertificatePicker
             bind:value={
               () => (v as string | undefined) || undefined,
@@ -450,6 +461,7 @@
                     f.key,
                     f.optional ? optional(e.currentTarget.value) : e.currentTarget.value,
                   )}
+                placeholder={f.placeholder}
               />
             {/if}
           </Field>

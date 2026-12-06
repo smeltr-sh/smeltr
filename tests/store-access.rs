@@ -7,7 +7,9 @@
 
 use serde_json::{Map, Value, json};
 use smeltr::io::secrets::HeldSecrets;
-use smeltr::io::settings::{AssumedBy, AzureAccess, AzureCredential, GcsAccess, S3Access, SecretRef, SftpAccess, SftpCredential};
+use smeltr::io::settings::{
+    AssumedBy, AzureAccess, AzureCredential, GcsAccess, S3Access, SecretRef, SftpAccess, SftpCredential,
+};
 
 pub use crate::harness::destination::{Broken, Reached, check_save, connector_secrets, refusals};
 use crate::harness::fuzz::Rng;
@@ -183,8 +185,8 @@ fn draw_s3(rng: &mut Rng, cov: &mut Reached, target: Target, d: &mut Map<String,
     if rng.chance(3) {
         cov.reach("s3.roleArn");
         d.insert("roleArn".into(), json!("arn:aws:iam::123456789012:role/writer"));
-        // Roles Anywhere signs in in place of a key and quotes no external ID, so it takes the external ID's draw
-        // where no key is drawn.
+        // Roles Anywhere replaces the key and quotes no external ID. So where no key is drawn, the fuzzer draws a
+        // Roles Anywhere sign-in where it would draw an external ID.
         if rng.chance(2) {
             if d.contains_key("accessKeyId") {
                 cov.reach("s3.externalId");
@@ -565,7 +567,10 @@ pub fn compare_s3(c: &mut Compare, d: &Map<String, Value>, a: &S3Access) {
     let drawn = ["rolesAnywhereCertificate", "trustAnchorArn", "profileArn"].map(|k| text(d, k));
     c.expect(
         "rolesAnywhere",
-        drawn.iter().all(Option::is_some).then(|| drawn.map(Option::unwrap_or_default)),
+        drawn
+            .iter()
+            .all(Option::is_some)
+            .then(|| drawn.map(Option::unwrap_or_default)),
         roles_anywhere,
     );
 }

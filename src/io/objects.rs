@@ -619,9 +619,10 @@ impl Aws {
                         // Sessions are asked for in the trust anchor's region, which may not be the bucket's.
                         let anchored = super::roles_anywhere::trust_anchor_region(trust_anchor_arn)
                             .ok_or_else(|| IoError::transient(format!("s3: {trust_anchor_arn} is no trust anchor")))?;
-                        let endpoint = access.auth_endpoint.clone().unwrap_or_else(|| {
-                            format!("https://rolesanywhere.{anchored}.{}", aws_domain(anchored))
-                        });
+                        let endpoint = access
+                            .auth_endpoint
+                            .clone()
+                            .unwrap_or_else(|| format!("https://rolesanywhere.{anchored}.{}", aws_domain(anchored)));
                         let certificate = super::roles_anywhere::Certificate::held("s3", certificate, secrets)?;
                         let grant = Grant::RolesAnywhere {
                             certificate,
@@ -1561,8 +1562,14 @@ mod tests {
             request.contains("AWS4-X509-ECDSA-SHA256 Credential=") && request.contains("/eu-west-2/rolesanywhere/"),
             "signed for the trust anchor's region: {request}"
         );
-        assert!(request.contains(r#""roleArn":"arn:aws:iam::123456789012:role/writer""#), "{request}");
-        assert!(requests.try_recv().is_err(), "the session is kept until it nears expiry");
+        assert!(
+            request.contains(r#""roleArn":"arn:aws:iam::123456789012:role/writer""#),
+            "{request}"
+        );
+        assert!(
+            requests.try_recv().is_err(),
+            "the session is kept until it nears expiry"
+        );
     }
 
     /// A signer that signs nothing.

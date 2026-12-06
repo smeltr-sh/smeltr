@@ -880,7 +880,8 @@ pub struct S3Access {
     pub region: Option<String>,
     /// An S3-compatible service's address. `None` is AWS.
     pub endpoint: Option<String>,
-    /// Where a role is assumed: STS, or IAM Roles Anywhere. `None` is the region's own.
+    /// Where a role is assumed: STS, or IAM Roles Anywhere. `None` means the region's STS, or Roles Anywhere in the
+    /// trust anchor's region.
     pub auth_endpoint: Option<String>,
     /// `None` takes the host's credentials: its environment, a web identity, the container's or the instance's.
     /// Always `None` with a role assumed through Roles Anywhere, which signs in with a certificate instead.

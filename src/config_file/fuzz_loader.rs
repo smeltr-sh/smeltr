@@ -26,8 +26,14 @@ pub(crate) const ROLES_ANYWHERE: [(&str, Pool); 3] = [
     (
         "trustAnchorArn",
         &[
-            (r#""arn:aws:rolesanywhere:us-west-2:123456789012:trust-anchor/ta""#, false),
-            (r#""arn:aws-cn:rolesanywhere:cn-north-1:123456789012:trust-anchor/ta""#, false),
+            (
+                r#""arn:aws:rolesanywhere:us-west-2:123456789012:trust-anchor/ta""#,
+                false,
+            ),
+            (
+                r#""arn:aws-cn:rolesanywhere:cn-north-1:123456789012:trust-anchor/ta""#,
+                false,
+            ),
             (r#""arn:aws:rolesanywhere:us-west-2:123456789012:profile/p""#, true),
             (r#""arn:aws:rolesanywhere::123456789012:trust-anchor/ta""#, true),
             (r#""ta""#, true),
@@ -43,8 +49,8 @@ pub(crate) const ROLES_ANYWHERE: [(&str, Pool); 3] = [
     ),
 ];
 
-/// Adds to `refused` the fields a Roles Anywhere sign-in refuses: of its own, each `drawn` bad and each left out
-/// when any is drawn; and beside it, a missing `roleArn` and each of `beside` it names, which it takes the place of.
+/// Adds to `refused` each field a Roles Anywhere sign-in refuses. Its own: each one `drawn` bad, and each one left
+/// out when any is drawn. Beside it: a missing `roleArn`, and each of `beside` it names, which the sign-in replaces.
 /// `drawn` pairs each field drawn with whether its value is bad.
 pub(crate) fn refuse_roles_anywhere(
     drawn: &[(&'static str, bool)],

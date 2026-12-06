@@ -35,7 +35,9 @@ pub(crate) struct Certificate {
 
 impl std::fmt::Debug for Certificate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Certificate").field("serial", &self.serial).finish_non_exhaustive()
+        f.debug_struct("Certificate")
+            .field("serial", &self.serial)
+            .finish_non_exhaustive()
     }
 }
 
@@ -50,7 +52,10 @@ impl Certificate {
         // Roles Anywhere signs over SHA-256 whatever the key, which, of the keys rustls signs with, an RSA or a P-256
         // key does.
         let signer = key
-            .choose_scheme(&[SignatureScheme::RSA_PKCS1_SHA256, SignatureScheme::ECDSA_NISTP256_SHA256])
+            .choose_scheme(&[
+                SignatureScheme::RSA_PKCS1_SHA256,
+                SignatureScheme::ECDSA_NISTP256_SHA256,
+            ])
             .ok_or_else(|| refused("has a key that is neither RSA nor ECDSA P-256".to_string()))?;
         let (leaf, intermediates) = presented
             .chain
@@ -61,8 +66,13 @@ impl Certificate {
         let base64 = |der: &[u8]| base64::engine::general_purpose::STANDARD.encode(der);
         Ok(Certificate {
             leaf: base64(leaf.as_ref()),
-            intermediates: (!intermediates.is_empty())
-                .then(|| intermediates.iter().map(|c| base64(c.as_ref())).collect::<Vec<_>>().join(",")),
+            intermediates: (!intermediates.is_empty()).then(|| {
+                intermediates
+                    .iter()
+                    .map(|c| base64(c.as_ref()))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            }),
             serial: parsed.tbs_certificate.serial.to_string(),
             signer,
         })
@@ -104,7 +114,10 @@ impl Certificate {
         headers.extend(self.intermediates.clone().map(|chain| ("x-amz-x509-chain", chain)));
         // Sorted by name, as the canonical request lists them.
         let signed = headers.iter().map(|(name, _)| *name).collect::<Vec<_>>().join(";");
-        let canonical_headers: String = headers.iter().map(|(name, value)| format!("{name}:{value}\n")).collect();
+        let canonical_headers: String = headers
+            .iter()
+            .map(|(name, value)| format!("{name}:{value}\n"))
+            .collect();
         let canonical = format!(
             "POST\n{}\n\n{canonical_headers}\n{signed}\n{}",
             uri.path(),
@@ -113,7 +126,10 @@ impl Certificate {
         let scope = format!("{date}/{region}/rolesanywhere/aws4_request");
         let algorithm = self.algorithm();
         let to_sign = format!("{algorithm}\n{stamp}\n{scope}\n{}", sha256_hex(canonical.as_bytes()));
-        let signature = self.signer.sign(to_sign.as_bytes()).map_err(|e| format!("signing: {e}"))?;
+        let signature = self
+            .signer
+            .sign(to_sign.as_bytes())
+            .map_err(|e| format!("signing: {e}"))?;
         let mut hex = Vec::new();
         to_hex(&signature, &mut hex);
         let authorization = format!(
@@ -135,7 +151,9 @@ impl Certificate {
 /// The region a trust anchor's ARN names, which is where Roles Anywhere is asked for its sessions.
 pub(crate) fn trust_anchor_region(arn: &str) -> Option<&str> {
     match arn.trim().split(':').collect::<Vec<_>>()[..] {
-        ["arn", _, "rolesanywhere", region, _, resource] if !region.is_empty() && resource.starts_with("trust-anchor/") => {
+        ["arn", _, "rolesanywhere", region, _, resource]
+            if !region.is_empty() && resource.starts_with("trust-anchor/") =>
+        {
             Some(region)
         }
         _ => None,
@@ -261,7 +279,11 @@ mod tests {
                 &ECDSA_P256_SHA256_ASN1 as &dyn aws_lc_rs::signature::VerificationAlgorithm,
                 "AWS4-X509-ECDSA-SHA256",
             ),
-            (&rcgen::PKCS_RSA_SHA256, &RSA_PKCS1_2048_8192_SHA256, "AWS4-X509-RSA-SHA256"),
+            (
+                &rcgen::PKCS_RSA_SHA256,
+                &RSA_PKCS1_2048_8192_SHA256,
+                "AWS4-X509-RSA-SHA256",
+            ),
         ] {
             let (held, public) = holding(algorithm, 0x0102_0304);
             let certificate = Certificate::held("source \"in\"", "acme", &held).unwrap();
@@ -315,7 +337,10 @@ mod tests {
     fn a_trust_anchor_names_its_region() {
         for (arn, region) in [
             (ROLE.trust_anchor_arn, Some("eu-west-2")),
-            ("arn:aws-us-gov:rolesanywhere:us-gov-west-1:1:trust-anchor/x", Some("us-gov-west-1")),
+            (
+                "arn:aws-us-gov:rolesanywhere:us-gov-west-1:1:trust-anchor/x",
+                Some("us-gov-west-1"),
+            ),
             (" arn:aws:rolesanywhere:us-east-1:1:trust-anchor/x ", Some("us-east-1")),
             ("arn:aws:rolesanywhere::1:trust-anchor/x", None),
             (ROLE.profile_arn, None),

@@ -96,7 +96,10 @@ impl AccessDto for S3AccessDto {
 
     fn certificates(&self) -> Vec<(&'static str, &str)> {
         let certificate = self.roles_anywhere_certificate.as_deref();
-        certificate.map(|c| ("rolesAnywhereCertificate", c)).into_iter().collect()
+        certificate
+            .map(|c| ("rolesAnywhereCertificate", c))
+            .into_iter()
+            .collect()
     }
 
     fn secrets(&self) -> Vec<(&'static str, &SecretRefDto)> {
@@ -132,9 +135,9 @@ impl S3AccessDto {
             ));
         }
         if self.role_arn.is_none() {
-            errors
-                .at("roleArn")
-                .push(format!("{what} signs in through Roles Anywhere and names no roleArn to assume"));
+            errors.at("roleArn").push(format!(
+                "{what} signs in through Roles Anywhere and names no roleArn to assume; name the roleArn"
+            ));
         }
         for (field, value) in [
             ("accessKeyId", self.access_key_id.is_some()),

@@ -24,8 +24,8 @@ use smeltr::core::column::DataType;
 use smeltr::io::parquet::Columns;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
-    AccessKey, AssumedBy, AssumedRole, AzureAccess, AzureCredential, AzureStore, Cloud, Compression, DestinationKind, GcsAccess,
-    GcsStore, ObjectFormat, ObjectsDestinationConfig, S3Access, S3Store, SecretRef,
+    AccessKey, AssumedBy, AssumedRole, AzureAccess, AzureCredential, AzureStore, Cloud, Compression, DestinationKind,
+    GcsAccess, GcsStore, ObjectFormat, ObjectsDestinationConfig, S3Access, S3Store, SecretRef,
 };
 use smeltr::io::{Destination, OwnedRecord};
 

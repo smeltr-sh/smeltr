@@ -49,7 +49,9 @@ pub(super) trait DestinationSpec {
     fn certificates(&self) -> Vec<(&'static str, String)> {
         let tls = self.tls().and_then(|t| t.certificate).map(|c| ("certificate", c));
         let access = self.access_certificates().into_iter();
-        tls.into_iter().chain(access.map(|(field, c)| (field, c.to_string()))).collect()
+        tls.into_iter()
+            .chain(access.map(|(field, c)| (field, c.to_string())))
+            .collect()
     }
     /// The certificates from Admin -> Certificates this destination's access signs in with, by the field naming each.
     /// Empty from a kind whose access names none.

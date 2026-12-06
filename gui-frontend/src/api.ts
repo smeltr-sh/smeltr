@@ -893,7 +893,8 @@ export interface S3Access {
   region?: string;
   /** An S3-compatible service's address. Absent is AWS. */
   endpoint?: string;
-  /** Where `roleArn` is assumed: STS, or IAM Roles Anywhere. Absent is the region's own. */
+  /** Where `roleArn` is assumed: STS, or IAM Roles Anywhere. Absent means the region's STS, or Roles Anywhere in
+   * the trust anchor's region. */
   authEndpoint?: string;
   /** Both or neither. Neither takes the host's credentials. */
   accessKeyId?: SecretRef;
@@ -901,8 +902,8 @@ export interface S3Access {
   /** A role to assume, for a bucket in another account. */
   roleArn?: string;
   externalId?: string;
-  /** All three or none: the certificate, from Admin -> Certificates, that assumes `roleArn` through IAM Roles
-   * Anywhere in place of an access key, and the trust anchor and profile that admit it. */
+  /** All three or none: the certificate, from Admin -> Certificates, that signs in to assume `roleArn` through IAM
+   * Roles Anywhere in place of an access key, and the trust anchor and the profile that admit it. */
   rolesAnywhereCertificate?: string;
   trustAnchorArn?: string;
   profileArn?: string;
