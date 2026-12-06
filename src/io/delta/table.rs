@@ -11,7 +11,7 @@
 //!   W->>S: data files, under the table's root
 //!   W->>S: _delta_log/N+1.json, only where none is: this writer's transaction and the files' adds
 //!   S-->>W: written, taken: read the commits since and commit again, lost: look for it before the next commit
-//!   W->>S: at every delta.checkpointInterval, before the next commit: a checkpoint, on the newest in the log
+//!   W->>S: past each delta.checkpointInterval, after its commit: a checkpoint, on the newest in the log
 //! ```
 //!
 //! Each commit carries this writer's transaction, its application a random id per destination start and its version
@@ -280,9 +280,6 @@ struct DeltaCommitter {
     txn_version: i64,
     /// Lost commits, by their transactions' versions.
     lost: Lost<i64>,
-    /// A schema change at open or at widening made a checkpoint due; it is written right after this writer's next
-    /// commit.
-    checkpoint_due: bool,
     /// Why the files this destination writes do not fit the table as last read. Each commit reads the log again
     /// until they do.
     unfit: Option<String>,
@@ -370,7 +367,7 @@ impl Committer for DeltaCommitter {
                 self.lost.clear();
                 // After the commit is made, so the time a checkpoint takes counts against no retry of the commit. A
                 // checkpoint is upkeep: the log reads without it, so a checkpoint that fails fails no commit.
-                if std::mem::take(&mut self.checkpoint_due) | checkpoint::due(&self.snapshot.metadata, version)
+                if checkpoint::due(&self.snapshot)
                     && let Err(why) = self.checkpoint()
                 {
                     tracing::warn!(name: "checkpoint_failed", target: "destinations", subject = self.log.subject(), error = %why, version = self.snapshot.version,
@@ -488,7 +485,6 @@ impl DeltaCommitter {
             schema,
             identities,
             generated,
-            checkpoint_due,
         } = evolved(&log, &mut snapshot, record, other_keys, &arrow, failed)?;
         let partitions = partition_columns(&snapshot.metadata, &schema)?;
         let defaulted = schema::defaulted(&arrow, &schema);
@@ -511,7 +507,6 @@ impl DeltaCommitter {
             partitions,
             txn_version: 0,
             lost: Lost::none(),
-            checkpoint_due,
             unfit: None,
         })
     }
@@ -592,14 +587,13 @@ impl DeltaCommitter {
         self.arrow = arrow;
         self.schema = evolved.schema;
         self.widened = widened.clone();
-        self.checkpoint_due |= evolved.checkpoint_due;
         self.file_schema()
     }
 
     /// Checkpoints the table at this version, on the newest checkpoint before it, unless another writer has one at it
-    /// or after.
+    /// or after, or one since the version that was due.
     fn checkpoint(&mut self) -> Result<(), String> {
-        if !self.snapshot.rebase(&self.log)? {
+        if !self.snapshot.rebase(&self.log)? || !checkpoint::due(&self.snapshot) {
             return Ok(());
         }
         let written = checkpoint::write(&self.log, &self.snapshot)?;
@@ -660,7 +654,6 @@ fn evolved(
     arrow: &ArrowSchema,
     mut failed: Option<String>,
 ) -> Result<Evolved, String> {
-    let mut checkpoint_due = false;
     let mut tries = 0;
     let (schema, identities, generated) = loop {
         fits(snapshot)?;
@@ -719,7 +712,6 @@ fn evolved(
             Ok(true) => {
                 tracing::info!(name: "schema_evolved", target: "destinations", subject = log.subject(), operation, version, "a Delta table's schema gained the pipeline's new columns");
                 snapshot.committed(vec![committed, Action::Metadata(Box::new(metadata))]);
-                checkpoint_due = checkpoint::due(&snapshot.metadata, version);
             }
             taken_or_lost => {
                 failed = taken_or_lost.err();
@@ -731,7 +723,6 @@ fn evolved(
         schema,
         identities,
         generated,
-        checkpoint_due,
     })
 }
 
@@ -742,8 +733,6 @@ struct Evolved {
     /// The table's identity columns, and the ones of them the record's files generate.
     identities: Vec<Identity>,
     generated: Vec<Identity>,
-    /// Whether the commit that added the columns asks a checkpoint.
-    checkpoint_due: bool,
 }
 
 /// The schema that files of `record` are written with, before the table names their columns: under `each`,
@@ -2588,6 +2577,26 @@ mod tests {
         let written = checkpoints(&table);
         assert_eq!(written, ["00000000000000000002.checkpoint.parquet"]);
         assert!(table.names().contains(&"_last_checkpoint".to_string()));
+    }
+
+    #[test]
+    fn a_due_version_another_commit_took_is_checkpointed_by_this_writers_next() {
+        let table = Table::new();
+        let record = st(&[("a", DataType::Str)]);
+        let first = table.open(&record, &[]).unwrap();
+        let mut meta = first.snapshot.metadata.clone();
+        meta.configuration.insert("delta.checkpointInterval".into(), "2".into());
+        table.put(1, &[json!({"metaData": meta})]);
+        // Version 2 writes no file, as a reservation of identity values does.
+        table.put(2, &[json!({"metaData": meta})]);
+        let mut committer = table.open(&record, &[]).unwrap();
+
+        committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
+        assert!(table.commit(3).is_some());
+        let written: Vec<String> = (table.names().into_iter())
+            .filter(|n| n.contains(".checkpoint."))
+            .collect();
+        assert_eq!(written, ["00000000000000000003.checkpoint.parquet"]);
     }
 
     #[test]
