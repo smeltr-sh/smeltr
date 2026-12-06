@@ -2429,8 +2429,9 @@ mod tests {
         }
     }
 
-    /// Under `each`, a row's keys are found at their open structs, and each is written in the column of its own its
-    /// widened schema gives, a variant written as JSON text; a row without the key writes it null.
+    /// Under `each`, a row's keys are found at their open structs, and each is written in the column of its own that
+    /// the widened schema gives it, a variant written as JSON text; a row without the key writes null where the column
+    /// has no default.
     #[test]
     fn each_key_is_written_in_a_column_of_its_own() {
         use arrow_array::cast::AsArray;
