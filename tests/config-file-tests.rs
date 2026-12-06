@@ -834,7 +834,7 @@ fn an_absolute_lookup_table_path_is_refused_at_load() {
         "id":"p1","name":"p1",
         "steps":[{"type":"lookup","id":"s1","input":"_raw","table":"t1",
                   "matchKind":"exact","multiplicity":"first","keyColumn":"root",
-                  "outputs":[{"source":"root","field":"shell"}]}]
+                  "outputs":["root"]}]
       }]
     }"#
     .replace("\"@PATH@\"", &path);
@@ -853,7 +853,7 @@ fn an_absolute_mmdb_lookup_path_is_refused_at_load() {
         "id":"p1","name":"p1",
         "steps":[{"type":"lookup","id":"s1","input":"_raw","table":"t1",
                   "matchKind":"cidr","multiplicity":"best",
-                  "outputs":[{"source":"country","field":"c"}]}]
+                  "outputs":["country"]}]
       }]
     }"#
     .replace("\"@PATH@\"", &path);
@@ -876,7 +876,7 @@ fn a_lookup_file_outside_lookups_is_refused_at_load() {
             "id":"p1","name":"p1",
             "steps":[{"type":"lookup","id":"s1","input":"_raw","table":"t1",
                       "matchKind":"exact","multiplicity":"first","keyColumn":"name",
-                      "outputs":[{"source":"shell","field":"shell"}]}]
+                      "outputs":["shell"]}]
           }]
         }"#
         .replace("@PATH@", path)
@@ -910,7 +910,7 @@ fn a_relative_lookup_path_with_no_bundle_says_so() {
         "id":"p1","name":"p1",
         "steps":[{"type":"lookup","id":"s1","input":"_raw","table":"t1",
                   "matchKind":"exact","multiplicity":"first","keyColumn":"root",
-                  "outputs":[{"source":"root","field":"shell"}]}]
+                  "outputs":["root"]}]
       }]
     }"#;
     let err = refusal(json);

@@ -20,7 +20,7 @@ pub struct PipelineConfig {
     pub step_ids: ById<FunctionId, String>,
     /// The bundle's lookup tables, by id, for a `lookup` in code to name. `Err` says why a table's source does not
     /// resolve; a lookup naming it reports that.
-    pub lookup_tables: std::collections::HashMap<String, Result<LookupSource, String>>,
+    pub lookup_tables: std::collections::HashMap<String, Result<LookupTable, String>>,
     /// The bundle's grok patterns, for any grok in the pipeline to name.
     pub grok_patterns: GrokPatterns,
     /// The schemas the pipeline produces. They give a field a parse finds its type, where nothing else types it.
@@ -327,16 +327,18 @@ pub enum FunctionKind {
         declared: Vec<DeclaredField>,
     },
 
-    /// Join `input` against the bundle's table `table`, writing each of `outputs` as its own field. A miss writes the
-    /// output's `default` (or null), never an exception.
+    /// Join `input` against the bundle's table `table`, writing each of `outputs`, a column or an MMDB path, at its
+    /// own path under `into`, at the type the table gives it. A miss writes null, never an exception.
     Lookup {
         input: String,
+        /// The object the outputs go under; `$`, the record.
+        into: String,
         table: String,
         match_kind: MatchKind,
         multiplicity: Multiplicity,
         /// The table column holding the key. Unused for `Mmdb`.
         key_column: String,
-        outputs: Vec<LookupOutput>,
+        outputs: Vec<String>,
     },
 
     /// Fan out one row per element of `field`, rebinding `field` to the element type. A null or empty array, or a
@@ -584,6 +586,14 @@ fn commit_pointer(
         .flatten()
         .ok_or_else(|| crate::lookup::LookupError(format!("lookup file `{named}` is not in commit {commit}")))?;
     crate::lookup::store::pointer_in(&blob, named)
+}
+
+/// A bundle's lookup table: where its rows come from, and the type of each column or MMDB path it names. One it does
+/// not name is a `variant`.
+#[derive(Clone, PartialEq, Debug)]
+pub struct LookupTable {
+    pub source: LookupSource,
+    pub fields: Vec<DeclaredField>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]

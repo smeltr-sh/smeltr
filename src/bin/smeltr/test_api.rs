@@ -932,6 +932,7 @@ mod tests {
         let table = |delimiter: &str| config_file::FileConfig {
             lookup_tables: vec![LookupTableDto {
                 id: "geo".to_string(),
+                fields: Vec::new(),
                 source: LookupSourceDto::Csv {
                     path: "lookups/geo.csv".to_string(),
                     delimiter: delimiter.to_string(),
@@ -962,12 +963,8 @@ mod tests {
                         match_kind: MatchKindDto::Exact,
                         multiplicity: Default::default(),
                         key_column: "city_id".to_string(),
-                        outputs: vec![config_file::LookupOutputDto {
-                            source: "country".to_string(),
-                            field: "country".to_string(),
-                            default: None,
-                            ty: None,
-                        }],
+                        into: "$".to_string(),
+                            outputs: vec!["country".to_string()],
                     },
                 ],
                 produces: vec![],
@@ -1051,6 +1048,7 @@ mod tests {
         let shared = config_file::FileConfig {
             lookup_tables: vec![LookupTableDto {
                 id: "geo".to_string(),
+                fields: Vec::new(),
                 source: LookupSourceDto::Csv {
                     path: "lookups/geo.csv".to_string(),
                     delimiter: ",".to_string(),
@@ -1081,12 +1079,8 @@ mod tests {
                         match_kind: MatchKindDto::Exact,
                         multiplicity: Default::default(),
                         key_column: "city_id".to_string(),
-                        outputs: vec![config_file::LookupOutputDto {
-                            source: "country".to_string(),
-                            field: "country".to_string(),
-                            default: None,
-                            ty: None,
-                        }],
+                        into: "$".to_string(),
+                            outputs: vec!["country".to_string()],
                     },
                 ],
                 produces: vec![],

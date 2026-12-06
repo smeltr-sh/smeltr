@@ -6,7 +6,7 @@ use crate::core::column::DataType;
 use crate::expr::ast::{Expr, ExprKind, Span, Stmt, Value};
 use crate::expr::parse::{declared, move_stmts};
 use crate::plan::config::{DeclaredField, FunctionKind, LookupOutput, MatchKind, Multiplicity, ParserKind, TimeSource};
-use crate::plan::tree::{self, ROOT};
+use crate::plan::tree;
 
 /// What the tree holds at a name when a step that declares it is reached.
 pub(crate) enum Held {
@@ -77,11 +77,9 @@ pub(crate) fn names(kind: &FunctionKind) -> Result<FunctionKind, String> {
                 };
             }
         }
-        FunctionKind::Lookup { input, outputs, .. } => {
+        FunctionKind::Lookup { input, into, .. } => {
             *input = name(input)?;
-            for o in outputs {
-                o.field = name(&o.field)?;
-            }
+            *into = tree::parse_name(into)?;
         }
         FunctionKind::Unroll { field, .. } => *field = name(field)?,
         FunctionKind::Comment { .. } | FunctionKind::Code { .. } | FunctionKind::Drop { .. } => {}
@@ -229,10 +227,11 @@ fn rebuild(input: &str, kind: &ParserKind) -> Option<Stmt> {
     Some(Stmt::write(input.to_string(), value))
 }
 
-/// `Object.assign($, lookup(table, input, {…}))`, after a declaration of each output.
+/// `Object.assign(into, lookup(table, input, {…}))`, after a declaration of each output under `into`.
 pub(crate) fn lookup(
     table: &str,
     input: &str,
+    into: &str,
     match_kind: MatchKind,
     multiplicity: Multiplicity,
     key_column: &str,
@@ -272,7 +271,7 @@ pub(crate) fn lookup(
         };
         (o.field.as_str(), ty, o.time_source.as_ref())
     });
-    declare_around(ROOT, typed, parse, false, held)
+    declare_around(into, typed, parse, false, held)
 }
 
 /// `Object.assign(into, parse)`, each field declared under `into` before it where the name does not hold its type,

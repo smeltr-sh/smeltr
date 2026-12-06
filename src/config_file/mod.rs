@@ -58,7 +58,7 @@ pub use bundle::{
 pub(crate) use bundle::{LOOKUP_TABLES_FILE, is_safe_secret_name, unsafe_secret_name};
 pub use dto::{
     AnswerDto, AssignmentDto, DeliverRuleDto, DestinationDto, DestinationKindDto, ElasticsearchDestinationDto,
-    FileConfig, GrokPatternDto, KafkaDestinationDto, KafkaSourceDto, LeaderSecretDto, LogsSourceDto, LookupOutputDto,
+    FileConfig, GrokPatternDto, KafkaDestinationDto, KafkaSourceDto, LeaderSecretDto, LogsSourceDto,
     LookupSourceDto, LookupTableDto, MatchKindDto, MetricsSourceDto, NoUnknownKeys, OnExceptionDto, ParserKindDto,
     PipelineDto, RouteDto, S3ListSourceDto, SchemaDto, SecretRefDto, SourceDto, SourceKindDto, SqlKind, SqlSourceDto,
     StartPositionDto, StepDto,

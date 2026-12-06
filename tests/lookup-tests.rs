@@ -14,7 +14,7 @@ use smeltr::core::column::{Column, DataType};
 use smeltr::core::error::ExceptionKind;
 use smeltr::plan::compile::{Plan, compile};
 use smeltr::plan::config::{
-    CompileError, FunctionKind, LookupAt, LookupFile, LookupOutput, LookupSource, MatchKind, Multiplicity,
+    CompileError, FunctionKind, LookupAt, LookupFile, LookupSource, LookupTable, MatchKind, Multiplicity,
     PipelineConfig, Step,
 };
 
@@ -31,7 +31,13 @@ fn pipeline_with(body: Vec<Step>, tables: &[(&str, LookupSource)]) -> PipelineCo
     PipelineConfig {
         lookup_tables: tables
             .iter()
-            .map(|(id, source)| (id.to_string(), Ok(source.clone())))
+            .map(|(id, source)| {
+                let table = LookupTable {
+                    source: source.clone(),
+                    fields: Vec::new(),
+                };
+                (id.to_string(), Ok(table))
+            })
             .collect::<HashMap<_, _>>(),
         ..pipeline(body)
     }
@@ -275,17 +281,12 @@ fn a_lookup_step_writes_under_a_closed_object() {
         1,
         FunctionKind::Lookup {
             input: "destination.ip".into(),
+            into: "destination.geo".into(),
             table: "geo".into(),
             match_kind: MatchKind::Exact,
             multiplicity: Multiplicity::Best,
             key_column: "ip".into(),
-            outputs: vec![LookupOutput {
-                source: "country".into(),
-                field: "destination.geo.country".into(),
-                default: None,
-                ty: DataType::Str,
-                time_source: None,
-            }],
+            outputs: vec!["country".into()],
         },
     );
     let plan = compile_ok_with(

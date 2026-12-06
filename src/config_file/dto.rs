@@ -2121,7 +2121,11 @@ pub enum StepDto {
         /// Unused for an MMDB table, which has no key column.
         #[serde(default)]
         key_column: String,
-        outputs: Vec<LookupOutputDto>,
+        /// The object the outputs go under. Absent is `$`, the record.
+        #[serde(default = "root")]
+        into: String,
+        /// Each column, or MMDB path, the step writes, at its own path under `into`.
+        outputs: Vec<String>,
     },
     // The enum's `rename_all` renames variants, not fields.
     #[serde(rename_all = "camelCase")]
@@ -2299,6 +2303,9 @@ pub struct LookupTableDto {
     pub id: String,
     #[serde(flatten)]
     pub source: LookupSourceDto,
+    /// Each column's or MMDB path's type. One not named here is a `variant`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<FieldDto>,
 }
 
 /// `plan::config::LookupSource`'s DTO.
@@ -2334,19 +2341,6 @@ pub enum MultiplicityDto {
     Best,
     First,
     All,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LookupOutputDto {
-    pub source: String,
-    pub field: String,
-    /// The miss default. An empty string loads as absent.
-    #[serde(default)]
-    pub default: Option<String>,
-    /// The field's type, in a declared field's spelling: a scalar name or the `datetime` object. Absent is `str`.
-    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
-    pub ty: Option<DataTypeDto>,
 }
 
 // -- shared: declared fields / DataType --------------------------------------

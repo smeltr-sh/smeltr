@@ -308,7 +308,7 @@ mod tests {
                 {"id": "audit", "name": "audit", "steps": [
                     {"id": "ip", "type": "eval", "assignments": [{"target": "ip", "expr": "\"10.0.0.1\""}]},
                     {"type": "lookup", "id": "site", "input": "ip", "table": "sites", "matchKind": "exact",
-                     "keyColumn": "ip", "outputs": [{"source": "site", "field": "site"}]}]},
+                     "keyColumn": "ip", "outputs": ["site"]}]},
                 {"id": "other", "name": "other", "steps": []}]}))
         .unwrap();
         let mut edits: Vec<git::FileEdit> = Vec::new();

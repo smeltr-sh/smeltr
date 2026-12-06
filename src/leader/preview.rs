@@ -1997,13 +1997,13 @@ mod tests {
     #[test]
     fn a_pipeline_on_a_saved_output_sample_writes_under_its_objects() {
         let config = r#"{"version":1,
-            "lookupTables":[{"id":"countries","type":"inline","headers":["ip","country"],"rows":[["8.8.8.8","US"]]}],
+            "lookupTables":[{"id":"countries","type":"inline","headers":["ip","country_iso_code"],"rows":[["8.8.8.8","US"]]}],
             "pipelines":[
                 {"id":"ecs","name":"ECS","steps":[{"id":"e","type":"code","body":
                     "destination = {ip: _raw, port: 443, geo: {city_name: \"Ashburn\"}}; event = {kind: \"event\"};"}]},
                 {"id":"geo","name":"Geo","steps":[
                     {"id":"l","type":"lookup","input":"destination.ip","table":"countries","matchKind":"exact",
-                     "keyColumn":"ip","outputs":[{"source":"country","field":"destination.geo.country_iso_code"}]},
+                     "keyColumn":"ip","into":"destination.geo","outputs":["country_iso_code"]},
                     {"id":"w","type":"code","body":"destination.port = 8443; event.kind = null; event.category = \"network\";"}]}]}"#;
         let request = |pipeline: &str, as_sample: Option<ShownCut>| PreviewRequest {
             config: config.into(),

@@ -18,7 +18,7 @@ use crate::io::settings::{DestinationConfig, KafkaSourceConfig, SourceConfig, So
 use crate::ops::timeparse;
 use crate::plan::config::{
     Answer, CsvConfig, DeclaredField, FunctionConfig, FunctionKind, GrokConfig, KvConfig, LookupAt, LookupFile,
-    LookupOutput, LookupSource, MatchKind, Multiplicity, OnException, ParserKind, PipelineConfig, Step, TimeSource,
+    LookupSource, LookupTable, MatchKind, Multiplicity, OnException, ParserKind, PipelineConfig, Step, TimeSource,
 };
 use crate::plan::parse_call::split_dots_default;
 use crate::schema::Schema;
@@ -107,7 +107,7 @@ struct IdMaps {
     pipelines: HashMap<String, usize>,
     /// Raw DTOs, each with where the bundle that declared it was read from: resolving one can fail, and that error
     /// belongs to the step that referenced it.
-    lookup_tables: HashMap<String, (LookupSourceDto, Option<BundleAt>)>,
+    lookup_tables: HashMap<String, (LookupTableDto, Option<BundleAt>)>,
     /// Raw DTOs, so `expand_calls` can inline a `Call` target.
     pipeline_dtos: HashMap<String, PipelineDto>,
     grok_patterns: crate::plan::config::GrokPatterns,
@@ -185,7 +185,7 @@ pub(crate) fn from_file_config_at(
             let mut map = HashMap::new();
             for t in &file.lookup_tables {
                 let at = declared_at.get(&t.id).cloned();
-                if map.insert(t.id.clone(), (t.source.clone(), at)).is_some() {
+                if map.insert(t.id.clone(), (t.clone(), at)).is_some() {
                     id_errors.push(format!("duplicate lookup table id {:?}", t.id));
                 }
             }
@@ -588,35 +588,6 @@ fn to_declared_fields(fields: &[FieldDto]) -> Result<Vec<DeclaredField>, String>
 /// A lookup output's type is a scalar or a top-level `datetime`, spelled as a declared field's is; absent is `str`.
 /// Array and struct are refused: a table cell is one value. The default, when there is one, must fit the type, so a
 /// miss cannot write what the field cannot hold.
-fn to_lookup_output(o: &LookupOutputDto) -> Result<LookupOutput, String> {
-    let build = || -> Result<LookupOutput, String> {
-        let (ty, time_source) = match &o.ty {
-            None => (DataType::Str, None),
-            Some(DataTypeDto::Scalar(s)) if s == "skip" => {
-                return Err("\"skip\" is not a type: leave the column out of the outputs instead".to_string());
-            }
-            Some(DataTypeDto::Compound(c)) if !matches!(c, CompoundTypeDto::DateTime { .. }) => {
-                return Err("a lookup output is one value: bool, i64, f64, str or datetime".to_string());
-            }
-            Some(other) => to_timed_type(other)?,
-        };
-        let default = o.default.clone().filter(|d| !d.is_empty());
-        if let Some(d) = &default
-            && !crate::lookup::fits(d, &ty, time_source.as_ref())
-        {
-            return Err(format!("its default {d:?} does not fit {ty}"));
-        }
-        Ok(LookupOutput {
-            source: o.source.clone(),
-            field: o.field.clone(),
-            default,
-            ty,
-            time_source,
-        })
-    };
-    build().map_err(|e| format!("output {:?}: {e}", o.field))
-}
-
 /// A CSV step's `declared` list is its column table: entry `i` describes column `i`, left to right. An entry typed
 /// `"skip"` holds its position and produces no field, which is how a column the author does not want keeps every column
 /// after it aligned.
@@ -937,6 +908,13 @@ pub fn refuse_outside_lookups(path: &str) -> Result<(), String> {
     ))
 }
 
+fn to_lookup_table(dto: &LookupTableDto, at: Option<&BundleAt>) -> Result<LookupTable, String> {
+    Ok(LookupTable {
+        source: to_lookup_source(&dto.source, at)?,
+        fields: to_declared_fields(&dto.fields)?,
+    })
+}
+
 fn to_lookup_source(dto: &LookupSourceDto, at: Option<&BundleAt>) -> Result<LookupSource, String> {
     Ok(match dto {
         LookupSourceDto::Csv { path, delimiter } => LookupSource::Csv {
@@ -995,7 +973,7 @@ fn to_pipeline(
         lookup_tables: maps
             .lookup_tables
             .iter()
-            .map(|(table, (source, at))| (table.clone(), to_lookup_source(source, at.as_ref())))
+            .map(|(table, (dto, at))| (table.clone(), to_lookup_table(dto, at.as_ref())))
             .collect(),
         grok_patterns: maps.grok_patterns.clone(),
         produces: produces.to_vec(),
@@ -1304,26 +1282,24 @@ fn to_step(
             match_kind,
             multiplicity,
             key_column,
+            into,
             outputs,
         } => {
             if !maps.lookup_tables.contains_key(table) {
                 return Err(format!("step {id:?} references unknown lookup table {table:?}"));
             }
-            let outputs = outputs
-                .iter()
-                .map(|o| to_lookup_output(o).map_err(|e| format!("step {id:?}: {e}")))
-                .collect::<Result<Vec<_>, _>>()?;
             (
                 id,
                 filter.clone(),
                 *disabled,
                 FunctionKind::Lookup {
                     input: input.clone(),
+                    into: into.clone(),
                     table: table.clone(),
                     match_kind: to_match_kind(*match_kind),
                     multiplicity: to_multiplicity(*multiplicity),
                     key_column: key_column.clone(),
-                    outputs,
+                    outputs: outputs.clone(),
                 },
             )
         }
@@ -1898,13 +1874,13 @@ mod tests {
                 "id": "l1", "type": "lookup",
                 "input": "src_ip", "table": "geo", "matchKind": "exact",
                 "keyColumn": "ip",
-                "outputs": [{ "source": "city", "field": "src_city" }]
+                "into": "src", "outputs": ["city"]
               },
               {
                 "id": "l2", "type": "lookup",
                 "input": "dst_ip", "table": "geo", "matchKind": "exact",
                 "keyColumn": "ip",
-                "outputs": [{ "source": "city", "field": "dst_city" }]
+                "into": "dst", "outputs": ["city"]
               }
             ]
           }]
@@ -1921,55 +1897,30 @@ mod tests {
     }
 
     #[test]
-    fn a_lookup_output_type_loads_and_a_default_that_does_not_fit_it_is_refused() {
-        let json = |default: &str, ty: &str| {
-            format!(
-                r#"{{
-              "version": 1,
-              "sources": [], "destinations": [], "routes": [],
-              "lookupTables": [
-                {{ "id": "apps", "type": "inline", "headers": ["name", "risk"], "rows": [] }}
-              ],
-              "pipelines": [{{
-                "id": "p", "name": "p",
-                "steps": [{{
-                  "id": "l", "type": "lookup",
-                  "input": "app", "table": "apps", "matchKind": "exact", "keyColumn": "name",
-                  "outputs": [{{ "source": "risk", "field": "risk", "default": "{default}", "type": {ty} }}]
-                }}]
-              }}]
-            }}"#
-            )
+    fn a_lookup_tables_field_types_load() {
+        let json = r#"{
+          "version": 1,
+          "lookupTables": [{
+            "id": "apps", "type": "inline", "headers": ["name", "risk", "seen"], "rows": [],
+            "fields": [
+              { "name": "risk", "type": "i64" },
+              { "name": "seen", "type": { "type": "datetime", "format": "%Y-%m-%d" } }
+            ]
+          }],
+          "pipelines": [{ "id": "p", "name": "p", "steps": [] }]
+        }"#;
+        let system = load_str(json).unwrap();
+        let Ok(table) = &system.pipelines[0].lookup_tables["apps"] else {
+            panic!("the table loads")
         };
-        let system = load_str(&json("0", "\"i64\"")).unwrap();
-        let Step::Function(f) = &system.pipelines[0].body[0] else {
-            panic!()
-        };
-        let FunctionKind::Lookup { outputs, .. } = &f.kind else {
-            panic!()
-        };
-        assert_eq!(outputs[0].ty, DataType::I64);
-        assert_eq!(outputs[0].time_source, None);
-
-        let system = load_str(&json("", "{ \"type\": \"datetime\", \"format\": \"%Y-%m-%d\" }")).unwrap();
-        let Step::Function(f) = &system.pipelines[0].body[0] else {
-            panic!()
-        };
-        let FunctionKind::Lookup { outputs, .. } = &f.kind else {
-            panic!()
-        };
-        assert_eq!(outputs[0].ty, DataType::DateTime);
-        assert_eq!(outputs[0].time_source, Some(TimeSource::Format("%Y-%m-%d".into())));
-
-        let err = load_str(&json("none", "\"i64\"")).expect_err("a default that is not an i64");
-        let text = format!("{err:?}");
-        assert!(
-            text.contains(r#"output \"risk\": its default \"none\" does not fit i64"#),
-            "{text}"
+        let typed: Vec<_> = table.fields.iter().map(|f| (f.name.as_str(), &f.ty, &f.time_source)).collect();
+        assert_eq!(
+            typed,
+            [
+                ("risk", &DataType::I64, &None),
+                ("seen", &DataType::DateTime, &Some(TimeSource::Format("%Y-%m-%d".into())))
+            ]
         );
-
-        let err = load_str(&json("", "{ \"type\": \"array\", \"of\": \"str\" }")).expect_err("an array");
-        assert!(format!("{err:?}").contains("one value"), "{err:?}");
     }
 
     #[test]
@@ -2006,39 +1957,6 @@ mod tests {
         let json = example_json().replacen("\"type\": \"eval\"", "\"type\": \"eval2\"", 1);
         let err = load_str(&json).unwrap_err();
         assert!(matches!(err, LoadError::Json(_)));
-    }
-
-    #[test]
-    fn a_lookup_outputs_empty_string_default_loads_as_null_not_empty_string() {
-        let json = r#"{
-          "version": 1,
-          "lookupTables": [
-            { "id": "t", "type": "inline", "headers": ["ip", "city"], "rows": [] }
-          ],
-          "pipelines": [{
-            "id": "p", "name": "p",
-            "steps": [{
-              "id": "l", "type": "lookup",
-              "input": "ip",
-              "table": "t",
-              "matchKind": "exact",
-              "keyColumn": "ip",
-              "outputs": [
-                { "source": "city", "field": "geo.city", "default": "" },
-                { "source": "city", "field": "geo.city2", "default": "unknown" }
-              ]
-            }]
-          }]
-        }"#;
-        let system = load_str(json).unwrap();
-        let Step::Function(f) = &system.pipelines[0].body[0] else {
-            unreachable!()
-        };
-        let FunctionKind::Lookup { outputs, .. } = &f.kind else {
-            unreachable!()
-        };
-        assert_eq!(outputs[0].default, None, "an empty string loads as null");
-        assert_eq!(outputs[1].default, Some("unknown".to_string()));
     }
 
     #[test]
