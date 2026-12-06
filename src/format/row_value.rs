@@ -112,16 +112,15 @@ impl<'r> Members<'r> {
     /// `None` when no such member has a value.
     pub(crate) fn rest<T>(&self, fields: &[(String, T)]) -> Option<Vec<u8>> {
         let mut out = vec![b'{'];
-        for (key, v) in (self.0.iter()).filter(|(key, _)| !fields.iter().any(|(name, _)| name == key)) {
-            let before = out.len();
+        for (key, v) in
+            (self.0.iter()).filter(|(key, v)| !fields.iter().any(|(name, _)| name == key) && v.shows_in_json())
+        {
             if out.len() > 1 {
                 out.push(b',');
             }
             crate::format::json::write_json_string(key.as_bytes(), &mut out);
             out.push(b':');
-            if !v.write_json(&mut out) {
-                out.truncate(before);
-            }
+            v.write_json(&mut out);
         }
         (out.len() > 1).then(|| {
             out.push(b'}');
@@ -259,6 +258,17 @@ impl<'r> RowValue<'r> {
             (DataType::Str, Value::Str(s)) => LeafValue::Str(Cow::Owned(s.to_string())),
             _ => return Err(self.refused(path, &ty.to_string())),
         })
+    }
+
+    /// Whether JSON shows it: it is not null, NaN or an infinity, and not an object that holds only such values. An
+    /// empty object is null.
+    pub(crate) fn shows_in_json(self) -> bool {
+        !self.is_null()
+            && match self.read() {
+                Read::F64(f) => f.is_finite(),
+                Read::Object(members) => members.into_iter().any(|(_, v)| v.shows_in_json()),
+                _ => true,
+            }
     }
 
     /// Whether it reads as no value, found without reading the members of an object.

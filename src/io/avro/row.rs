@@ -79,7 +79,14 @@ fn field(node: &Node, value: Option<RowValue>, path: &str, now: i64, out: &mut V
     if matches!(node, Node::Null) {
         return Ok(());
     }
-    match value.filter(|v| !v.is_null()) {
+    // A JSON field of a value JSON cannot show, such as NaN, takes the null branch.
+    match value.filter(|v| {
+        if matches!(node, Node::Json) {
+            v.shows_in_json()
+        } else {
+            !v.is_null()
+        }
+    }) {
         None => put_long(out, 0),
         Some(v) => {
             put_long(out, 1);
@@ -118,10 +125,7 @@ fn put(node: &Node, value: RowValue, path: &str, now: i64, out: &mut Vec<u8>) ->
         (Node::Record(fields, open), _) => record(fields, *open, value, path, now, out)?,
         (Node::Json, _) => {
             let mut text = Vec::new();
-            // NaN and the infinities, which JSON cannot hold, are null.
-            if !value.write_json(&mut text) {
-                text.extend_from_slice(b"null");
-            }
+            value.write_json(&mut text);
             put_bytes(out, &text);
         }
         (Node::Array(item), Read::Array(items)) => {
@@ -186,7 +190,7 @@ mod tests {
         DataType::Struct(fields.into_iter().map(|(k, t)| (k.to_string(), t)).collect(), open)
     }
 
-    /// A NaN is written as a double, and as null in a JSON field, which cannot hold it.
+    /// A NaN is written as a double, and a JSON field of it is null, because JSON cannot hold it.
     #[test]
     fn a_nan_is_a_double_and_null_in_json() {
         use crate::core::variant::{Encoded, begin_object, end, put_f64, put_key};
@@ -208,7 +212,7 @@ mod tests {
             panic!("a record")
         };
         assert!(matches!(&fields[0].1, Avro::Union(1, f) if matches!(**f, Avro::Double(d) if d.is_nan())));
-        assert_eq!(fields[1].1, some(Avro::String("null".into())));
+        assert_eq!(fields[1].1, none());
     }
 
     #[test]
