@@ -2979,11 +2979,18 @@ impl Compiler<'_> {
             id,
         );
 
-        // Each object the parse laid keys into holds them now. A new one is a write of the object: its
-        // unclaimed fields and those of each object under it.
+        // Each object the parse laid keys into holds them now, on the rows the parse succeeds on. Binding an object
+        // for the first time writes it: its unclaimed fields and those of each object under it.
         let named: Vec<(String, &ParseObject)> = objects.iter().map(|o| (tree::join(target, &o.name), o)).collect();
         for (name, o) in named.iter().filter(|(n, _)| !new.contains(&n)) {
-            self.syms.set_unclaimed(name, Some(o.out));
+            // The parse runs before a row it fails on leaves the `try`'s guard, so that row has laid its keys in the
+            // object by then: they go back to what the object held before, as a write whose value fails does not
+            // happen. Outside a `try` the guard is the step's own, and the parser keeps the object as it was on the rows
+            // the guard leaves out.
+            match self.tries > 0 {
+                true => self.bind_resolved(&Place::Unclaimed(name.clone()), Resolved::Slot(o.out), here),
+                false => self.syms.set_unclaimed(name, Some(o.out)),
+            }
         }
         for name in new.iter().filter(|o| !new.iter().any(|p| binding::is_under(o, p))) {
             let write = named
@@ -3718,27 +3725,22 @@ impl Compiler<'_> {
     }
 
     /// `slot`, a call's output, written for `name` under `here`'s guard, over `prior` on the rows it holds null:
-    /// `slot ?? prior`. The call leaves a row the guard masks null, so over a prior the blend keeps the prior there
-    /// already and the guard is not needed. `false` means an error was recorded.
+    /// `slot ?? prior`. A row the call fails on inside a `try` may still hold a value from the call, and the guard no
+    /// longer takes that row, so the write stays under the guard whether or not there is a prior. `false` means an
+    /// error was recorded.
     fn write_over(&mut self, name: &str, slot: SlotId, prior: Option<Ir>, here: Here) -> bool {
-        let Here { guard, .. } = here;
         let blends = prior.is_some();
-        let (value, guard) = match prior {
-            None => (Resolved::Slot(slot), guard),
+        let value = match prior {
+            None => Resolved::Slot(slot),
             Some(prior) => {
                 let raw = Ir::new(self.syms.type_of(slot).clone(), prior.span, IrKind::Field(slot));
                 let Some(ir) = self.blended(blend(None, raw, prior)) else {
                     return false;
                 };
-                (Resolved::Ir(ir), None)
+                Resolved::Ir(ir)
             }
         };
-        self.bind_writes(
-            name,
-            vec![(Place::Leaf(name.to_string()), value)],
-            false,
-            Here { guard, ..here },
-        );
+        self.bind_writes(name, vec![(Place::Leaf(name.to_string()), value)], false, here);
         if blends {
             self.syms.blends.extend(self.syms.lookup(name));
         }

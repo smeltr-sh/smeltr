@@ -452,6 +452,10 @@
             "prs": [954]
           },
           {
+            "text": "Inside `try`, a parse function that fails on a record leaves the record as it was. Before, it could overwrite a field it declares with what it had parsed, or add some of the keys it had parsed.",
+            "prs": [1191]
+          },
+          {
             "text": "On the Map, Escape in an open dialog closes only the dialog.",
             "prs": [1060]
           },
