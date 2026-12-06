@@ -677,7 +677,7 @@ impl Queue for Listing {
             };
             state.ledger.insert(item, read);
         }
-        if let Some(cursor) = from.cursor {
+        if let Some(cursor) = from.cursor.filter(|_| self.start == ListStart::New) {
             state.started = true;
             // A cursor that names no time, `listed`, is a source whose ledger holds what its start skipped.
             state.since = parse_time(&cursor);
@@ -934,6 +934,18 @@ mod tests {
             .unwrap();
         s.put("new", "2");
         assert_eq!(receive(&resumed), ["new", "old"]);
+    }
+
+    #[test]
+    fn a_source_changed_to_start_from_everything_reads_what_is_older_than_its_start() {
+        let s = Setup::new();
+        s.put("old", "1");
+        std::thread::sleep(NEXT_MILLISECOND);
+        let new = s.listing("", ListStart::New, AfterCommit::Keep);
+        assert!(receive(&new).is_empty());
+        let everything = s.listing("", ListStart::Everything, AfterCommit::Keep);
+        everything.resume(new.take_progress().unwrap()).unwrap();
+        assert_eq!(receive(&everything), ["old"]);
     }
 
     #[test]
