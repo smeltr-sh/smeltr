@@ -1680,11 +1680,9 @@ async fn timed<T, E: std::fmt::Display>(
     after: Duration,
     call: impl Future<Output = Result<T, E>>,
 ) -> Result<T, String> {
-    match tokio::time::timeout(after, call).await {
-        Ok(Ok(value)) => Ok(value),
-        Ok(Err(e)) => Err(e.to_string()),
-        Err(_) => Err(format!("no answer within {after:?}")),
-    }
+    super::object_source::within(after, call)
+        .await?
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -1692,6 +1690,20 @@ mod tests {
     use super::*;
     use futures_util::stream::BoxStream;
     use object_store::{CopyOptions, GetOptions, GetResult, ListResult, ObjectMeta};
+
+    /// A store call's answer, its refusal as text, or the bound it did not answer within.
+    #[test]
+    fn a_store_call_answers_or_fails_within_its_bound() {
+        let runtime = super::super::objects::runtime().unwrap();
+        let bound = Duration::from_millis(50);
+        assert_eq!(wait(&runtime, bound, async { Ok::<_, String>(7) }), Ok(7));
+        assert_eq!(
+            wait(&runtime, bound, async { Err::<(), _>("refused") }),
+            Err("refused".to_string())
+        );
+        let silent = wait(&runtime, bound, std::future::pending::<Result<(), String>>());
+        assert_eq!(silent, Err(format!("no answer within {bound:?}")));
+    }
 
     #[test]
     fn an_upload_counts_what_is_not_yet_in_the_store() {
