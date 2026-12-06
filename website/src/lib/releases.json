@@ -424,6 +424,10 @@
         "title": "Build pipelines",
         "items": [
           {
+            "text": "In a Code step, `$ = …` now replaces a field that has the same name as a `let` in the same block, as it replaces every other field. Before, that field came back when the block ended.",
+            "prs": [1301]
+          },
+          {
             "text": "When several workers fill a capture, it keeps the records that arrive first. Before, it filled its last places with records from the worker whose id sorted first.",
             "prs": [1252]
           },

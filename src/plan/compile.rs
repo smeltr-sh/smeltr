@@ -608,7 +608,7 @@ impl<'p> Compiler<'p> {
     /// Answer the probe, where `step` is the one it asks about.
     fn answer_probe(&self, step: FunctionId) {
         if let Some(probe) = self.probe.as_ref().filter(|p| p.step == step) {
-            self.answer(probe);
+            self.answer(probe, &probe.expr);
         }
     }
 
@@ -621,14 +621,18 @@ impl<'p> Compiler<'p> {
     /// Answer the probe again, where `e`, in step `step`, is the statement its cut put there.
     fn answer_cut(&self, e: &Expr, step: FunctionId) {
         let probe = self.probe.as_ref().filter(|p| p.step == step);
-        if let Some(probe) = probe.filter(|p| p.cut.as_ref().is_some_and(|c| c.at == e.span.start)) {
-            self.answer(probe);
+        // The statement reads what the dot follows, with the step's locals renamed as the step's own code is.
+        if let Some(probe) = probe.filter(|p| p.cut.as_ref().is_some_and(|c| c.at == e.span.start))
+            && let ExprKind::Call { args, .. } = &e.kind
+            && let Some(arg) = args.first()
+        {
+            self.answer(probe, arg);
         }
     }
 
-    fn answer(&self, probe: &Probe) {
+    fn answer(&self, probe: &Probe, expr: &Expr) {
         let mut syms = self.syms.clone();
-        let ty = resolve(&probe.expr, &mut syms, &mut ResourceBuilder::default())
+        let ty = resolve(expr, &mut syms, &mut ResourceBuilder::default())
             .ok()
             .map(|ir| ir.ty);
         *probe.found.borrow_mut() = ty;
@@ -798,7 +802,10 @@ fn unread_writes(
         .chain(plan.tree.unclaimed_slots())
         .map(|(_, s)| s)
         .collect();
-    let spelled = |n: &str| !n.is_empty() && !n.starts_with(['<', '#']) && !tree::is_internal(n) && !n.contains('*');
+    let spelled = |n: &str| {
+        let n = crate::expr::inline::user_names(n);
+        !n.is_empty() && !n.starts_with(['<', '#']) && !tree::is_internal(&n) && !n.contains('*')
+    };
     let mut written = Vec::new();
     every_eval(&plan.instrs, &mut |s| written.push(s));
     let mut out: Vec<CompileError> = Vec::new();
@@ -1387,10 +1394,7 @@ impl Compiler<'_> {
         let Some(slot) = self.syms.slot_of(place) else {
             return;
         };
-        // A slot a local hides is shared too: the block's end puts it back.
-        if !self.syms.root().places().iter().any(|(p, s)| *s == slot && p != place)
-            && !self.syms.hidden_slots().contains(&slot)
-        {
+        if !self.syms.root().places().iter().any(|(p, s)| *s == slot && p != place) {
             return;
         }
         let ty = self.syms.type_of(slot).clone();
@@ -1684,10 +1688,13 @@ impl Compiler<'_> {
         let key = tree::segments(rest).next().unwrap_or_default();
         let u = object.unclaimed.filter(|u| !self.syms.is_null(*u))?;
         // A local's own object holds keys; the record's unclaimed fields hold none of a local's.
-        let held = !name.starts_with("__")
-            && (!at.is_empty() || !self.syms.is_local(name))
-            && self.syms.leaf_above(name).is_none()
-            && !object.removed.iter().any(|k| *k == key);
+        let local = self.syms.is_local(name);
+        let keyed = if local {
+            !at.is_empty()
+        } else {
+            !tree::is_internal(name)
+        };
+        let held = keyed && self.syms.leaf_above(name).is_none() && !object.removed.iter().any(|k| *k == key);
         held.then(|| (u, member(u, rest, span)))
     }
 
@@ -1995,7 +2002,7 @@ impl Compiler<'_> {
         }
         // `move`'s write replaces what `to` held, whatever its type, as a Rename does.
         if let ExprKind::Field(from) = &value.kind
-            && from.starts_with(crate::expr::parse::MOVE_TEMP)
+            && crate::expr::inline::user_names(from).starts_with(crate::expr::parse::MOVE_TEMP)
             && guard.is_none()
             && !self.in_loop()
             && self.syms.node(target).is_some()
@@ -2019,7 +2026,6 @@ impl Compiler<'_> {
         if let Pass::Typing(typing) = &self.pass
             && !declares
             && (guard.is_some() || self.in_loop())
-            && !self.syms.is_local(target)
             && !tree::is_internal(target)
         {
             let tracked = typing.iter().position(|(n, _)| n == target);
@@ -2389,7 +2395,7 @@ impl Compiler<'_> {
             );
         }
         // A local and a field of the record cannot share a name.
-        if let Some((p, _)) = writes.iter().find(|(p, _)| self.syms.is_local(p.name())) {
+        if let Some((p, _)) = writes.iter().find(|(p, _)| self.syms.names_a_local(p.name())) {
             let local = tree::head(p.name());
             return self.err(
                 Some(id),
@@ -3395,7 +3401,7 @@ impl Compiler<'_> {
         if !target.is_empty() {
             return false;
         }
-        let local = keys.into_iter().find(|k| self.syms.is_local(k));
+        let local = keys.into_iter().find(|k| self.syms.names_a_local(k));
         if let Some(name) = &local {
             self.err(Some(id), local_declared(name));
         }
@@ -3490,7 +3496,7 @@ impl Compiler<'_> {
             .into_iter()
             .filter(|(name, _)| {
                 let head = tree::head(name);
-                !tree::is_internal(head) && !self.ingest.iter().any(|n| n == head) && !self.syms.is_local(name)
+                !tree::is_internal(head) && !self.ingest.iter().any(|n| n == head)
             })
             .map(|(name, slot)| (name, self.syms.type_of(slot).clone()))
             .filter(|(_, ty)| *ty != DataType::Null)
@@ -3781,19 +3787,12 @@ impl Compiler<'_> {
             .syms
             .alloc(field.to_string(), element_ty.clone(), Origin::Function(id));
 
-        // `__`-prefixed names are control state, and a local is the step's own: neither is a parent field. A field a
-        // local hides is one, though the block's end puts the name back.
-        let syms = &self.syms;
-        let kept = |p: &Place| keep_parent_fields || p.name().starts_with("__") || syms.is_local(p.name());
-        let places = syms.root().places();
+        // A `__`-prefixed name is control state, or a local of the step: neither is a parent field.
+        let kept = |p: &Place| keep_parent_fields || tree::is_internal(p.name());
+        let places = self.syms.root().places();
         let parent: Vec<SlotId> = match keep_parent_fields {
             true => Vec::new(),
-            false => places
-                .iter()
-                .filter(|(p, _)| !kept(p))
-                .map(|(_, s)| *s)
-                .chain(syms.hidden_field_slots())
-                .collect(),
+            false => places.iter().filter(|(p, _)| !kept(p)).map(|(_, s)| *s).collect(),
         };
         let kept: Vec<Place> = places.iter().filter(|(p, _)| kept(p)).map(|(p, _)| p.clone()).collect();
         // A name the unroll keeps takes a slot of its own where it shares one the unroll empties: the array
@@ -3810,14 +3809,9 @@ impl Compiler<'_> {
                 clear.push(slot);
             }
         }
-        // A slot past the prefix that no name holds, nor a local hides, is dead, so no row copies it: a staging slot a
-        // parse wrote, a temporary.
-        let held: HashSet<SlotId> = places
-            .iter()
-            .map(|(_, s)| *s)
-            .chain(self.syms.hidden_slots())
-            .chain(clear.iter().copied())
-            .collect();
+        // A slot past the prefix that no name holds is dead, so no row copies it: a staging slot a parse wrote, a
+        // temporary.
+        let held: HashSet<SlotId> = places.iter().map(|(_, s)| *s).collect();
         let past_prefix = crate::core::batch::PREFIX_SLOTS..out_slot.index();
         clear.extend(past_prefix.map(SlotId::at).filter(|s| !held.contains(s)));
         self.emit(
@@ -3857,8 +3851,9 @@ impl Compiler<'_> {
         let mut scopes: Vec<Scope> = Vec::new();
         for stmt in stmts {
             if let Stmt::Let { name, .. } = stmt {
-                if !self.syms.is_local(name) && self.syms.node(name).is_some() {
-                    self.warn(id, format!("the local `{name}` hides the field `{name}`"));
+                let field = crate::expr::inline::user_names(name);
+                if self.syms.node(&field).is_some() {
+                    self.warn(id, format!("the local `{field}` hides the field `{field}`"));
                 }
                 scopes.push(self.syms.open_scope(name));
             }
@@ -3930,7 +3925,7 @@ impl Compiler<'_> {
                     let first_writes = spreads.is_some()
                         || names
                             .iter()
-                            .any(|n| self.syms.node(n).is_none() && !self.syms.is_local(n) && !tree::is_internal(n));
+                            .any(|n| self.syms.node(n).is_none() && !tree::is_internal(n));
                     match first_writes {
                         true => self.construct(here, |c| c.construct_stmt(stmt, here)),
                         false => self.construct_stmt(stmt, here),
