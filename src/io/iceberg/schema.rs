@@ -126,7 +126,8 @@ fn labelled(fields: &Fields, table: &[NestedField], path: &str) -> Result<(Field
                 with_id(field, t.id, &t.field_type, &at(path, &t.name))?,
                 at(path, &t.name),
             ) {
-                // A string column may hold a key (`OtherKeys::Each`), which a row that lacks it writes as its default.
+                // A key's column is a string, as JSON text (`OtherKeys::Each`), and a row that lacks the key writes its
+                // column's default.
                 ((f, _), path) if *f.data_type() == Arrow::Utf8 => {
                     Ok((f, WriteDefault::Value(write_default(t, &Arrow::Utf8, &path)?)))
                 }

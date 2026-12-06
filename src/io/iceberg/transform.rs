@@ -504,8 +504,8 @@ impl Partitioner for TablePartitioner {
             let text = match &field.source {
                 None => NULL.to_string(),
                 Some((source, source_type, result)) => {
-                    // Where the record lacks the source, or the row the key it is, the file holds its default, under
-                    // structs a row holds.
+                    // The file holds the source's default where the record lacks it, or the row lacks the key it
+                    // names, under structs a row holds.
                     let lacked = |k: usize| -> Result<Option<Literal>, String> {
                         let held = k == 0 || column_at(batch, &source[..k], at)?.is_some_and(|(p, at)| p.is_valid(at));
                         Ok(held.then(|| field.lacked[k].clone()).flatten())
@@ -513,9 +513,7 @@ impl Partitioner for TablePartitioner {
                     let value = match lacked_from(batch.schema_ref(), source) {
                         None => match column_at(batch, source, at)? {
                             Some((c, at)) => read(&c, at, source_type, source)?,
-                            None => source
-                                .iter()
-                                .position(|n| n == OTHER_KEYS)
+                            None => (source.iter().position(|n| n == OTHER_KEYS))
                                 .map(lacked)
                                 .transpose()?
                                 .flatten(),
@@ -1012,7 +1010,8 @@ mod tests {
     }
 
     /// Under `each`, a source column the record does not declare takes the row's key of its name as the key's own
-    /// column holds it; a row without the key takes the column's write default, as its file does.
+    /// column holds it; a row without the key, or whose key holds null, takes the column's write default, as its file
+    /// does.
     #[test]
     fn under_each_a_source_column_the_record_lacks_reads_the_key() {
         use arrow_array::{ArrayRef, RecordBatch, StringArray};

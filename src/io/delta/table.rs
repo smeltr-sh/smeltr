@@ -436,7 +436,7 @@ impl DeltaCommitter {
 
     /// What each of the files' columns takes in a row: the record's value, or its column's default.
     fn defaults(&self) -> Vec<parquet::WriteDefault> {
-        // A column may hold a key (`OtherKeys::Each`), which a row that lacks it writes as its default.
+        // A column may be a key's (`OtherKeys::Each`), and a row that lacks the key writes the column's default.
         let written = self.arrow.fields().iter().map(|f| {
             let column = self.schema.fields.iter().find(|c| c.name == *f.name());
             (column.and_then(schema::default_of))
@@ -1711,7 +1711,7 @@ mod tests {
         assert_eq!(us.path, ["region=%22us%22"]);
         let none = partitioner.partition(&row(1)).unwrap();
         assert_eq!(none.values, [(region, "eu".to_string())]);
-        // Once the key's column is added, a row without the key still writes the default, as it partitions.
+        // Once the key's column is added, a row without the key still writes the default it partitions by.
         let widened = DataType::Struct(
             vec![("a".into(), DataType::Str), ("region".into(), DataType::Variant)],
             true,

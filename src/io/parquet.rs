@@ -100,8 +100,8 @@ enum Others {
 /// What a field of a written schema takes in each row where the record does not write it.
 #[derive(Clone, Debug)]
 pub(crate) enum WriteDefault {
-    /// A field the record does not write, or a key's column (`OtherKeys::Each`): one row of the field's type, which
-    /// every row takes that does not write the field or lacks the key.
+    /// A field the record does not write, or a key's column (`OtherKeys::Each`): one row of the field's type, which a
+    /// row takes when it does not write the field, or lacks the key or holds null for it.
     Value(ArrayRef),
     /// A struct the record writes: its fields', in the written schema's order.
     Struct(Vec<WriteDefault>),
@@ -645,8 +645,8 @@ fn without_other_keys(batch: &RecordBatch) -> RecordBatch {
 /// `batch` as a destination that writes a column for each other key writes it (`OtherKeys::Each`): each field of `to`,
 /// at any depth, is the batch's own field of that name, or else the member of that name of its struct's `OTHER_KEYS`
 /// object: a variant, written as the file writes the record's variants, as JSON text or, from `variants`, as
-/// Parquet's variant. A row that lacks the key takes its default in `defaults`. `variants` gains each such member's own
-/// bytes beside the record's variants'.
+/// Parquet's variant. A row that lacks a key, or holds null for it, takes the default `defaults` holds for the key's
+/// column. `variants` gains each such member's own bytes beside the record's variants'.
 fn expanded(
     batch: &RecordBatch,
     variants: Option<&RecordBatch>,
