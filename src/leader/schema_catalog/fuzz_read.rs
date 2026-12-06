@@ -647,6 +647,8 @@ fn a_csv_of_fields_reads_as_the_fields_it_lists_and_names_a_row_it_cannot() {
                 })
                 .collect();
             text += &(cells.join(",") + end);
+            // A row is named by the line it starts on, so a line end in a quoted cell moves the rows after it.
+            row += cells.iter().map(|c| c.matches('\n').count()).sum::<usize>();
         }
         let request = |preview| ReadRequest {
             id: "fuzzed".into(),
