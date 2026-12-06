@@ -1971,7 +1971,7 @@ async fn enroll(State(state): State<AppState>, Json(req): Json<EnrollRequest>) -
                 .to_string(),
         );
     };
-    let code_hash = auth::hash_secret(&code.secret);
+    let code_hash = auth::hash_secret(code.secret.expose());
     let token = auth::generate_secret();
     let token_hash = auth::hash_secret(&token);
     // Kept for the rollback below, which may only take back the row this call created.

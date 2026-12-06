@@ -88,10 +88,7 @@ impl Settings {
             enabled: store.setting(ENABLED_KEY)?.as_deref() == Some("true"),
             issuer: store.setting(ISSUER_KEY)?.unwrap_or_default(),
             client_id: store.setting(CLIENT_ID_KEY)?.unwrap_or_default(),
-            client_secret: store
-                .opened_setting(SECRET_KEY)?
-                .filter(|s| !s.is_empty())
-                .map(Secret::from),
+            client_secret: store.opened_setting(SECRET_KEY)?,
             groups_claim: store
                 .setting(GROUPS_CLAIM_KEY)?
                 .filter(|claim| !claim.is_empty())
@@ -557,7 +554,11 @@ pub async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query)
         nonce: oidc::Nonce::Is(&flow.nonce),
         now_secs: smeltr::leader::warnings::now_millis() / 1000,
     };
-    let claims = match auth.oidc.verify(&known, &token, &expect, &settings.groups_claim).await {
+    let claims = match auth
+        .oidc
+        .verify(&known, token.expose(), &expect, &settings.groups_claim)
+        .await
+    {
         Ok(claims) => claims,
         Err(e) => {
             tracing::warn!(name: "sign_in_refused", target: "accounts", error = %e, "an OIDC ID token was refused");
@@ -626,7 +627,7 @@ pub async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query)
     };
     if let Some(refresh_token) = refresh_token {
         let grant = Grant {
-            refresh_token: Secret::from(refresh_token),
+            refresh_token,
             nonce: flow.nonce.clone(),
             issuer: settings.issuer.clone(),
             client_id: settings.client_id.clone(),
@@ -747,7 +748,11 @@ async fn refreshed_one(
         nonce: oidc::Nonce::AbsentOr(&d.grant.nonce),
         now_secs: smeltr::leader::warnings::now_millis() / 1000,
     };
-    let claims = match auth.oidc.verify(known, &token, &expect, &settings.groups_claim).await {
+    let claims = match auth
+        .oidc
+        .verify(known, token.expose(), &expect, &settings.groups_claim)
+        .await
+    {
         Ok(claims) => claims,
         Err(Unverified::Refused(why)) => {
             return end_session(auth, &d, &format!("its refreshed ID token was refused: {why}")).await;

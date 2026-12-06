@@ -14,6 +14,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 
 use smeltr::leader::envelope::Envelope;
+use smeltr::leader::secrets::Secret;
 use smeltr::leader::store::{Actor, SecretSave};
 use smeltr::leader::{accounts, acme, acme_dns, blocking, tls};
 
@@ -248,9 +249,13 @@ async fn put_settings(
         directory != was.directory || eab_key_id != was.eab_key_id,
     );
     let token = SecretSave::sent(request.cloudflare_token, dns_provider != was.dns_provider);
-    let key_moved = hmac.held(was.eab_hmac.as_deref()) != was.eab_hmac.as_deref();
-    let token_moved = token.held(was.cloudflare_token.as_deref()) != was.cloudflare_token.as_deref();
-    let token_held = token.held(was.cloudflare_token.as_deref()).is_some();
+    let (was_hmac, was_token) = (
+        was.eab_hmac.as_ref().map(Secret::expose),
+        was.cloudflare_token.as_ref().map(Secret::expose),
+    );
+    let key_moved = hmac.held(was_hmac) != was_hmac;
+    let token_moved = token.held(was_token) != was_token;
+    let token_held = token.held(was_token).is_some();
     if request.enabled
         && request.challenge == acme::Challenge::Dns01
         && dns_provider == acme_dns::Kind::Cloudflare

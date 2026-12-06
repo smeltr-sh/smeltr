@@ -15,6 +15,7 @@ use axum::extract::State;
 use serde::{Deserialize, Serialize};
 
 use super::envelope::{Envelope, Refusal};
+use super::secrets::Secret;
 use super::store::{Actor, AlertTold, SecretSave, Store, StoreError};
 use super::warnings::{Condition, Section, Warning};
 use super::{AppState, run_store};
@@ -420,20 +421,20 @@ impl From<Unsent> for String {
 }
 
 /// How a webhook carries its channel's sealed secret.
-#[derive(Debug, Clone, Copy)]
-enum Secret<'a> {
+#[derive(Clone, Copy)]
+enum Carried<'a> {
     /// In the named header.
     Header(&'a str, &'a str),
     /// As PagerDuty's routing key.
     RoutingKey(&'a str),
 }
 
-impl<'a> Secret<'a> {
+impl<'a> Carried<'a> {
     /// `value` as the webhook carries it; `None` where it carries no secret.
-    fn of(format: Format, secret_header: Option<&'a str>, value: &'a str) -> Option<Secret<'a>> {
+    fn of(format: Format, secret_header: Option<&'a str>, value: &'a str) -> Option<Carried<'a>> {
         match format {
-            Format::PagerDuty => Some(Secret::RoutingKey(value)),
-            _ => secret_header.map(|name| Secret::Header(name, value)),
+            Format::PagerDuty => Some(Carried::RoutingKey(value)),
+            _ => secret_header.map(|name| Carried::Header(name, value)),
         }
     }
 
@@ -447,7 +448,7 @@ impl<'a> Secret<'a> {
 async fn post(
     url: &str,
     format: Format,
-    secret: Option<Secret<'_>>,
+    secret: Option<Carried<'_>>,
     status: Status,
     told: &AlertTold,
 ) -> Result<u16, Unsent> {
@@ -462,14 +463,14 @@ async fn post(
         reqwest::redirect::Policy::none(),
     )?;
     let routing_key = match secret {
-        Some(Secret::RoutingKey(key)) => Some(key),
+        Some(Carried::RoutingKey(key)) => Some(key),
         _ => None,
     };
     let mut request = client
         .post(url)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(webhook_body(format, status, told, routing_key).to_string());
-    if let Some(Secret::Header(name, value)) = secret {
+    if let Some(Carried::Header(name, value)) = secret {
         request = request.header(name, value);
     }
     let response = request
@@ -486,7 +487,7 @@ async fn post(
 }
 
 /// The mail server's password, when it signs in: refused rather than sent empty when it cannot be opened.
-async fn mail_password(state: &AppState, mail: &Mail) -> Result<Option<String>, String> {
+async fn mail_password(state: &AppState, mail: &Mail) -> Result<Option<Secret>, String> {
     if mail.username.is_none() {
         return Ok(None);
     }
@@ -494,8 +495,8 @@ async fn mail_password(state: &AppState, mail: &Mail) -> Result<Option<String>, 
         .await
         .map_err(|e| e.message)?;
     match password {
-        Some(password) if !password.is_empty() => Ok(Some(password)),
-        _ => Err("Enter the mail server's password again".to_string()),
+        Some(password) => Ok(Some(password)),
+        None => Err("Enter the mail server's password again".to_string()),
     }
 }
 
@@ -522,7 +523,7 @@ fn email(changes: &Changes) -> (String, String) {
 /// Send one email through `mail` to `to`.
 async fn send_mail(
     mail: &Mail,
-    password: Option<String>,
+    password: Option<Secret>,
     to: &[String],
     subject: String,
     body: String,
@@ -558,7 +559,10 @@ async fn send_mail(
             Encryption::Tls => Tls::Wrapper(tls),
         });
     if let Some(username) = &mail.username {
-        transport = transport.credentials(Credentials::new(username.clone(), password.unwrap_or_default()));
+        transport = transport.credentials(Credentials::new(
+            username.clone(),
+            password.map(|p| p.expose().to_string()).unwrap_or_default(),
+        ));
     }
     transport
         .build()
@@ -577,21 +581,20 @@ async fn tell(state: &AppState, channel: &Channel, mail: Option<&Mail>, changes:
             format,
             secret_header,
         } => {
-            let value = match Secret::carried(*format, secret_header.as_deref()) {
+            let value = match Carried::carried(*format, secret_header.as_deref()) {
                 true => {
                     let key = secret_key(&channel.id);
                     let value = run_store(state.store.clone(), move |s| s.opened_setting(&key))
                         .await
                         .map_err(|e| e.message)?
-                        .filter(|v| !v.is_empty())
                         .ok_or_else(|| format!("{}: enter the {} again", channel.name, secret_name(*format)))?;
                     Some(value)
                 }
                 false => None,
             };
             let secret = value
-                .as_deref()
-                .and_then(|v| Secret::of(*format, secret_header.as_deref(), v));
+                .as_ref()
+                .and_then(|v| Carried::of(*format, secret_header.as_deref(), v.expose()));
             for told in changes.raised {
                 post(url, *format, secret, Status::Raised, &told).await?;
                 record(state, vec![told], Vec::new()).await?;
@@ -1092,14 +1095,13 @@ async fn test(state: &AppState, channel: &Channel, secret: Option<String>) -> Re
             })
             .await
             .map_err(|e| e.message)?;
-            let stored = stored.filter(|s| !s.is_empty());
             let moved = saved.is_none_or(|c| !matches!(&c.kind, Kind::Webhook { url: saved, .. } if saved == url));
             if secret.is_none() && moved && stored.is_some() {
                 return Err(format!("{}: enter the {} again", channel.name, secret_name(*format)));
             }
             let save = SecretSave::sent(secret, moved);
-            let secret = save.held(stored.as_deref());
-            let secret = secret.and_then(|v| Secret::of(*format, secret_header.as_deref(), v));
+            let secret = save.held(stored.as_ref().map(Secret::expose));
+            let secret = secret.and_then(|v| Carried::of(*format, secret_header.as_deref(), v));
             let status = post(url, *format, secret, Status::Test, &told)
                 .await
                 .map_err(String::from)?;
@@ -1141,16 +1143,16 @@ mod tests {
     /// A PagerDuty channel always carries its secret, as the routing key; another only in a header it names.
     #[test]
     fn a_secret_is_carried_as_the_format_carries_it() {
-        assert!(Secret::carried(Format::PagerDuty, None));
+        assert!(Carried::carried(Format::PagerDuty, None));
         assert!(matches!(
-            Secret::of(Format::PagerDuty, None, "rk"),
-            Some(Secret::RoutingKey("rk"))
+            Carried::of(Format::PagerDuty, None, "rk"),
+            Some(Carried::RoutingKey("rk"))
         ));
-        assert!(!Secret::carried(Format::Slack, None));
-        assert!(Secret::of(Format::Slack, None, "s").is_none());
+        assert!(!Carried::carried(Format::Slack, None));
+        assert!(Carried::of(Format::Slack, None, "s").is_none());
         assert!(matches!(
-            Secret::of(Format::GenericJson, Some("X-Hook"), "s"),
-            Some(Secret::Header("X-Hook", "s"))
+            Carried::of(Format::GenericJson, Some("X-Hook"), "s"),
+            Some(Carried::Header("X-Hook", "s"))
         ));
     }
 
