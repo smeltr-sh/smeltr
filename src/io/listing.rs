@@ -1189,7 +1189,7 @@ mod tests {
     }
 
     /// The poll interval of a steady listing in these tests.
-    const SETTLE: Duration = Duration::from_millis(300);
+    const SETTLE: Duration = Duration::from_secs(2);
 
     fn steady(s: &Setup, after_commit: AfterCommit) -> Listing {
         Listing::new(

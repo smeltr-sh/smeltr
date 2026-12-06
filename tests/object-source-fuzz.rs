@@ -1421,7 +1421,7 @@ const OFFLINE: Pace = Pace {
     patience: Duration::from_secs(30),
 };
 
-/// A live listing lists once a second, and a steady one reads an object at the second listing that finds it.
+/// A live listing lists once a second, and a steady one reads an object once a second has passed since its last write.
 const LIVE: Pace = Pace {
     poll: Duration::from_millis(250),
     patience: Duration::from_secs(120),
@@ -2008,18 +2008,20 @@ fn offline_seed(seed: u64, reached: &mut Reached, runtime: &Arc<tokio::runtime::
             unreachable!("a listing kind loads as a listing");
         };
         // The listing `open` makes, over the in-memory store and listing as often as it is asked.
+        let steady = matches!(place, ListPlace::Azure(_) | ListPlace::Sftp(_));
         let open = || {
+            // A steady listing holds an object back for its poll interval, which a zero one never does.
             let mut listing = smeltr::io::listing::Listing::new(
                 store.clone(),
                 &list_root(place),
                 prefix,
-                Duration::ZERO,
+                if steady { OFFLINE.poll } else { Duration::ZERO },
                 *start,
                 after_commit.clone(),
                 runtime.clone(),
             )
             .map_err(|e| format!("no listing: {e:?}"))?;
-            if matches!(place, ListPlace::Azure(_) | ListPlace::Sftp(_)) {
+            if steady {
                 listing = listing.when_steady();
             }
             in_memory(Arc::new(listing), store.clone(), c, runtime)
