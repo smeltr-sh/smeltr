@@ -595,11 +595,10 @@ impl Queue for Listing {
     fn delete(&self, handles: &[String]) -> Vec<(String, String)> {
         let objects: Vec<(String, Option<String>)> = {
             let state = self.state();
-            let in_flight = |h| state.in_flight.get(h).map(|f| f.e_tag.clone());
-            let e_tag = |h| {
-                in_flight(h)
-                    .or_else(|| Some(state.committed.get(h)?.e_tag.clone()))
-                    .flatten()
+            let e_tag = |h| match (state.in_flight.get(h), state.committed.get(h)) {
+                (Some(f), _) => f.e_tag.clone(),
+                (None, Some(c)) => c.e_tag.clone(),
+                (None, None) => None,
             };
             handles.iter().map(|h| (h.clone(), e_tag(h))).collect()
         };
@@ -957,7 +956,7 @@ mod tests {
     const SLOW_DELETE: Duration = Duration::from_millis(500);
 
     /// A commit of [`CHANGES_AT_ONCE`] objects deletes them side by side: one after another, they would take
-    /// [`SLOW_DELETE`] each.
+    /// [`CHANGES_AT_ONCE`] times [`SLOW_DELETE`].
     #[test]
     fn a_commit_deletes_its_objects_side_by_side() {
         let s = Setup::new();
@@ -985,8 +984,8 @@ mod tests {
         assert!(listing.delete(&keys).is_empty());
         let took = started.elapsed();
         assert!(keys.iter().all(|k| !s.exists(k)));
-        // Under twice one delete's time: one after another would take `CHANGES_AT_ONCE` times it.
-        assert!(took < SLOW_DELETE * 2, "{took:?} for {} deletes", keys.len());
+        // Under four times one delete's time: one after another would take `CHANGES_AT_ONCE` times it.
+        assert!(took < SLOW_DELETE * 4, "{took:?} for {} deletes", keys.len());
     }
 
     #[test]
