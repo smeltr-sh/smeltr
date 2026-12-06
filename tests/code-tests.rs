@@ -7562,3 +7562,13 @@ fn a_float_divided_by_null_throws_nothing() {
     );
     assert_eq!(run(&plan, &docs[1..]), all[1..]);
 }
+
+/// A local that holds a function is still a local: a field of its name survives the block.
+#[test]
+fn a_field_survives_a_local_named_like_it_that_holds_a_function() {
+    let plan = ok(vec![
+        code(0, "m = 7;"),
+        code(1, "function f(x) { return x + 1; } if (true) { let m = f; n = m(1); }"),
+    ]);
+    assert_eq!(cols(&run(&plan, &["{}"]), &["m", "n"]), rows![[7, 2]]);
+}

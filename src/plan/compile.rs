@@ -624,8 +624,9 @@ impl<'p> Compiler<'p> {
         // The statement reads what the dot follows, with the step's locals renamed as the step's own code is.
         if let Some(probe) = probe.filter(|p| p.cut.as_ref().is_some_and(|c| c.at == e.span.start))
             && let ExprKind::Call { args, .. } = &e.kind
+            && let Some(arg) = args.first()
         {
-            self.answer(probe, &args[0]);
+            self.answer(probe, arg);
         }
     }
 
@@ -1688,10 +1689,12 @@ impl Compiler<'_> {
         let u = object.unclaimed.filter(|u| !self.syms.is_null(*u))?;
         // A local's own object holds keys; the record's unclaimed fields hold none of a local's.
         let local = self.syms.is_local(name);
-        let held = (local || !tree::is_internal(name))
-            && (!at.is_empty() || !local)
-            && self.syms.leaf_above(name).is_none()
-            && !object.removed.iter().any(|k| *k == key);
+        let keyed = if local {
+            !at.is_empty()
+        } else {
+            !tree::is_internal(name)
+        };
+        let held = keyed && self.syms.leaf_above(name).is_none() && !object.removed.iter().any(|k| *k == key);
         held.then(|| (u, member(u, rest, span)))
     }
 
