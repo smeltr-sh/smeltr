@@ -2193,9 +2193,8 @@ const mapSchemaField: Move = {
       type === offered[0] ? undefined : mapping,
     );
     // The export maps it as chosen, or, a variant that says nothing, as the first type it allows.
-    const exported = await (
-      await j.truth()
-    ).post('/api/preview/schema-export', {
+    const truth = await j.truth();
+    const exported = await truth.post('/api/preview/schema-export', {
       schema,
       format: 'elasticsearch',
     });
