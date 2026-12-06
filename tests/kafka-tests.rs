@@ -36,7 +36,7 @@ fn kafka_metrics() -> smeltr::metrics::MetricsHandle {
 }
 
 use crate::harness::fake::{self, Batches};
-use crate::harness::wait_for;
+use crate::harness::{wait_for, wait_until};
 use crate::live;
 
 fn live_brokers(test_name: &str) -> Option<String> {
@@ -439,15 +439,12 @@ fn live_a_partial_batch_returns_without_waiting_out_the_timeout() {
     )
     .unwrap();
     let timeout = Duration::from_secs(20);
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let (batch, took) = loop {
+    let (batch, took) = wait_for("the three records", Duration::from_secs(30), || {
         let start = Instant::now();
         let batch = fake::poll(&mut source, 1_000, 1_000_000, timeout).unwrap();
-        if !batch.is_empty() || Instant::now() > deadline {
-            break (batch, start.elapsed());
-        }
-    };
-    assert!(!batch.is_empty(), "the three records never arrived");
+        (!batch.is_empty()).then(|| (batch, start.elapsed()))
+    })
+    .unwrap();
     assert!(
         took < timeout / 2,
         "a batch of {} took {took:?}: it waited for records that were not coming",
@@ -489,13 +486,11 @@ fn live_a_reader_waiting_for_records_takes_a_whole_fetch_as_one_batch() {
         &Default::default(),
     )
     .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let batch = loop {
+    let batch = wait_for("a batch", Duration::from_secs(30), || {
         let batch = fake::poll(&mut source, 4_000, 64 * 1024 * 1024, Duration::from_secs(20)).unwrap();
-        if !batch.is_empty() || Instant::now() > deadline {
-            break batch;
-        }
-    };
+        (!batch.is_empty()).then_some(batch)
+    })
+    .unwrap();
     assert_eq!(batch.len(), RECORDS, "the first batch took only part of the fetch");
 }
 
@@ -551,22 +546,21 @@ fn live_a_static_member_that_comes_back_takes_back_its_partition_without_a_rebal
 
     let mut first = member("worker-a");
     let mut second = member("worker-b");
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !(owned(&mut first).len() == 1 && owned(&mut second).len() == 1) {
-        assert!(Instant::now() < deadline, "the group never shared its two partitions");
-    }
+    wait_until("the group to share its two partitions", Duration::from_secs(60), || {
+        owned(&mut first).len() == 1 && owned(&mut second).len() == 1
+    });
     let (taken, kept) = (first.assigned_partitions(), second.assigned_partitions());
 
     drop(first);
     let mut again = member("worker-a");
-    let deadline = Instant::now() + HEARTBEAT / 2;
-    while owned(&mut again) != taken {
-        assert!(
-            Instant::now() < deadline,
-            "the member that came back waited for a rebalance"
-        );
-        assert_eq!(owned(&mut second), kept, "the group rebalanced");
-    }
+    wait_until(
+        "the member that came back to take back its partition",
+        HEARTBEAT / 2,
+        || {
+            assert_eq!(owned(&mut second), kept, "the group rebalanced");
+            owned(&mut again) == taken
+        },
+    );
     // Long enough for the member that stayed to hear of a rebalance, were there one.
     let settled = Instant::now() + Duration::from_secs(10);
     while Instant::now() < settled {
@@ -977,12 +971,11 @@ fn live_a_range_restarted_at_its_stop_is_exhausted_once_assigned() {
     // stop.
     {
         let mut source = KafkaSource::new(&config, None, &Default::default()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !source.is_exhausted() {
-            assert!(Instant::now() < deadline, "a range restarted at its stop never ended");
+        wait_until("a range restarted at its stop to end", Duration::from_secs(30), || {
             let read = fake::poll(&mut source, 10, 1_000_000, Duration::from_millis(200)).unwrap();
             assert!(read.is_empty(), "a range restarted at its stop reads nothing");
-        }
+            source.is_exhausted()
+        });
     }
 }
 
@@ -1190,22 +1183,18 @@ fn live_a_reader_at_its_in_flight_limit_still_lets_its_group_rebalance() {
         };
 
         // The first member takes both partitions and reads until it is where the case under test puts it.
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            let polled = step(&mut reader);
-            let there = if at_limit {
-                matches!(polled, Polled::Full)
-            } else {
-                reader.source.assigned_partitions().len() == 2
-            };
-            if there {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "at_limit={at_limit}: the first member never got there"
-            );
-        }
+        wait_until(
+            &format!("the first member to get there, at_limit={at_limit}"),
+            Duration::from_secs(60),
+            || {
+                let polled = step(&mut reader);
+                if at_limit {
+                    matches!(polled, Polled::Full)
+                } else {
+                    reader.source.assigned_partitions().len() == 2
+                }
+            },
+        );
 
         // The second member joins. The first goes on stepping, as a deployed reader loop does.
         let mut second = KafkaSource::new(&config, None, &Default::default()).unwrap();
@@ -1262,11 +1251,10 @@ fn live_a_partition_assigned_while_blocked_supplies_nothing() {
         )
         .unwrap();
         // A topic just created is assigned once its partition has a leader.
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while probe.assigned_partitions().is_empty() {
+        wait_until(&format!("{topic} to be assigned"), Duration::from_secs(30), || {
             fake::poll(&mut probe, 1, 1 << 20, Duration::from_millis(100)).unwrap();
-            assert!(Instant::now() < deadline, "{topic} was never assigned");
-        }
+            !probe.assigned_partitions().is_empty()
+        });
     }
     let config = KafkaSourceConfig {
         service: smeltr::io::settings::KafkaService::Kafka,
@@ -1284,12 +1272,15 @@ fn live_a_partition_assigned_while_blocked_supplies_nothing() {
     };
     let mut first = KafkaSource::new(&config, None, &Default::default()).unwrap();
     let mut second = KafkaSource::new(&config, None, &Default::default()).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while first.assigned_partitions().len() != 1 || second.assigned_partitions().len() != 1 {
-        fake::poll(&mut first, 10, 1 << 20, Duration::from_millis(100)).unwrap();
-        fake::poll(&mut second, 10, 1 << 20, Duration::from_millis(100)).unwrap();
-        assert!(Instant::now() < deadline, "the two members never split the partitions");
-    }
+    wait_until(
+        "the two members to split the partitions",
+        Duration::from_secs(60),
+        || {
+            fake::poll(&mut first, 10, 1 << 20, Duration::from_millis(100)).unwrap();
+            fake::poll(&mut second, 10, 1 << 20, Duration::from_millis(100)).unwrap();
+            first.assigned_partitions().len() == 1 && second.assigned_partitions().len() == 1
+        },
+    );
 
     first.block().unwrap();
     for topic in &topics {
@@ -1301,17 +1292,17 @@ fn live_a_partition_assigned_while_blocked_supplies_nothing() {
     // The second member leaves, and its partition moves to the blocked one.
     drop(second);
 
-    let deadline = Instant::now() + Duration::from_secs(60);
     let mut supplied = 0;
-    while first.assigned_partitions().len() != 2 {
-        supplied += fake::poll(&mut first, 10, 1 << 20, Duration::from_millis(100))
-            .unwrap()
-            .len();
-        assert!(
-            Instant::now() < deadline,
-            "the blocked member never took the other partition"
-        );
-    }
+    wait_until(
+        "the blocked member to take the other partition",
+        Duration::from_secs(60),
+        || {
+            supplied += fake::poll(&mut first, 10, 1 << 20, Duration::from_millis(100))
+                .unwrap()
+                .len();
+            first.assigned_partitions().len() == 2
+        },
+    );
     // Long enough for an unpaused partition to fetch.
     let settle = Instant::now() + Duration::from_secs(5);
     while Instant::now() < settle {
@@ -1362,21 +1353,23 @@ fn live_a_partition_moved_to_another_member_commits_nothing_read_before_it_moved
         avro: None,
     };
     let mut first = KafkaSource::new(&config, None, &Default::default()).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
     let mut read = Batches::default();
-    while first.assigned_partitions().len() != 2 || read.len() < 2 {
-        read.extend(fake::poll(&mut first, 10, 1 << 20, Duration::from_millis(100)).unwrap());
-        assert!(Instant::now() < deadline, "the first member never read both partitions");
-    }
+    wait_until(
+        "the first member to read both partitions",
+        Duration::from_secs(60),
+        || {
+            read.extend(fake::poll(&mut first, 10, 1 << 20, Duration::from_millis(100)).unwrap());
+            first.assigned_partitions().len() == 2 && read.len() >= 2
+        },
+    );
 
     let mut second = KafkaSource::new(&config, None, &Default::default()).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
     let mut again = Batches::default();
-    while second.assigned_partitions().is_empty() {
+    wait_until("the second member to get a partition", Duration::from_secs(60), || {
         fake::poll(&mut first, 10, 1 << 20, Duration::from_millis(100)).unwrap();
         again.extend(fake::poll(&mut second, 10, 1 << 20, Duration::from_millis(100)).unwrap());
-        assert!(Instant::now() < deadline, "the second member never got a partition");
-    }
+        !second.assigned_partitions().is_empty()
+    });
     let moved = second.assigned_partitions();
     assert_eq!(moved.len(), 1);
     first.commit(&read.ids).unwrap();
@@ -1398,14 +1391,14 @@ fn live_a_partition_moved_to_another_member_commits_nothing_read_before_it_moved
         rdkafka::Offset::Offset(0),
         "the partition that moved is committed where the second member placed its start, not past what the first read"
     );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while again.is_empty() {
-        again.extend(fake::poll(&mut second, 10, 1 << 20, Duration::from_millis(100)).unwrap());
-        assert!(
-            Instant::now() < deadline,
-            "the second member never read the moved partition's record"
-        );
-    }
+    wait_until(
+        "the second member to read the moved partition's record",
+        Duration::from_secs(30),
+        || {
+            again.extend(fake::poll(&mut second, 10, 1 << 20, Duration::from_millis(100)).unwrap());
+            !again.is_empty()
+        },
+    );
     assert_eq!(again[0].bytes().unwrap(), b"row");
 }
 
