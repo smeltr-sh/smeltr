@@ -93,7 +93,7 @@ fn a_worker_around_a_metrics_source_ships_real_counters_as_ordinary_json_rows() 
     // twice, and neither another source nor the heartbeat loses it. The
     // worker counts its own polls under source 9, so only the first row is
     // source 0.
-    crate::harness::wait_until("the next bucket", 2 * BUCKET, || {
+    crate::harness::wait_until("the next bucket", BUCKET + Duration::from_secs(10), || {
         w.tick(100, 1 << 20, Duration::from_millis(1)).unwrap() > 0
     });
     w.settle().unwrap();
