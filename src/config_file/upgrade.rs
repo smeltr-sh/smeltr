@@ -227,8 +227,8 @@ impl Fields {
     }
 }
 
-/// A name's `keys` as code writes them: joined by dots where each is an identifier and no keyword, else each in
-/// brackets under `$`.
+/// A name's `keys` as code writes them: joined by dots where every key is an identifier that is not a keyword, else
+/// each in brackets under `$`.
 fn code_name<K: AsRef<str>>(keys: &[K]) -> String {
     let ident = |k: &str| {
         k.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
