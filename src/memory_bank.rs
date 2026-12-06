@@ -123,11 +123,23 @@ impl MemoryBank {
     }
 }
 
+/// An account on a bank of its own with room for anything a test holds.
+#[cfg(test)]
+pub(crate) fn ample() -> Arc<MemoryAccount> {
+    MemoryBank::new(1 << 40).open(0)
+}
+
 /// What one source or egress queue holds of its stage's bank. Shared by its takers, such as a receiver's connections.
 pub struct MemoryAccount {
     bank: Arc<MemoryBank>,
     id: u64,
     reserve: usize,
+}
+
+impl std::fmt::Debug for MemoryAccount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemoryAccount").field("reserve", &self.reserve).finish()
+    }
 }
 
 impl Drop for MemoryAccount {
@@ -334,6 +346,20 @@ impl MemoryGrant {
         })
     }
 
+    /// Sets what it holds to `bytes`: takes more as [`MemoryGrant::try_add`] does, or gives back the excess. Err says
+    /// why it cannot take more: its bank has no room now, or never could.
+    pub(crate) fn resize(&mut self, bytes: usize) -> Result<(), String> {
+        let Some(more) = bytes.checked_sub(self.bytes()) else {
+            drop(self.split(self.bytes() - bytes));
+            return Ok(());
+        };
+        match self.try_add(more) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(format!("this worker has no memory free for {more} more bytes now")),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     /// Adds `other`, which is done growing: its turns are let go.
     ///
     /// # Panics
@@ -429,6 +455,23 @@ impl Drop for MemoryGrant {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn a_grant_resizes_to_what_it_is_told_while_there_is_room() {
+        let bank = MemoryBank::new(10);
+        let account = bank.open(0);
+        let mut grant = account.grant();
+        grant.resize(8).unwrap();
+        assert_eq!((grant.bytes(), account.held()), (8, 8));
+        grant.resize(3).unwrap();
+        assert_eq!((grant.bytes(), account.held()), (3, 3));
+        let other = account.try_take(6).unwrap().expect("room for it");
+        assert!(grant.resize(5).is_err(), "no room now");
+        assert_eq!(grant.bytes(), 3, "a refused hold takes nothing");
+        assert!(grant.resize(11).is_err(), "never room");
+        drop(other);
+        grant.resize(5).unwrap();
+    }
 
     /// Rule 1: a reserve is its account's alone, and the rest may be borrowed.
     #[test]

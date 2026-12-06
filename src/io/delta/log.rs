@@ -5,7 +5,7 @@
 //! the commits since the last checkpoint, which the next checkpoint writes after the last checkpoint's.
 
 use crate::core::time::millis;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -19,6 +19,7 @@ use tokio_util::bytes::Bytes;
 
 use super::checkpoint;
 use crate::io::files::{Upload, wait};
+use crate::memory_bank::{MemoryAccount, MemoryGrant};
 
 /// The most a JSON object read whole from the log may hold.
 const MAX_JSON_BYTES: u64 = 64 * 1024 * 1024;
@@ -33,6 +34,8 @@ pub(crate) struct Log {
     store: Arc<dyn ObjectStore>,
     runtime: Arc<tokio::runtime::Runtime>,
     stall_after: Duration,
+    /// The destination's egress queue's account, which counts what reading and writing the log holds.
+    memory: Arc<MemoryAccount>,
     /// The log's key, `<table>/_delta_log`.
     dir: String,
     /// The destination as its author named it, for the log's lines. The table's key until [`Log::named`].
@@ -56,12 +59,14 @@ impl Log {
         runtime: Arc<tokio::runtime::Runtime>,
         stall_after: Duration,
         table: &str,
+        memory: Arc<MemoryAccount>,
     ) -> Log {
         let table = table.trim_matches('/');
         Log {
             store,
             runtime,
             stall_after,
+            memory,
             subject: table.to_string(),
             dir: if table.is_empty() {
                 "_delta_log".to_string()
@@ -87,33 +92,41 @@ impl Log {
         self.stall_after
     }
 
+    /// A grant of nothing yet on the destination's account, for what reading or writing the log holds.
+    pub(crate) fn grant(&self) -> MemoryGrant {
+        self.memory.grant()
+    }
+
     fn path(&self, name: &str) -> Result<Path, String> {
         Path::parse(format!("{}/{name}", self.dir)).map_err(|e| format!("_delta_log/{name} is no path: {e}"))
     }
 
-    /// The object `name`, whole; None when there is none. Err when it is larger than a JSON object of the log may be.
-    pub(crate) fn get(&self, name: &str) -> Result<Option<Bytes>, String> {
+    /// The object `name`, whole, and the grant that counts it; None when there is none. Err when it is larger than a
+    /// JSON object of the log may be, or the destination has no memory for it now.
+    pub(crate) fn get(&self, name: &str) -> Result<Option<(Bytes, MemoryGrant)>, String> {
         let path = self.path(name)?;
         let store = self.store.clone();
-        let got = wait(&self.runtime, self.stall_after, async move {
+        let mut held = self.grant();
+        let got = wait(&self.runtime, self.stall_after, async {
             let got = match store.get(&path).await {
                 Ok(got) => got,
                 Err(object_store::Error::NotFound { .. }) => return Ok(None),
                 Err(e) => return Err(e),
             };
             if got.meta.size > MAX_JSON_BYTES {
-                return Ok(Some(Err(got.meta.size)));
+                return Ok(Some(Err(format!(
+                    "_delta_log/{name} holds {} bytes, more than the {MAX_JSON_BYTES} read whole",
+                    got.meta.size
+                ))));
+            }
+            // `size as usize` is exact: it is at most MAX_JSON_BYTES.
+            if let Err(why) = held.resize(got.meta.size as usize) {
+                return Ok(Some(Err(format!("reading _delta_log/{name}: {why}"))));
             }
             got.bytes().await.map(|b| Some(Ok(b)))
         })
         .map_err(|e| format!("reading _delta_log/{name}: {e}"))?;
-        match got {
-            None => Ok(None),
-            Some(Ok(bytes)) => Ok(Some(bytes)),
-            Some(Err(size)) => Err(format!(
-                "_delta_log/{name} holds {size} bytes, more than the {MAX_JSON_BYTES} read whole"
-            )),
-        }
+        got.map(|bytes| bytes.map(|bytes| (bytes, held))).transpose()
     }
 
     /// Calls `each` on every line of `name`, read as it streams in, so a commit of any size is read in the memory of
@@ -135,6 +148,7 @@ impl Log {
         };
         let mut stream = got.into_stream();
         let mut line: Vec<u8> = Vec::new();
+        let mut held = self.grant();
         let mut take = |line: &mut Vec<u8>| -> Result<(), String> {
             let text = std::str::from_utf8(line).map_err(|e| format!("_delta_log/{name} is no UTF-8: {e}"))?;
             if !text.trim().is_empty() {
@@ -156,23 +170,33 @@ impl Log {
                 rest = &rest[end + 1..];
             }
             line.extend_from_slice(rest);
+            if line.len() as u64 > MAX_JSON_BYTES {
+                return Err(format!(
+                    "_delta_log/{name} has a line longer than {MAX_JSON_BYTES} bytes"
+                ));
+            }
+            // Counted after the chunk is read, not before: its size is known only once it has arrived, so a chunk is
+            // held a moment before it is counted.
+            held.resize(line.capacity() + chunk.len()).map_err(reading)?;
         }
         take(&mut line)?;
         Ok(true)
     }
 
-    /// Bytes `range` of `name`.
-    pub(crate) fn range(&self, name: &str, range: std::ops::Range<u64>) -> Result<Bytes, String> {
+    /// Byte ranges of `name`, fetched together, their bytes taken of `held`; Err when the account has no room for them.
+    pub(crate) fn ranges(
+        &self,
+        name: &str,
+        ranges: &[std::ops::Range<u64>],
+        held: &mut MemoryGrant,
+    ) -> Result<Vec<Bytes>, String> {
         let path = self.path(name)?;
-        wait(&self.runtime, self.stall_after, self.store.get_range(&path, range))
-            .map_err(|e| format!("reading _delta_log/{name}: {e}"))
-    }
-
-    /// Byte ranges of `name`, fetched together.
-    pub(crate) fn ranges(&self, name: &str, ranges: &[std::ops::Range<u64>]) -> Result<Vec<Bytes>, String> {
-        let path = self.path(name)?;
-        wait(&self.runtime, self.stall_after, self.store.get_ranges(&path, ranges))
-            .map_err(|e| format!("reading _delta_log/{name}: {e}"))
+        let bytes: u64 = ranges.iter().map(|r| r.end - r.start).sum();
+        let reading = |e: String| format!("reading _delta_log/{name}: {e}");
+        // What does not fit `usize` is more than any account holds.
+        held.resize(usize::try_from(bytes).unwrap_or(usize::MAX))
+            .map_err(reading)?;
+        wait(&self.runtime, self.stall_after, self.store.get_ranges(&path, ranges)).map_err(|e| reading(e.to_string()))
     }
 
     /// Writes `name` only where there is none. Ok(false) when there is one; Err when the answer is lost and it may or
@@ -548,45 +572,75 @@ pub(crate) struct Checkpoint {
 }
 
 /// The file actions of the commits since the last checkpoint, in commit order.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Since {
-    /// Every action, unless `spilled`.
-    pub(crate) actions: Vec<FileAction>,
-    held_bytes: usize,
-    /// They were too many to hold, and the next checkpoint reads them from the commits again.
+    /// Every action, with whether this writer's commit made it, unless `spilled`.
+    pub(crate) actions: Vec<(FileAction, bool)>,
+    /// The bytes of `actions`, counted on the destination's account.
+    held: MemoryGrant,
+    /// The actions were more than [`MAX_HELD_BYTES`], or more than the destination's memory could hold, so they were
+    /// let go; the next checkpoint reads them from the commits again.
     pub(crate) spilled: bool,
-    /// How many there are.
-    pub(crate) count: usize,
-    /// For each key a commit not this writer's acted on, the place in order of its last action. Every earlier action
-    /// on the key, here or in a checkpoint, has lost to that one.
-    pub(crate) touched: HashMap<String, usize>,
 }
 
 impl Since {
+    /// A `Since` with no actions yet; they are counted on `log`'s account as they come.
+    pub(crate) fn new(log: &Log) -> Since {
+        Since {
+            actions: Vec::new(),
+            held: log.grant(),
+            spilled: false,
+        }
+    }
+
     /// Takes one commit's file actions. `ours` when this writer made the commit: then each adds a file of its own, new
     /// to the table, and no earlier action is touched.
     fn take(&mut self, actions: Vec<FileAction>, ours: bool) {
-        for action in actions {
-            if !ours {
-                self.touched.insert(action.key.clone(), self.count);
-            }
-            self.count += 1;
-            if self.spilled {
-                continue;
-            }
-            self.held_bytes += action.json.get().len();
-            if self.held_bytes > MAX_HELD_BYTES {
-                self.spilled = true;
-                self.actions = Vec::new();
-            } else {
-                self.actions.push(action);
-            }
+        if self.spilled {
+            return;
         }
+        let each = |a: &FileAction| a.key.len() + a.json.get().len() + size_of::<(FileAction, bool)>();
+        let held = self.held.bytes() + actions.iter().map(each).sum::<usize>();
+        self.actions.extend(actions.into_iter().map(|a| (a, ours)));
+        if held > MAX_HELD_BYTES || self.held.resize(held).is_err() {
+            self.spilled = true;
+            self.let_go();
+        }
+    }
+
+    /// Lets go of the actions and their bytes.
+    fn let_go(&mut self) {
+        self.actions = Vec::new();
+        drop(self.held.split(self.held.bytes()));
     }
 }
 
+/// Gives `each` every file action since `snapshot`'s checkpoint, in commit order, with whether this writer's commit
+/// made it: from `snapshot.since`, or from the commits read again when `snapshot.since` spilled.
+pub(crate) fn each_since(
+    log: &Log,
+    snapshot: &Snapshot,
+    mut each: impl FnMut(&FileAction, bool) -> Result<(), String>,
+) -> Result<(), String> {
+    if !snapshot.since.spilled {
+        return snapshot.since.actions.iter().try_for_each(|(f, ours)| each(f, *ours));
+    }
+    for version in snapshot.checkpoint.as_ref().map_or(0, |c| c.version + 1)..=snapshot.version {
+        let (mut state, mut actions) = (State::default(), Vec::new());
+        let apply = |line: &str| state.apply(Action::parse(line)?, &mut actions, &snapshot.app_id);
+        if !log.lines(&commit_name(version), apply)? {
+            return Err(format!(
+                "commit {version} is gone, and the checkpoint at {} needs it",
+                snapshot.version
+            ));
+        }
+        actions.iter().try_for_each(|f| each(f, state.ours))?;
+    }
+    Ok(())
+}
+
 /// The table at one version, but for its file list.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct Snapshot {
     pub(crate) version: i64,
     pub(crate) protocol: Protocol,
@@ -643,7 +697,7 @@ impl Snapshot {
                 })? {
                     return Err("the log lists commit 0, which reads as missing".to_string());
                 }
-                let mut since = Since::default();
+                let mut since = Since::new(log);
                 since.take(actions, state.ours);
                 state.into_snapshot(0, None, since, app_id)?
             }
@@ -656,7 +710,7 @@ impl Snapshot {
                         checkpoint.version
                     ));
                 }
-                state.into_snapshot(checkpoint.version, Some(checkpoint), Since::default(), app_id)?
+                state.into_snapshot(checkpoint.version, Some(checkpoint), Since::new(log), app_id)?
             }
         };
         while snapshot.version < found.latest {
@@ -775,7 +829,8 @@ impl Snapshot {
     /// Takes `checkpoint`, written at this version, as the last.
     pub(crate) fn checkpointed(&mut self, checkpoint: Checkpoint) {
         self.checkpoint = Some(checkpoint);
-        self.since = Since::default();
+        self.since.let_go();
+        self.since.spilled = false;
     }
 
     /// Reads the table again from the newest checkpoint in the log before this version, when another writer wrote
@@ -791,7 +846,7 @@ impl Snapshot {
         }
         let mut state = State::default();
         let checkpoint = read_checkpoint(log, version, files, &mut state)?;
-        let mut snapshot = state.into_snapshot(checkpoint.version, Some(checkpoint), Since::default(), &self.app_id)?;
+        let mut snapshot = state.into_snapshot(checkpoint.version, Some(checkpoint), Since::new(log), &self.app_id)?;
         while snapshot.version < self.version {
             if !snapshot.read_next(log)? {
                 return Err(format!(
@@ -899,8 +954,8 @@ pub(crate) fn last_checkpoint(log: &Log) -> Option<i64> {
     struct Last {
         version: i64,
     }
-    let bytes = match log.get("_last_checkpoint") {
-        Ok(bytes) => bytes?,
+    let (bytes, _held) = match log.get("_last_checkpoint") {
+        Ok(got) => got?,
         Err(e) => {
             tracing::debug!(name: "checkpoint_hint_unreadable", target: "destinations", subject = log.subject(), error = %e, "the log's checkpoint hint could not be read, so the log is listed from its start");
             return None;
@@ -1043,12 +1098,41 @@ mod tests {
     const APP: &str = "smeltr-app";
 
     fn new_log() -> Log {
+        log_on(crate::memory_bank::ample())
+    }
+
+    fn log_on(memory: Arc<MemoryAccount>) -> Log {
         Log::new(
             Arc::new(InMemory::new()),
             crate::io::objects::runtime().unwrap(),
             Duration::from_secs(5),
             "t",
+            memory,
         )
+    }
+
+    #[test]
+    fn actions_the_destination_has_no_memory_for_are_read_again_at_the_checkpoint() {
+        let account = crate::memory_bank::MemoryBank::new(0).open(0);
+        let mut since = Since::new(&log_on(account.clone()));
+        let Action::File(action) = Action::parse(&add("p")).unwrap() else {
+            panic!()
+        };
+
+        since.take(vec![action], false);
+
+        assert!(since.spilled && since.actions.is_empty());
+        assert_eq!(account.held(), 0);
+    }
+
+    #[test]
+    fn a_line_longer_than_a_json_object_is_refused() {
+        let log = new_log();
+        log.put("x.json", vec![b'x'; MAX_JSON_BYTES as usize + 1]).unwrap();
+
+        let refused = log.lines("x.json", |_| Ok(())).unwrap_err();
+
+        assert!(refused.contains("a line longer than"), "{refused}");
     }
 
     fn write(log: &Log, name: &str, lines: &[String]) {
@@ -1178,7 +1262,7 @@ mod tests {
             txns: BTreeMap::new(),
             domains: BTreeMap::new(),
             checkpoint: None,
-            since: Since::default(),
+            since: Since::new(&new_log()),
             app_id: APP.to_string(),
             in_commit_timestamp: Some(100),
         };
@@ -1257,7 +1341,7 @@ mod tests {
         let log = new_log();
         assert!(log.create(&commit_name(0), b"one".to_vec()).unwrap());
         assert!(!log.create(&commit_name(0), b"two".to_vec()).unwrap());
-        assert_eq!(&log.get(&commit_name(0)).unwrap().unwrap()[..], b"one");
+        assert_eq!(&log.get(&commit_name(0)).unwrap().unwrap().0[..], b"one");
     }
 
     #[test]
@@ -1276,7 +1360,7 @@ mod tests {
         assert_eq!(s.protocol.min_reader_version, 4);
         assert_eq!(s.metadata.id, "second");
         assert!(s.checkpoint.is_none());
-        assert_eq!(s.since.count, 1);
+        assert_eq!(s.since.actions.len(), 1);
     }
 
     #[test]
@@ -1374,8 +1458,8 @@ mod tests {
         assert_eq!(s.our_version(), Some(7));
         assert_eq!(s.txns["other"].version, 1);
         // The checkpoint's own add is not among the commits since it.
-        assert_eq!(s.since.count, 1);
-        assert_eq!(s.since.actions[0].key, "x");
+        assert_eq!(s.since.actions.len(), 1);
+        assert_eq!(s.since.actions[0].0.key, "x");
     }
 
     #[test]
@@ -1415,7 +1499,7 @@ mod tests {
         v2_checkpoint(&log, 5);
         let s = load(&log);
         assert_eq!(s.version, 5);
-        assert_eq!(s.since.count, 0);
+        assert!(s.since.actions.is_empty());
     }
 
     #[test]
@@ -1427,19 +1511,30 @@ mod tests {
     }
 
     #[test]
-    fn our_commits_touch_nothing_and_others_touch_their_keys_at_their_last_position() {
+    fn since_holds_each_file_action_with_whether_this_writer_made_it() {
         let log = new_log();
         commit(&log, 0, &[protocol(3), metadata("m"), add("mine0"), txn(APP, 1)]);
         commit(&log, 1, &[add("a"), remove("b")]);
         commit(&log, 2, &[txn(APP, 2), add("mine2")]);
         commit(&log, 3, &[remove("a"), txn("other", 1)]);
         let s = load(&log);
-        assert_eq!(s.since.count, 5);
-        assert_eq!(s.since.actions.len(), 5);
         assert!(!s.since.spilled);
-        let mut touched: Vec<_> = s.since.touched.iter().map(|(k, v)| (k.as_str(), *v)).collect();
-        touched.sort();
-        assert_eq!(touched, [("a", 4), ("b", 2)]);
+        let since: Vec<_> = s
+            .since
+            .actions
+            .iter()
+            .map(|(f, ours)| (f.key.as_str(), *ours))
+            .collect();
+        assert_eq!(
+            since,
+            [
+                ("mine0", true),
+                ("a", false),
+                ("b", false),
+                ("mine2", true),
+                ("a", false)
+            ]
+        );
         assert_eq!(s.our_version(), Some(2));
     }
 
@@ -1456,7 +1551,7 @@ mod tests {
         assert_eq!(s.version, 2);
         assert_eq!(s.metadata.id, "later");
         assert!(s.domains.contains_key("d"));
-        assert_eq!(s.since.touched.get("a"), Some(&0));
+        assert_eq!(s.since.actions[0].0.key, "a");
     }
 
     #[test]
@@ -1482,7 +1577,7 @@ mod tests {
         assert_eq!(s.our_version(), Some(3));
         assert_eq!(s.metadata.id, "new");
         assert!(s.domains.contains_key("d"));
-        assert_eq!(s.since.count, 1);
-        assert!(s.since.touched.is_empty());
+        assert_eq!(s.since.actions.len(), 1);
+        assert!(s.since.actions[0].1);
     }
 }
