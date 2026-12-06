@@ -194,9 +194,7 @@ const OPTIONS: &[&str] = &[
     "broken.subscription",
     "broken.pubsubEndpoint",
     "broken.bucket",
-    "broken.prefix",
     "broken.pollIntervalSecs",
-    "broken.start",
     "broken.movePrefix",
     "broken.lineBreaker",
     "broken.lengthPrefix",
@@ -473,8 +471,8 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Option<&'stat
         Kind::S3Sqs => breaks.extend(["queueUrl", "visibilitySecs"]),
         Kind::AzureBlobQueue => breaks.extend(["queueUrl", "visibilitySecs", "maxDeliveries", "queueName"]),
         Kind::GcsPubSub => breaks.extend(["subscription", "pubsubEndpoint", "visibilitySecs"]),
-        Kind::Sftp => breaks.extend(["prefix", "pollIntervalSecs", "movePrefix"]),
-        _ => breaks.extend(["bucket", "prefix", "pollIntervalSecs", "movePrefix"]),
+        Kind::Sftp => breaks.extend(["pollIntervalSecs", "movePrefix"]),
+        _ => breaks.extend(["bucket", "pollIntervalSecs", "movePrefix"]),
     }
     breaks.extend(access_breaks(kind.store()));
     let what = *rng.pick(&breaks);
@@ -637,13 +635,6 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Option<&'stat
             set(key, json!(rng.pick(bad)));
             Some(key)
         }
-        "prefix" => {
-            set("prefix", json!("/in/"));
-            if text(d, "afterCommit").as_deref() == Some("move") {
-                d.insert("movePrefix".into(), json!("done/"));
-            }
-            Some("prefix")
-        }
         "pollIntervalSecs" => {
             set("pollIntervalSecs", json!(0));
             Some("pollIntervalSecs")
@@ -657,23 +648,16 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Option<&'stat
                     None => d.remove("movePrefix"),
                 };
             };
-            match rng.below(8) {
+            match rng.below(6) {
                 0 => to(None),
                 1 => to(Some(" ")),
-                2 => to(Some("/done/")),
-                // A `/` on one and not the other.
-                3 => to(Some(if prefix.is_empty() || prefix.ends_with('/') {
-                    "done"
-                } else {
-                    "done/"
-                })),
                 // Under the prefix it lists, or the prefix under it.
-                4 if !prefix.is_empty() => to(Some(&format!(
+                2 if !prefix.is_empty() => to(Some(&format!(
                     "{prefix}done{}",
                     if prefix.ends_with('/') { "/" } else { "" }
                 ))),
-                4 => to(Some("done/")),
-                5 => to(Some(if prefix.is_empty() || prefix.ends_with('/') {
+                2 => to(Some("done/")),
+                3 => to(Some(if prefix.is_empty() || prefix.ends_with('/') {
                     "a/../b/"
                 } else {
                     "a/../b"

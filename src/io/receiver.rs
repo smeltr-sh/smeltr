@@ -528,13 +528,13 @@ impl std::fmt::Display for Refusal {
         match why {
             connections::Refused::Full => write!(
                 f,
-                "refused: the receiver holds its maxConnections, {}, and none has been idle a minute to close for it",
+                "refused: the receiver holds its `max connections`, {}, and none has been idle a minute to close for it",
                 limits.max.unwrap_or(budget)
             ),
             connections::Refused::FullFromSender => write!(
                 f,
-                "refused: the receiver holds its maxConnectionsPerSender, {}, from this sender, and none has been \
-                 idle a minute to close for it",
+                "refused: the receiver holds its `max connections per sender`, {}, from this sender, and none has \
+                 been idle a minute to close for it",
                 limits.per_sender.unwrap_or_default()
             ),
             connections::Refused::WorkerFull => write!(
@@ -2674,7 +2674,7 @@ fn server_tls(tls: &crate::io::settings::Tls, secrets: &HeldSecrets) -> Result<r
         .ok_or_else(|| IoError::transient(named("it names no certificate for a receiver to serve")))?;
     let authorities = match tls.authorities.as_deref() {
         None => None,
-        Some(pem) => Some(super::trust::certificates(tls, pem, "what it trusts")?),
+        Some(pem) => Some(super::trust::certificates(&tls.of, pem, "what it trusts")?),
     };
     serving_tls(chain, key, authorities, &tls.senders).map_err(|refused| {
         IoError::transient(match refused {

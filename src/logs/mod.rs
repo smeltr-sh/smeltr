@@ -30,6 +30,9 @@ mod layer;
 pub mod levels;
 mod noted;
 
+#[cfg(test)]
+pub(crate) use layer::tests::handed;
+
 pub(crate) use console::{render_fields, render_value, stamp};
 #[cfg(test)]
 pub(crate) use layer::LogLayer;

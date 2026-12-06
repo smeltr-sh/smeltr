@@ -33,7 +33,7 @@ use smeltr::io::iceberg::transform::{partition_name, partition_term};
 use smeltr::io::parquet::Columns;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
-    AccessKey, CatalogSignIn, Compression, DestinationKind, IcebergDestinationConfig, S3Access, SecretRef,
+    AccessKey, AwsSignIn, CatalogSignIn, Compression, DestinationKind, IcebergDestinationConfig, S3Access, SecretRef,
 };
 use smeltr::io::{Destination, OwnedRecord};
 use smeltr::ops::civil::{MICROS_PER_DAY, civil_from_days, days_from_civil};
@@ -510,11 +510,10 @@ fn run(catalog: &str, s3: &str, seed: u64, case: &Case) -> Seen {
             region: Some("us-east-1".to_string()),
             endpoint: Some(s3.to_string()),
             auth_endpoint: None,
-            access_key: Some(AccessKey {
+            sign_in: AwsSignIn::Key(AccessKey {
                 id: stored("key-id"),
                 secret: stored("key"),
             }),
-            role: None,
         }),
         compression: case.compression,
         in_flight: case.in_flight,

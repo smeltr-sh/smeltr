@@ -185,7 +185,7 @@ pub fn sync(repo: &Path, roots: &Path, remote: &Remote) -> Result<Option<String>
 /// Fetch the remote's `main` into [`git::FETCHED_MAIN_REF`], and answer the commit it names, `None` when it has none.
 fn fetch(repo: &Path, roots: &Path, remote: &Remote) -> Result<Option<String>, String> {
     let unreachable = |e: &dyn std::fmt::Display| format!("fetching {} did not work: {e}", remote.url);
-    let git = gix::open(repo).map_err(|e| unreachable(&e))?;
+    let git = git::open(repo).map_err(|e| unreachable(&e.message))?;
     let refspec = format!("+refs/heads/{}:{}", git::MAIN_BRANCH, git::FETCHED_MAIN_REF);
     let host = git
         .remote_at(remote.url.as_str())

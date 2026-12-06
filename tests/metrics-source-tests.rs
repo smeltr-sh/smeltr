@@ -15,6 +15,10 @@ use smeltr::plan::config::{FunctionConfig, FunctionKind, PipelineConfig, Step};
 use smeltr::plan::fields::SourceMeta;
 use smeltr::topology::{DeliverRule, RouteConfig, compile_topology_with};
 
+/// The least bucket a metrics source is configured with. Waiting it out is what paces the source: with none, each read
+/// would find the counters of the read before it.
+const BUCKET: Duration = Duration::from_secs(1);
+
 fn code(id: u32, body: &str) -> Step {
     let id = FunctionId::new(id);
     Step::Function(FunctionConfig::new(id, FunctionKind::Code { body: body.into() }))
@@ -56,7 +60,7 @@ fn a_worker_around_a_metrics_source_ships_real_counters_as_ordinary_json_rows() 
         SourceId::new(9),
         Box::new(MetricsSource::new(
             metrics.clone(),
-            MetricsSourceConfig { bucket: Duration::ZERO },
+            MetricsSourceConfig { bucket: BUCKET },
         )),
         topology,
         Vec::new(),
@@ -89,7 +93,9 @@ fn a_worker_around_a_metrics_source_ships_real_counters_as_ordinary_json_rows() 
     // twice, and neither another source nor the heartbeat loses it. The
     // worker counts its own polls under source 9, so only the first row is
     // source 0.
-    w.tick(100, 1 << 20, Duration::from_millis(1)).unwrap();
+    crate::harness::wait_until("the next bucket", BUCKET + Duration::from_secs(10), || {
+        w.tick(100, 1 << 20, Duration::from_millis(1)).unwrap() > 0
+    });
     w.settle().unwrap();
     let source_0: Vec<serde_json::Value> = dest
         .sent()

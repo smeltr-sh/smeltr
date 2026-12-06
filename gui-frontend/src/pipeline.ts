@@ -58,11 +58,10 @@ export function declaredTypeGroups(skips: boolean): TypeKey[][] {
 /** An object's own field takes a named type only. */
 export const OBJECT_FIELD_TYPE_GROUPS: TypeKey[][] = [PICKED_NAMED];
 
-/** A lookup output holds one value. `skip` is for a known table's column grid, where it leaves the column out. */
-export function lookupTypeGroups(grid: boolean): TypeKey[][] {
-  const one: TypeKey[] = ['str', 'i64', 'f64', 'bool', 'datetime'];
-  return grid ? [one, ['skip']] : [one];
-}
+/** A CSV or inline table's column holds one value, of a scalar type or `variant`, the type of a column given none. */
+export const LOOKUP_COLUMN_TYPE_GROUPS: TypeKey[][] = [
+  ['str', 'i64', 'f64', 'bool', 'datetime', 'variant'],
+];
 
 export function typeKey(ty: DataTypeSpec): TypeKey {
   switch (ty.kind) {
@@ -202,21 +201,6 @@ export const MULTIPLICITY_LABELS: Record<Multiplicity, string> = {
   all: 'All matches',
 };
 
-/** One matched table column (or, for MMDB, a dotted record path) mapped to
- * an output field, with its own miss default. An empty `default` is null
- * on a miss, never the empty string. */
-/** A lookup output's type: one value, so a named type or a datetime. `str` is the default and is not written. */
-export type LookupOutputType = Extract<DataTypeSpec, { kind: 'named' } | { kind: 'datetime' }>;
-
-export const STR_OUTPUT: LookupOutputType = { kind: 'named', name: 'str' };
-
-export interface LookupOutput {
-  source: string;
-  field: string;
-  default: string;
-  ty: LookupOutputType;
-}
-
 interface FunctionCommon {
   id: string;
   filter: string;
@@ -247,7 +231,10 @@ export type Step =
       matchKind: MatchKind;
       multiplicity: Multiplicity;
       keyColumn: string;
-      outputs: LookupOutput[];
+      /** The object the outputs go under; `$`, the record. */
+      into: string;
+      /** Each column, or MMDB path, written at its own path under `into`. */
+      outputs: string[];
     })
   | (FunctionCommon & { type: 'unroll'; field: string; keepParentFields: boolean })
   | (FunctionCommon & {
@@ -339,6 +326,7 @@ export function newStep(type: StepType, parseInput = '_raw'): Step {
         matchKind: 'exact',
         multiplicity: 'best',
         keyColumn: '',
+        into: '$',
         outputs: [],
       };
     case 'unroll':
@@ -355,7 +343,7 @@ export function newStep(type: StepType, parseInput = '_raw'): Step {
   }
 }
 
-function dataTypeDto(ty: DataTypeSpec): unknown {
+export function dataTypeDto(ty: DataTypeSpec): unknown {
   if (ty.kind === 'named') return ty.name;
   if (ty.kind === 'skip') return 'skip';
   if (ty.kind === 'datetime')
@@ -435,12 +423,8 @@ export function stepToDto(step: Step): unknown {
         matchKind: step.matchKind,
         multiplicity: step.multiplicity,
         keyColumn: step.keyColumn,
-        outputs: step.outputs.map((o) => ({
-          source: o.source,
-          field: o.field,
-          default: o.default,
-          ...(o.ty.kind === 'named' && o.ty.name === 'str' ? {} : { type: dataTypeDto(o.ty) }),
-        })),
+        into: step.into.trim(),
+        outputs: step.outputs,
       };
     case 'unroll':
       return {
@@ -675,8 +659,9 @@ export function stepsRun(steps: Step[], target: Step, includeTarget: boolean): S
   return run;
 }
 
-/** Where the field a parser declares as `name` lands in the record: under the object its `into` names. */
-export function declaredPath(step: Extract<Step, { type: 'parser' }>, name: string): string {
+/** Where the field a parser declares, or a lookup writes, as `name` is in the record: under the object its `into`
+ * names. */
+export function declaredPath(step: { into: string }, name: string): string {
   const into = shownInto(step.into);
   return into ? `${into}.${name}` : name;
 }
@@ -778,7 +763,7 @@ export function stepAction(step: Step, pipelineNames: PipelineNames): string {
     case 'parser':
       return `${step.input || '_raw'} as ${PARSER_FORMAT_NAMES[step.kind.type]}${shownInto(step.into) ? ` into ${shownInto(step.into)}` : ''}${step.declared.length ? ` (${step.declared.length} declared)` : ''}`;
     case 'lookup':
-      return `${step.table || '…'}  ${step.input || '…'} → ${step.outputs.map((o) => o.field || '…').join(', ') || '(no outputs)'}`;
+      return `${step.table || '…'}  ${step.input || '…'} → ${step.outputs.map((o) => declaredPath(step, o)).join(', ') || '(no outputs)'}`;
     case 'unroll':
       return `${step.field || '(no field)'}${step.keepParentFields ? ' (keeps parent fields)' : ''}`;
     case 'call':
@@ -1050,20 +1035,9 @@ function dtoToStep(dto: unknown, where: string): Step {
     case 'lookup': {
       const id = str(o, 'id', where);
       const outputs = arr(o, 'outputs', where).map((out) => {
-        const oo = rec(out, `${where}.outputs`);
-        const ty =
-          oo.type === undefined ? STR_OUTPUT : dtoToDataType(oo.type, `${where}.outputs.type`);
-        if (ty.kind !== 'named' && ty.kind !== 'datetime') {
-          throw new PipelineJsonError(
-            `${where}.outputs.type: a lookup output is one value, not an array or an object`,
-          );
-        }
-        return {
-          source: str(oo, 'source', where),
-          field: str(oo, 'field', where),
-          default: optStr(oo, 'default'),
-          ty,
-        };
+        if (typeof out !== 'string')
+          throw new PipelineJsonError(`${where}: expected each of "outputs" to be a string`);
+        return out;
       });
       return {
         type: 'lookup',
@@ -1076,6 +1050,7 @@ function dtoToStep(dto: unknown, where: string): Step {
             ? oneOf(o.multiplicity, MULTIPLICITIES, `${where}.multiplicity`)
             : 'best',
         keyColumn: optStr(o, 'keyColumn'),
+        into: typeof o.into === 'string' ? o.into : '$',
         outputs,
       };
     }

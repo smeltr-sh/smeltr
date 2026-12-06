@@ -2,6 +2,7 @@
 // `metrics` source into a fake Elasticsearch the test stands up (`sinks.ts`), which accepts, refuses or is down.
 import type { Locator, Page } from '@playwright/test';
 import dgram from 'node:dgram';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { test as base, expect, goto, type Api } from '../fleet';
@@ -195,6 +196,32 @@ test('the issue ribbon names the first three issues and counts the rest', async 
   await expect(ribbon).toContainText('+2 more issues');
 });
 
+test('a name a warning backticks is drawn as code, on Status and on Issues', async ({
+  admin,
+  leader,
+}) => {
+  const warnings = [
+    {
+      condition: 'workerSilent',
+      subjectKind: 'worker',
+      subjectId: 'worker-a',
+      group: 'east',
+      severity: 'failed',
+      sinceMillis: null,
+      message: 'raise `batch` to send more',
+    },
+  ];
+  await admin.route('**/api/warnings*', (r) => r.fulfill({ json: { warnings } }));
+  await goto(admin, leader, '#/status');
+  const ribbon = admin.getByRole('link', { name: 'Active fleet issues' });
+  await expect(ribbon.locator('code', { hasText: 'batch' })).toBeVisible({ timeout: 20_000 });
+  await expect(ribbon).not.toContainText('`');
+  await goto(admin, leader, '#/status/issues');
+  const message = admin.locator('.issue-message');
+  await expect(message.locator('code')).toHaveText('batch');
+  await expect(message).toHaveText('raise batch to send more');
+});
+
 test("a worker's detail names where each receiver it runs listens", async ({
   admin,
   api,
@@ -290,6 +317,53 @@ test("the Issues page filters by severity, and tells a stalled destination's log
   await admin.getByRole('button', { name: /^Warning\s*\d/ }).click();
   await expect(admin.getByText('Destination unreachable', { exact: true })).toHaveCount(0);
   await expect(admin.getByText('east-1')).toHaveCount(0);
+});
+
+/** A port on this host that nothing listens on: a connection to it is refused. */
+async function closedPort(): Promise<number> {
+  const server = net.createServer();
+  await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
+  const { port } = server.address() as net.AddressInfo;
+  await new Promise((done) => server.close(done));
+  return port;
+}
+
+test('a source that cannot reach its database is a source error that quotes its reason', async ({
+  admin,
+  api,
+  fleet,
+  leader,
+  sink,
+}) => {
+  const es = await sink();
+  await deploy(api, 'sql', ['east'], {
+    east: {
+      destinations: [{ id: 'search', type: 'elasticsearch', url: es.url, defaultIndex: 'rows' }],
+      pipelines: [PASS],
+      sources: [
+        {
+          id: 'orders',
+          type: 'postgres',
+          host: '127.0.0.1',
+          port: await closedPort(),
+          database: 'shop',
+          user: 'reader',
+          tls: 'disable',
+          query: 'SELECT id FROM orders',
+          mode: { type: 'everyPoll' },
+          fields: [{ name: 'id', type: 'i64' }],
+        },
+      ],
+      routes: [{ id: 'all', source: 'orders', pipeline: PASS.id, deliver: [{ to: ['search'] }] }],
+    },
+  });
+  await fleet.startWorker(leader, api, 'east', 'east-1');
+
+  await goto(admin, leader, '#/status/issues');
+  const error = issue(admin, 'Source error', 'orders', 'east');
+  await expect(error).toContainText('source orders fails: ', { timeout: 30_000 });
+  await expect(error).not.toContainText('broker');
+  await shoot(admin, error, 'source-error');
 });
 
 test('rows in and out are charted over the window the engineer picks', async ({

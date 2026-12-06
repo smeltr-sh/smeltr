@@ -24,8 +24,8 @@ use smeltr::core::column::DataType;
 use smeltr::io::parquet::Columns;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
-    AccessKey, AssumedRole, AzureAccess, AzureCredential, AzureStore, Cloud, Compression, DestinationKind, GcsAccess,
-    GcsStore, ObjectFormat, ObjectsDestinationConfig, S3Access, S3Store, SecretRef,
+    AccessKey, AssumedBy, AssumedRole, AwsSignIn, AzureAccess, AzureCredential, AzureStore, Cloud, Compression,
+    DestinationKind, GcsAccess, GcsStore, ObjectFormat, ObjectsDestinationConfig, S3Access, S3Store, SecretRef,
 };
 use smeltr::io::{Destination, OwnedRecord};
 
@@ -64,11 +64,10 @@ fn config(endpoint: &str, bucket: &str) -> ObjectsDestinationConfig {
             region: Some("us-east-1".to_string()),
             endpoint: Some(endpoint.to_string()),
             auth_endpoint: Some(endpoint.to_string()),
-            access_key: Some(AccessKey {
+            sign_in: AwsSignIn::Key(AccessKey {
                 id: stored("key-id"),
                 secret: stored("key"),
             }),
-            role: None,
         },
     }))
 }
@@ -370,9 +369,12 @@ fn live_an_assumed_role_writes() {
     make_bucket(&endpoint, &bucket);
     let mut c = config(&endpoint, &bucket);
     let Cloud::S3(s3) = &mut c.cloud else { unreachable!() };
-    s3.access.role = Some(AssumedRole {
+    s3.access.sign_in = AwsSignIn::Role(AssumedRole {
         arn: "arn:aws:iam::000000000000:role/writer".to_string(),
-        external_id: Some("smeltr-live".to_string()),
+        by: AssumedBy::Sts {
+            key: s3.access.access_key().cloned(),
+            external_id: Some("smeltr-live".to_string()),
+        },
     });
     let mut d = open(c);
 
@@ -545,11 +547,10 @@ fn live_an_announced_object_is_read_and_its_message_deleted() {
                 region: Some("us-east-1".to_string()),
                 endpoint: Some(endpoint.clone()),
                 auth_endpoint: None,
-                access_key: Some(AccessKey {
+                sign_in: AwsSignIn::Key(AccessKey {
                     id: stored("key-id"),
                     secret: stored("key"),
                 }),
-                role: None,
             },
         },
         framing: smeltr::io::framing::Framing::Lines,
@@ -629,11 +630,10 @@ fn live_a_listed_object_is_read_and_deleted_once_committed() {
                     region: Some("us-east-1".to_string()),
                     endpoint: Some(endpoint.clone()),
                     auth_endpoint: None,
-                    access_key: Some(AccessKey {
+                    sign_in: AwsSignIn::Key(AccessKey {
                         id: stored("key-id"),
                         secret: stored("key"),
                     }),
-                    role: None,
                 },
             },
             prefix: "in/2024".to_string(),
@@ -674,16 +674,19 @@ fn live_a_listed_object_is_read_and_deleted_once_committed() {
 
     source.commit(&records.ids).expect("committed");
     assert_eq!(source.take_progress(), None, "a deleting listing keeps no ledger");
-    let listing = ureq::get(format!("{endpoint}/{bucket}?list-type=2"))
-        .call()
-        .expect("listed")
+    // The source deletes what it finished on a thread of its own, started as it tends its messages.
+    let listing = harness::wait_for("the read object to be deleted", Duration::from_secs(10), || {
+        source.keep_membership(Duration::ZERO).expect("kept");
+        let listing = (ureq::get(format!("{endpoint}/{bucket}?list-type=2"))
+            .call()
+            .expect("listed"))
         .body_mut()
         .read_to_string()
         .unwrap();
-    assert!(
-        !listing.contains("<Key>in/2024-01.log</Key>") && listing.contains("<Key>other.log</Key>"),
-        "the read object was deleted: {listing}"
-    );
+        Some(listing).filter(|l| !l.contains("<Key>in/2024-01.log</Key>"))
+    })
+    .unwrap_or_else(|late| panic!("{late}"));
+    assert!(listing.contains("<Key>other.log</Key>"), "{listing}");
 }
 
 /// `method` on `url` with `headers` and `body`, signed with Azurite's account key: the answer's status, headers and

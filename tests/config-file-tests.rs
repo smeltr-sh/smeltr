@@ -628,7 +628,7 @@ fn a_metrics_source_with_a_zero_bucket_is_refused() {
     let json = r#"{"version":1,"sources":[{"id":"m","type":"metrics","bucketSeconds":0}]}"#;
     let err = load_str(json).unwrap_err().to_string();
     assert!(err.contains("\"m\""), "it names the source: {err}");
-    assert!(err.contains("bucketSeconds"), "and the field: {err}");
+    assert!(err.contains("`bucket seconds`"), "and the field: {err}");
 
     let json = r#"{"version":1,"sources":[{"id":"m","type":"metrics","bucketSeconds":1}]}"#;
     load_str(json).unwrap_or_else(|e| panic!("a one-second bucket loads: {e}"));
@@ -864,7 +864,7 @@ fn a_relative_lookup_path_with_no_bundle_says_so() {
         "id":"p1","name":"p1",
         "steps":[{"type":"lookup","id":"s1","input":"_raw","table":"t1",
                   "matchKind":"exact","multiplicity":"first","keyColumn":"root",
-                  "outputs":[{"source":"root","field":"shell"}]}]
+                  "outputs":["root"]}]
       }]
     }"#;
     let err = refusal(json);
@@ -1342,11 +1342,11 @@ fn every_url_field_is_a_whole_http_or_https_url() {
     ] {
         let e = refusal(&json);
         assert_eq!(
-            e.matches("give a whole http:// or https:// URL").count(),
+            e.matches("which is not a whole http:// or https:// URL").count(),
             1,
             "{field}: {e}"
         );
-        assert!(e.contains(&format!("has {field} ")), "{field}: {e}");
+        assert!(refused_at(&json, field, "which is not a whole"), "{field}: {e}");
     }
 }
 
@@ -1636,7 +1636,7 @@ fn a_destination_writes_the_format_its_kind_offers() {
         (
             event,
             r#","format":"bytes""#,
-            Err(r#"writes format "bytes", which only the raw endpoint takes"#),
+            Err(r#"writes `format` "bytes", which only the raw endpoint takes"#),
         ),
         (raw, r#","format":"sourceBytes""#, Ok(Payload::source_bytes())),
         (raw, "", Ok(Payload::Record)),
@@ -2394,7 +2394,7 @@ fn a_splunk_hec_destination_with_bad_settings_is_refused() {
         e.contains(r#"Give the base address, "https://splunk.internal:8088""#),
         "{e}"
     );
-    assert!(e.contains("has an empty sourcetype"), "{e}");
+    assert!(e.contains("has an empty `sourcetype`"), "{e}");
 
     let e = refusal(&hec_config(r#","maxRequestBytes":"200 MiB""#));
     assert!(e.contains("Splunk refuses a body over"), "{e}");
@@ -2525,7 +2525,7 @@ fn a_prometheus_destination_names_its_remote_write_version() {
 fn a_prometheus_destination_with_bad_settings_is_refused() {
     let at = "https://prometheus.example/api/v1/write";
     for (url, extra, says) in [
-        ("prometheus.example", "", "give a whole http:// or https:// URL"),
+        ("prometheus.example", "", "which is not a whole http:// or https:// URL"),
         (at, r#","headers":{"Content-Encoding":"gzip"}"#, "smeltr sets itself"),
         (
             at,
@@ -2542,9 +2542,13 @@ fn a_prometheus_destination_with_bad_settings_is_refused() {
 fn an_http_destination_with_bad_settings_is_refused() {
     let at = "https://intake.example/";
     for (url, extra, says) in [
-        ("intake.example", "", "give a whole http:// or https:// URL"),
-        ("https://", "", "give a whole http:// or https:// URL"),
-        ("https://bad host/hook", "", "give a whole http:// or https:// URL"),
+        ("intake.example", "", "which is not a whole http:// or https:// URL"),
+        ("https://", "", "which is not a whole http:// or https:// URL"),
+        (
+            "https://bad host/hook",
+            "",
+            "which is not a whole http:// or https:// URL",
+        ),
         (at, r#","compression":"zstd""#, "none or gzip"),
         (at, r#","headers":{"Content-Type":"text/csv"}"#, "smeltr sets itself"),
         (at, r#","headers":{"bad name":"v"}"#, "not a header name"),
@@ -2682,7 +2686,7 @@ fn an_iceberg_destination_loads_with_every_field() {
     }
     let storage = c.storage.as_ref().expect("storage of its own");
     assert_eq!(storage.region.as_deref(), Some("eu-west-1"));
-    let key = storage.access_key.as_ref().expect("an access key");
+    let key = storage.access_key().expect("an access key");
     assert_eq!(key.id, SecretRef::WorkerLocal("AWS_KEY".into()));
     assert_eq!(c.compression, Compression::Snappy);
     assert_eq!(c.in_flight, 2);
@@ -2748,7 +2752,7 @@ fn an_iceberg_destination_with_bad_settings_is_refused() {
         (
             format!(r#","clientId":"me","clientSecret":{secret},"tokenUrl":"idp.example""#),
             "tokenUrl",
-            "give a whole http:// or https:// URL",
+            "which is not a whole http:// or https:// URL",
         ),
         (
             r#","fileIntervalSecs":4"#.to_string(),
@@ -2770,11 +2774,15 @@ fn an_iceberg_destination_with_bad_settings_is_refused() {
             "signingName",
             "takes neither",
         ),
-        (r#","signingName":" ""#.to_string(), "signingName", "empty signingName"),
+        (
+            r#","signingName":" ""#.to_string(),
+            "signingName",
+            "empty `signing service`",
+        ),
         (
             r#","otherKeysColumn":" ""#.to_string(),
             "otherKeysColumn",
-            "empty otherKeysColumn",
+            "empty `column name`",
         ),
         (
             r#","otherKeysColumn":"__rest""#.to_string(),
@@ -2817,11 +2825,11 @@ fn an_iceberg_destination_with_bad_settings_is_refused() {
         (
             place("catalog.example", "logs", "t", ""),
             "catalog",
-            "give a whole http:// or https:// URL",
+            "which is not a whole http:// or https:// URL",
         ),
         (place(at, "logs..web", "t", ""), "namespace", "has an empty level"),
-        (place(at, "", "t", ""), "namespace", "names no namespace"),
-        (place(at, "logs", " ", ""), "table", "names no table"),
+        (place(at, "", "t", ""), "namespace", "names no `namespace`"),
+        (place(at, "logs", " ", ""), "table", "names no `table`"),
     ] {
         assert!(refused_at(&json, field, says), "{json}: {}", refusal(&json));
     }
@@ -2894,7 +2902,7 @@ fn a_minimal_s3_destination_loads_with_the_defaults() {
     assert_eq!(c.compression, Compression::Gzip(GzipLevel::Igzip(IgzipLevel::DEFAULT)));
     let s3 = s3(&system);
     assert_eq!(s3.bucket, "logs");
-    assert!(s3.access.access_key.is_none() && s3.access.role.is_none());
+    assert!(s3.access.access_key().is_none() && s3.access.role().is_none());
     assert!(system.topology.named_secrets.is_empty());
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
 }
@@ -2910,8 +2918,12 @@ fn an_s3_access_key_is_two_secrets_and_a_role_is_assumed_with_it() {
     );
     let system = load_str(&json).expect("must load");
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
-    let role = s3(&system).access.role.as_ref().unwrap();
-    assert_eq!(role.external_id.as_deref(), Some("x-1"));
+    let role = s3(&system).access.role().unwrap();
+    assert_eq!(role.external_id(), Some("x-1"));
+    assert!(
+        matches!(&role.by, smeltr::io::settings::AssumedBy::Sts { key: Some(_), .. }),
+        "the key assumes the role: {role:?}"
+    );
     assert_eq!(
         objects(&system).format,
         smeltr::io::settings::ObjectFormat::Text {
@@ -2962,14 +2974,108 @@ fn a_bytes_destination_writes_a_bytes_field_its_sources_declare() {
     );
 }
 
+/// A role assumed through Roles Anywhere signs in with a certificate from Admin -> Certificates, so the worker is
+/// sent that certificate as it is sent a TLS one.
+#[test]
+fn an_s3_role_is_assumed_through_roles_anywhere_with_a_certificate() {
+    use smeltr::io::settings::AssumedBy;
+    let json = s3_config(
+        r#","roleArn":"arn:aws:iam::123456789012:role/writer","rolesAnywhereCertificate":" worker-1 ",
+           "trustAnchorArn":"arn:aws:rolesanywhere:eu-west-2:123456789012:trust-anchor/ta",
+           "profileArn":"arn:aws:rolesanywhere:eu-west-2:123456789012:profile/p","certificate":"acme""#,
+    );
+    assert!(refusal(&json).is_empty(), "{}", refusal(&json));
+    let system = load_str(&json).expect("must load");
+    let role = s3(&system).access.role().unwrap();
+    let AssumedBy::RolesAnywhere {
+        certificate,
+        trust_anchor_arn,
+        profile_arn,
+    } = &role.by
+    else {
+        panic!("{role:?}");
+    };
+    assert_eq!(certificate, "worker-1");
+    assert!(trust_anchor_arn.ends_with("trust-anchor/ta") && profile_arn.ends_with("profile/p"));
+    assert_eq!(role.external_id(), None);
+    let named: Vec<&str> = (system.topology.named_certificates.iter())
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(named, ["acme", "worker-1"]);
+}
+
+#[test]
+fn an_s3_roles_anywhere_sign_in_is_whole_and_alone() {
+    let anchor = r#""trustAnchorArn":"arn:aws:rolesanywhere:eu-west-2:1:trust-anchor/ta""#;
+    let profile = r#""profileArn":"arn:aws:rolesanywhere:eu-west-2:1:profile/p""#;
+    let whole =
+        format!(r#","roleArn":"arn:aws:iam::1:role/w","rolesAnywhereCertificate":"worker-1",{profile},{anchor}"#);
+    assert!(
+        refusal(&s3_config(&whole)).is_empty(),
+        "{}",
+        refusal(&s3_config(&whole))
+    );
+    let part = format!(r#","roleArn":"arn:aws:iam::1:role/w",{anchor}"#);
+    for field in ["rolesAnywhereCertificate", "profileArn"] {
+        assert!(
+            refused_at(
+                &s3_config(&part),
+                field,
+                "name `certificate`, `trust anchor ARN` and `profile ARN` together"
+            ),
+            "{field}"
+        );
+    }
+    let roleless = whole.replace(r#""roleArn":"arn:aws:iam::1:role/w","#, "");
+    assert!(refused_at(
+        &s3_config(&roleless),
+        "roleArn",
+        "names no `role ARN` to assume"
+    ));
+    for (beside, field) in [
+        (r#","accessKeyId":"K","secretAccessKey":"S""#, "accessKeyId"),
+        (r#","accessKeyId":"K","secretAccessKey":"S""#, "secretAccessKey"),
+        (r#","externalId":"x""#, "externalId"),
+    ] {
+        let json = s3_config(&format!("{whole}{beside}"));
+        assert!(refused_at(&json, field, "Roles Anywhere, which takes no"), "{field}");
+    }
+    let profile_as_anchor = whole.replace(
+        anchor,
+        r#""trustAnchorArn":"arn:aws:rolesanywhere:eu-west-2:1:profile/p""#,
+    );
+    assert!(refused_at(
+        &s3_config(&profile_as_anchor),
+        "trustAnchorArn",
+        "has the `trust anchor ARN` \"arn:aws:rolesanywhere:eu-west-2:1:profile/p\", which is not a trust anchor's ARN"
+    ));
+    let e = refusal(&s3_config(&profile_as_anchor));
+    assert!(!e.contains("arn:aws:rolesanywhere:region"), "{e}");
+    let anchor_as_profile = whole.replace(
+        profile,
+        r#""profileArn":"arn:aws:rolesanywhere:eu-west-2:1:trust-anchor/ta""#,
+    );
+    assert!(refused_at(
+        &s3_config(&anchor_as_profile),
+        "profileArn",
+        "has the `profile ARN` \"arn:aws:rolesanywhere:eu-west-2:1:trust-anchor/ta\", which is not a profile's ARN"
+    ));
+    let blank = whole.replace(r#""worker-1""#, r#"" ""#);
+    assert!(refused_at(
+        &s3_config(&blank),
+        "rolesAnywhereCertificate",
+        "empty `certificate`"
+    ));
+}
+
 #[test]
 fn an_s3_destination_with_bad_settings_is_refused() {
     let e = refusal(&s3_config(r#","accessKeyId":"AWS_KEY_ID""#));
     assert!(e.contains("half an access key"), "{e}");
     let e = refusal(&s3_config(r#","externalId":"x""#));
-    assert!(e.contains("externalId or authEndpoint and no roleArn"), "{e}");
+    assert!(e.contains("`external ID` or `auth endpoint` and no `role ARN`"), "{e}");
     let e = refusal(&s3_config(r#","authEndpoint":"https://sts.internal""#));
-    assert!(e.contains("externalId or authEndpoint and no roleArn"), "{e}");
+    assert!(e.contains("`external ID` or `auth endpoint` and no `role ARN`"), "{e}");
     let e = refusal(&s3_config(r#","prefix":"%Y/%j/""#));
     assert!(e.contains("%Y %m %d %H %M"), "{e}");
     let e = refusal(&s3_config(r#","prefix":"/abs/""#));
@@ -2990,7 +3096,7 @@ fn an_s3_destination_with_bad_settings_is_refused() {
         r#"{"id":"r","source":"s","pipeline":"p","deliver":[{"to":["lake"]}]}"#,
     );
     let e = refusal(&blank);
-    assert!(e.contains("names no bucket"), "{e}");
+    assert!(e.contains("names no `bucket`"), "{e}");
 }
 
 /// An object file stays open for five minutes unless `fileIntervalSecs` says otherwise, within its bounds.
@@ -3118,7 +3224,7 @@ fn gcs_and_azure_destinations_with_bad_settings_are_refused() {
     let e = refusal(&gcs_config(r#","prefix":"%j/""#));
     assert!(e.contains("%Y %m %d %H %M"), "{e}");
     let e = refusal(&store_config(r#""type":"gcs","bucket":"""#, ""));
-    assert!(e.contains("names no bucket"), "{e}");
+    assert!(e.contains("names no `bucket`"), "{e}");
 
     let e = refusal(&azure_config(r#","storageClass":"COOL""#));
     assert!(e.contains("none of Hot, Cool, Cold, Archive"), "{e}");
@@ -3133,12 +3239,12 @@ fn gcs_and_azure_destinations_with_bad_settings_are_refused() {
     let e = refusal(&azure_config(r#","managedIdentityClientId":"writer""#));
     assert!(e.contains("a GUID"), "{e}");
     let e = refusal(&azure_config(r#","authEndpoint":"https://login.microsoftonline.us""#));
-    assert!(e.contains("authEndpoint and no clientSecret"), "{e}");
+    assert!(e.contains("`auth endpoint` and no `client secret`"), "{e}");
     let e = refusal(&store_config(
         r#""type":"azureBlob","account":"","container":"logs""#,
         "",
     ));
-    assert!(e.contains("names no account"), "{e}");
+    assert!(e.contains("names no `account`"), "{e}");
     let e = serde_json::from_str::<smeltr::config_file::FileConfig>(&azure_config(r#","bucket":"logs""#)).unwrap_err();
     assert!(e.to_string().contains("unknown field `bucket`"), "{e}");
 }
@@ -3199,7 +3305,7 @@ fn a_minimal_s3_sqs_source_loads_with_the_defaults() {
     assert_eq!(queue_url, "https://sqs.us-east-1.amazonaws.com/123456789012/logs");
     assert_eq!(o.framing, Framing::Lines);
     assert_eq!(o.visibility, std::time::Duration::from_secs(60));
-    assert!(access.access_key.is_none() && access.role.is_none() && system.topology.sources[0].tls.is_none());
+    assert!(access.access_key().is_none() && access.role().is_none() && system.topology.sources[0].tls.is_none());
     assert!(system.topology.named_secrets.is_empty());
 }
 
@@ -3220,7 +3326,7 @@ fn an_s3_sqs_source_loads_with_every_field() {
     assert_eq!(access.region.as_deref(), Some("eu-west-1"));
     assert_eq!(access.endpoint.as_deref(), Some("https://s3.internal"));
     assert_eq!(access.auth_endpoint.as_deref(), Some("https://sts.internal"));
-    assert_eq!(access.role.as_ref().unwrap().external_id.as_deref(), Some("x-1"));
+    assert_eq!(access.role().unwrap().external_id(), Some("x-1"));
     assert_eq!(
         system.topology.sources[0].tls.as_ref().unwrap().certificate.as_deref(),
         Some("acme")
@@ -3278,7 +3384,7 @@ fn a_line_breaker_loads_and_writes_back_as_it_was_given() {
 #[test]
 fn a_bad_line_breaker_is_refused() {
     for (breaker, why) in [
-        (r#"" ""#, r#"source "q" names a blank lineBreaker pattern"#),
+        (r#"" ""#, r#"source "q" names a blank `line breaker` pattern"#),
         (
             r#""(""#,
             r#"source "q" ends an event where "(" matches, which is not a pattern"#,
@@ -3294,7 +3400,7 @@ fn a_bad_line_breaker_is_refused() {
     }
     for framing in ["object", "escapedLines"] {
         let json = s3_sqs_config(&format!(r#","framing":"{framing}","lineBreaker":"(\\n)""#));
-        let why = r#"source "q" sets lineBreaker, which only lines and syslog framing read"#;
+        let why = r#"source "q" sets `line breaker`, which only lines and syslog framing read"#;
         assert!(refused_at(&json, "lineBreaker", why), "{framing}: {}", refusal(&json));
     }
     for unread in [r#","framing":"multiline""#, r#","eventStart":"^x""#, r#","maxLines":5"#] {
@@ -3308,9 +3414,9 @@ fn an_s3_sqs_source_with_bad_settings_is_refused() {
     let e = refusal(&s3_sqs_config(r#","accessKeyId":"AWS_KEY_ID""#));
     assert!(e.contains(r#"source "q" names half an access key"#), "{e}");
     let e = refusal(&s3_sqs_config(r#","externalId":"x""#));
-    assert!(e.contains("externalId or authEndpoint and no roleArn"), "{e}");
+    assert!(e.contains("`external ID` or `auth endpoint` and no `role ARN`"), "{e}");
     let e = refusal(&s3_sqs_config(r#","authEndpoint":"https://sts.internal""#));
-    assert!(e.contains("externalId or authEndpoint and no roleArn"), "{e}");
+    assert!(e.contains("`external ID` or `auth endpoint` and no `role ARN`"), "{e}");
     let e = refusal(&s3_sqs_config(r#","certificate":" ""#));
     assert!(e.contains("blank name"), "{e}");
     let e = refusal(&s3_sqs_config(r#","encoding":"klingon""#));
@@ -3322,10 +3428,10 @@ fn an_s3_sqs_source_with_bad_settings_is_refused() {
     let e = refusal(&s3_sqs_config(r#","visibilitySecs":43200"#));
     assert!(e.is_empty(), "{e}");
     let e = refusal(&s3_sqs_config("").replace("https://sqs.us-east-1.amazonaws.com/123456789012/logs", " "));
-    assert!(e.contains("names no queueUrl"), "{e}");
+    assert!(e.contains("names no `queue URL`"), "{e}");
     let e = refusal(&s3_sqs_config("").replace("https://sqs.us-east-1.amazonaws.com/123456789012/logs", "logs"));
     assert!(
-        e.contains(r#"has queueUrl "logs"; give a whole http:// or https:// URL"#),
+        e.contains(r#"has "logs", which is not a whole http:// or https:// URL"#),
         "{e}"
     );
     for unknown in [r#","bucket":"logs""#, r#","kmsKeyId":"k""#] {
@@ -3407,7 +3513,7 @@ fn a_minimal_s3_list_source_loads_with_the_defaults() {
     assert_eq!(*read_when, ReadWhen::Immediately);
     assert_eq!(*after_commit, AfterCommit::Keep);
     assert_eq!(o.framing, Framing::Lines);
-    assert!(access.access_key.is_none() && access.role.is_none() && system.topology.sources[0].tls.is_none());
+    assert!(access.access_key().is_none() && access.role().is_none() && system.topology.sources[0].tls.is_none());
     assert!(system.topology.named_secrets.is_empty());
     assert_eq!(
         system.topology.sources[0].meta(),
@@ -3448,7 +3554,7 @@ fn an_s3_list_source_loads_with_every_field() {
     assert_eq!(prefix, "app/");
     assert_eq!(access.region.as_deref(), Some("eu-west-1"));
     assert_eq!(access.endpoint.as_deref(), Some("https://s3.internal"));
-    assert_eq!(access.role.as_ref().unwrap().external_id.as_deref(), Some("x-1"));
+    assert_eq!(access.role().unwrap().external_id(), Some("x-1"));
     assert_eq!(*poll_interval, std::time::Duration::from_secs(300));
     assert_eq!(*start, ListStart::Everything);
     assert_eq!(
@@ -3491,7 +3597,7 @@ fn an_s3_list_source_loads_with_every_field() {
 #[test]
 fn an_s3_list_source_with_no_bucket_is_refused() {
     let e = refusal(&s3_list_config("").replace("acme-logs", " "));
-    assert!(e.contains(r#"source "l" names no bucket"#), "{e}");
+    assert!(e.contains(r#"source "l" names no `bucket`"#), "{e}");
     let e = serde_json::from_str::<smeltr::config_file::FileConfig>(
         r#"{"version":1,"sources":[{"id":"l","type":"s3List"}]}"#,
     )
@@ -3545,11 +3651,11 @@ fn an_s3_list_source_starts_at_new_objects_whatever_it_does_after_commit() {
 #[test]
 fn an_s3_list_source_moving_with_no_move_prefix_is_refused() {
     let e = refusal(&s3_list_config(r#","prefix":"app/","afterCommit":"move""#));
-    assert!(e.contains("names no movePrefix"), "{e}");
+    assert!(e.contains("names no `move prefix`"), "{e}");
     let e = refusal(&s3_list_config(
         r#","prefix":"app/","afterCommit":"move","movePrefix":" ""#,
     ));
-    assert!(e.contains("has an empty movePrefix"), "{e}");
+    assert!(e.contains("has an empty `move prefix`"), "{e}");
 }
 
 #[test]
@@ -3558,7 +3664,7 @@ fn an_s3_list_source_naming_a_move_prefix_without_moving_is_refused() {
         let e = refusal(&s3_list_config(&format!(
             r#","prefix":"app/","movePrefix":"done/"{after}"#
         )));
-        assert!(e.contains("names a movePrefix and does not move"), "{after}: {e}");
+        assert!(e.contains("names a `move prefix` and does not move"), "{after}: {e}");
     }
 }
 
@@ -3618,9 +3724,9 @@ fn an_s3_list_source_with_bad_access_identity_or_encoding_is_refused() {
     let e = refusal(&s3_list_config(r#","accessKeyId":"AWS_KEY_ID""#));
     assert!(e.contains(r#"source "l" names half an access key"#), "{e}");
     let e = refusal(&s3_list_config(r#","externalId":"x""#));
-    assert!(e.contains("externalId or authEndpoint and no roleArn"), "{e}");
+    assert!(e.contains("`external ID` or `auth endpoint` and no `role ARN`"), "{e}");
     let e = refusal(&s3_list_config(r#","region":" ""#));
-    assert!(e.contains("has an empty region"), "{e}");
+    assert!(e.contains("has an empty `region`"), "{e}");
     let e = refusal(&s3_list_config(r#","certificate":" ""#));
     assert!(e.contains("blank name"), "{e}");
     let e = refusal(&s3_list_config(r#","encoding":"klingon""#));
@@ -3758,7 +3864,7 @@ fn a_gcs_list_source_loads_with_every_field() {
 fn a_gcs_list_source_with_no_bucket_is_refused() {
     let json = gcs_list_config("").replace("acme-logs", " ");
     assert!(
-        refused_at(&json, "bucket", r#"source "l" names no bucket"#),
+        refused_at(&json, "bucket", r#"source "l" names no `bucket`"#),
         "{}",
         refusal(&json)
     );
@@ -3945,7 +4051,7 @@ fn an_azure_blob_list_source_loads_with_every_field() {
 fn an_azure_blob_list_source_with_no_container_is_refused() {
     let json = azure_list_config("").replace(r#""container":"logs""#, r#""container":" ""#);
     assert!(
-        refused_at(&json, "container", r#"source "l" names no container"#),
+        refused_at(&json, "container", r#"source "l" names no `container`"#),
         "{}",
         refusal(&json)
     );
@@ -4100,20 +4206,20 @@ fn an_sftp_source_with_bad_access_is_refused() {
     let password = r#","password":"SFTP_PASSWORD""#;
     let json = sftp_config(password).replace(r#""host":"sftp.example.com""#, r#""host":" ""#);
     assert!(
-        refused_at(&json, "host", r#"source "l" names no host"#),
+        refused_at(&json, "host", r#"source "l" names no `host`"#),
         "{}",
         refusal(&json)
     );
     let json = sftp_config(password).replace(r#""username":"smeltr""#, r#""username":"""#);
     assert!(
-        refused_at(&json, "username", r#"source "l" names no username"#),
+        refused_at(&json, "username", r#"source "l" names no `username`"#),
         "{}",
         refusal(&json)
     );
     for credentials in ["", r#","password":"SFTP_PASSWORD","privateKey":"SFTP_KEY""#] {
         let json = sftp_config(credentials);
         assert!(
-            refused_at(&json, "password", "exactly one of password and privateKey"),
+            refused_at(&json, "password", "exactly one of `password` and `private key`"),
             "{credentials}: {}",
             refusal(&json)
         );
@@ -4135,10 +4241,10 @@ fn an_sftp_source_with_bad_access_is_refused() {
         );
     }
     let json = sftp_config(&format!(r#"{password},"port":0"#));
-    assert!(refused_at(&json, "port", "has port 0"), "{}", refusal(&json));
+    assert!(refused_at(&json, "port", "has `port` 0"), "{}", refusal(&json));
     let json = sftp_config(&format!(r#"{password},"port":70000"#));
     assert!(
-        refused_at(&json, "port", "has port 70000; name the server's port, 1 to 65535"),
+        refused_at(&json, "port", "has `port` 70000; name the server's port, 1 to 65535"),
         "{}",
         refusal(&json)
     );
@@ -4197,7 +4303,7 @@ fn an_sftp_destination_takes_no_storage_class_or_certificate_or_short_stall() {
     assert!(refusal(&sftp_destination_config(r#","stallAfterSecs":15"#)).is_empty());
     let json = sftp_destination_config("").replace(r#""username":"smeltr""#, r#""username":"""#);
     assert!(
-        refused_at(&json, "username", r#"destination "lake" names no username"#),
+        refused_at(&json, "username", r#"destination "lake" names no `username`"#),
         "{}",
         refusal(&json)
     );
@@ -4283,7 +4389,7 @@ fn an_azure_blob_queue_source_loads_with_every_field() {
 #[test]
 fn an_azure_blob_queue_source_with_bad_settings_is_refused() {
     let e = refusal(&azure_queue_config("").replace(r#""account":"acme","#, r#""account":" ","#));
-    assert!(e.contains(r#"source "q" names no account"#), "{e}");
+    assert!(e.contains(r#"source "q" names no `account`"#), "{e}");
     let e = refusal(&azure_queue_config(r#","accessKey":"KEY","sasToken":"SAS""#));
     assert!(e.contains("more than one credential"), "{e}");
     let e = refusal(&azure_queue_config(r#","tenantId":"t","clientSecret":"S""#));
@@ -4291,18 +4397,18 @@ fn an_azure_blob_queue_source_with_bad_settings_is_refused() {
     let e = refusal(&azure_queue_config(
         r#","authEndpoint":"https://login.microsoftonline.us""#,
     ));
-    assert!(e.contains("authEndpoint and no clientSecret"), "{e}");
+    assert!(e.contains("`auth endpoint` and no `client secret`"), "{e}");
     let e = refusal(&azure_queue_config(r#","certificate":" ""#));
     assert!(e.contains("blank name"), "{e}");
     for n in ["0", "1001"] {
         let e = refusal(&azure_queue_config(&format!(r#","maxDeliveries":{n}"#)));
-        assert!(e.contains("maxDeliveries must be between 1 and 1000"), "{e}");
+        assert!(e.contains("`max deliveries` must be between 1 and 1000"), "{e}");
     }
     let e = refusal(&azure_queue_config(r#","visibilitySecs":0"#));
     assert!(e.contains("between 1 and 43200"), "{e}");
     let e = refusal(&azure_queue_config("").replace("https://acme.queue.core.windows.net/blob-events", "logs"));
     assert!(
-        e.contains(r#"has queueUrl "logs"; give a whole http:// or https:// URL"#),
+        e.contains(r#"has "logs", which is not a whole http:// or https:// URL"#),
         "{e}"
     );
     let long = "q".repeat(57);
@@ -4404,7 +4510,7 @@ fn a_gcs_pubsub_source_loads_with_every_field() {
 fn a_gcs_pubsub_source_with_bad_settings_is_refused() {
     let named = "projects/acme/subscriptions/gcs-events";
     let e = refusal(&gcs_pubsub_config("").replace(named, " "));
-    assert!(e.contains(r#"source "g" names no subscription"#), "{e}");
+    assert!(e.contains(r#"source "g" names no `subscription`"#), "{e}");
     for short in [
         "gcs-events",
         "projects/acme/topics/gcs-events",
@@ -4416,9 +4522,9 @@ fn a_gcs_pubsub_source_with_bad_settings_is_refused() {
     let e = refusal(&gcs_pubsub_config(r#","visibilitySecs":601"#));
     assert!(e.contains("between 1 and 600"), "{e}");
     let e = refusal(&gcs_pubsub_config(r#","pubsubEndpoint":" ""#));
-    assert!(e.contains("empty pubsubEndpoint"), "{e}");
+    assert!(e.contains("empty `Pub/Sub endpoint`"), "{e}");
     let e = refusal(&gcs_pubsub_config(r#","endpoint":"""#));
-    assert!(e.contains("empty endpoint"), "{e}");
+    assert!(e.contains("empty `endpoint`"), "{e}");
     let e = refusal(&gcs_pubsub_config(r#","certificate":" ""#));
     assert!(e.contains("blank name"), "{e}");
     for unknown in [r#","bucket":"logs""#, r#","maxDeliveries":3"#] {
@@ -4876,13 +4982,13 @@ fn an_event_hubs_sign_in_naming_two_credentials_or_part_of_a_principal_is_refuse
     let e = without(r#","tenantId":"t-1","clientId":"c-1""#);
     assert!(e.contains("part of a service principal"), "{e}");
     let e = without(r#","authEndpoint":"https://login.microsoftonline.us""#);
-    assert!(e.contains("no clientSecret"), "{e}");
+    assert!(e.contains("no `client secret`"), "{e}");
     let e = without(
         r#","tenantId":"t-1","clientId":"c-1","clientSecret":"EVENTHUBS_SECRET","authEndpoint":"https://login.microsoftonline.com/t-1""#,
     );
     assert!(e.contains("the sign-in host alone"), "{e}");
     let e = without(r#","tenantId":" ","clientId":"c-1","clientSecret":"EVENTHUBS_SECRET""#);
-    assert!(e.contains("empty tenantId"), "{e}");
+    assert!(e.contains("empty `tenant id`"), "{e}");
     let e = refusal(&event_hubs_destination_config("acme", r#","clientId":"c-1""#));
     assert!(e.contains("part of a service principal"), "{e}");
     let e = refusal(&event_hubs_config(
@@ -4893,7 +4999,7 @@ fn an_event_hubs_sign_in_naming_two_credentials_or_part_of_a_principal_is_refuse
     let e = without(r#","managedIdentityClientId":"writer""#);
     assert!(e.contains("a GUID"), "{e}");
     let e = without(r#","managedIdentityClientId":" ""#);
-    assert!(e.contains("empty managedIdentityClientId"), "{e}");
+    assert!(e.contains("empty `client id`"), "{e}");
 }
 
 /// One HTTP API source asking `url`, with `extra` spliced into its object.
@@ -5012,12 +5118,17 @@ fn an_http_api_source_with_bad_settings_is_refused() {
     let at = "https://api.example/v1/events";
     for (url, extra, field, says) in [
         ("", "", "url", "names no url"),
-        ("api.example/events", "", "url", "give a whole http:// or https:// URL"),
+        (
+            "api.example/events",
+            "",
+            "url",
+            "which is not a whole http:// or https:// URL",
+        ),
         (
             "ftp://api.example/events",
             "",
             "url",
-            "give a whole http:// or https:// URL",
+            "which is not a whole http:// or https:// URL",
         ),
         (
             at,
@@ -5035,8 +5146,13 @@ fn an_http_api_source_with_bad_settings_is_refused() {
             "sinceParam",
             "take it out of the URL",
         ),
-        (at, r#","sinceOverlapSecs":10"#, "sinceOverlapSecs", "no sinceParam"),
-        (at, r#","start":"new""#, "start", "no sinceParam"),
+        (
+            at,
+            r#","sinceOverlapSecs":10"#,
+            "sinceOverlapSecs",
+            "no `since parameter`",
+        ),
+        (at, r#","start":"new""#, "start", "no `since parameter`"),
         (at, r#","certificate":" ""#, "certificate", "blank name"),
         (
             "http://127.0.0.1/events",
@@ -5135,7 +5251,12 @@ fn an_okta_source_with_bad_settings_is_refused() {
     let at = "https://acme.okta.com";
     for (org, extra, field, says) in [
         ("", "", "org", "names no org"),
-        ("acme.okta.com", "", "org", "give a whole http:// or https:// URL"),
+        (
+            "acme.okta.com",
+            "",
+            "org",
+            "which is not a whole http:// or https:// URL",
+        ),
         ("https://acme.okta.com/api/v1/logs", "", "org", "give its address alone"),
         ("https://acme.okta.com?x=1", "", "org", "give its address alone"),
         (at, r#","pollIntervalSecs":0"#, "pollIntervalSecs", "at least 1"),
@@ -5222,12 +5343,12 @@ fn an_okta_source_with_a_muddled_sign_in_is_refused() {
         (
             format!("{token}{client}{key}"),
             "token",
-            "both a token and a service app",
+            "both a `token` and a service app",
         ),
-        (format!("{token}{key}"), "token", "both a token and a service app"),
-        (key.to_string(), "clientId", "give its clientId"),
-        (format!(r#","clientId":" "{key}"#), "clientId", "give its clientId"),
-        (client.to_string(), "privateKey", "as privateKey"),
+        (format!("{token}{key}"), "token", "both a `token` and a service app"),
+        (key.to_string(), "clientId", "give its `client id`"),
+        (format!(r#","clientId":" "{key}"#), "clientId", "give its `client id`"),
+        (client.to_string(), "privateKey", "as `private key`"),
         (format!("{token}{key_id}"), "keyId", "with no service app"),
     ] {
         let json = okta_sign_in_config(&sign_in);
@@ -5334,7 +5455,7 @@ fn an_http_receiver_with_a_bad_address_path_or_size_is_refused() {
         8088,
         &format!(r#"{RECEIVER_TOKEN},"maxRequestBytes":1"#),
     ));
-    assert!(e.contains("maxRequestBytes is at least 2048"), "{e}");
+    assert!(e.contains("`request size` is at least 2048"), "{e}");
     let e = refusal(&http_receiver_config(
         8088,
         &format!(r#"{RECEIVER_TOKEN},"fixedBytes":4"#),
@@ -5433,7 +5554,7 @@ fn otlp_receivers_of_different_signals_share_a_port() {
     ]));
     assert!(
         e.contains(
-            r#"source "b" shares port 4318 with source "a", which serves it; give both the same maxConnections, maxConnectionsPerSender and idleTimeoutSecs"#
+            r#"source "b" shares port 4318 with source "a", which serves it; give both the same `max connections`, `max connections per sender` and `idle timeout seconds`"#
         ),
         "{e}"
     );
@@ -5755,7 +5876,7 @@ fn an_s2s_receiver_is_held_to_what_every_receiver_is() {
     assert!(refused_at(
         &s2s_receiver_config(&format!(r#"{S2S_TOKEN},"maxRequestBytes":1"#)),
         "maxRequestBytes",
-        "maxRequestBytes is at least 2048"
+        "`request size` is at least 2048"
     ));
     assert!(refused_at(
         &s2s_receiver_config(r#","tokens":{" ":"S2S_TOKEN"}"#),
@@ -5785,7 +5906,7 @@ fn an_s2s_receiver_is_held_to_what_every_receiver_is() {
 fn an_s2s_sourcetype_with_a_bad_line_breaker_or_name_is_refused() {
     let with = |sourcetypes: &str| s2s_receiver_config(&format!(r#"{S2S_TOKEN},"sourcetypes":{sourcetypes}"#));
     for (breaker, why) in [
-        (r#"" ""#, "names a blank lineBreaker pattern"),
+        (r#"" ""#, "names a blank `line breaker` pattern"),
         (r#""(""#, r#"ends an event where "(" matches, which is not a pattern"#),
         (
             r#""\\n""#,
@@ -6028,7 +6149,7 @@ fn a_socket_receiver_takes_a_framing_over_tcp() {
     assert!(refused_at(
         &socket(r#","framing":"lengthPrefix""#),
         "lengthPrefix",
-        "give the length's size in bytes, and its offset if any, in lengthPrefix"
+        "give the length's size in bytes in `length size`, and its offset if any in `length offset`"
     ));
     assert!(refused_at(
         &socket(r#","framing":"lengthPrefix","lengthPrefix":{"bytes":9}"#),
@@ -6038,7 +6159,7 @@ fn a_socket_receiver_takes_a_framing_over_tcp() {
     assert!(refused_at(
         &socket(r#","lengthPrefix":{"bytes":2}"#),
         "lengthPrefix",
-        "which only lengthPrefix framing reads"
+        "which only `lengthPrefix` framing reads"
     ));
     assert!(refused_at(
         &socket(r#","framing":"fixed","fixedBytes":0"#),
@@ -6053,7 +6174,7 @@ fn a_socket_receiver_takes_a_framing_over_tcp() {
     assert!(refused_at(
         &socket(r#","framing":"fixed""#),
         "fixedBytes",
-        "give how many bytes in fixedBytes"
+        "give how many bytes in `record size`"
     ));
 }
 
@@ -6203,7 +6324,7 @@ fn a_receiver_below_2048_bytes_is_refused() {
     };
     assert!(refusal(&json(2048)).is_empty(), "{}", refusal(&json(2048)));
     let e = refusal(&json(2047));
-    assert!(e.contains("maxRequestBytes is at least 2048"), "{e}");
+    assert!(e.contains("`request size` is at least 2048"), "{e}");
     assert!(refusal(&json(u64::MAX)).is_empty(), "{}", refusal(&json(u64::MAX)));
 }
 
@@ -6417,7 +6538,7 @@ fn a_postgres_source_with_bad_settings_is_refused() {
         (
             postgres_config(EVENTS, &start(r#""start":"from""#), ""),
             "mode",
-            "give startFrom",
+            "give the `start from` value",
         ),
         (
             postgres_config(EVENTS, &start(r#""startFrom":"2026-01-31T09:00:00Z""#), ""),
@@ -6474,7 +6595,7 @@ fn a_postgres_source_with_bad_settings_is_refused() {
         (
             postgres_config(EVENTS, BY_TIME, "").replace(r#"" db.internal ""#, r#"" ""#),
             "host",
-            "names no host",
+            "names no `host`",
         ),
         (postgres_config(EVENTS, BY_TIME, r#","port":0"#), "port", "port 0"),
         (
@@ -6599,28 +6720,28 @@ fn an_http_api_source_with_a_muddled_sign_in_is_refused() {
     let url = r#","tokenUrl":"https://idp.example/token""#;
     let issuer = r#","issuer":"https://idp.example""#;
     for (sign_in, field, says) in [
-        (format!("{secret}{url}"), "clientId", "no clientId"),
-        (format!(r#","clientId":" "{secret}{url}"#), "clientId", "no clientId"),
+        (format!("{secret}{url}"), "clientId", "no `client id`"),
+        (format!(r#","clientId":" "{secret}{url}"#), "clientId", "no `client id`"),
         (
             format!("{client}{url}"),
             "clientSecret",
-            "no clientSecret or privateKey",
+            "no `client secret` or `private key`",
         ),
         (
             format!("{client}{secret}{key}{url}"),
             "clientSecret",
-            "both a clientSecret and a privateKey",
+            "both a `client secret` and a `private key`",
         ),
         (
             format!(r#"{client}{secret}{url},"keyId":"k1""#),
             "keyId",
-            "with no privateKey",
+            "with no `private key`",
         ),
-        (format!("{client}{secret}"), "tokenUrl", "no tokenUrl or issuer"),
+        (format!("{client}{secret}"), "tokenUrl", "no `token URL` or `issuer`"),
         (
             format!("{client}{secret}{url}{issuer}"),
             "tokenUrl",
-            "both a tokenUrl and an issuer",
+            "both a `token URL` and an `issuer`",
         ),
         (
             format!(r#"{client}{secret},"issuer":"http://idp.example""#),
@@ -6766,12 +6887,12 @@ fn a_receiver_takes_connection_limits() {
     assert!(refused_at(
         &socket(r#","maxConnections":0"#),
         "maxConnections",
-        "maxConnections is between 1 and"
+        "`max connections` is between 1 and"
     ));
     assert!(refused_at(
         &socket(r#","maxConnections":10,"maxConnectionsPerSender":11"#),
         "maxConnectionsPerSender",
-        "between 1 and its maxConnections, 10"
+        "between 1 and its `max connections`, 10"
     ));
     assert!(refused_at(
         &socket(r#","maxConnectionsPerSender":1000001"#),
@@ -6858,4 +6979,21 @@ fn an_other_keys_column_a_declared_field_takes_does_not_compile() {
         format!("{errors:?}").contains("extra is a field of an open struct, whose other keys the column extra holds"),
         "{errors:?}"
     );
+}
+
+/// An old Lookup step whose input or output is named like a keyword upgrades to code that compiles.
+#[test]
+fn an_old_lookup_step_with_keyword_names_upgrades_to_code_that_compiles() {
+    let json = r#"{
+      "version": 1,
+      "lookupTables": [{"id":"t1","type":"inline","headers":["k","v"],"rows":[["a","1"]]}],
+      "pipelines": [{
+        "id":"p1","name":"p1",
+        "steps":[
+          {"type":"code","id":"s0","body":"$[\"null\"] = \"a\";"},
+          {"type":"lookup","id":"s1","input":"$[\"null\"]","table":"t1","matchKind":"exact","multiplicity":"first",
+           "keyColumn":"k","outputs":[{"source":"v","field":"if","type":"i64"}]}]
+      }]
+    }"#;
+    assert_eq!(refusal(json), "");
 }

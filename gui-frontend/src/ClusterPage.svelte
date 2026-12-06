@@ -28,6 +28,7 @@
   their own.
 -->
 <script lang="ts">
+  import Ticked from './Ticked.svelte';
   import Button, { BUSY } from './Button.svelte';
   import WorkerGroupIcon from './WorkerGroupIcon.svelte';
   import ChevronIcon from './ChevronIcon.svelte';
@@ -739,7 +740,7 @@
         {#each warnings.slice(0, RIBBON_ISSUES) as w, i (i)}
           <span class="issue-row">
             <StateMark state={severityState(w.severity)} />
-            <span class="issue-teaser ellipsis">{w.subjectId}: {w.message}</span>
+            <span class="issue-teaser ellipsis">{w.subjectId}: <Ticked text={w.message} /></span>
           </span>
         {/each}
         {#if warnings.length > RIBBON_ISSUES}

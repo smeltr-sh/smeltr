@@ -107,7 +107,7 @@ conditions! {
     SourceBlocked => "sourceBlocked", "Source blocked", SourcesAndDestinations;
     SourceRefused => "sourceRefused", "Blocked by destination refusals", SourcesAndDestinations;
     SourceWaiting => "sourceWaiting", "Waiting on destination", SourcesAndDestinations;
-    SourceUnreachable => "sourceUnreachable", "Source unreachable", SourcesAndDestinations;
+    SourceUnreachable => "sourceUnreachable", "Source error", SourcesAndDestinations;
     DestinationRefusing => "destinationRefusing", "Refusing writes", SourcesAndDestinations;
     DestinationUnreachable => "destinationUnreachable", "Destination unreachable", SourcesAndDestinations;
     LagClimbing => "lagClimbing", "Lag climbing", SourcesAndDestinations;
@@ -1051,11 +1051,11 @@ pub fn holding_for_capture(
         .collect()
 }
 
-/// Every source whose consumer currently reports a client-connectivity error (E4), keyed by (group, source id),
+/// Every source that currently reports why it cannot read (E4), keyed by (group, source id),
 /// with the error text as the source kind worded it. Same shape as [`blocked_sources`], including the group-scoped key
 /// and the tie-break: this is a present-or-absent fact, not a history, so a source that has recovered since simply
 /// stops reporting it.
-fn unreachable_sources(snapshot: &[ThreadHealth], stale_after: i64) -> HashMap<(String, String), String> {
+fn failing_sources(snapshot: &[ThreadHealth], stale_after: i64) -> HashMap<(String, String), String> {
     let mut threads: Vec<&ThreadHealth> = snapshot.iter().filter(|t| is_current(t, stale_after)).collect();
     threads.sort_by(|a, b| (&a.worker_id, &a.report.thread_id).cmp(&(&b.worker_id, &b.report.thread_id)));
 
@@ -1285,7 +1285,7 @@ pub(crate) fn currently_active_facts(
             .map(|(group, id, cause)| FactKey::new(block_condition(cause).0, scoped_subject(&group, &id))),
     );
     active.extend(
-        unreachable_sources(snapshot, stale_after)
+        failing_sources(snapshot, stale_after)
             .into_keys()
             .map(|(group, id)| FactKey::new(Condition::SourceUnreachable, scoped_subject(&group, &id))),
     );
@@ -1609,13 +1609,12 @@ fn source_blocked(snapshot: &[ThreadHealth], starts: &HashMap<FactKey, i64>, sta
     out
 }
 
-/// A source whose consumer cannot reach its broker (E4): distinct from `SourceBlocked`, which is a downstream
-/// destination refusing -- this is the source's own connection. `Failed`, not `Warning`: a source that cannot be
-/// read is not delivering data at all, the same standing `SourceBlocked` gets. The fix suggestion is generic (the
-/// source kind's own reason is quoted first) because the underlying causes share one remedy: check what the source
-/// is configured to reach, and whether the network between here and it agrees.
-fn source_unreachable(snapshot: &[ThreadHealth], starts: &HashMap<FactKey, i64>, stale_after: i64) -> Vec<Warning> {
-    let mut out: Vec<Warning> = unreachable_sources(snapshot, stale_after)
+/// A source that cannot read (E4), with its own reason quoted: distinct from `SourceBlocked`, which is a downstream
+/// destination refusing. `Failed`, not `Warning`: a source that cannot be read is not delivering data at all, the same
+/// standing `SourceBlocked` gets. The warning quotes the reason as the source worded it, because only the source knows
+/// whether it could not reach what it reads from or failed after reaching it.
+fn source_errors(snapshot: &[ThreadHealth], starts: &HashMap<FactKey, i64>, stale_after: i64) -> Vec<Warning> {
+    let mut out: Vec<Warning> = failing_sources(snapshot, stale_after)
         .into_iter()
         .map(|((group, source_id), reason)| {
             let since_millis = starts
@@ -1642,9 +1641,7 @@ fn source_unreachable(snapshot: &[ThreadHealth], starts: &HashMap<FactKey, i64>,
                 Severity::Failed,
                 since_millis,
                 format!(
-                    "source {source_id} cannot reach its broker: {reason}; check the broker address is correct, \
-                     that it resolves, and that nothing between here and it (a firewall, a security group) is \
-                     blocking the connection; {}",
+                    "source {source_id} fails: {reason}; {}",
                     spread_clause(reporting, running)
                 ),
             )
@@ -1944,7 +1941,7 @@ fn outside_normal<'a>(
     let blocked: HashSet<(String, String)> = blocked_sources(snapshot, stale_after)
         .into_keys()
         .map(|(group, id, _)| (group, id))
-        .chain(unreachable_sources(snapshot, stale_after).into_keys())
+        .chain(failing_sources(snapshot, stale_after).into_keys())
         .collect();
     readings
         .iter()
@@ -2743,7 +2740,7 @@ pub(crate) fn derive(
     let mut out = worker_silent(snapshot, credentials, now_ms, heartbeat_interval);
     out.extend(enrolled_never_heartbeating(snapshot, credentials));
     out.extend(source_blocked(snapshot, starts, stale_after_ms(heartbeat_interval)));
-    out.extend(source_unreachable(snapshot, starts, stale_after_ms(heartbeat_interval)));
+    out.extend(source_errors(snapshot, starts, stale_after_ms(heartbeat_interval)));
     out.extend(destination_refusing(snapshot, starts, now_ms, heartbeat_interval));
     out.extend(destination_unreachable(snapshot, starts, heartbeat_interval));
     out.extend(lag_climbing(series_store, now_ms));
@@ -6016,7 +6013,7 @@ mod tests {
         assert_eq!(w.subject_id, "7");
         assert_eq!(w.severity, Severity::Failed);
         assert!(w.message.contains("kafka-nowhere.invalid"), "{}", w.message);
-        assert!(w.message.contains("firewall"), "{}", w.message);
+        assert!(w.message.starts_with("source 7 fails: Global error"), "{}", w.message);
 
         // Recovered: the reader stopped reporting the metric (`Reader::connection_error_fact` cleared it), same as
         // `SourceBlocked` clearing once a reader stops reporting a block reason.

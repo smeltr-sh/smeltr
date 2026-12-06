@@ -674,7 +674,8 @@ pub struct S3AccessDto {
     /// An S3-compatible service's address. Absent is AWS.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) endpoint: Option<String>,
-    /// Where credentials are obtained: STS, for assuming a role. Absent is the region's own.
+    /// Where a role is assumed: STS, or IAM Roles Anywhere. Absent means the region's STS, or Roles Anywhere in the
+    /// trust anchor's region.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) auth_endpoint: Option<String>,
     /// Both or neither. Neither takes the host's credentials.
@@ -685,8 +686,17 @@ pub struct S3AccessDto {
     /// A role to assume, for a bucket in another account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) role_arn: Option<String>,
+    /// What the role's trust policy asks the caller to quote. Only STS reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) external_id: Option<String>,
+    /// All three or none: the certificate, from Admin -> Certificates, that signs in to assume `roleArn` through IAM
+    /// Roles Anywhere in place of an access key, and the trust anchor and the profile that admit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) roles_anywhere_certificate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) trust_anchor_arn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) profile_arn: Option<String>,
 }
 
 impl S3AccessDto {
@@ -700,10 +710,22 @@ impl S3AccessDto {
             secret_access_key,
             role_arn,
             external_id,
+            roles_anywhere_certificate,
+            trust_anchor_arn,
+            profile_arn,
         } = self;
-        [region, endpoint, auth_endpoint, role_arn, external_id]
-            .iter()
-            .all(|v| v.is_none())
+        [
+            region,
+            endpoint,
+            auth_endpoint,
+            role_arn,
+            external_id,
+            roles_anywhere_certificate,
+            trust_anchor_arn,
+            profile_arn,
+        ]
+        .iter()
+        .all(|v| v.is_none())
             && access_key_id.is_none()
             && secret_access_key.is_none()
     }
@@ -1616,7 +1638,8 @@ pub(crate) enum NewlinesDto {
     Refuse,
 }
 
-/// How a Parquet object holds a variant: `json`, a string of its JSON text, or `native`, Parquet's variant type.
+/// How a Parquet object holds a variant: `json`, a string: a string variant as itself, any other value as its JSON;
+/// or `native`, Parquet's variant type.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum VariantDto {
@@ -2020,8 +2043,9 @@ pub struct DeliverRuleDto {
 
 // -- pipelines ------------------------------------------------------------
 
+/// A pipeline, at the current version: one written before is brought to it as it is read (`upgrade`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, remote = "Self")]
 pub struct PipelineDto {
     pub id: String,
     pub name: String,
@@ -2030,6 +2054,20 @@ pub struct PipelineDto {
     /// The schemas it produces, by id: each row keeps one of them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub produces: Vec<String>,
+}
+
+impl Serialize for PipelineDto {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        PipelineDto::serialize(self, s)
+    }
+}
+
+impl<'de> Deserialize<'de> for PipelineDto {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let mut pipeline = serde_json::Value::deserialize(d)?;
+        super::upgrade::pipeline(&mut pipeline);
+        PipelineDto::deserialize(pipeline).map_err(serde::de::Error::custom)
+    }
 }
 
 /// `plan::config::OnException`, over the answers of the layer below: the built-in ones, then the group's. Each key
@@ -2135,7 +2173,11 @@ pub enum StepDto {
         /// Unused for an MMDB table, which has no key column.
         #[serde(default)]
         key_column: String,
-        outputs: Vec<LookupOutputDto>,
+        /// The object the outputs go under. Absent is `$`, the record.
+        #[serde(default = "root")]
+        into: String,
+        /// Each column, or MMDB path, the step writes, at its own path under `into`.
+        outputs: Vec<String>,
     },
     // The enum's `rename_all` renames variants, not fields.
     #[serde(rename_all = "camelCase")]
@@ -2313,6 +2355,9 @@ pub struct LookupTableDto {
     pub id: String,
     #[serde(flatten)]
     pub source: LookupSourceDto,
+    /// Each column's or MMDB path's type. A column or path not named here is a `variant`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<FieldDto>,
 }
 
 /// `plan::config::LookupSource`'s DTO.
@@ -2417,19 +2462,6 @@ pub enum MultiplicityDto {
     Best,
     First,
     All,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LookupOutputDto {
-    pub source: String,
-    pub field: String,
-    /// The miss default. An empty string loads as absent.
-    #[serde(default)]
-    pub default: Option<String>,
-    /// The field's type, in a declared field's spelling: a scalar name or the `datetime` object. Absent is `str`.
-    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
-    pub ty: Option<DataTypeDto>,
 }
 
 // -- shared: declared fields / DataType --------------------------------------

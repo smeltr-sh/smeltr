@@ -81,7 +81,7 @@ impl DestinationSpec for HttpDestinationDto {
         );
         if newlines.is_some() && (*format != FormatDto::Text || *body != RequestBodyDto::Lines) {
             errors.at("newlines").push(format!(
-                "destination {:?} names newlines, which only the \"text\" format under the body \"lines\" reads",
+                "destination {:?} names `newlines`, which only the \"text\" format under the body \"lines\" reads",
                 d.id
             ));
         }
