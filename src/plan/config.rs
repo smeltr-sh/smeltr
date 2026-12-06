@@ -298,24 +298,36 @@ impl FunctionConfig {
 #[derive(Clone, Debug)]
 pub enum FunctionKind {
     /// Emits nothing.
-    Comment { text: String },
+    Comment {
+        text: String,
+    },
 
     /// `target = expr`, in order. Clobber-always: a reassignment binds a fresh slot.
-    Eval { assignments: Vec<(String, String)> },
+    Eval {
+        assignments: Vec<(String, String)>,
+    },
 
     /// A statement block (design doc, Language), compiled to the same instructions `Eval` emits. `let` binds a
     /// block-scoped local, never
     /// a field; a bare assignment writes whatever the name resolves to.
-    Code { body: String },
+    Code {
+        body: String,
+    },
 
     /// `live' = live && !(cond && guard)`. A blank `cond` never drops.
-    Drop { cond: String },
+    Drop {
+        cond: String,
+    },
 
     /// Compile-time rebinding; emits no instruction.
-    Rename { pairs: Vec<(String, String)> },
+    Rename {
+        pairs: Vec<(String, String)>,
+    },
 
     /// Each of `fields` leaves the record; under a filter it is null on the rows selected. Compile-time, as Rename.
-    Remove { fields: Vec<String> },
+    Remove {
+        fields: Vec<String>,
+    },
 
     /// Structured parse of a field. Its slots are exactly `declared`, each pinned to its type; a dynamic parser
     /// (`ParserKind::is_dynamic`) lays every other key into the unclaimed fields as it arrived.
@@ -327,19 +339,7 @@ pub enum FunctionKind {
         declared: Vec<DeclaredField>,
     },
 
-    /// Join `input` against the bundle's table `table`, writing each of `outputs`, a column or an MMDB path, at its
-    /// own path under `into`, at the type the table gives it. A miss writes null, never an exception.
-    Lookup {
-        input: String,
-        /// The object the outputs go under; `$`, the record.
-        into: String,
-        table: String,
-        match_kind: MatchKind,
-        multiplicity: Multiplicity,
-        /// The table column holding the key. Unused for `Mmdb`.
-        key_column: String,
-        outputs: Vec<String>,
-    },
+    Lookup(LookupStep),
 
     /// Fan out one row per element of `field`, rebinding `field` to the element type. A null or empty array, or a
     /// dropped row, contributes no rows.
@@ -347,7 +347,10 @@ pub enum FunctionKind {
     /// `keep_parent_fields: false` (the default) releases every other user-visible field, `_raw` and the unclaimed
     /// fields included: keeping an O(N)-byte record on each of its N output rows is quadratic. `__`-prefixed control fields
     /// and the step's locals are always kept.
-    Unroll { field: String, keep_parent_fields: bool },
+    Unroll {
+        field: String,
+        keep_parent_fields: bool,
+    },
 }
 
 /// One field of a `Parser`'s `declared` list. `ty` is always the type an expression reading the field sees --
@@ -586,6 +589,21 @@ fn commit_pointer(
         .flatten()
         .ok_or_else(|| crate::lookup::LookupError(format!("lookup file `{named}` is not in commit {commit}")))?;
     crate::lookup::store::pointer_in(&blob, named)
+}
+
+/// A lookup step: join `input` against the bundle's table `table`, writing each of `outputs`, a column or an MMDB
+/// path, at its own path under `into`, at the type the table gives it. A miss writes null, never an exception.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct LookupStep {
+    pub input: String,
+    /// The object the outputs go under; `$`, the record.
+    pub into: String,
+    pub table: String,
+    pub match_kind: MatchKind,
+    pub multiplicity: Multiplicity,
+    /// The table column holding the key. Unused for `Mmdb`.
+    pub key_column: String,
+    pub outputs: Vec<String>,
 }
 
 /// A bundle's lookup table: where its rows come from, and the type of each column or MMDB path it names. One it does

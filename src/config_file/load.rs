@@ -18,7 +18,8 @@ use crate::io::settings::{DestinationConfig, KafkaSourceConfig, SourceConfig, So
 use crate::ops::timeparse;
 use crate::plan::config::{
     Answer, CsvConfig, DeclaredField, FunctionConfig, FunctionKind, GrokConfig, KvConfig, LookupAt, LookupFile,
-    LookupSource, LookupTable, MatchKind, Multiplicity, OnException, ParserKind, PipelineConfig, Step, TimeSource,
+    LookupSource, LookupStep, LookupTable, MatchKind, Multiplicity, OnException, ParserKind, PipelineConfig, Step,
+    TimeSource,
 };
 use crate::plan::parse_call::split_dots_default;
 use crate::schema::Schema;
@@ -1292,7 +1293,7 @@ fn to_step(
                 id,
                 filter.clone(),
                 *disabled,
-                FunctionKind::Lookup {
+                FunctionKind::Lookup(LookupStep {
                     input: input.clone(),
                     into: into.clone(),
                     table: table.clone(),
@@ -1300,7 +1301,7 @@ fn to_step(
                     multiplicity: to_multiplicity(*multiplicity),
                     key_column: key_column.clone(),
                     outputs: outputs.clone(),
-                },
+                }),
             )
         }
         StepDto::Unroll {
@@ -1891,7 +1892,7 @@ mod tests {
             let Step::Function(f) = step else { panic!() };
             assert!(matches!(
                 &f.kind,
-                FunctionKind::Lookup { table, .. } if table == "geo"
+                FunctionKind::Lookup(l) if l.table == "geo"
             ));
         }
     }
@@ -1913,12 +1914,20 @@ mod tests {
         let Ok(table) = &system.pipelines[0].lookup_tables["apps"] else {
             panic!("the table loads")
         };
-        let typed: Vec<_> = table.fields.iter().map(|f| (f.name.as_str(), &f.ty, &f.time_source)).collect();
+        let typed: Vec<_> = table
+            .fields
+            .iter()
+            .map(|f| (f.name.as_str(), &f.ty, &f.time_source))
+            .collect();
         assert_eq!(
             typed,
             [
                 ("risk", &DataType::I64, &None),
-                ("seen", &DataType::DateTime, &Some(TimeSource::Format("%Y-%m-%d".into())))
+                (
+                    "seen",
+                    &DataType::DateTime,
+                    &Some(TimeSource::Format("%Y-%m-%d".into()))
+                )
             ]
         );
     }

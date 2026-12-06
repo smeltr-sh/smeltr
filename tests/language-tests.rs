@@ -12,10 +12,11 @@
 
 use serde_json::Value;
 use smeltr::core::buffer::BufferPool;
+use smeltr::core::column::DataType;
 use smeltr::core::ctx::Ctx;
 use smeltr::core::error::ErrorSink;
 use smeltr::plan::compile::compile;
-use smeltr::plan::config::{LookupSource, LookupTable};
+use smeltr::plan::config::{DeclaredField, LookupSource, LookupTable};
 use smeltr::plan::fields::SourceMeta;
 use smeltr::plan::output::run_to_json_marked;
 
@@ -91,7 +92,11 @@ fn case(code: &str, input: &[&str], expect: Expect) {
     };
     let codes = LookupTable {
         source: codes,
-        fields: Vec::new(),
+        fields: vec![DeclaredField {
+            name: "message".into(),
+            ty: DataType::Str,
+            time_source: None,
+        }],
     };
     p.lookup_tables.insert("codes".into(), Ok(codes));
     let plan = compile(&p, &SourceMeta::KAFKA);

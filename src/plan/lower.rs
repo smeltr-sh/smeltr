@@ -5,7 +5,9 @@
 use crate::core::column::DataType;
 use crate::expr::ast::{Expr, ExprKind, Span, Stmt, Value};
 use crate::expr::parse::{declared, move_stmts};
-use crate::plan::config::{DeclaredField, FunctionKind, LookupOutput, MatchKind, Multiplicity, ParserKind, TimeSource};
+use crate::plan::config::{
+    DeclaredField, FunctionKind, LookupOutput, LookupStep, MatchKind, Multiplicity, ParserKind, TimeSource,
+};
 use crate::plan::tree;
 
 /// What the tree holds at a name when a step that declares it is reached.
@@ -77,9 +79,9 @@ pub(crate) fn names(kind: &FunctionKind) -> Result<FunctionKind, String> {
                 };
             }
         }
-        FunctionKind::Lookup { input, into, .. } => {
-            *input = name(input)?;
-            *into = tree::parse_name(into)?;
+        FunctionKind::Lookup(step) => {
+            step.input = name(&step.input)?;
+            step.into = tree::parse_name(&step.into)?;
         }
         FunctionKind::Unroll { field, .. } => *field = name(field)?,
         FunctionKind::Comment { .. } | FunctionKind::Code { .. } | FunctionKind::Drop { .. } => {}
@@ -227,17 +229,18 @@ fn rebuild(input: &str, kind: &ParserKind) -> Option<Stmt> {
     Some(Stmt::write(input.to_string(), value))
 }
 
-/// `Object.assign(into, lookup(table, input, {…}))`, after a declaration of each output under `into`.
-pub(crate) fn lookup(
-    table: &str,
-    input: &str,
-    into: &str,
-    match_kind: MatchKind,
-    multiplicity: Multiplicity,
-    key_column: &str,
-    outputs: &[LookupOutput],
-    held: impl Fn(&str) -> Held,
-) -> Lowered {
+/// `Object.assign(into, lookup(table, input, {…}))`, after a declaration of each output under `into`. `outputs` are
+/// `step`'s, each at its type.
+pub(crate) fn lookup(step: &LookupStep, outputs: &[LookupOutput], held: impl Fn(&str) -> Held) -> Lowered {
+    let LookupStep {
+        input,
+        into,
+        table,
+        match_kind,
+        multiplicity,
+        key_column,
+        ..
+    } = step;
     let mut options = vec![
         (
             "match",
@@ -263,7 +266,7 @@ pub(crate) fn lookup(
         .collect();
     options.push(("fields", object(fields)));
     let parse = call("lookup", vec![string(table), field(input), object(options)]);
-    let all = multiplicity == Multiplicity::All;
+    let all = *multiplicity == Multiplicity::All;
     let typed = outputs.iter().map(|o| {
         let ty = match all {
             true => DataType::Array(Box::new(o.ty.clone())),

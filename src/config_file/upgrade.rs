@@ -80,6 +80,165 @@ pub(super) fn file(file: &mut Value) {
     file["version"] = CURRENT_VERSION.into();
 }
 
+/// Brings a pipeline to the current version. A pipeline's file names no version, so each step finds what it changes by
+/// its shape.
+pub(super) fn pipeline(pipeline: &mut Value) {
+    if let Some(Value::Array(steps)) = pipeline.get_mut("steps") {
+        steps.iter_mut().for_each(a_lookup_written_before_is_its_code);
+    }
+}
+
+/// Version 6: a lookup step writes each column or MMDB path it names at that path under one object, at the type its
+/// table gives it. A step written before named each output's field, miss default and type, and becomes the code it
+/// ran: its `lookup` call, then each output converted to its type. Its outputs are objects; a current step's are
+/// names.
+fn a_lookup_written_before_is_its_code(step: &mut Value) {
+    for branch in ["then", "else"] {
+        if let Some(Value::Array(steps)) = step.get_mut(branch) {
+            steps.iter_mut().for_each(a_lookup_written_before_is_its_code);
+        }
+    }
+    let Some(code) = lookup_code(step) else {
+        return;
+    };
+    let mut written = serde_json::Map::new();
+    for key in ["id", "filter", "disabled"] {
+        if let Some(v) = step.get(key) {
+            written.insert(key.into(), v.clone());
+        }
+    }
+    written.insert("type".into(), "code".into());
+    written.insert("body".into(), code.into());
+    *step = Value::Object(written);
+}
+
+/// The code a lookup step written before version 6 ran, or `None` for any other step.
+fn lookup_code(step: &Value) -> Option<String> {
+    let outputs = step.get("outputs")?.as_array()?;
+    if step.get("type")?.as_str()? != "lookup" || !outputs.iter().any(Value::is_object) {
+        return None;
+    }
+    let text = |key: &str| step.get(key).and_then(Value::as_str).unwrap_or_default();
+    let quoted = |s: &str| Value::from(s).to_string();
+    let mut options = vec![format!("match: {}", quoted(text("matchKind")))];
+    if !text("keyColumn").is_empty() {
+        options.push(format!("column: {}", quoted(text("keyColumn"))));
+    }
+    let all = match text("multiplicity") {
+        "first" => {
+            options.push("first: true".into());
+            false
+        }
+        "all" => {
+            options.push("all: true".into());
+            true
+        }
+        _ => false,
+    };
+    let mut fields = Fields::default();
+    let mut converts = Vec::new();
+    for o in outputs {
+        let field = o.get("field")?.as_str()?;
+        let default = match o.get("default").and_then(Value::as_str) {
+            Some(d) if !d.is_empty() => quoted(d),
+            _ => "null".into(),
+        };
+        let spelled = crate::plan::tree::parse_name(field).ok()?;
+        let keys: Vec<String> = crate::plan::tree::segments(&spelled).map(|k| k.into_owned()).collect();
+        fields.insert(&keys, format!("[{}, {default}]", quoted(o.get("source")?.as_str()?)));
+        converts.push(converted(&code_name(&keys), o.get("type"), all));
+    }
+    options.push(format!("fields: {}", fields.code()));
+    let input = crate::plan::tree::parse_name(text("input")).ok()?;
+    let input = code_name(&crate::plan::tree::segments(&input).collect::<Vec<_>>());
+    let call = format!("lookup({}, {input}, {{{}}})", quoted(text("table")), options.join(", "));
+    Some(format!("Object.assign($, {call});\n{}", converts.join("\n")))
+}
+
+/// `name: T = …`, `name` converted to `ty`, the type an output was written with; absent is `str`. Under `all` each
+/// element is.
+fn converted(name: &str, ty: Option<&Value>, all: bool) -> String {
+    let (scalar, format) = match ty {
+        Some(Value::Object(t)) => ("datetime", t.get("format").and_then(Value::as_str)),
+        Some(Value::String(t)) => (t.as_str(), None),
+        _ => ("str", None),
+    };
+    let read = |v: &str| match format {
+        Some(f) => format!("parseTime({v} as str, {})", Value::from(f)),
+        None => format!("parseTime({v} as str)"),
+    };
+    match (scalar, all) {
+        ("datetime", false) => format!("{name}: datetime = {};", read(name)),
+        ("datetime", true) => format!("{name}: array<datetime> = {name}.map(v => {});", read("v")),
+        (t, false) => format!("{name}: {t} = {name} as {t};"),
+        (t, true) => format!("{name}: array<{t}> = {name} as array<{t}>;"),
+    }
+}
+
+/// A `lookup` call's `fields`, each output under the objects its name nests it in.
+#[derive(Default)]
+struct Fields(Vec<(String, Field)>);
+
+enum Field {
+    Column(String),
+    Object(Fields),
+}
+
+impl Fields {
+    /// `column`, the code of one output's column and default, at `keys`.
+    fn insert(&mut self, keys: &[String], column: String) {
+        let Some((key, below)) = keys.split_first() else {
+            return;
+        };
+        if below.is_empty() {
+            self.0.push((key.clone(), Field::Column(column)));
+            return;
+        }
+        let at = match self
+            .0
+            .iter()
+            .position(|(k, f)| k == key && matches!(f, Field::Object(_)))
+        {
+            Some(at) => at,
+            None => {
+                self.0.push((key.clone(), Field::Object(Fields::default())));
+                self.0.len() - 1
+            }
+        };
+        if let Field::Object(inner) = &mut self.0[at].1 {
+            inner.insert(below, column);
+        }
+    }
+
+    fn code(&self) -> String {
+        let entries: Vec<String> = (self.0.iter())
+            .map(|(key, field)| {
+                let value = match field {
+                    Field::Column(column) => column.clone(),
+                    Field::Object(inner) => inner.code(),
+                };
+                format!("{}: {value}", Value::from(key.as_str()))
+            })
+            .collect();
+        format!("{{{}}}", entries.join(", "))
+    }
+}
+
+/// A name's `keys` as code writes them: joined by dots where each is an identifier, else each in brackets under `$`.
+fn code_name<K: AsRef<str>>(keys: &[K]) -> String {
+    let ident = |k: &str| {
+        k.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    match keys.iter().all(|k| ident(k.as_ref())) {
+        true => keys.iter().map(AsRef::as_ref).collect::<Vec<_>>().join("."),
+        false => keys
+            .iter()
+            .map(|k| format!("[{}]", Value::from(k.as_ref())))
+            .fold("$".into(), |a, k| a + &k),
+    }
+}
+
 /// Version 2: a syslog receiver is a socket receiver that frames syslog's messages, over TCP and over UDP alike.
 fn syslog_is_a_socket_receiver(source: &mut Value) {
     let Some(source) = source.as_object_mut() else {
@@ -274,5 +433,42 @@ mod tests {
                     {"id": "es", "type": "elasticsearch", "url": "http://es:9200", "defaultIndex": "i"},
                     {"id": "lake", "type": "s3", "bucket": "b", "format": "parquet"}]})
         );
+    }
+
+    #[test]
+    fn a_lookup_step_written_before_is_the_code_it_ran() {
+        let mut before = json!({"id": "p", "name": "p", "steps": [
+            {"id": "if", "type": "if", "condition": "true", "then": [
+                {"id": "app", "type": "lookup", "filter": "app != null", "disabled": true, "input": "app",
+                 "table": "apps", "matchKind": "exact", "multiplicity": "first", "keyColumn": "name", "outputs": [
+                    {"source": "risk", "field": "panw.app_risk", "default": "0", "type": "i64"},
+                    {"source": "seen", "field": "seen", "default": "", "type": {"type": "datetime", "format": "%Y-%m-%d"}}]}]},
+            {"id": "geo", "type": "lookup", "input": "client.ip", "table": "geo", "matchKind": "cidr",
+             "multiplicity": "all", "outputs": [{"source": "city.names.en", "field": "a b"}]}]});
+        pipeline(&mut before);
+        let app = "Object.assign($, lookup(\"apps\", app, {match: \"exact\", column: \"name\", first: true, \
+                   fields: {\"panw\": {\"app_risk\": [\"risk\", \"0\"]}, \"seen\": [\"seen\", null]}}));\n\
+                   panw.app_risk: i64 = panw.app_risk as i64;\n\
+                   seen: datetime = parseTime(seen as str, \"%Y-%m-%d\");";
+        let geo = "Object.assign($, lookup(\"geo\", client.ip, {match: \"cidr\", all: true, \
+                   fields: {\"a b\": [\"city.names.en\", null]}}));\n\
+                   $[\"a b\"]: array<str> = $[\"a b\"] as array<str>;";
+        assert_eq!(
+            before,
+            json!({"id": "p", "name": "p", "steps": [
+                {"id": "if", "type": "if", "condition": "true", "then": [
+                    {"id": "app", "filter": "app != null", "disabled": true, "type": "code", "body": app}]},
+                {"id": "geo", "type": "code", "body": geo}]})
+        );
+    }
+
+    #[test]
+    fn a_current_lookup_step_is_left_as_it_is() {
+        let current = json!({"id": "p", "name": "p", "steps": [
+            {"id": "geo", "type": "lookup", "input": "ip", "table": "geo", "matchKind": "cidr",
+             "into": "geo", "outputs": ["city.names.en"]}]});
+        let mut read = current.clone();
+        pipeline(&mut read);
+        assert_eq!(read, current);
     }
 }

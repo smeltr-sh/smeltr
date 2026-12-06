@@ -165,25 +165,32 @@ impl<'e> ParseCall<'e> {
             ExprKind::Literal(Value::Str(s)) => Some(s.clone()),
             _ => None,
         };
-        let fields = entries
-            .iter()
-            .map(|(out, e)| {
-                let out = out.clone().ok_or(FIELDS)?;
-                match &e.kind {
-                    ExprKind::Literal(Value::Str(c)) => Ok((out, c.clone(), None)),
+        // An object under a key holds outputs under that key's object.
+        let mut fields = Vec::new();
+        let mut objects = vec![(String::new(), entries)];
+        while let Some((under, entries)) = objects.pop() {
+            for (key, e) in entries {
+                let mut out = under.clone();
+                crate::plan::tree::push_key(&mut out, key.as_deref().ok_or(FIELDS)?);
+                let (column, default) = match &e.kind {
+                    ExprKind::Object(inner) => {
+                        objects.push((out, inner));
+                        continue;
+                    }
+                    ExprKind::Literal(Value::Str(c)) => (c.clone(), None),
                     ExprKind::Array(pair) => match pair.as_slice() {
                         [c, d] => match (text(c), &d.kind) {
-                            (Some(c), ExprKind::Literal(Value::Null)) => Ok((out, c, None)),
-                            (Some(c), _) => Ok((out, c, Some(text(d).ok_or(FIELDS)?))),
-                            _ => Err(FIELDS),
+                            (Some(c), ExprKind::Literal(Value::Null)) => (c, None),
+                            (Some(c), _) => (c, Some(text(d).ok_or(FIELDS)?)),
+                            _ => return Err(FIELDS.to_string()),
                         },
-                        _ => Err(FIELDS),
+                        _ => return Err(FIELDS.to_string()),
                     },
-                    _ => Err(FIELDS),
-                }
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(str::to_string)?;
+                    _ => return Err(FIELDS.to_string()),
+                };
+                fields.push((out, column, default));
+            }
+        }
         if fields.is_empty() {
             return Err(FIELDS.to_string());
         }

@@ -2006,8 +2006,9 @@ pub struct DeliverRuleDto {
 
 // -- pipelines ------------------------------------------------------------
 
+/// A pipeline, at the current version: one written before is brought to it as it is read (`upgrade`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, remote = "Self")]
 pub struct PipelineDto {
     pub id: String,
     pub name: String,
@@ -2016,6 +2017,20 @@ pub struct PipelineDto {
     /// The schemas it produces, by id: each row keeps one of them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub produces: Vec<String>,
+}
+
+impl Serialize for PipelineDto {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        PipelineDto::serialize(self, s)
+    }
+}
+
+impl<'de> Deserialize<'de> for PipelineDto {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let mut pipeline = serde_json::Value::deserialize(d)?;
+        super::upgrade::pipeline(&mut pipeline);
+        PipelineDto::deserialize(pipeline).map_err(serde::de::Error::custom)
+    }
 }
 
 /// `plan::config::OnException`, over the answers of the layer below: the built-in ones, then the group's. Each key

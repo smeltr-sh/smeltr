@@ -20,8 +20,8 @@ use crate::format::grok_pattern::Holds;
 use crate::ops::BinOp;
 use crate::plan::binding::{self, Source};
 use crate::plan::config::{
-    CompileError, DeclaredField, FunctionKind, GrokPatterns, LookupOutput, LookupSource, LookupTable, MatchKind, Multiplicity,
-    ParserKind, PipelineConfig, Step, TimeSource,
+    CompileError, DeclaredField, FunctionKind, GrokPatterns, LookupOutput, LookupSource, LookupTable, MatchKind,
+    Multiplicity, ParserKind, PipelineConfig, Step, TimeSource,
 };
 use crate::plan::fields::{Placement, SourceMeta};
 use crate::plan::lower;
@@ -4713,21 +4713,13 @@ impl Compiler<'_> {
                 }
                 lower::parser(input, into, kind, declared, |n| self.held(n))
             }
-            FunctionKind::Lookup {
-                input,
-                into,
-                table,
-                match_kind,
-                multiplicity,
-                key_column,
-                outputs,
-            } => {
-                let fields = match self.tables.get(table) {
+            FunctionKind::Lookup(step) => {
+                let fields = match self.tables.get(&step.table) {
                     Some(Ok(t)) => t.fields.as_slice(),
                     _ => &[],
                 };
-                let mut typed = Vec::with_capacity(outputs.len());
-                for path in outputs {
+                let mut typed = Vec::with_capacity(step.outputs.len());
+                for path in &step.outputs {
                     let field = match tree::parse_name(path) {
                         Ok(field) => field,
                         Err(message) => return self.err(Some(id), message),
@@ -4741,9 +4733,7 @@ impl Compiler<'_> {
                         time_source: declared.and_then(|d| d.time_source.clone()),
                     });
                 }
-                lower::lookup(table, input, into, *match_kind, *multiplicity, key_column, &typed, |n| {
-                    self.held(n)
-                })
+                lower::lookup(step, &typed, |n| self.held(n))
             }
             FunctionKind::Unroll {
                 field,

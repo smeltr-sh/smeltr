@@ -3340,7 +3340,7 @@ mod tests {
                         multiplicity: Default::default(),
                         key_column: "city_id".to_string(),
                         into: "$".to_string(),
-                            outputs: vec!["country".to_string()],
+                        outputs: vec!["country".to_string()],
                     },
                 ],
                 produces: vec![],

@@ -31,8 +31,8 @@ use smeltr::ops::stdfuncs::{Arg, Param, ROWS, StdFunc};
 use smeltr::ops::{BinOp, UnOp};
 use smeltr::plan::compile::{Plan, compile};
 use smeltr::plan::config::{
-    CsvConfig, DeclaredField, FunctionConfig, FunctionKind, GrokConfig, KvConfig, LookupSource, LookupTable,
-    MatchKind, Multiplicity, ParserKind, PipelineConfig, Step,
+    CsvConfig, DeclaredField, FunctionConfig, FunctionKind, GrokConfig, KvConfig, LookupSource, LookupStep,
+    LookupTable, MatchKind, Multiplicity, ParserKind, PipelineConfig, Step,
 };
 use smeltr::plan::fields::SourceMeta;
 use smeltr::plan::output::run_to_json;
@@ -1587,7 +1587,9 @@ impl Gen {
             _ => DataType::Str,
         };
         if self.rng.chance(2) {
-            let held = self.target(&ty).filter(|&id| self.bindings[id].name.ends_with(".message"));
+            let held = self
+                .target(&ty)
+                .filter(|&id| self.bindings[id].name.ends_with(".message"));
             let (out, fresh) = match held {
                 Some(id) => (id, false),
                 None if top => (self.field(format!("l{}.message", self.bindings.len()), ty), true),
@@ -2132,7 +2134,7 @@ impl Writer<'_> {
                         .collect(),
                 })
             }
-            (Form::Lookup, [S::Lookup(l)]) => func(FunctionKind::Lookup {
+            (Form::Lookup, [S::Lookup(l)]) => func(FunctionKind::Lookup(LookupStep {
                 input: self.name(l.input),
                 into: l.into.clone().expect("a lookup step has its object"),
                 table: TABLE.0.to_string(),
@@ -2140,7 +2142,7 @@ impl Writer<'_> {
                 multiplicity: l.multiplicity,
                 key_column: "code".to_string(),
                 outputs: vec!["message".to_string()],
-            }),
+            })),
             (Form::Code, _) => {
                 let mut body = String::new();
                 stmts.iter().for_each(|s| self.stmt(s, &mut body));

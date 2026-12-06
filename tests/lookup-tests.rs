@@ -14,7 +14,7 @@ use smeltr::core::column::{Column, DataType};
 use smeltr::core::error::ExceptionKind;
 use smeltr::plan::compile::{Plan, compile};
 use smeltr::plan::config::{
-    CompileError, FunctionKind, LookupAt, LookupFile, LookupSource, LookupTable, MatchKind, Multiplicity,
+    CompileError, FunctionKind, LookupAt, LookupFile, LookupSource, LookupStep, LookupTable, MatchKind, Multiplicity,
     PipelineConfig, Step,
 };
 
@@ -228,7 +228,7 @@ fn chaining_two_lookups_works_like_any_other_field_reference() {
         vec![code(
             0,
             &(STATUS_TEXT.to_owned()
-                + r#" Object.assign($, lookup("severities", status_text, {column: "message", fields: {severity: "level"}}));"#),
+                + r#" status_text: str = status_text as str; Object.assign($, lookup("severities", status_text, {column: "message", fields: {severity: "level"}}));"#),
         )],
         &[("codes", csv(&text_path)), ("severities", csv(&severity_path))],
     );
@@ -279,7 +279,7 @@ fn a_lookup_step_writes_under_a_closed_object() {
     let path = temp_lookup_file("ip,country\n10.0.0.1,US\n");
     let lookup = func(
         1,
-        FunctionKind::Lookup {
+        FunctionKind::Lookup(LookupStep {
             input: "destination.ip".into(),
             into: "destination.geo".into(),
             table: "geo".into(),
@@ -287,7 +287,7 @@ fn a_lookup_step_writes_under_a_closed_object() {
             multiplicity: Multiplicity::Best,
             key_column: "ip".into(),
             outputs: vec!["country".into()],
-        },
+        }),
     );
     let plan = compile_ok_with(
         vec![code(0, r#"destination: {ip: str} = {ip: "10.0.0.1"};"#), lookup],
@@ -663,4 +663,31 @@ fn a_shared_source_key_matches_on_each_row() {
     assert_eq!(rows[0]["team"], "infra", "{}", rows[0]);
     assert_eq!(rows[1]["team"], "infra", "{}", rows[1]);
     b.reclaim(&mut env.pool);
+}
+
+/// The code an old lookup step becomes (`config_file::upgrade`) writes what the step wrote: each output nested where
+/// its name nests it, at its type, and its default on a miss.
+#[test]
+fn the_code_an_old_lookup_step_becomes_writes_what_it_wrote() {
+    let apps = inline(&["name", "risk", "seen"], &[&["web", "7", "2026-01-02"]]);
+    let upgraded = "Object.assign($, lookup(\"apps\", app, {match: \"exact\", column: \"name\", first: true, \
+                    fields: {\"panw\": {\"app_risk\": [\"risk\", \"0\"]}, \"seen\": [\"seen\", null]}}));\n\
+                    panw.app_risk: i64 = panw.app_risk as i64;\n\
+                    seen: datetime = parseTime(seen as str, \"%Y-%m-%d\");";
+    for (app, risk, seen) in [("web", 7, "2026-01-02T00:00:00.000000Z"), ("mail", 0, "")] {
+        let plan = compile_ok_with(
+            vec![code(0, &format!("app = \"{app}\";")), code(1, upgraded)],
+            &[("apps", apps.clone())],
+        );
+        let mut env = Env::new();
+        let mut b = Batch::new(&plan.slot_layout, 1, 0);
+        seed_raw_empty(&mut env, &mut b, 1);
+        let row = &env.run_json(&plan, &mut b)[0];
+        assert_eq!(row["panw"]["app_risk"], risk, "{row}");
+        match seen {
+            "" => assert!(row.get("seen").is_none_or(serde_json::Value::is_null), "{row}"),
+            seen => assert_eq!(row["seen"], seen, "{row}"),
+        }
+        b.reclaim(&mut env.pool);
+    }
 }
