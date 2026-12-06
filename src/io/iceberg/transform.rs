@@ -1048,7 +1048,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert_eq!(by_region.partition(&row(0)).unwrap().path, ["region=%22us%22"]);
+        assert_eq!(by_region.partition(&row(0)).unwrap().path, ["region=us"]);
         assert_eq!(
             by_region.partition(&row(1)).unwrap().path,
             ["region=eu"],

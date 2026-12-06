@@ -106,7 +106,7 @@ fn nested_structs_lists_variants_and_rest_are_their_columns() {
     assert_eq!(strs(elems.column(0)), [Some("a"), None, None]);
     assert_eq!(
         strs(b.column_by_name("v").unwrap()),
-        [Some(r#""a""#), Some(r#"{"a":1}"#), None]
+        [Some("a"), Some(r#"{"a":1}"#), None]
     );
     assert_eq!(
         strs(b.column_by_name("rest").unwrap()),

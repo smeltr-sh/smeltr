@@ -16,7 +16,7 @@
 //! | `bool`, `i64`, `f64`, `str`, `bytes` | `boolean`, `long`, `double`, `string`, `bytes` |
 //! | `datetime` | `long`, `timestamp-micros` |
 //! | `duration` | `long`, its microseconds |
-//! | a variant | `string`, its JSON text |
+//! | a variant | `string`: a string variant as itself, any other value as its JSON |
 //! | an array, a struct | an `array`, a `record`; an open struct's unclaimed fields its `rest`, a JSON object |
 //!
 //! Every field is a union with `null`, defaulting to it. A record field's name must be one Avro allows.

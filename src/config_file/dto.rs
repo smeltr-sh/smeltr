@@ -1602,7 +1602,8 @@ pub(crate) enum NewlinesDto {
     Refuse,
 }
 
-/// How a Parquet object holds a variant: `json`, a string of its JSON text, or `native`, Parquet's variant type.
+/// How a Parquet object holds a variant: `json`, a string: a string variant as itself, any other value as its JSON;
+/// or `native`, Parquet's variant type.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum VariantDto {

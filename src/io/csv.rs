@@ -7,7 +7,7 @@
 //! leaf when it drops them. A cell is written:
 //! - `datetime` as ISO 8601 (`1970-01-01T00:00:00.000000Z`); `duration` as microseconds.
 //! - `bytes` as base64, as the JSON writer spells them.
-//! - A variant, an array and the other keys as their JSON text.
+//! - A variant as a string (`RowValue::write_string`); an array and the other keys as their JSON text.
 //! - A null as nothing; an empty string as `""`, so the two differ.
 //!
 //! A value of another type than the record's is converted by the declared-type table, as a Parquet column converts it,
@@ -202,10 +202,19 @@ fn leaf_cell(
 ) -> Result<(), String> {
     match ty {
         DataType::Null => {}
-        DataType::Variant | DataType::Array(_) => {
+        DataType::Array(_) => {
             let mut json = Vec::new();
             write_json(ty, value, path, now, other_keys, &mut json)?;
             write_cell(&json, out);
+        }
+        DataType::Variant => {
+            let mut text = Vec::new();
+            value.write_string(&mut text);
+            match text.is_empty() {
+                // An empty string, which an empty cell would read as null.
+                true => out.extend_from_slice(b"\"\""),
+                false => write_cell(&text, out),
+            }
         }
         _ => match value.leaf(ty, path, now)? {
             LeafValue::Str(text) if text.is_empty() => out.extend_from_slice(b"\"\""),
@@ -370,6 +379,25 @@ mod tests {
             r#"b,1,"{""j"":2}","{""x"":{""y"":""z""}}""#
         );
         assert_eq!(line_with(&record, &OtherKeys::Drop, json).unwrap(), "b,1");
+    }
+
+    /// A variant is written as a string: a string as itself, `""` when empty, and any other value as its JSON.
+    #[test]
+    fn a_variant_is_a_cell_of_its_string() {
+        let record = of(
+            vec![
+                ("s", DataType::Variant),
+                ("e", DataType::Variant),
+                ("n", DataType::Variant),
+                ("o", DataType::Variant),
+            ],
+            false,
+        );
+        let json = r#"{"s":"a,b","e":"","n":5,"o":{"k":"v"}}"#;
+        assert_eq!(
+            line_with(&record, &OtherKeys::default(), json).unwrap(),
+            r#""a,b","",5,"{""k"":""v""}""#
+        );
     }
 
     /// A NaN or an infinity, which JSON cannot hold, is written as a null is: an empty cell, `null` inside a cell's

@@ -1,8 +1,9 @@
 //! A destination whose other keys are `OtherKeys::Each` writes each key an open struct holds that no field declares as
-//! a variant column of its own, named by the key, which a destination with no variant type writes as JSON text. The destination keeps the keys it has seen, and the record it writes
-//! is the route's record widened by them (`widened`): each open struct holds a variant field for each of its keys,
-//! after its own fields. A row that brings a key not seen before widens it once more (`Widening`), and the writer
-//! takes the wider record through the path it already has for a record that gains a field.
+//! a variant column of its own, named by the key, which a destination with no variant type writes as a string. The
+//! destination keeps the keys it has seen, and the record it writes is the route's record widened by them (`widened`):
+//! each open struct holds a variant field for each of its keys, after its own fields. A row that brings a key not seen
+//! before widens it once more (`Widening`), and the writer takes the wider record through the path it already has for a
+//! record that gains a field.
 //!
 //! ```mermaid
 //! flowchart LR
