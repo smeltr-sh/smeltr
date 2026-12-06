@@ -2977,7 +2977,23 @@ impl Compiler<'_> {
         // unclaimed fields and those of each object under it.
         let named: Vec<(String, &ParseObject)> = objects.iter().map(|o| (tree::join(target, &o.name), o)).collect();
         for (name, o) in named.iter().filter(|(n, _)| !new.contains(&n)) {
-            self.syms.set_unclaimed(name, Some(o.out));
+            match guard.filter(|_| self.tries > 0) {
+                // A row the parse fails on leaves the `try`'s guard only once the parse has run, so the keys it laid
+                // there go back to the prior after it: a write whose value fails does not happen.
+                Some(guard) => {
+                    let field = |ty, slot| Ir::new(ty, Span::default(), IrKind::Field(slot));
+                    let null = Ir::new(DataType::Variant, Span::default(), IrKind::Literal(Value::Null));
+                    let prior = (self.syms.object(name).and_then(|p| p.unclaimed))
+                        .map_or(null, |p| field(DataType::Variant, p));
+                    let laid = field(DataType::Variant, o.out);
+                    let Some(ir) = self.blended(blend(Some(field(DataType::Bool, guard)), laid, prior)) else {
+                        return;
+                    };
+                    let out = self.syms.bind_unclaimed(name, Origin::Function(id));
+                    self.emit(Op::Eval { ir }, out, DataType::Variant, id);
+                }
+                None => self.syms.set_unclaimed(name, Some(o.out)),
+            }
         }
         for name in new.iter().filter(|o| !new.iter().any(|p| binding::is_under(o, p))) {
             let write = named

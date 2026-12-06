@@ -428,7 +428,7 @@
             "prs": [954]
           },
           {
-            "text": "Inside `try`, a parse function that fails on a record leaves each field it declares as it was, including a field that held a value before.",
+            "text": "Inside `try`, a parse function that fails on a record leaves the record as it was: it writes no field it declares and adds no key, and a field that held a value before keeps it.",
             "prs": [1191]
           },
           {
