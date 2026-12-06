@@ -165,7 +165,7 @@ pub(crate) fn destination(
     ))
 }
 
-/// How `record`'s rows become files of the table `table` writes to as it last read it.
+/// How `record`'s rows become files of the table `table` holds, as `table` last read it.
 fn layout(
     table: &Arc<Mutex<DeltaCommitter>>,
     record: &DataType,
@@ -529,8 +529,8 @@ impl DeltaCommitter {
         })
     }
 
-    /// Takes the table as it is now for the files written from now on, as `open` does: created partitioned by
-    /// `partition_by` where it is missing. Err when it cannot be written.
+    /// Reads the table as it is now, for the files written from now on, as `open` does: created, partitioned by
+    /// `partition_by`, when it is missing. Err when this writer cannot write it.
     fn reopen(&mut self, partition_by: &[String]) -> Result<(), String> {
         let (log, root) = (self.log.clone(), self.root.clone());
         *self = DeltaCommitter::open(log, root, partition_by, &self.record, &self.other_keys)?;
@@ -653,8 +653,8 @@ impl DeltaCommitter {
     }
 }
 
-/// The table `snapshot` holds, read for files of `record`, which carry `arrow`: its schema and identity columns, and
-/// how the record's columns change its schema. Err when this writer cannot write it.
+/// The table as `snapshot` shows it, read for files of `record`, which carry `arrow`: its schema and identity columns,
+/// and how the record's columns change its schema. Err when this writer cannot write it.
 fn seen(
     snapshot: &Snapshot,
     record: &DataType,
@@ -2602,6 +2602,35 @@ mod tests {
         committer.commit(&others).unwrap();
         let actions = table.commit(2).unwrap();
         assert_eq!(adds(&actions)[0]["path"], others[0].path.trim_start_matches("tbl/"));
+    }
+
+    #[test]
+    fn a_partitioning_another_writer_gives_the_table_is_written_by_once_it_is_reopened() {
+        let table = Table::new();
+        let mut committer = table.open(&st(&[("host", DataType::Str)]), &[]).unwrap();
+        let mut meta = action(&table.commit(0).unwrap(), "metaData").clone();
+        meta["partitionColumns"] = json!(["host"]);
+        table.put(1, &[json!({"metaData": meta})]);
+        let files = [file(&committer, &[], &[], None)];
+        assert_eq!(committer.commit(&files), Err(CommitError::Conflict));
+        let refused = committer.commit(&files);
+        assert!(
+            matches!(&refused, Err(CommitError::Unfit(why)) if why.contains("partitioning")),
+            "{refused:?}"
+        );
+
+        committer.reopen(&[]).unwrap();
+        assert_eq!(
+            committer.partitions.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            ["host"]
+        );
+        committer
+            .commit(&[file(&committer, &["host=a"], &[("host", "a")], None)])
+            .unwrap();
+        assert_eq!(
+            adds(&table.commit(2).unwrap())[0]["partitionValues"],
+            json!({"host": "a"})
+        );
     }
 
     #[test]

@@ -203,8 +203,8 @@ pub enum CommitError {
     /// The commit may have landed: its answer was lost. Retried as `Transient`; the committer looks for it in the table
     /// before committing again. A destination that gives up after one keeps its files, which the table may name.
     Unknown(String),
-    /// Another writer changed the table so these files do not fit it. Never retried: the files are deleted, the rows
-    /// sent again, and the destination writes them as [`FileConfig::reopen`] gives.
+    /// Another writer changed the table so these files do not fit it. Never retried: the file writer deletes the files,
+    /// sends the rows again, and writes them in the layout [`FileConfig::reopen`] returns.
     Unfit(String),
 }
 
@@ -518,7 +518,8 @@ pub struct FileConfig {
     /// How rows become files, until the table changes under them (`reopen`).
     pub format: Arc<dyn FileFormat>,
     pub partitioner: Arc<dyn Partitioner>,
-    /// How rows become files once another writer changed the table (`CommitError::Unfit`); None where none can.
+    /// Reads the table again after another writer changed it (`CommitError::Unfit`) and returns how rows become files
+    /// of it now; None for a destination that cannot, as only a Delta table can.
     pub reopen: Option<Reopen>,
     /// How often open files are closed and committed.
     pub commit_interval: Duration,
@@ -539,7 +540,7 @@ pub struct FileConfig {
     pub parts_in_flight: usize,
 }
 
-/// What reads the table again and gives how rows become files of it now.
+/// Reads the table again and returns how rows become files of it now.
 pub type Reopen = Box<dyn Fn() -> Result<Layout, String> + Send + Sync>;
 
 /// How rows become files: their format, and the partition each goes to.
@@ -563,7 +564,7 @@ struct Job {
 }
 
 pub struct FileDestination {
-    /// The writer's, which it changes on reopening.
+    /// The layout the writer uses, replaced when it reopens the table.
     layout: Arc<RwLock<Layout>>,
     /// `None` once dropping has closed the channel, which ends the writer thread. Unbounded: what the jobs hold is
     /// the grant's, taken before each is handed over.

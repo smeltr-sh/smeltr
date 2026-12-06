@@ -1866,7 +1866,7 @@ impl Run {
                     self.acked.insert(key(file));
                 }
             }
-            // As the file writer does: the files are dropped, and the destination opens the table again.
+            // As the file writer does: the files are deleted, and the destination opens the table again.
             Err(CommitError::Unfit(_)) => {
                 self.open()?;
             }
