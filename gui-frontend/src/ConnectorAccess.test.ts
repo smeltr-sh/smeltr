@@ -140,6 +140,25 @@ describe('IAM Roles Anywhere', () => {
       );
   });
 
+  it("explains each Roles Anywhere ARN, with AWS's page on it", () => {
+    const body = render(ConnectorAccess, {
+      props: { store: 's3', value: { ...sqs(), roleArn: role, ...anywhere }, show: 'credential' },
+    }).body;
+    for (const said of [
+      'for the certificate authority that issued',
+      'lists the role',
+      'must trust IAM Roles Anywhere',
+    ])
+      expect(body).toContain(said);
+    expect(body).toMatch(/IAM Roles Anywhere\.(?:<!--[^>]*-->)* See <a/);
+    expect(body).toContain(
+      'href="https://docs.aws.amazon.com/rolesanywhere/latest/userguide/trust-model.html"',
+    );
+    expect(body).toContain(
+      'href="https://docs.aws.amazon.com/rolesanywhere/latest/userguide/introduction.html"',
+    );
+  });
+
   it('keeps the role across a switch from an IAM role, and drops its own fields for an access key', () => {
     const d = sqs();
     setCredential('s3', d, 'role');

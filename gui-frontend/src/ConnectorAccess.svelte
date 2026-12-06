@@ -63,6 +63,9 @@
     certificate?: boolean;
     placeholder?: string;
     help?: string;
+    /** A link to the cloud's own page on the field, AWS's or Azure's: `text` is the link's words, shown after the
+     * field's help. */
+    docs?: { href: string; text: string };
     optional?: boolean;
   };
 
@@ -123,14 +126,33 @@
         name: 'trust anchor ARN',
         secret: false,
         placeholder: 'arn:aws:rolesanywhere:region:account:trust-anchor/id',
+        help: 'The trust anchor for the certificate authority that issued the certificate.',
+        docs: {
+          href: 'https://docs.aws.amazon.com/rolesanywhere/latest/userguide/trust-model.html',
+          text: "AWS's IAM Roles Anywhere trust model",
+        },
       },
       {
         key: 'profileArn',
         name: 'profile ARN',
         secret: false,
         placeholder: 'arn:aws:rolesanywhere:region:account:profile/id',
+        help: "The profile that lists the role. The profile's session policies can limit what a session may do.",
+        docs: {
+          href: 'https://docs.aws.amazon.com/rolesanywhere/latest/userguide/introduction.html',
+          text: "AWS's introduction to IAM Roles Anywhere",
+        },
       },
-      { key: 'roleArn', name: 'role ARN', secret: false },
+      {
+        key: 'roleArn',
+        name: 'role ARN',
+        secret: false,
+        help: "The role each worker signs in as: the worker gets its permissions. The role's trust policy must trust IAM Roles Anywhere.",
+        docs: {
+          href: 'https://docs.aws.amazon.com/rolesanywhere/latest/userguide/trust-model.html',
+          text: "AWS's IAM Roles Anywhere trust model",
+        },
+      },
     ],
   };
   const AWS_AUTH_ENDPOINT = {
@@ -422,7 +444,9 @@
       {#each credentialFields.filter((f) => shown(store, value, f.key)) as f (f.key)}
         {@const v = fields(value)[f.key]}
         {@const about = help[f.key] ?? f.help}
-        {#snippet fieldHelp()}{about}{/snippet}
+        {#snippet fieldHelp()}{about}{#if f.docs}{' '}See
+            <a class="link" href={f.docs.href} target="_blank" rel="noreferrer">{f.docs.text}</a
+            >.{/if}{/snippet}
         {#if f.certificate}
           <!-- The field holds '' until a certificate is chosen, so the form still shows this credential. -->
           <CertificatePicker
@@ -434,7 +458,7 @@
             usableAs="client"
             required={!f.optional}
             field={f.key}
-            help={about}
+            help={about ? fieldHelp : undefined}
           />
         {:else}
           <Field
