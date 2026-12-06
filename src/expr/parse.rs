@@ -63,7 +63,7 @@ const TERNARY_BP: u8 = 2;
 pub(crate) const MAX_DEPTH: u32 = 128;
 
 /// How deep in the tree a node stands, never past `MAX_DEPTH`.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Depth(u32);
 
 impl Depth {
@@ -220,6 +220,8 @@ struct Parser<'s> {
     tokens: Vec<Spanned>,
     pos: usize,
     depth: Depth,
+    /// How deep the deepest node of the expression read so far stands.
+    reached: Depth,
     /// How many temporaries this parser has made: the `n` of the next one's name, `#move{n}` or `#switch{n}`.
     temps: usize,
     /// Expression statements that end a block or a branch, with a `}` or an `else` straight after them: the value of a
@@ -349,6 +351,7 @@ impl<'s> Parser<'s> {
             tokens,
             pos: 0,
             depth: Depth::default(),
+            reached: Depth::default(),
             temps: 0,
             open_tails: Vec::new(),
             catches: Vec::new(),
@@ -583,8 +586,15 @@ impl<'s> Parser<'s> {
         let inner = self.fits(levels)?;
         let at = std::mem::replace(&mut self.depth, inner);
         let r = f(self);
+        self.reached = self.reached.max(inner);
         self.depth = at;
         r
+    }
+
+    /// How deep the expression read so far reaches once a fold or a wrap puts it one level down, under a new node. Err
+    /// when that would pass `MAX_DEPTH`.
+    fn lower(&self) -> Result<Depth, ParseError> {
+        self.reached.deeper(1).ok_or_else(|| self.error(too_deep_message()))
     }
 
     /// Refuses when `levels` more would be past `MAX_DEPTH`, for a loop that builds levels of tree without recursing (a
@@ -1521,13 +1531,12 @@ impl<'s> Parser<'s> {
     }
 
     fn expr_bp_inner(&mut self, min_bp: u8) -> Result<Expr, ParseError> {
+        let outer = std::mem::replace(&mut self.reached, self.depth);
         let mut lhs = self.prefix()?;
 
-        let mut folds: u32 = 0;
         loop {
             if AS_BP >= min_bp && self.peek() == &Token::Keyword(Keyword::As) {
-                folds += 1;
-                self.fits(folds)?;
+                self.reached = self.lower()?;
                 self.advance();
                 let ty = self.type_expr()?;
                 let span = lhs.span.join(self.last_span());
@@ -1548,8 +1557,7 @@ impl<'s> Parser<'s> {
                     _ => break,
                 }
             };
-            folds += 1;
-            self.fits(folds)?;
+            self.reached = self.lower()?;
             self.advance();
             lhs = match infix {
                 Some(op) => {
@@ -1574,6 +1582,7 @@ impl<'s> Parser<'s> {
             }
         }
 
+        self.reached = self.reached.max(outer);
         Ok(lhs)
     }
 
@@ -1631,14 +1640,12 @@ impl<'s> Parser<'s> {
     /// Call, index and method call: tighter than any operator, chained left to right. Each wrap deepens the tree that
     /// later passes walk, so wraps count against `MAX_DEPTH` even though this loop does not recurse.
     fn postfix(&mut self, mut e: Expr) -> Result<Expr, ParseError> {
-        let mut wraps: u32 = 0;
         loop {
             if matches!(
                 self.peek(),
                 Token::Punct(Punct::Dot) | Token::Punct(Punct::LParen) | Token::Punct(Punct::LBracket)
             ) {
-                wraps += 1;
-                self.fits(wraps)?;
+                self.reached = self.lower()?;
             }
             // A dot here follows an expression, never a bare identifier chain (the lexer collapsed those).
             if self.peek() == &Token::Punct(Punct::Dot) {
@@ -2975,6 +2982,27 @@ mod tests {
 
         let over = format!("1{}", " + 1".repeat(MAX_DEPTH as usize + 1));
         assert!(parse_expr(&over).is_err());
+    }
+
+    /// A fold or a wrap puts the whole operand before it one level down, so the count starts from the operand's deepest
+    /// node.
+    #[test]
+    fn a_chain_over_a_deep_operand_counts_the_operand() {
+        let unary = |n: usize, folds: usize| format!("{}1{}", "- ".repeat(n), " + 1".repeat(folds));
+        let wraps = |n: usize, wraps: usize| format!("{}x{}{}", "(".repeat(n), ")".repeat(n), "[0]".repeat(wraps));
+        let nested =
+            |n: usize, folds: usize| (0..n).fold("1".to_string(), |e, _| format!("1{} + ({e})", " + 1".repeat(folds)));
+        for (src, fits) in [
+            (unary(60, 60), true),
+            (unary(70, 70), false),
+            (wraps(60, 60), true),
+            (wraps(70, 70), false),
+            // The last operand of a chain stands directly under the chain's top node, so its depth adds nothing to the
+            // folds' count.
+            (nested(30, 60), true),
+        ] {
+            assert_eq!(parse_expr(&src).is_ok(), fits, "{src}");
+        }
     }
 
     /// Exactly at the bound parses; one past it does not.
