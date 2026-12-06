@@ -23,13 +23,22 @@ export type Polling<T> = {
   apply?: (answer: T) => void;
 };
 
-/** Where a poll stands, which is all that decides its next read. `out`: a read has begun and not yet answered or
- * failed. `live`: what `repeat` says now. `at`: when the poll last held a current answer (a read's answer or failure,
- * or with `wait` the moment the page held one), or `null` with nothing current: it has not read yet, what it asks
- * for changed, or `now()` was called. `shown`: the tab is shown. `every`: milliseconds an answer stays current.
- * `now`: the time, from `Date.now()`, as `at` is. */
-export type PollState = Record<'shown' | 'out' | 'live', boolean> &
-  Record<'every' | 'now', number> & { at: number | null };
+/** Where a poll stands, which is all that decides its next read. */
+export type PollState = {
+  /** Whether the tab is shown. */
+  shown: boolean;
+  /** Whether a read has begun and not yet answered or failed. */
+  out: boolean;
+  /** What `repeat` says now. */
+  live: boolean;
+  /** When the poll last held a current answer: a read's answer or failure, or with `wait` the moment the page held
+   * one. `null` when it has nothing current: it has not read yet, what it asks for changed, or `now()` was called. */
+  at: number | null;
+  /** Milliseconds an answer stays current. */
+  every: number;
+  /** The time, from `Date.now()`. */
+  now: number;
+};
 
 /** Milliseconds until the next read, `0` for now, or `null` for none until the state changes. Never while a read
  * is out or the tab is hidden. A poll with nothing current reads at once, whether `repeat` holds or not; otherwise,
