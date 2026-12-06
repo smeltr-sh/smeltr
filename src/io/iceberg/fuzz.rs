@@ -671,7 +671,7 @@ fn drive(
     let mut waiting = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(120);
     // Takes what has landed, and when `all`, waits until nothing is waiting.
-    let land = |d: &mut dyn Destination, waiting: &mut Vec<u64>, refused: &mut BTreeMap<u64, Vec<usize>>, all: bool| loop {
+    let land = |d: &mut dyn Destination, waiting: &mut Vec<u64>, refused: &mut BTreeMap<_, Vec<_>>, all: bool| loop {
         for c in d.poll_completions().map_err(|e| format!("not landed: {e:?}"))? {
             refused
                 .entry(c.batch)
@@ -1449,8 +1449,8 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
                 reached.push("table bloom filter".into());
             }
         }
-        // As another engine set it: the number of small manifests that triggers a merge, low enough for a seed's commits
-        // to reach it. By the seed, not a draw, so the seeds' other draws stay as they were.
+        // As another engine set it: the number of small manifests that triggers a merge, low enough for a seed's
+        // commits to reach it. By the seed, not a draw, so the seeds' other draws stay as they were.
         if !seed.is_multiple_of(2) {
             let mut fake = fake.lock();
             let table = fake.table.as_mut().ok_or("the earlier table was not made")?;
