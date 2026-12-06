@@ -164,8 +164,9 @@
       <code>settled</code> waits until a poll interval has passed since its last-modified time.
       {noun === 'object' ? 'An' : 'A'}
       {noun} read while it is still being written is read only in part: with <code>keep</code> it is
-      read again whole once it changes, so its first records arrive twice, and with
-      <code>delete</code> or <code>move</code> the rest may never be read.
+      read again whole once it changes, so the records already read arrive twice, and with
+      <code>delete</code> or <code>move</code> it is removed once what was read is committed, so the rest
+      may never be read.
     {/snippet}
     <select
       value={value.readWhen ?? readWhen}
