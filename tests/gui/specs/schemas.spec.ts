@@ -249,7 +249,7 @@ test('an integer indexed as a date counts milliseconds or seconds, as its choice
   const name = admin.getByRole('combobox', { name: 'Elasticsearch type of user.name' });
   await expect(name.locator('option:checked')).toHaveText('date (yyyy-MM-dd HH:mm:ss)');
   await expect(admin.getByText('more setting')).toBeHidden();
-  await name.selectOption({ label: 'date', exact: true });
+  await name.selectOption({ label: 'date' });
   const user = async () => {
     await admin.getByRole('button', { name: 'Save', exact: true }).click();
     await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });

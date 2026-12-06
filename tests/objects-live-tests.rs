@@ -109,7 +109,7 @@ fn writing(config: ObjectsDestinationConfig, record: Option<&DataType>) -> Box<d
     };
     smeltr::io::build_destination(
         &destination,
-        crate::harness::tick::QUEUE_BYTES,
+        &crate::harness::queue_account(),
         metrics,
         &secrets,
         records.as_ref(),

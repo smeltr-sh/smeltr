@@ -6,6 +6,7 @@
 //! invisible to anything but the whole thing.
 
 use crate::harness::receiver::free_loopback;
+use crate::harness::routes;
 use smeltr::sync::Mutex;
 use std::io::BufRead;
 use std::process::{Child, Command, Stdio};
@@ -264,8 +265,8 @@ fn status_of(result: Result<ureq::http::Response<ureq::Body>, ureq::Error>, what
     }
 }
 
-/// Every operator route the leader serves, as a caller would name it. Read routes, so a refusal is the gate's
-/// doing rather than a missing body's.
+/// Operator routes as a caller would name them, for a signed-in person who holds no role. Read routes, so a refusal
+/// is the role check's doing rather than a missing body's.
 const OPERATOR_ROUTES: &[&str] = &[
     "/api/health",
     "/api/warnings",
@@ -293,14 +294,34 @@ const OPERATOR_ROUTES: &[&str] = &[
     "/api/settings/oidc",
 ];
 
-/// The property the whole slice exists for.
+/// The property the whole slice exists for: every route the leader registers, but those [`routes::UNGATED`] names,
+/// refuses a caller with no session, whatever its method.
 #[test]
 fn every_operator_route_refuses_an_anonymous_caller() {
     let leader = start("anonymous");
-    for path in OPERATOR_ROUTES {
-        let status = anonymous_get(&leader.base, path);
-        assert_eq!(status, 401, "{path} answered {status} to a caller with no session");
-    }
+    let registered = routes::registered();
+    let open: Vec<_> = (registered.iter())
+        .filter(|(m, p)| !routes::UNGATED.contains(&(m.as_str(), p.as_str())))
+        .filter_map(|(method, path)| {
+            // A sample value for each parameter: the gate answers before any handler reads one.
+            let path: String = (path.split('/'))
+                .map(|part| if part.starts_with([':', '*']) { "x" } else { part })
+                .collect::<Vec<_>>()
+                .join("/");
+            let url = format!("{}{path}", leader.base);
+            let sent = match method.as_str() {
+                "GET" => ureq::get(&url).call(),
+                "DELETE" => ureq::delete(&url).call(),
+                "POST" => ureq::post(&url).send_empty(),
+                "PUT" => ureq::put(&url).send_empty(),
+                "PATCH" => ureq::patch(&url).send_empty(),
+                other => panic!("{other} {path}: a method the routes do not use"),
+            };
+            let status = status_of(sent, &path);
+            (status != 401).then(|| format!("{method} {path} answered {status}"))
+        })
+        .collect();
+    assert!(open.is_empty(), "answered a caller with no session: {open:#?}");
 }
 
 /// And answers with JSON, so a browser's `fetch` does not parse an HTML login page as its data.
@@ -1522,8 +1543,26 @@ fn an_agent_reads_back_only_its_own_conversation() {
     assert_eq!(status, 400);
     // Naming no turns, the GUI reads the conversation whole, as before.
     let (_, whole) = leader.get_as(&op.session, &format!("/api/agent/conversations/{id}"));
-    assert!(whole["conversation"].get("turns").is_none(), "{whole}");
     assert!(whole["conversation"]["items"][0].get("turn").is_none(), "{whole}");
+    // `since` reads only the turns after those the GUI holds, and says how many there are.
+    let (_, all) = leader.get_as(&op.session, &format!("/api/agent/conversations/{id}?since=0"));
+    assert_eq!(all["conversation"]["items"], whole["conversation"]["items"], "{all}");
+    let held = all["conversation"]["turns"].as_u64().unwrap();
+    let (_, none) = leader.get_as(&op.session, &format!("/api/agent/conversations/{id}?since={held}"));
+    assert_eq!(none["conversation"]["items"], serde_json::json!([]), "{none}");
+    assert_eq!(none["conversation"]["turns"], held, "{none}");
+    let (_, last) = leader.get_as(
+        &op.session,
+        &format!("/api/agent/conversations/{id}?since={}", held - 1),
+    );
+    let (items, newest) = (
+        whole["conversation"]["items"].as_array().unwrap(),
+        last["conversation"]["items"].as_array().unwrap(),
+    );
+    assert!(
+        !newest.is_empty() && newest.len() < items.len() && items.ends_with(newest),
+        "{last}"
+    );
 
     // Past its summary, the agent reads how the conversation started.
     let read = say(&id, "read back /api/agent/conversations/this?to=1");

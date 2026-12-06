@@ -44,7 +44,6 @@ test('a pipeline is exported with the pipeline it calls, and its routes when ask
   await api.put(`${SHARED}/samples/lines${ON}`, {
     id: 'lines',
     name: 'lines',
-    columns: [{ name: '_raw', type: 'str' }],
     ...pasted([{ _raw: '10.0.0.1 allow' }]),
   });
   await api.put(`${SHARED}/tests/firewall-lines${ON}`, {

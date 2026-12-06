@@ -124,8 +124,7 @@ impl SourceMeta {
                 }
             }
         }
-        // `__live` is the one name a pipeline cannot take a value of from its input: the engine primes it.
-        let meta = SourceMeta::NONE.declare(record, |key| key != "__live")?;
+        let meta = SourceMeta::NONE.declare(record, true)?;
         Ok(if open { meta.opened() } else { meta })
     }
 
@@ -340,7 +339,7 @@ pub type Noted = (u32, crate::core::id::SlotId, ExceptionKind, Option<String>);
 /// A batch's records as columns, decoded once. Routing reads them, each route's batch takes its own, and whatever
 /// shows a record as it arrived reads it here.
 pub struct DecodedBatch {
-    /// The prefix column `__live`, primed all-true, a column for each field of the record, and every `__source` field
+    /// The pipeline's mask, primed all-true, a column for each field of the record, and every `__source` field
     /// the source declares.
     pub batch: Batch,
     /// What `SourceMeta::decode` noted while building them.

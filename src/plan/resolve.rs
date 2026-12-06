@@ -178,9 +178,12 @@ impl SymbolTable {
             under: Object::default(),
             reads_only: false,
         };
-        for (place, ty) in ingest {
+        for (i, (place, ty)) in ingest.iter().enumerate() {
             let slot = t.layout.push(ty.clone());
             match place {
+                // The prefix is the runtime's own: laid out and named in the plan's origins, but bound to no name in
+                // any scope.
+                _ if i < crate::core::batch::PREFIX_SLOTS => {}
                 Place::Unclaimed(object) => t.set_unclaimed(object, Some(slot)),
                 Place::Leaf(name) => {
                     t.root.put(name, Node::Leaf(slot));
@@ -211,17 +214,6 @@ impl SymbolTable {
     /// The slot of the leaf `name`.
     pub(crate) fn lookup(&self, name: &str) -> Option<SlotId> {
         self.root.leaf(name)
-    }
-
-    /// The slot of the record's own leaf `name`, a top-level name, where a local hides it too.
-    pub(crate) fn field_lookup(&self, name: &str) -> Option<SlotId> {
-        match self.open.iter().find(|s| s.name == name) {
-            Some(scope) => match &scope.saved {
-                Some(Node::Leaf(s)) => Some(*s),
-                _ => None,
-            },
-            None => self.lookup(name),
-        }
     }
 
     /// The node `name` is: a leaf or an object.
@@ -273,7 +265,7 @@ impl SymbolTable {
         scope
     }
 
-    /// Close `scope`, putting back what its name was: what the scope saved, or what `field_bind` bound there since.
+    /// Close `scope`, putting back what its name was before the scope opened.
     pub(crate) fn close_scope(&mut self, scope: &Scope) {
         let saved = match self.open.iter().rposition(|s| s.name == scope.name) {
             Some(i) => self.open.remove(i).saved,
@@ -455,17 +447,6 @@ impl SymbolTable {
             self.local_slots.insert(slot);
         }
         self.root.put(name, Node::Leaf(slot));
-        slot
-    }
-
-    /// Bind the record's own leaf `name`, a top-level name, to a fresh slot, where a local hides it too: the block's
-    /// end puts that slot back.
-    pub(crate) fn field_bind(&mut self, name: &str, ty: DataType, origin: Origin) -> SlotId {
-        let Some(i) = self.open.iter().position(|s| s.name == name) else {
-            return self.bind(name, ty, origin);
-        };
-        let slot = self.alloc(name.to_string(), ty, origin);
-        self.open[i].saved = Some(Node::Leaf(slot));
         slot
     }
 
@@ -2220,7 +2201,7 @@ mod tests {
     fn table() -> SymbolTable {
         let leaf = |name: &str, ty| (Place::Leaf(name.to_string()), ty);
         SymbolTable::new(&[
-            leaf("__live", DataType::Bool),
+            leaf("<live>", DataType::Bool),
             leaf("__source.offset", DataType::I64),
             leaf("_raw", DataType::Str),
             leaf("__source.topic", DataType::Str),

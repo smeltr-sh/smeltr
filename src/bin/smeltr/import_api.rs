@@ -19,7 +19,6 @@ use smeltr::leader::tree::TreeFiles;
 use smeltr::leader::{blocking, blocking_answer};
 
 use crate::config_api::{Addressed, Naming, Touches, Writing, group_of, merged_file, store_lookup_file};
-use crate::export_api::table_file;
 use crate::move_api::Go;
 
 /// The most entries an export may hold: far more than one pipeline's objects, and few enough to unpack at once.
@@ -348,22 +347,25 @@ pub(crate) fn upsert(file: &mut FileConfig, written: FileConfig) {
 }
 
 /// Puts `table`'s file from the export into the store and points `table` at it, answering the pointer to commit.
-/// An inline table has no file.
+/// An inline table, or one whose file is not uploaded yet, has none.
 fn stored(
     writing: &Writing,
     unpacking: &Unpacking,
     table: &mut config_file::LookupTableDto,
 ) -> Result<Option<smeltr::leader::git::FileEdit>, Refusal> {
     let (path, delimiter) = match &mut table.source {
-        LookupSourceDto::Csv { path, delimiter, .. } => {
+        LookupSourceDto::Csv {
+            path: Some(path),
+            delimiter,
+        } => {
             let delimiter = config_file::to_byte(delimiter, "delimiter").map_err(Refusal::invalid)?;
             (path, delimiter)
         }
-        LookupSourceDto::Mmdb { path } => (path, b','),
-        LookupSourceDto::Inline { .. } => return Ok(None),
+        LookupSourceDto::Mmdb { path: Some(path) } => (path, b','),
+        _ => return Ok(None),
     };
     let failed = |e: &dyn std::fmt::Display| Refusal::internal(format!("couldn't store lookup file {path:?}: {e}"));
-    let mut from = std::fs::File::open(unpacking.dir().join(&*path)).map_err(|e| failed(&e))?;
+    let mut from = std::fs::File::open(unpacking.dir().join(&**path)).map_err(|e| failed(&e))?;
     let mut incoming = smeltr::lookup::store::Incoming::new(writing.repo()).map_err(|e| failed(&e))?;
     std::io::copy(&mut from, &mut incoming).map_err(|e| failed(&e))?;
     // Named as it was uploaded: the store puts the content hash in front of it again.
@@ -446,13 +448,9 @@ pub(crate) fn scope_objects(
         commit: commit.to_string(),
         prefix: prefix.to_string(),
     };
-    for path in objects.file.lookup_tables.iter().filter_map(|t| table_file(&t.source)) {
+    for path in objects.file.lookup_tables.iter().filter_map(|t| t.source.file()) {
         // A file this commit does not hold as a pointer is compared by its name, as the table's JSON has it.
-        let Ok(lookup) = at.lookup(path) else { continue };
-        let file = smeltr::plan::config::LookupFile {
-            text: path.to_string(),
-            at: lookup,
-        };
+        let Ok(file) = at.lookup(path) else { continue };
         if let Ok(Some(pointer)) = file.pointer() {
             objects.contents.insert(path.to_string(), pointer.oid);
         }
@@ -555,8 +553,8 @@ impl Unpacking {
             tests: Vec::new(),
             contents: BTreeMap::new(),
         };
-        for path in objects.file.lookup_tables.iter().filter_map(|t| table_file(&t.source)) {
-            let hash = content_hash(&dir.join(path)).map_err(|e| refused(&format!("{path}: {e}")))?;
+        for path in objects.file.lookup_tables.iter().filter_map(|t| t.source.file()) {
+            let hash = content_hash(&dir.join(&**path)).map_err(|e| refused(&format!("{path}: {e}")))?;
             objects.contents.insert(path.to_string(), hash);
         }
         for path in files
@@ -645,6 +643,10 @@ mod tests {
             config_file::sample_bytes(&sample),
         ));
         files.extend(extra.iter().map(|(p, b)| (p.to_string(), b.to_vec())));
+        zip_of(files)
+    }
+
+    fn zip_of(files: Vec<(String, Vec<u8>)>) -> Vec<u8> {
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         for (path, bytes) in files {
             zip.start_file(path, zip::write::SimpleFileOptions::default()).unwrap();
@@ -708,14 +710,9 @@ mod tests {
             ids(file.lookup_tables.iter().map(|t| &t.id).collect()),
             ["sites", "sites-2"]
         );
-        let LookupSourceDto::Csv { path, .. } = &file.lookup_tables[1].source else {
-            panic!("a csv table")
-        };
+        let path = file.lookup_tables[1].source.file().unwrap();
         assert!(path.ends_with("-sites.csv"), "{path}");
-        let bytes = smeltr::plan::config::LookupFile {
-            text: path.clone(),
-            at: reading.at().lookup(path).unwrap(),
-        };
+        let bytes = reading.at().lookup(path).unwrap();
         assert_eq!(&*bytes.map().unwrap(), SITES);
         assert!(read_sample(&mut reading.files(), "s1").unwrap().is_some());
         // The renamed table is the one the imported pipeline reads.
@@ -747,10 +744,9 @@ mod tests {
         let answer = import_into(&data, &export_zip(&[]), Some(answers));
         assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.errors);
         let reading = crate::config_api::Reading::open_in(&data, "work", "west").unwrap();
-        let LookupSourceDto::Csv { path, .. } = &reading.raw().file.lookup_tables[0].source else {
-            panic!("a csv table")
-        };
-        assert_ne!(path, "lookups/848eac143ba4496d-sites.csv");
+        let raw = reading.raw();
+        let path = raw.file.lookup_tables[0].source.file().unwrap();
+        assert_ne!(&**path, "lookups/848eac143ba4496d-sites.csv");
         let again = import_into(&data, &export_zip(&[]), None);
         assert!(standings(&again).contains(&(Part::LookupTable, "sites".into(), config_file::Standing::Same)));
     }
@@ -835,5 +831,38 @@ mod tests {
         assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY, "{:?}", answer.errors);
         assert!(answer.errors[0].message.contains("names a place outside the export"));
         assert!(!data.join("escaped.json").exists());
+    }
+
+    /// A table whose file is outside the export's `lookups/` is refused before any file is read, though no pipeline
+    /// uses it: neither the listing nor the save reads what the path names, and nothing reaches the branch.
+    #[test]
+    fn a_table_naming_a_file_outside_lookups_is_refused() {
+        let data = leader("table-path");
+        let head = git::branch_tip(&git::repo_path(&data), "work").unwrap();
+        // Where `../../../` leads from the unpacked export.
+        std::fs::write(data.join("secret.csv"), "k,v\na,1\n").unwrap();
+        for path in ["/etc/hostname", "../../../secret.csv", "lookups/../../../secret.csv"] {
+            let file: FileConfig = serde_json::from_value(json!({"version": 1})).unwrap();
+            let mut files = config_file::bundle_files(&file).unwrap();
+            let table = json!([{"id": "unused", "type": "csv", "path": path, "delimiter": ","}]);
+            files.retain(|(name, _)| name != "lookup-tables.json");
+            files.push(("lookup-tables.json".into(), table.to_string().into_bytes()));
+            let zip = zip_of(files);
+            for answers in [None, Some(Answers::default())] {
+                let answer = import_into(&data, &zip, answers);
+                assert_eq!(
+                    answer.status,
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "{path}: {:?}",
+                    answer.errors
+                );
+                assert!(
+                    answer.errors[0].message.contains("is not in `lookups/`"),
+                    "{path}: {:?}",
+                    answer.errors
+                );
+            }
+        }
+        assert_eq!(git::branch_tip(&git::repo_path(&data), "work").unwrap(), head);
     }
 }
