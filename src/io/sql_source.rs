@@ -62,9 +62,9 @@ async fn hold_row(result: &mut MemoryGrant, row: &[Value]) -> Result<(), String>
     result.grow(held(row)).await.map_err(|e| too_large(&e))
 }
 
-/// `rows`, what they hold taken of `held` at once: a driver's answer for a test.
+/// `rows`, with what they hold taken of `held` at once: a driver's answer for a test.
 #[cfg(test)]
-pub(crate) fn held_whole(held: &Lent, rows: Rows) -> Result<Rows, String> {
+pub(crate) fn held_whole(held: &DriverGrant, rows: Rows) -> Result<Rows, String> {
     let mut attempt = held.attempt();
     let bytes = rows.rows.iter().map(|row| self::held(row)).sum();
     match attempt.grant.try_grow(bytes) {
@@ -77,33 +77,33 @@ pub(crate) fn held_whole(held: &Lent, rows: Rows) -> Result<Rows, String> {
     }
 }
 
-/// The source's grant, lent to the driver while a statement runs: the source's ledger and the rows the statement
+/// The source's grant, handed to the driver while a statement runs: the source's ledger and the rows the statement
 /// reads are held of the one grant, so a result that could never fit beside the ledger is [`TooLarge`] at once.
 #[derive(Clone)]
-pub struct Lent(Rc<RefCell<Option<MemoryGrant>>>);
+pub struct DriverGrant(Rc<RefCell<Option<MemoryGrant>>>);
 
-impl Lent {
-    fn new(grant: MemoryGrant) -> Lent {
-        Lent(Rc::new(RefCell::new(Some(grant))))
+impl DriverGrant {
+    fn new(grant: MemoryGrant) -> DriverGrant {
+        DriverGrant(Rc::new(RefCell::new(Some(grant))))
     }
 
-    /// A grant of nothing yet of `account`, lent: for a driver run alone.
-    pub fn of(account: &Arc<MemoryAccount>) -> Lent {
-        Lent::new(account.grant())
+    /// Hands out a new grant of `account`, holding nothing yet: for a driver run alone.
+    pub fn of(account: &Arc<MemoryAccount>) -> DriverGrant {
+        DriverGrant::new(account.grant())
     }
 
-    /// The grant, for one attempt at the statement.
+    /// Takes the grant for one attempt at the statement. One attempt runs at a time.
     pub(crate) fn attempt(&self) -> Attempt {
         let grant = self.0.borrow_mut().take().expect("one attempt at a time");
         Attempt {
-            lent: self.clone(),
+            from: self.clone(),
             base: grant.bytes(),
             grant,
             answered: false,
         }
     }
 
-    /// The grant back, once the driver is done with it.
+    /// Returns the grant, once the driver is done with it and no attempt holds it.
     fn give_back(self) -> MemoryGrant {
         let grant = Rc::try_unwrap(self.0).expect("the driver keeps no attempt");
         grant.into_inner().expect("no attempt is running")
@@ -111,9 +111,9 @@ impl Lent {
 }
 
 /// One attempt at a statement, holding its rows of the source's grant. Unless it answers, it gives back what its rows
-/// took, so an attempt run again on a new connection holds only its own rows.
+/// took, so a retry on a new connection holds only its own rows.
 pub(crate) struct Attempt {
-    lent: Lent,
+    from: DriverGrant,
     grant: MemoryGrant,
     /// What the grant held before the attempt.
     base: usize,
@@ -126,7 +126,7 @@ impl Attempt {
         hold_row(&mut self.grant, row).await
     }
 
-    /// The attempt read the whole result: its rows stay held.
+    /// Marks the attempt answered: it read the whole result, so its rows stay held.
     pub(crate) fn answered(mut self) {
         self.answered = true;
     }
@@ -138,7 +138,7 @@ impl Drop for Attempt {
             drop(self.grant.split(self.grant.bytes() - self.base));
         }
         let grant = std::mem::replace(&mut self.grant, MemoryGrant::nothing());
-        *self.lent.0.borrow_mut() = Some(grant);
+        *self.from.0.borrow_mut() = Some(grant);
     }
 }
 
@@ -223,10 +223,10 @@ pub enum Encrypted {
 pub trait Driver: Send {
     fn dialect(&self) -> Dialect;
 
-    /// Runs `statement` in a read-only transaction, `values[n]` bound to placeholder `n + 1`, holding what its rows
-    /// hold of `held`, row by row ([`Attempt::hold`]). A connection that broke is opened again here. Err is the
+    /// Runs `statement` in a read-only transaction, `values[n]` bound to placeholder `n + 1`, taking what its rows
+    /// hold of the grant `held`, row by row ([`Attempt::hold`]). A connection that broke is opened again here. Err is the
     /// database's own message, or [`too_large`] for a result the source could never hold.
-    fn run(&mut self, statement: &Statement, values: &[Value], held: &Lent) -> Result<Rows, String>;
+    fn run(&mut self, statement: &Statement, values: &[Value], held: &DriverGrant) -> Result<Rows, String>;
 
     /// The columns `statement`'s result has, without running it.
     fn describe(&mut self, statement: &Statement) -> Result<Vec<Described>, String>;
@@ -469,9 +469,9 @@ pub struct SqlSource<D: Driver> {
     driver: Option<D>,
     /// The driver and the source's grant come back with the answer.
     running: Option<Receiver<(D, MemoryGrant, Answer)>>,
-    /// What it holds: its reserve, and what it borrows of the sources' bank.
+    /// The source's account of the sources' bank: its reserve, and what it borrows.
     account: Arc<MemoryAccount>,
-    /// What its ledger and its pending rows hold, of `account`. Lent to the driver while a statement runs.
+    /// The grant of `account` that holds the ledger and the pending rows. Handed to the driver while a statement runs.
     held: MemoryGrant,
     config: SqlSourceConfig,
     /// The result column each field is read from, found on the first result.
@@ -651,17 +651,18 @@ impl<D: Driver + 'static> SqlSource<D> {
         let (answer, running) = mpsc::channel();
         let held = std::mem::replace(&mut self.held, MemoryGrant::nothing());
         std::thread::spawn(move || {
-            let lent = Lent::new(held);
+            let handed = DriverGrant::new(held);
             // A driver parses what the database sent, so a panic in it is the database's bad answer, reported and
             // retried like any other. The driver is kept: a connection it left broken is opened again on its next run.
-            let result =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| driver.run(&statement, &values, &lent)))
-                    .unwrap_or_else(|panic| {
-                        let said = crate::logs::panic_text(&*panic);
-                        Err(format!("the driver panicked running the statement: {said}"))
-                    });
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                driver.run(&statement, &values, &handed)
+            }))
+            .unwrap_or_else(|panic| {
+                let said = crate::logs::panic_text(&*panic);
+                Err(format!("the driver panicked running the statement: {said}"))
+            });
             // The source may be gone; the answer then has no one to go to.
-            let _ = answer.send((driver, lent.give_back(), result));
+            let _ = answer.send((driver, handed.give_back(), result));
         });
         self.running = Some(running);
     }
@@ -950,7 +951,7 @@ impl<D: Driver + 'static> SqlSource<D> {
     }
 
     /// Gives back what its grant holds past its ledger and pending rows, such as rows a poll left out or read before it
-    /// failed, and lets go of the grant's turns: it grows past its reserve only while a statement runs.
+    /// failed, and lets go of the grant's turns: the grant grows past its reserve only while a statement runs.
     fn trim(&mut self) {
         let pending = self
             .pending
@@ -1272,7 +1273,7 @@ mod tests {
             Dialect::Postgres
         }
 
-        fn run(&mut self, statement: &Statement, values: &[Value], held: &Lent) -> Result<Rows, String> {
+        fn run(&mut self, statement: &Statement, values: &[Value], held: &DriverGrant) -> Result<Rows, String> {
             self.asked.lock().push((statement.clone(), values.to_vec()));
             if std::mem::take(&mut *self.panic_next.lock()) {
                 panic!("the wire said nothing a driver expects");
@@ -1408,22 +1409,22 @@ mod tests {
         assert_eq!(account.held(), 0);
     }
 
-    /// An attempt that does not answer, such as one run again on a new connection, gives back what its rows took; one
+    /// An attempt that does not answer, such as one retried on a new connection, gives back what its rows took; one
     /// that answers keeps them.
     #[tokio::test]
     async fn an_attempt_that_does_not_answer_gives_its_rows_back() {
         let a = row(1, "a");
         let account = MemoryBank::new(0).open(4 * held(&a));
-        let lent = Lent::of(&account);
-        let mut failed = lent.attempt();
+        let handed = DriverGrant::of(&account);
+        let mut failed = handed.attempt();
         failed.hold(&a).await.unwrap();
         assert_eq!(account.held(), held(&a));
         drop(failed);
         assert_eq!(account.held(), 0);
-        let mut answered = lent.attempt();
+        let mut answered = handed.attempt();
         answered.hold(&a).await.unwrap();
         answered.answered();
-        assert_eq!(lent.give_back().bytes(), held(&a));
+        assert_eq!(handed.give_back().bytes(), held(&a));
     }
 
     #[test]
@@ -1788,9 +1789,9 @@ mod tests {
         assert_eq!(ids(&poll(&mut s, 10)), [1], "a later poll that fits goes on");
     }
 
-    /// How many rows a ledger keeps that leaves too little beside it for [`BESIDE_THE_LEDGER`] rows.
+    /// How many rows the ledger keeps first, leaving too little beside it for [`BESIDE_THE_LEDGER`] rows.
     const KEPT_BEFORE: i64 = 100_000;
-    /// How many rows make a result that fits the source's reserve alone, but not beside a ledger of [`KEPT_BEFORE`].
+    /// How many rows make a result that fits the source's reserve alone, but not beside a ledger of [`KEPT_BEFORE`] rows.
     const BESIDE_THE_LEDGER: i64 = 600_000;
 
     /// The ledger and the rows a poll reads are held of one grant, so a result that could never fit beside the ledger

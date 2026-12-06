@@ -971,9 +971,9 @@ fn run_describes_the_query_and_reads_before_any_field_is_declared() {
     }
 }
 
-/// A grant a driver's results are held of, with nothing to borrow above its account's reserve.
-fn held() -> smeltr::io::sql_source::Lent {
-    smeltr::io::sql_source::Lent::of(
+/// A grant for a driver's results, with nothing to borrow above its account's reserve.
+fn held() -> smeltr::io::sql_source::DriverGrant {
+    smeltr::io::sql_source::DriverGrant::of(
         &smeltr::memory_bank::MemoryBank::new(0).open(smeltr::io::PAYLOAD_RESERVE as usize),
     )
 }

@@ -33,8 +33,8 @@ use tokio_rustls::TlsConnector;
 use super::IoError;
 use super::sql::{Dialect, Statement, quote};
 use super::sql_source::{
-    CALL_TIMEOUT, CONNECT_TIMEOUT, Connection, Described, Driver, Encrypted, Failure, Lent, Rows, STATEMENT_MARGIN,
-    Shell, Verdict, text_at,
+    CALL_TIMEOUT, CONNECT_TIMEOUT, Connection, Described, Driver, DriverGrant, Encrypted, Failure, Rows,
+    STATEMENT_MARGIN, Shell, Verdict, text_at,
 };
 use super::values::Value;
 use crate::core::column::DataType;
@@ -168,7 +168,7 @@ impl Driver for PostgresDriver {
         Dialect::Postgres
     }
 
-    fn run(&mut self, statement: &Statement, values: &[Value], held: &Lent) -> Result<Rows, String> {
+    fn run(&mut self, statement: &Statement, values: &[Value], held: &DriverGrant) -> Result<Rows, String> {
         let sql = statement.sql.clone();
         let values = values.to_vec();
         self.shell.call(move |client| {

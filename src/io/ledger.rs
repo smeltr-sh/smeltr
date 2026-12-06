@@ -1,6 +1,6 @@
 //! A source's ledger: what it has read, each key with its entry, a string that changes when what is read of the key
 //! does. It is kept between reads so that a key read again unchanged is not read twice, and a key no longer there is
-//! found gone.
+//! found gone. The owner is the source that holds the ledger.
 //!
 //! ```text
 //!   a read's keys ──► stamp(key, entry, generation) ──► New / Changed: to keep once read
@@ -66,7 +66,7 @@ pub(crate) struct Ledger {
     /// The most slots its table has had. The table keeps them allocated after removals, though the capacity it reports
     /// then falls.
     slots: usize,
-    /// The bytes of its owner's grant that are its: what [`Ledger::measured`] counts.
+    /// The bytes of its owner's grant that it holds: what [`Ledger::measured`] counts.
     held: usize,
 }
 
@@ -81,7 +81,7 @@ impl Ledger {
         }
     }
 
-    /// The bytes of its owner's grant that are its.
+    /// The bytes of its owner's grant that it holds.
     pub(crate) fn held(&self) -> usize {
         self.held
     }

@@ -180,7 +180,7 @@ impl Driver for Fake {
         self.dialect
     }
 
-    fn run(&mut self, statement: &Statement, values: &[Value], held: &Lent) -> Result<Rows, String> {
+    fn run(&mut self, statement: &Statement, values: &[Value], held: &DriverGrant) -> Result<Rows, String> {
         let rows = self.rows(statement, values)?;
         held_whole(held, rows)
     }
