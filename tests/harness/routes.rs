@@ -21,17 +21,24 @@ pub const UNGATED: &[(&str, &str)] = &[
     ("POST", "/api/worker/repo/*path"),
 ];
 
-/// Every `(method, path)` the leader's sources register under `/api/`, read from the sources: axum lists no
+/// Every `(method, path)` the sources under `src/` register under `/api/`, read from the sources: axum lists no
 /// routes of a router.
 pub fn registered() -> Vec<(String, String)> {
     let path = regex::Regex::new(r#"^\s*"(/api/[^"]+)""#).unwrap();
     let method = regex::Regex::new(r"(?:^|[\s.(:])(get|post|put|patch|delete)\(").unwrap();
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(root.join("src/bin/smeltr"))
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .collect();
-    files.push(root.join("src/leader/mod.rs"));
+    let mut files = Vec::new();
+    let mut dirs = vec![root.join("src")];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
     // A module `main.rs` declares only for its tests is a test, whatever it registers.
     let main = std::fs::read_to_string(root.join("src/bin/smeltr/main.rs")).unwrap();
     let declared = regex::Regex::new(r"#\[cfg\(test\)\]\s*mod (\w+);").unwrap();
@@ -67,5 +74,6 @@ pub fn registered() -> Vec<(String, String)> {
     }
     found.sort();
     found.dedup();
+    assert!(found.len() > 100, "the routes were not found: {found:?}");
     found
 }
