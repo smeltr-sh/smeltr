@@ -161,11 +161,11 @@
       {noun} it lists. <code>immediately</code> reads it at once, for a writer that uploads whole {noun}s
       or renames them into place. <code>unchanged</code> waits until two listings in a row find it
       the same.
-      <code>settled</code> waits until its last-modified time is a poll interval old. {noun ===
-      'object'
-        ? 'An'
-        : 'A'}
-      {noun} read while it is still being written is read only in part.
+      <code>settled</code> waits until a poll interval has passed since its last-modified time.
+      {noun === 'object' ? 'An' : 'A'}
+      {noun} read while it is still being written is read only in part: with <code>keep</code> it is
+      read again whole once it changes, so its first records arrive twice, and with
+      <code>delete</code> or <code>move</code> the rest may never be read.
     {/snippet}
     <select
       value={value.readWhen ?? readWhen}

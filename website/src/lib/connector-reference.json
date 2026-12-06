@@ -1020,7 +1020,7 @@
             "type": "string",
             "absent": "`immediately`",
             "examples": ["settled"],
-            "what": "When the source reads an object it lists. An object read while it is still being written is read only in part.",
+            "what": "When the source reads an object it lists. An object read while it is still being written is read only in part: with `keep` it is read again whole once it changes, so its first records arrive twice, and with `delete` or `move` the rest may never be read.",
             "values": [
               {
                 "value": "immediately",
@@ -1032,7 +1032,7 @@
               },
               {
                 "value": "settled",
-                "what": "Reads it once its last-modified time is a poll interval old."
+                "what": "Reads it once a poll interval has passed since its last-modified time."
               }
             ]
           },
@@ -1355,7 +1355,7 @@
             "type": "string",
             "absent": "`immediately`",
             "examples": ["settled"],
-            "what": "When the source reads an object it lists. An object read while it is still being written is read only in part.",
+            "what": "When the source reads an object it lists. An object read while it is still being written is read only in part: with `keep` it is read again whole once it changes, so its first records arrive twice, and with `delete` or `move` the rest may never be read.",
             "values": [
               {
                 "value": "immediately",
@@ -1367,7 +1367,7 @@
               },
               {
                 "value": "settled",
-                "what": "Reads it once its last-modified time is a poll interval old."
+                "what": "Reads it once a poll interval has passed since its last-modified time."
               }
             ]
           },
@@ -1467,7 +1467,7 @@
       {
         "type": "azureBlobList",
         "name": "Azure Blob Storage",
-        "summary": "Reads each blob under a prefix of one container, found by listing it, split into records. A blob is read once two listings in a row find it the same, since an append blob grows. `readWhen` sets another wait. One that changes after it is read is read again, whole. One worker reads it. Use Azure Blob via Storage queue when the account can notify; otherwise delete or move each blob once it is delivered.",
+        "summary": "Reads each blob under a prefix of one container, found by listing it, split into records. A blob is read once two listings in a row find it the same, since an append blob grows. `readWhen` sets another wait. A blob that changes after it is read is read again, whole. One worker reads it. Use Azure Blob via Storage queue when the account can notify; otherwise delete or move each blob once it is delivered.",
         "settings": [
           {
             "name": "container",
@@ -1694,7 +1694,7 @@
             "type": "string",
             "absent": "`unchanged`",
             "examples": ["settled"],
-            "what": "When the source reads a blob it lists. A blob read while it is still being written is read only in part.",
+            "what": "When the source reads a blob it lists. A blob read while it is still being written is read only in part: with `keep` it is read again whole once it changes, so its first records arrive twice, and with `delete` or `move` the rest may never be read.",
             "values": [
               {
                 "value": "immediately",
@@ -1706,7 +1706,7 @@
               },
               {
                 "value": "settled",
-                "what": "Reads it once its last-modified time is a poll interval old."
+                "what": "Reads it once a poll interval has passed since its last-modified time."
               }
             ]
           },
@@ -1829,7 +1829,7 @@
       {
         "type": "sftp",
         "name": "SFTP",
-        "summary": "Reads each file under a prefix of one directory on an SFTP server, its subdirectories included, found by listing it, split into records. A file is read once two listings in a row find it the same, since an upload may be under way. `readWhen` sets another wait. One that changes after it is read is read again, whole. One worker reads it. A record's `__source.bucket` is the directory and its `__source.key` the file's path under it.",
+        "summary": "Reads each file under a prefix of one directory on an SFTP server, its subdirectories included, found by listing it, split into records. A file is read once two listings in a row find it the same, since an upload may be under way. `readWhen` sets another wait. A file that changes after it is read is read again, whole. One worker reads it. A record's `__source.bucket` is the directory and its `__source.key` the file's path under it.",
         "settings": [
           {
             "name": "host",
@@ -2023,7 +2023,7 @@
             "type": "string",
             "absent": "`unchanged`",
             "examples": ["settled"],
-            "what": "When the source reads a file it lists. A file read while it is still being written is read only in part.",
+            "what": "When the source reads a file it lists. A file read while it is still being written is read only in part: with `keep` it is read again whole once it changes, so its first records arrive twice, and with `delete` or `move` the rest may never be read.",
             "values": [
               {
                 "value": "immediately",
@@ -2035,7 +2035,7 @@
               },
               {
                 "value": "settled",
-                "what": "Reads it once its last-modified time is a poll interval old."
+                "what": "Reads it once a poll interval has passed since its last-modified time."
               }
             ]
           },
