@@ -112,9 +112,8 @@ impl<'r> Members<'r> {
     /// `None` when no such member has a value.
     pub(crate) fn rest<T>(&self, fields: &[(String, T)]) -> Option<Vec<u8>> {
         let mut out = vec![b'{'];
-        for (key, v) in
-            (self.0.iter()).filter(|(key, v)| !fields.iter().any(|(name, _)| name == key) && v.shows_in_json())
-        {
+        let rest = (self.0.iter()).filter(|(key, v)| !fields.iter().any(|(name, _)| name == key) && v.shows_in_json());
+        for (key, v) in rest {
             if out.len() > 1 {
                 out.push(b',');
             }
