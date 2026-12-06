@@ -726,11 +726,7 @@ impl<D: Driver + 'static> SqlSource<D> {
                 drop(new);
                 drop(pending.held.split(sorting));
                 // The ledger changes only once nothing above can fail the poll, or a changed row would match it unsent.
-                let kept = pending
-                    .entries
-                    .iter()
-                    .map(|e| (e.item.clone(), e.entry.clone()))
-                    .collect();
+                let kept = pending.entries.iter().map(|e| (e.item.as_str(), e.entry.as_str()));
                 self.ledger
                     .keep(kept, generation, &mut pending.held)
                     .map_err(|e| too_many(rows, &e))?;
@@ -1030,7 +1026,7 @@ impl<D: Driver + 'static> Source for SqlSource<D> {
             self.ledger.remove(&item);
         }
         let rows = from.added.len();
-        let added = from.added.into_iter().map(|e| (e.item, e.entry)).collect();
+        let added = from.added.iter().map(|e| (e.item.as_str(), e.entry.as_str()));
         self.ledger
             .keep(added, self.generation, &mut self.account.grant())
             .map_err(|e| IoError::rejected(too_many(rows, &e)))?;
