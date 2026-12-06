@@ -2973,13 +2973,14 @@ impl Compiler<'_> {
             id,
         );
 
-        // Each object the parse laid keys into holds them now, on the rows the parse succeeds on. A new one is a write
-        // of the object: its unclaimed fields and those of each object under it.
+        // Each object the parse laid keys into holds them now, on the rows the parse succeeds on. Binding an object
+        // for the first time writes it: its unclaimed fields and those of each object under it.
         let named: Vec<(String, &ParseObject)> = objects.iter().map(|o| (tree::join(target, &o.name), o)).collect();
         for (name, o) in named.iter().filter(|(n, _)| !new.contains(&n)) {
             // The parse runs before a row it fails on leaves the `try`'s guard, so that row has laid its keys in the
             // object by then: they go back to what the object held before, as a write whose value fails does not
-            // happen. Outside a `try` the parser already keeps the object on the rows it skips.
+            // happen. Outside a `try` the guard is the step's own, and the parser keeps the object as it was on the rows
+            // the guard leaves out.
             match self.tries > 0 {
                 true => self.bind_resolved(&Place::Unclaimed(name.clone()), Resolved::Slot(o.out), here),
                 false => self.syms.set_unclaimed(name, Some(o.out)),
