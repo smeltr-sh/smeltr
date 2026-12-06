@@ -322,8 +322,9 @@ fn fields(rng: &mut Rng, most: usize, depth: usize) -> Vec<(String, DataType)> {
         .collect()
 }
 
-fn record(rng: &mut Rng) -> DataType {
-    let open = rng.chance(4);
+fn record(rng: &mut Rng, other_keys: &OtherKeys) -> DataType {
+    // Under `each`, more often open, as only an open record has keys.
+    let open = rng.chance(4) || (*other_keys == OtherKeys::Each && rng.chance(2));
     if open {
         reach("type open struct");
     }
@@ -1074,7 +1075,7 @@ fn default_column(
         }
     }
     // A binary column partitions no table this writer writes.
-    if (rng.chance(4) || each) && delta != "binary" {
+    if (rng.chance(4) || (each && rng.chance(2))) && delta != "binary" {
         metadata["partitionColumns"]
             .as_array_mut()
             .expect("partition columns")
@@ -1514,9 +1515,9 @@ struct Run {
 /// Runs seed `seed`. Err names the property it breaks.
 fn run(seed: u64) -> Result<(), String> {
     let mut rng = Rng::seeded(seed);
-    let record = record(&mut rng);
     // Drawn apart, so the seeds reach what they reached before the setting existed.
     let other_keys = other_keys(&mut Rng::seeded(!seed));
+    let record = record(&mut rng, &other_keys);
     let partition_by = partition_by(&mut rng, &record, &other_keys);
     let table = Table::new();
     let log = table.log();
@@ -1646,7 +1647,7 @@ impl Run {
         }
         // Under `each`, a column with a default may be one a row's key fills, and a partition on that column reads the
         // key.
-        if self.rng.chance(4) || self.other_keys == OtherKeys::Each {
+        if self.rng.chance(4) || (self.other_keys == OtherKeys::Each && self.rng.chance(2)) {
             let (default, refuses) = default_column(&mut self.rng, metadata, &self.record, &self.other_keys);
             if default.is_some() && features.contains(&json!("allowColumnDefaults")) {
                 reach("writer allowColumnDefaults");

@@ -1301,7 +1301,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     let mut version_3 = false;
     // Under `each` the table is always an earlier one, which may hold a column the record lacks; a row's key fills it.
     let each = matches!(config.other_keys, OtherKeys::Each);
-    let existing = rng.chance(3) || each;
+    let existing = rng.chance(3) || (each && rng.chance(2));
     // Whether each batch gets a commit of its own, so the table has the manifests a merge takes.
     let mut commit_each = false;
     if existing {
