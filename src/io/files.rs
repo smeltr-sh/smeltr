@@ -1691,7 +1691,8 @@ mod tests {
     use futures_util::stream::BoxStream;
     use object_store::{CopyOptions, GetOptions, GetResult, ListResult, ObjectMeta};
 
-    /// A store call's answer, its refusal as text, or the bound it did not answer within.
+    /// `wait` gives a store call's answer, its refusal as text, or an error naming the bound when the call does not
+    /// answer within it.
     #[test]
     fn a_store_call_answers_or_fails_within_its_bound() {
         let runtime = super::super::objects::runtime().unwrap();
