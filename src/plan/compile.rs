@@ -4316,17 +4316,23 @@ impl Compiler<'_> {
             .push((target.to_string(), fold, ty));
     }
 
-    /// The compiler as it stands, for `restore` to return to. The instructions are only ever appended, so the
-    /// snapshot keeps how many there are, not a copy of them.
-    fn snapshot(&mut self) -> (Self, Vec<usize>) {
+    /// The compiler as it stands, for `restore` to return to. The instructions and the slots are only ever appended,
+    /// and a slot changes type only if it was made after the snapshot, so the snapshot keeps how many there are of
+    /// each, not copies.
+    fn snapshot(&mut self) -> (Self, Vec<usize>, SlotId) {
         let (instrs, outer) = (std::mem::take(&mut self.instrs), std::mem::take(&mut self.outer));
+        let (layout, origins) = (
+            std::mem::take(&mut self.syms.layout),
+            std::mem::take(&mut self.syms.origins),
+        );
         let compiler = self.clone();
         let lens = outer.iter().chain([&instrs]).map(Vec::len).collect();
-        (self.instrs, self.outer) = (instrs, outer);
-        (compiler, lens)
+        let slots = layout.next_id();
+        (self.instrs, self.outer, self.syms.layout, self.syms.origins) = (instrs, outer, layout, origins);
+        (compiler, lens, slots)
     }
 
-    fn restore(&mut self, (compiler, lens): (Self, Vec<usize>)) {
+    fn restore(&mut self, (compiler, lens, slots): (Self, Vec<usize>, SlotId)) {
         let mut current = std::mem::replace(self, compiler);
         debug_assert_eq!(
             lens.len(),
@@ -4336,7 +4342,10 @@ impl Compiler<'_> {
         for (list, len) in current.outer.iter_mut().chain([&mut current.instrs]).zip(lens) {
             list.truncate(len);
         }
-        (self.instrs, self.outer) = (current.instrs, current.outer);
+        current.syms.layout.truncate(slots);
+        current.syms.origins.truncate(slots);
+        (self.instrs, self.outer, self.syms.layout, self.syms.origins) =
+            (current.instrs, current.outer, current.syms.layout, current.syms.origins);
     }
 
     fn compile_isolated(&mut self, f: impl FnOnce(&mut Self)) -> Vec<Instr> {
@@ -5124,6 +5133,22 @@ mod tests {
         ] {
             assert_eq!(warnings(body), Vec::<String>::new(), "{body}");
         }
+    }
+
+    /// A restore drops the slots made since its snapshot and keeps the ones made before.
+    #[test]
+    fn a_restore_drops_the_slots_made_since_its_snapshot() {
+        let p = code_pipeline("");
+        let mut c = Compiler::new(&p, &ingest_fields(&SourceMeta::KAFKA), None);
+        let kept = c.syms.temp(DataType::Bool, Origin::Temp);
+        let next = c.syms.next_slot();
+        let saved = c.snapshot();
+        c.syms.temp(DataType::Str, Origin::Temp);
+        c.restore(saved);
+        assert_eq!(c.syms.next_slot(), next);
+        assert_eq!(c.syms.origins.next_id(), next);
+        assert_eq!(*c.syms.type_of(kept), DataType::Bool);
+        assert_eq!(c.syms.origins[kept].slot, kept);
     }
 
     /// A slot is offered for reuse only after its last reader has run, and every slot that dies is offered then.
