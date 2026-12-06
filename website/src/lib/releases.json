@@ -295,6 +295,14 @@
         "title": "Sources and destinations",
         "items": [
           {
+            "text": "The source and destination forms mark a value that saving would refuse, beside the field that holds it. Before, only the save refused it, often naming a field that was no longer on screen. The forms also drop a setting that another choice leaves unused.",
+            "prs": [1275]
+          },
+          {
+            "text": "An S3, GCS, Azure Blob or SFTP source drops a leading `/` from `prefix` and `movePrefix`, and makes `movePrefix` end in `/` exactly when `prefix` does. Before, saving refused a leading `/` or endings that did not match.",
+            "prs": [1275]
+          },
+          {
             "text": "An SFTP destination whose write fails partway, such as on a full disk, removes the partial file it was writing. Before, each failed attempt left a hidden file on the server that smeltr never removed. Its name was the file's name with a leading dot and `.tmp` at the end.",
             "prs": [1202]
           },

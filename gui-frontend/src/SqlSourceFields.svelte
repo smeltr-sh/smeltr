@@ -40,14 +40,14 @@
     highlightSql,
     uniqueInResult,
     MODES,
-    positionFor,
+    setPosition,
     roleOf,
     suggestMode,
     switchMode,
     tieBreak,
     type ModeType,
   } from './sql';
-  import { numberOrUnset } from './page';
+  import LimitedInput from './LimitedInput.svelte';
 
   type SqlSource = Extract<SourceDto, { type: 'postgres' | 'mysql' }>;
 
@@ -302,15 +302,10 @@
     <input type="text" bind:value={source.host} placeholder="db.internal" />
   </Field>
   <Field optional field="port" label="port">
-    <input
-      type="number"
-      min="1"
-      max="65535"
-      value={source.port ?? defaultPort}
-      oninput={(e) => {
-        const n = numberOrUnset(e.currentTarget);
-        source.port = n === undefined || n === defaultPort ? undefined : Math.round(n);
-      }}
+    <LimitedInput
+      value={source.port}
+      limit={{ min: 1, max: 65535, default: defaultPort }}
+      onchange={(n) => (source.port = n === defaultPort ? undefined : n)}
     />
   </Field>
 </div>
@@ -508,7 +503,7 @@
                 >
                   <select
                     value={mode.position[0] ?? ''}
-                    onchange={(e) => (mode.position = positionFor(shown, e.currentTarget.value))}
+                    onchange={(e) => setPosition(mode, shown, e.currentTarget.value)}
                   >
                     {#if mode.position[0] === undefined}<option value="">choose a column</option
                       >{/if}
@@ -556,15 +551,10 @@
                       A poll reads only rows at least this far behind the database's clock, so a
                       transaction that commits late is still read.
                     {/snippet}
-                    <input
-                      type="number"
-                      min="0"
-                      value={mode.settleSecs ?? DEFAULT_SETTLE_SECS}
-                      oninput={(e) => {
-                        const n = numberOrUnset(e.currentTarget);
-                        mode.settleSecs =
-                          n === undefined || n === DEFAULT_SETTLE_SECS ? undefined : Math.round(n);
-                      }}
+                    <LimitedInput
+                      value={mode.settleSecs}
+                      limit={{ min: 0, max: 2 ** 32 - 1, default: DEFAULT_SETTLE_SECS }}
+                      onchange={(n) => (mode.settleSecs = n)}
                     />
                   </Field>
                 {/if}
@@ -626,17 +616,10 @@
                 </Field>
               {/if}
               <Field optional field="pollIntervalSecs" label="poll every (seconds)">
-                <input
-                  type="number"
-                  min={LIMITS.pollIntervalSecs.min}
-                  value={source.pollIntervalSecs ?? LIMITS.pollIntervalSecs.default}
-                  oninput={(e) => {
-                    const n = numberOrUnset(e.currentTarget);
-                    source.pollIntervalSecs =
-                      n === undefined || n === LIMITS.pollIntervalSecs.default
-                        ? undefined
-                        : Math.max(LIMITS.pollIntervalSecs.min, Math.round(n));
-                  }}
+                <LimitedInput
+                  value={source.pollIntervalSecs}
+                  limit={LIMITS.pollIntervalSecs}
+                  onchange={(n) => (source.pollIntervalSecs = n)}
                 />
               </Field>
             </div>
@@ -651,15 +634,10 @@
       {#snippet help()}
         The most rows one poll reads by a position, and the most a poll of every row may return.
       {/snippet}
-      <input
-        type="number"
-        min="1"
-        max="100000"
-        value={source.batch ?? 5000}
-        oninput={(e) => {
-          const n = numberOrUnset(e.currentTarget);
-          source.batch = n === undefined || n === 5000 ? undefined : Math.round(n);
-        }}
+      <LimitedInput
+        value={source.batch}
+        limit={LIMITS.sqlBatch}
+        onchange={(n) => (source.batch = n)}
       />
     </Field>
   </Advanced>
