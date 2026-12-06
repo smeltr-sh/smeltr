@@ -226,8 +226,23 @@ pub fn run(
     options: impl IntoIterator<Item = &'static str>,
     seed: impl Fn(u64, &mut Reached) -> Result<(), String> + Sync,
 ) {
+    run_on(
+        std::thread::available_parallelism().map_or(1, usize::from),
+        seeds,
+        options,
+        seed,
+    );
+}
+
+/// [`run`] on `threads` threads: more than the hardware has, for seeds that spend most of their time waiting.
+pub fn run_on(
+    threads: usize,
+    seeds: Range<u64>,
+    options: impl IntoIterator<Item = &'static str>,
+    seed: impl Fn(u64, &mut Reached) -> Result<(), String> + Sync,
+) {
     let mut cov = Coverage::new(options);
-    let reached = fuzz::run_parallel(seeds, |n| {
+    let reached = fuzz::run_parallel_on(threads, seeds, |n| {
         let mut reached = Reached::default();
         seed(n, &mut reached).map(|()| reached)
     });
@@ -394,6 +409,15 @@ pub fn deliver(d: &mut dyn Destination, rows: Vec<OwnedRecord>) -> Result<Vec<Re
     Ok(refused)
 }
 
+/// What [`write_again`] does with a row a completion hands back undelivered for a reason other than a wait.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Undelivered {
+    /// The write fails.
+    Fails,
+    /// The row goes again at once, as egress sends it.
+    GoesAgain,
+}
+
 /// Hands `batches` to `d` one after another, tells it to finish, waits for every one, and answers what each refused,
 /// by batch. Rows the destination answered with a wait go again after that wait, as egress sends them; a batch with any
 /// other row not delivered is an error.
@@ -402,6 +426,17 @@ pub fn write(
     batches: &[Vec<OwnedRecord>],
     deadline: Duration,
 ) -> Result<Vec<Vec<Rejection>>, String> {
+    write_again(d, batches, deadline, Undelivered::Fails).map(|(refused, _)| refused)
+}
+
+/// [`write`], with `undelivered` deciding what a row handed back for a reason other than a wait does. Answers too how
+/// many rows went again.
+pub fn write_again(
+    d: &mut dyn Destination,
+    batches: &[Vec<OwnedRecord>],
+    deadline: Duration,
+    undelivered: Undelivered,
+) -> Result<(Vec<Vec<Rejection>>, usize), String> {
     let mut refused: Vec<Vec<Rejection>> = (0..batches.len()).map(|_| Vec::new()).collect();
     // What each batch handed over is: which of `batches`, and which of its rows.
     let mut pending: HashMap<u64, (usize, Vec<usize>)> = HashMap::new();
@@ -420,6 +455,7 @@ pub fn write(
     d.finish();
     let until = Instant::now() + deadline;
     let mut next = batches.len() as u64;
+    let mut sent_again = 0;
     while !pending.is_empty() {
         for done in d.poll_completions().map_err(|e| format!("not landed: {e}"))? {
             let Some((batch, rows)) = pending.remove(&done.batch) else {
@@ -427,13 +463,15 @@ pub fn write(
             };
             refused[batch].extend(done.rejections.into_iter().map(|r| Rejection { doc: rows[r.doc], ..r }));
             if let Some(u) = done.undelivered {
-                let Some(wait) = u.error.throttled_wait() else {
-                    return Err(format!("not landed: {}", u.error));
-                };
-                std::thread::sleep(wait);
+                match u.error.throttled_wait() {
+                    Some(wait) => std::thread::sleep(wait),
+                    None if undelivered == Undelivered::GoesAgain => {}
+                    None => return Err(format!("not landed: {}", u.error)),
+                }
                 // In the batch's order, as egress sends them: each of the batch's requests named its own.
                 let mut again: Vec<usize> = u.rows.iter().map(|&i| rows[i]).collect();
                 again.sort_unstable();
+                sent_again += again.len();
                 hand_over(d, batches, next, (batch, again), &mut pending, &mut refused)?;
                 next += 1;
             }
@@ -446,7 +484,7 @@ pub fn write(
         }
         std::thread::sleep(Duration::from_millis(2));
     }
-    Ok(refused)
+    Ok((refused, sent_again))
 }
 
 /// Hands `d` the rows `rows` names of one of `batches`, as batch `id`.

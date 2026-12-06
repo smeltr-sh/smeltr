@@ -934,36 +934,7 @@ const WORKERS: usize = 16;
 
 #[test]
 fn kafka_avro_fuzz() {
-    let seeds: Vec<u64> = fuzz::seeds(0..SEEDS).collect();
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let done = smeltr::sync::Mutex::new(BTreeMap::new());
-    std::thread::scope(|scope| {
-        for _ in 0..WORKERS {
-            scope.spawn(|| {
-                while let Some(&n) = seeds.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                    let mut reached = Reached::default();
-                    let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| offline(n, &mut reached)))
-                        .unwrap_or_else(|panic| {
-                            let why = (panic.downcast_ref::<String>().cloned())
-                                .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
-                                .unwrap_or_default();
-                            Err(format!("panicked: {why}"))
-                        });
-                    done.lock().insert(n, (checked, reached));
-                }
-            });
-        }
-    });
-    let mut done = done.into_inner();
-    let mut cov = Coverage::new(OPTIONS.iter().copied());
-    fuzz::run(0..SEEDS, |n| {
-        let (checked, reached) = done.remove(&n).expect("every seed was checked");
-        if checked.is_ok() {
-            reached.credit(&mut cov);
-        }
-        checked
-    });
-    cov.assert_complete();
+    destination::run_on(WORKERS, 0..SEEDS, OPTIONS.iter().copied(), offline);
 }
 
 fn offline(n: u64, cov: &mut Reached) -> Result<(), String> {
