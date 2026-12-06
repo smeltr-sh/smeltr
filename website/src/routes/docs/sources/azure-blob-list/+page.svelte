@@ -121,7 +121,7 @@
     leader keeps it; the next holder fetches the ledger and reads only what is not in it. The next
     holder delivers again what the previous holder delivered after the last progress the leader
     kept. With <code>delete</code> or
-    <code>move</code> the source keeps no progress: the next holder reads what the container still holds,
+    <code>move</code> the source keeps no ledger: the next holder reads what the container still holds,
     so it delivers again a blob delivered but not yet deleted or moved.
   </p>
   <p>

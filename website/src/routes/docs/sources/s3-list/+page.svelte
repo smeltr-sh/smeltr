@@ -97,7 +97,8 @@
       <strong><code>keep</code></strong> leaves it in the bucket and records its key and version in
       a <strong>ledger</strong>. The holder reports the ledger to the leader, and the next holder
       reads only what it does not hold. A key gone from the bucket leaves the ledger. Every listing
-      lists everything under the prefix, and the ledger holds one entry per object there.
+      lists everything under the prefix, and the ledger holds an entry for each object there that
+      the source has read.
     </li>
     <li>
       <strong><code>delete</code></strong> deletes it, and <strong><code>move</code></strong> copies
