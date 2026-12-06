@@ -1032,7 +1032,7 @@ impl IcebergCommitter {
     fn carried(&self, parent: &Snapshot, snapshot_id: i64) -> Result<Vec<ManifestFile>, String> {
         let mut held = self.objects.memory.grant();
         let mut list = manifest::read_manifest_list(&self.get(&parent.manifest_list, &mut held)?)?;
-        held.hold(held.bytes() + size_of_val(list.as_slice()))?;
+        held.resize(held.bytes() + size_of_val(list.as_slice()))?;
         // A list written before format version 2 may lack counts a version 2 list must carry: they are counted from
         // the manifest itself.
         for m in &mut list {
@@ -1085,8 +1085,9 @@ impl IcebergCommitter {
         let (mut entries, mut held) = (Vec::new(), self.objects.memory.grant());
         for &i in group {
             let read = manifest::read_manifest(&self.get(&list[i].manifest_path, &mut held)?, &list[i])?;
-            // Each entry's own size, besides the strings it took from the manifest's bytes, which `held` holds.
-            held.hold(held.bytes() + size_of_val(read.as_slice()))?;
+            // The entries' own size, besides the strings they took from the manifest's bytes, which `held` already
+            // counts.
+            held.resize(held.bytes() + size_of_val(read.as_slice()))?;
             entries.extend(read);
         }
         self.put_manifest(spec, snapshot_id, &manifest::merge(entries, snapshot_id))
@@ -1103,7 +1104,7 @@ impl IcebergCommitter {
         .map_err(|e| format!("writing {key}: {e}"))
     }
 
-    /// The object at `uri`, whole, which `held` counts besides what it held.
+    /// The object at `uri`, whole; its bytes are added to what `held` counts.
     fn get(&self, uri: &str, held: &mut MemoryGrant) -> Result<Vec<u8>, String> {
         let path = self.location.key_of(uri)?;
         let store = self.objects.store.clone();
@@ -1116,8 +1117,8 @@ impl IcebergCommitter {
                 );
                 return Ok::<_, object_store::Error>(Err(too_large));
             }
-            // The size fits: it is at most MAX_METADATA_BYTES.
-            if let Err(why) = held.hold(held.bytes() + got.meta.size as usize) {
+            // `size as usize` is exact: it is at most MAX_METADATA_BYTES.
+            if let Err(why) = held.resize(held.bytes() + got.meta.size as usize) {
                 return Ok(Err(why));
             }
             got.bytes().await.map(Ok)

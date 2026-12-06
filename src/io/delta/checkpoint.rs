@@ -84,7 +84,7 @@ pub(crate) fn write(log: &Log, snapshot: &Snapshot) -> Result<Checkpoint, String
     let (mut touched, mut held, mut at) = (HashMap::new(), log.grant(), 0);
     each_since(log, snapshot, |f, ours| {
         if !ours && touched.insert(f.key.clone(), at).is_none() {
-            held.hold(held.bytes() + f.key.len() + size_of::<(String, usize)>())?;
+            held.resize(held.bytes() + f.key.len() + size_of::<(String, usize)>())?;
         }
         at += 1;
         Ok(())
@@ -221,7 +221,7 @@ impl Out {
             // The writer counts the bytes it wrote; those already in the upload are not asked for again.
             self.upload.write(std::mem::take(self.writer.inner_mut()))?;
         }
-        self.held.hold(self.writer.memory_size() + self.upload.pending())
+        self.held.resize(self.writer.memory_size() + self.upload.pending())
     }
 
     /// Adds a batch of file actions read from a checkpoint or a sidecar, whatever else its `add` and `remove` hold.
@@ -717,14 +717,14 @@ fn for_each_batch(
         let mut batch_held = log.grant();
         for batch in reader {
             let batch = batch.map_err(|e| format!("reading _delta_log/{name}: {e}"))?;
-            batch_held.hold(batch.get_array_memory_size())?;
+            batch_held.resize(batch.get_array_memory_size())?;
             each(batch)?;
         }
     }
     Ok(())
 }
 
-/// The footer of the Parquet file `name`, `size` bytes long, which `held` counts.
+/// The footer of the Parquet file `name`, `size` bytes long; `held` counts its bytes.
 fn footer(log: &Log, name: &str, size: u64, held: &mut MemoryGrant) -> Result<ParquetMetaData, String> {
     let bad = |e: ParquetError| format!("_delta_log/{name} is no Parquet file this writer reads: {e}");
     let mut tail = FOOTER_GUESS.min(size);
@@ -740,7 +740,7 @@ fn footer(log: &Log, name: &str, size: u64, held: &mut MemoryGrant) -> Result<Pa
         };
         match ParquetMetaDataReader::new().parse_and_finish(&fetched) {
             Ok(metadata) => {
-                held.hold(metadata.memory_size())?;
+                held.resize(metadata.memory_size())?;
                 return Ok(metadata);
             }
             Err(ParquetError::NeedMoreData(needed)) if (needed as u64) > tail && (needed as u64) <= size => {
@@ -985,7 +985,7 @@ mod tests {
         (store, log)
     }
 
-    /// The log of the table in `store`, its memory on `memory`.
+    /// The log of the table in `store`, counting what it holds on `memory`.
     fn on(store: &Arc<Aged>, memory: Arc<crate::memory_bank::MemoryAccount>) -> Log {
         Log::new(store.clone(), runtime().unwrap(), Duration::from_secs(5), "t", memory)
     }

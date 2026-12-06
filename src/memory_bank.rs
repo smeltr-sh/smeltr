@@ -346,9 +346,9 @@ impl MemoryGrant {
         })
     }
 
-    /// Holds `bytes` from now on, taking more as [`MemoryGrant::try_add`] does or giving back what it held past them.
-    /// Err says why it cannot take more: its bank has no room now, or never could.
-    pub(crate) fn hold(&mut self, bytes: usize) -> Result<(), String> {
+    /// Sets what it holds to `bytes`: takes more as [`MemoryGrant::try_add`] does, or gives back the excess. Err says
+    /// why it cannot take more: its bank has no room now, or never could.
+    pub(crate) fn resize(&mut self, bytes: usize) -> Result<(), String> {
         let Some(more) = bytes.checked_sub(self.bytes()) else {
             drop(self.split(self.bytes() - bytes));
             return Ok(());
@@ -457,20 +457,20 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn a_grant_holds_what_it_is_told_while_there_is_room() {
+    fn a_grant_resizes_to_what_it_is_told_while_there_is_room() {
         let bank = MemoryBank::new(10);
         let account = bank.open(0);
         let mut grant = account.grant();
-        grant.hold(8).unwrap();
+        grant.resize(8).unwrap();
         assert_eq!((grant.bytes(), account.held()), (8, 8));
-        grant.hold(3).unwrap();
+        grant.resize(3).unwrap();
         assert_eq!((grant.bytes(), account.held()), (3, 3));
         let other = account.try_take(6).unwrap().expect("room for it");
-        assert!(grant.hold(5).is_err(), "no room now");
+        assert!(grant.resize(5).is_err(), "no room now");
         assert_eq!(grant.bytes(), 3, "a refused hold takes nothing");
-        assert!(grant.hold(11).is_err(), "never room");
+        assert!(grant.resize(11).is_err(), "never room");
         drop(other);
-        grant.hold(5).unwrap();
+        grant.resize(5).unwrap();
     }
 
     /// Rule 1: a reserve is its account's alone, and the rest may be borrowed.

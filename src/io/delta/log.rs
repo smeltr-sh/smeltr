@@ -119,8 +119,8 @@ impl Log {
                     got.meta.size
                 ))));
             }
-            // The size fits: it is at most MAX_JSON_BYTES.
-            if let Err(why) = held.hold(got.meta.size as usize) {
+            // `size as usize` is exact: it is at most MAX_JSON_BYTES.
+            if let Err(why) = held.resize(got.meta.size as usize) {
                 return Ok(Some(Err(format!("reading _delta_log/{name}: {why}"))));
             }
             got.bytes().await.map(|b| Some(Ok(b)))
@@ -175,13 +175,13 @@ impl Log {
                     "_delta_log/{name} has a line longer than {MAX_JSON_BYTES} bytes"
                 ));
             }
-            held.hold(line.capacity() + chunk.len()).map_err(reading)?;
+            held.resize(line.capacity() + chunk.len()).map_err(reading)?;
         }
         take(&mut line)?;
         Ok(true)
     }
 
-    /// Byte ranges of `name`, fetched together, held in `held`.
+    /// Byte ranges of `name`, fetched together, their bytes taken of `held`; Err when the account has no room for them.
     pub(crate) fn ranges(
         &self,
         name: &str,
@@ -192,7 +192,7 @@ impl Log {
         let bytes: u64 = ranges.iter().map(|r| r.end - r.start).sum();
         let reading = |e: String| format!("reading _delta_log/{name}: {e}");
         // What does not fit `usize` is more than any account holds.
-        held.hold(usize::try_from(bytes).unwrap_or(usize::MAX))
+        held.resize(usize::try_from(bytes).unwrap_or(usize::MAX))
             .map_err(reading)?;
         wait(&self.runtime, self.stall_after, self.store.get_ranges(&path, ranges)).map_err(|e| reading(e.to_string()))
     }
@@ -574,15 +574,15 @@ pub(crate) struct Checkpoint {
 pub(crate) struct Since {
     /// Every action, with whether this writer's commit made it, unless `spilled`.
     pub(crate) actions: Vec<(FileAction, bool)>,
-    /// Counts `actions`.
+    /// The bytes of `actions`, counted on the destination's account.
     held: MemoryGrant,
-    /// They were more than [`MAX_HELD_BYTES`] or the destination's memory could hold, so they were let go, and the
-    /// next checkpoint reads them from the commits again.
+    /// The actions were more than [`MAX_HELD_BYTES`], or more than the destination's memory could hold, so they were
+    /// let go; the next checkpoint reads them from the commits again.
     pub(crate) spilled: bool,
 }
 
 impl Since {
-    /// None yet, counted on `log`'s account as they come.
+    /// A `Since` with no actions yet; they are counted on `log`'s account as they come.
     pub(crate) fn new(log: &Log) -> Since {
         Since {
             actions: Vec::new(),
@@ -600,13 +600,13 @@ impl Since {
         let each = |a: &FileAction| a.key.len() + a.json.get().len() + size_of::<(FileAction, bool)>();
         let held = self.held.bytes() + actions.iter().map(each).sum::<usize>();
         self.actions.extend(actions.into_iter().map(|a| (a, ours)));
-        if held > MAX_HELD_BYTES || self.held.hold(held).is_err() {
+        if held > MAX_HELD_BYTES || self.held.resize(held).is_err() {
             self.spilled = true;
             self.let_go();
         }
     }
 
-    /// Lets go of what it holds.
+    /// Lets go of the actions and their bytes.
     fn let_go(&mut self) {
         self.actions = Vec::new();
         drop(self.held.split(self.held.bytes()));
@@ -614,7 +614,7 @@ impl Since {
 }
 
 /// Gives `each` every file action since `snapshot`'s checkpoint, in commit order, with whether this writer's commit
-/// made it: from `snapshot.since`, or from the commits read again when it spilled.
+/// made it: from `snapshot.since`, or from the commits read again when `snapshot.since` spilled.
 pub(crate) fn each_since(
     log: &Log,
     snapshot: &Snapshot,
