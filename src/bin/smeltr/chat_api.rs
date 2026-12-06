@@ -422,7 +422,9 @@ async fn end(slot: &Slot, turn: impl Future<Output = Result<Ended, String>>) {
         match outcome {
             Ok(Ok(ended)) => run.ended = Some(ended),
             Ok(Err(e)) => run.error = Some(e),
-            Err(_) => run.error = Some("the leader failed while running the turn; send the message again".to_string()),
+            Err(_) => {
+                run.error = Some("Your agent stopped on an error in the leader. Send your message again.".to_string())
+            }
         }
     }
 }
@@ -997,7 +999,7 @@ mod tests {
         assert!(run.writing.is_empty());
         assert_eq!(
             run.error.as_deref(),
-            Some("the leader failed while running the turn; send the message again")
+            Some("Your agent stopped on an error in the leader. Send your message again.")
         );
     }
 
