@@ -36,9 +36,6 @@
     onchange: (n: Required extends true ? number : number | undefined) => void;
   } = $props();
 
-  // Above this a whole number is no longer held exactly, so it is the most where there is no `max`.
-  const max = $derived(limit.max ?? Number.MAX_SAFE_INTEGER);
-
   const show = (n: number) => (bytes ? exactBytes(n) : String(n));
   /** The number `t` reads as, or `undefined`: a size, or a whole count. */
   const read = (t: string): number | undefined => {
@@ -65,13 +62,13 @@
         ? bytes
           ? 'Not a size. Bytes, or a number with B, KB, MB, GB, TB, KiB, MiB, GiB or TiB. Empty is the default.'
           : 'Not a whole number.'
-        : n < limit.min || n > max
-          ? limit.max === undefined
-            ? n < limit.min
-              ? `At least ${show(limit.min)}.`
-              : 'Too large.'
-            : `From ${show(limit.min)} to ${show(max)}.`
-          : undefined,
+        : limit.max !== undefined && (n < limit.min || n > limit.max)
+          ? `From ${show(limit.min)} to ${show(limit.max)}.`
+          : n < limit.min
+            ? `At least ${show(limit.min)}.`
+            : n > Number.MAX_SAFE_INTEGER
+              ? 'Too large.'
+              : undefined,
   );
 
   const validation = pageValidation();
@@ -84,10 +81,7 @@
   // is never fought.
   $effect(() => {
     const v = held(value);
-    const typed = untrack(() =>
-      garbled ? undefined : text.trim() === '' ? undefined : read(text),
-    );
-    if ((typed ?? limit.default) !== (v ?? limit.default)) {
+    if ((untrack(() => n) ?? limit.default) !== (v ?? limit.default)) {
       garbled = false;
       text = v === undefined ? '' : show(v);
     }
@@ -107,9 +101,10 @@
   oninput={(e) => {
     garbled = e.currentTarget.validity.badInput;
     text = e.currentTarget.value;
-    // A required field never calls `onchange` with `undefined`, as its type says.
     if (n !== undefined || (cleared && !required))
-      onchange((n === limit.default ? undefined : n) as Parameters<typeof onchange>[0]);
+      onchange(
+        (!required && n === limit.default ? undefined : n) as Parameters<typeof onchange>[0],
+      );
   }}
 />
 {#if refusal}

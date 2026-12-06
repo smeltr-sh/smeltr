@@ -559,7 +559,6 @@ export const LIMITS = {
   /** A Pub/Sub/GCS source's `visibilitySecs`: Pub/Sub's ack deadline is at most ten minutes. */
   ackDeadlineSecs: { min: 1, max: 600, default: 60 },
   maxDeliveries: { min: 1, max: 1000, default: 5 },
-  /** The load bounds it only from below. */
   pollIntervalSecs: { min: 1, default: 60 },
   sqlBatch: { min: 1, max: 100_000, default: 5000 },
 } as const;
