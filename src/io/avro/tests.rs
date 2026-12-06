@@ -307,6 +307,36 @@ fn a_payload_that_does_not_read_is_a_row_of_nulls_with_the_reason() {
     assert_eq!(rows(&meta, read)[1], serde_json::json!({}));
 }
 
+/// Refusals are kept up to `MAX_REFUSED`, then forgotten and asked again; schemas are kept, and known for good.
+#[test]
+fn refusals_past_the_most_kept_are_forgotten_and_schemas_kept() {
+    let writers = Writers::default();
+    let schema = SchemaId::new(1);
+    writers.insert(schema, Ok(Arc::new(Parsed::new(r#""long""#, &[]).unwrap())));
+    let refused = |n: u32| SchemaId::new(1_000 + n);
+    let most = u32::try_from(MAX_REFUSED).unwrap();
+    for n in 0..most {
+        writers.insert(refused(n), Err("no such schema".into()));
+    }
+    let mut known = Known::default();
+    let named = |id: SchemaId| frame(id, b"\x02");
+    assert_eq!(known.unasked(&writers, &named(refused(0))), None, "refused, and kept");
+    assert_eq!(known.unasked(&writers, &named(schema)), None);
+    writers.insert(refused(most), Err("no such schema".into()));
+    assert_eq!(
+        known.unasked(&writers, &named(refused(0))),
+        Some(refused(0)),
+        "forgotten, so asked again"
+    );
+    assert_eq!(
+        known.unasked(&writers, &named(refused(most))),
+        None,
+        "the newest is kept"
+    );
+    assert_eq!(known.unasked(&writers, &named(schema)), None, "a schema is kept");
+    assert_eq!(writers.held.read().by_id.len(), 2);
+}
+
 #[test]
 fn a_registry_that_does_not_answer_leaves_the_schema_unasked() {
     let fake = Fake::default();

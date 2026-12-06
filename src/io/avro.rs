@@ -178,9 +178,9 @@ fn fetch_reference(
 }
 
 /// The writers' schemas a registry holds for a source's payloads, by the id each payload is framed with. The source
-/// fills it before a payload naming a new id leaves it, and transform decodes with it. It holds one entry for each
-/// registry schema the source has met, which are few, so it never lets one go: a batch still on its way may name any
-/// of them. A container file's schema is not one of them: it comes with the file's chunks (`RecordChunk::avro_schema`).
+/// fills it before a payload naming a new id leaves it, and transform decodes with it. It keeps every schema, as a
+/// batch on its way may name any, and up to `MAX_REFUSED` refusals (`insert`). A container file's schema is not one of
+/// them: it comes with the file's chunks (`RecordChunk::avro_schema`).
 #[derive(Default)]
 pub struct Writers {
     held: crate::sync::RwLock<Schemas>,
@@ -199,14 +199,13 @@ impl std::fmt::Debug for Writers {
 }
 
 impl Writers {
-    /// Whether schema `id` has an entry: the schema, or why it will never have one.
-    pub(crate) fn knows(&self, id: SchemaId) -> bool {
-        self.held.read().by_id.contains_key(&id)
-    }
-
-    /// Takes `answer` as schema `id`'s.
+    /// Takes `answer` as schema `id`'s. Past `MAX_REFUSED` refusals it forgets them all, so the registry is asked again.
     pub(crate) fn insert(&self, id: SchemaId, answer: Result<Arc<Parsed>, String>) {
-        self.held.write().by_id.insert(id, answer);
+        let mut held = self.held.write();
+        if answer.is_err() && held.by_id.values().filter(|a| a.is_err()).count() >= MAX_REFUSED {
+            held.by_id.retain(|_, a| a.is_ok());
+        }
+        held.by_id.insert(id, answer);
     }
 
     /// The entries of every id in `ids`.
@@ -216,14 +215,17 @@ impl Writers {
     }
 }
 
+/// The most refusals `Writers` keeps, which bounds the memory they take.
+const MAX_REFUSED: usize = 1024;
+
 /// How a source asks for the writers' schemas its payloads name: the registry it asks, and where it keeps each answer.
 pub struct AvroReader {
     registry: Option<Registry>,
     writers: Arc<Writers>,
 }
 
-/// The schema ids a reader of payloads has seen `Writers` hold an entry for: read for every payload, so without the
-/// writers' lock.
+/// The ids of the schemas `Writers` holds, which it never forgets. A reader of payloads reads this for every payload,
+/// so without the writers' lock.
 #[derive(Default)]
 pub(crate) struct Known(std::collections::HashSet<SchemaId>);
 
@@ -235,11 +237,11 @@ impl Known {
         if self.0.contains(&id) {
             return None;
         }
-        if !writers.knows(id) {
-            return Some(id);
+        let held = writers.held.read().by_id.get(&id).map(Result::is_ok);
+        if held == Some(true) {
+            self.0.insert(id);
         }
-        self.0.insert(id);
-        None
+        held.is_none().then_some(id)
     }
 }
 
