@@ -224,6 +224,8 @@ impl Listing {
         })
     }
 
+    /// Reads an object it lists once `ready` says it is ready. Without it, the listing reads one as soon as it lists
+    /// it.
     pub fn when_ready(mut self, ready: ListReady) -> Listing {
         self.ready = ready;
         self

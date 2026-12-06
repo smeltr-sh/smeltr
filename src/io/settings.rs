@@ -1268,7 +1268,7 @@ pub enum ListStart {
 /// When a listing source reads an object it lists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ListReady {
-    /// As soon as a listing shows it: the store shows only whole objects.
+    /// As soon as a listing shows it, where the store or its writer shows only whole objects.
     Immediately,
     /// Once two listings in a row find it unchanged.
     Unchanged,
