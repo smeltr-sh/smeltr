@@ -30,9 +30,9 @@
     and splits it into records.
   </p>
   <p>
-    The source finds files by listing the directory every poll interval. It reads a file once its
-    modification time is at least a poll interval old, since an upload to it may still be under way.
-    Only one worker of each group reads this source at a time.
+    The source finds files by listing the directory every poll interval. It reads a file once two
+    listings in a row find it the same, since an upload to it may still be under way. Only one
+    worker of each group reads this source at a time.
   </p>
 
   <h2 id="example">Example</h2>
@@ -88,8 +88,8 @@
     subdirectory that may hold a path starting with <code>prefix</code>. It reads regular files
     only: it skips a link. A file's version is its size and modification time. The source reads a
     file it finds new or changed once the next listing finds it the same, and reads it again whole
-    if it changes after that. The source does not see a rewrite to the same size within the same
-    second as a change.
+    if it changes after that; <code>readWhen</code> picks another wait. The source does not see a rewrite
+    to the same size within the same second as a change.
   </p>
   <p>
     The source decompresses a gzip, zstd, framed snappy or framed lz4 file first and reads any other
@@ -198,8 +198,9 @@
     </dd>
     <dt><strong>Nothing arrives</strong></dt>
     <dd>
-      The source reads a file only once its modification time is at least a poll interval old, so
-      allow two poll intervals. Check that the file's path under <code>directory</code> starts with
+      Unless <code>readWhen</code> is <code>immediately</code>, the source waits before it reads a
+      file, so allow two poll intervals. Check that the file's path under <code>directory</code>
+      starts with
       <code>prefix</code>, and the worker log for the reason a listing failed. With
       <code>keep</code>, a subdirectory under the prefix that the user may not read fails the whole
       listing; with <code>delete</code> or

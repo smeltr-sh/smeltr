@@ -3127,6 +3127,9 @@ test('A10: an S3 source that lists its bucket is added from its form and saved a
   await dialog.getByRole('textbox', { name: /^prefix/ }).fill('incoming/');
   await dialog.getByRole('combobox', { name: /^after commit/ }).selectOption('move');
   await dialog.getByRole('textbox', { name: /^move prefix/ }).fill('done/');
+  await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
+  await expect(dialog.getByRole('combobox', { name: /^read when/ })).toHaveValue('immediately');
+  await dialog.getByRole('combobox', { name: /^read when/ }).selectOption('settled');
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
   await admin.getByRole('button', { name: 'Save', exact: true }).click();
@@ -3142,6 +3145,7 @@ test('A10: an S3 source that lists its bucket is added from its form and saved a
       prefix: 'incoming/',
       afterCommit: 'move',
       movePrefix: 'done/',
+      readWhen: 'settled',
     },
   ]);
 

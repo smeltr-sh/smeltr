@@ -245,7 +245,7 @@
             "prs": [1326]
           },
           {
-            "text": "Azure Blob Storage and SFTP sources that read by listing no longer hold every new blob or file in memory while they wait to read it. They read one once its modified time is at least a poll interval old. Before, they read one once two listings in a row found it unchanged.",
+            "text": "Amazon S3, Google Cloud Storage, Azure Blob Storage and SFTP sources that read by listing take `readWhen`, which sets when they read what they list: `immediately`, `unchanged` once two listings in a row find it the same, or `settled` once its last-modified time is a poll interval old. Azure Blob Storage and SFTP sources wait for `unchanged` by default, and hold at most 10,000 new blobs or files in memory while they wait.",
             "prs": [1350]
           }
         ]

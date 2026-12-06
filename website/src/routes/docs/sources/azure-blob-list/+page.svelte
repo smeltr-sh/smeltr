@@ -108,10 +108,10 @@
   <h2 id="how-it-works">How it works</h2>
   <p>
     Every <code>pollIntervalSecs</code> it lists the blobs whose names start with
-    <code>prefix</code>. The source reads a blob once its last-modified time is at least a poll
-    interval old, since an append blob grows while something writes it. It reads the blob whole: it
-    decompresses a gzip, zstd, framed snappy or framed lz4 blob first and reads any other as it is.
-    An empty blob holds no record, and the source does not read it.
+    <code>prefix</code>. The source reads a blob once two listings in a row find it the same, since
+    an append blob grows while something writes it; <code>readWhen</code> picks another wait. It reads
+    the blob whole: it decompresses a gzip, zstd, framed snappy or framed lz4 blob first and reads any
+    other as it is. An empty blob holds no record, and the source does not read it.
   </p>
   <p>
     One worker of the group reads it at a time, the one the leader holds it for; the others read
@@ -180,9 +180,10 @@
   <dl>
     <dt><strong>Nothing arrives</strong></dt>
     <dd>
-      The source reads a blob only on the second listing that finds it unchanged, so wait two
-      <code>pollIntervalSecs</code>. Check that its name starts with <code>prefix</code>, which does
-      not start with <code>/</code>, and the worker log for a listing that failed.
+      Unless <code>readWhen</code> is <code>immediately</code>, the source waits before it reads a
+      blob, so wait two <code>pollIntervalSecs</code>. Check that its name starts with
+      <code>prefix</code>, which does not start with <code>/</code>, and the worker log for a
+      listing that failed.
     </dd>
     <dt><strong>The worker column is empty</strong></dt>
     <dd>

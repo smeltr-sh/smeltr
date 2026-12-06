@@ -1,5 +1,5 @@
 /** What a source is, by its type: its name, what the map draws it as, and a new one of it. */
-import type { Framing, FramingSettings, MapSystem, ObjectStore, SourceDto } from './api';
+import type { Framing, FramingSettings, MapSystem, ObjectStore, ReadWhen, SourceDto } from './api';
 import type { CatalogType } from './TypeCatalog.svelte';
 import { SOURCE_KIND, type SourceKind } from './sourceKinds';
 import { SYSTEM_GLYPHS, SYSTEM_LABELS } from './systemGlyphs';
@@ -56,12 +56,16 @@ function isListingType(type: SourceType): type is ListingSource['type'] {
 export function isListing(s: SourceDto): s is ListingSource {
   return isListingType(s.type);
 }
-/** What one listed entry is called, and what holds them, per listing source. */
-export const LISTED: Record<ListingSource['type'], { noun: string; within: string }> = {
-  s3List: { noun: 'object', within: 'bucket' },
-  gcsList: { noun: 'object', within: 'bucket' },
-  azureBlobList: { noun: 'blob', within: 'container' },
-  sftp: { noun: 'file', within: 'directory' },
+/** What one listed entry is called, what holds them, and when the kind reads what it lists by default, per listing
+ * source. */
+export const LISTED: Record<
+  ListingSource['type'],
+  { noun: string; within: string; readWhen: ReadWhen }
+> = {
+  s3List: { noun: 'object', within: 'bucket', readWhen: 'immediately' },
+  gcsList: { noun: 'object', within: 'bucket', readWhen: 'immediately' },
+  azureBlobList: { noun: 'blob', within: 'container', readWhen: 'unchanged' },
+  sftp: { noun: 'file', within: 'directory', readWhen: 'unchanged' },
 };
 /** A listing source is named for the store and that it lists it, as the queue source on the same store is named
  * for its queue. SFTP has only the one way in, so its name is enough. */

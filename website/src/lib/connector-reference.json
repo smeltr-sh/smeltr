@@ -1016,6 +1016,27 @@
             "what": "Seconds from the start of one listing to the start of the next. At least 1."
           },
           {
+            "name": "readWhen",
+            "type": "string",
+            "absent": "`immediately`",
+            "examples": ["settled"],
+            "what": "When it reads an object it lists. Read while still being written, an object is read only in part.",
+            "values": [
+              {
+                "value": "immediately",
+                "what": "Reads it at once. For a writer that uploads whole objects or renames them into place."
+              },
+              {
+                "value": "unchanged",
+                "what": "Reads it once two listings in a row find it the same."
+              },
+              {
+                "value": "settled",
+                "what": "Reads it once its last-modified time is a poll interval old."
+              }
+            ]
+          },
+          {
             "name": "region",
             "type": "string",
             "absent": "the host's",
@@ -1147,6 +1168,7 @@
             "settings": [
               "start",
               "pollIntervalSecs",
+              "readWhen",
               "region",
               "endpoint",
               "roleArn",
@@ -1329,6 +1351,27 @@
             "what": "Seconds from the start of one listing to the start of the next. At least 1."
           },
           {
+            "name": "readWhen",
+            "type": "string",
+            "absent": "`immediately`",
+            "examples": ["settled"],
+            "what": "When it reads an object it lists. Read while still being written, an object is read only in part.",
+            "values": [
+              {
+                "value": "immediately",
+                "what": "Reads it at once. For a writer that uploads whole objects or renames them into place."
+              },
+              {
+                "value": "unchanged",
+                "what": "Reads it once two listings in a row find it the same."
+              },
+              {
+                "value": "settled",
+                "what": "Reads it once its last-modified time is a poll interval old."
+              }
+            ]
+          },
+          {
             "name": "endpoint",
             "type": "string",
             "absent": "the key's own cloud",
@@ -1417,14 +1460,14 @@
           },
           {
             "section": "Advanced",
-            "settings": ["start", "pollIntervalSecs", "endpoint", "encoding"]
+            "settings": ["start", "pollIntervalSecs", "readWhen", "endpoint", "encoding"]
           }
         ]
       },
       {
         "type": "azureBlobList",
         "name": "Azure Blob Storage",
-        "summary": "Reads each blob under a prefix of one container, found by listing it, split into records. A blob is read once its last-modified time is at least a poll interval old, since an append blob grows. One that changes after it is read is read again, whole. One worker reads it. Use Azure Blob via Storage queue when the account can notify; otherwise delete or move each blob once it is delivered.",
+        "summary": "Reads each blob under a prefix of one container, found by listing it, split into records. A blob is read once two listings in a row find it the same, since an append blob grows; `readWhen` picks another wait. One that changes after it is read is read again, whole. One worker reads it. Use Azure Blob via Storage queue when the account can notify; otherwise delete or move each blob once it is delivered.",
         "settings": [
           {
             "name": "container",
@@ -1647,6 +1690,27 @@
             "what": "Seconds from the start of one listing to the start of the next. At least 1."
           },
           {
+            "name": "readWhen",
+            "type": "string",
+            "absent": "`unchanged`",
+            "examples": ["settled"],
+            "what": "When it reads a blob it lists. Read while still being written, a blob is read only in part.",
+            "values": [
+              {
+                "value": "immediately",
+                "what": "Reads it at once. For a writer that uploads whole blobs or renames them into place."
+              },
+              {
+                "value": "unchanged",
+                "what": "Reads it once two listings in a row find it the same."
+              },
+              {
+                "value": "settled",
+                "what": "Reads it once its last-modified time is a poll interval old."
+              }
+            ]
+          },
+          {
             "name": "endpoint",
             "type": "string",
             "absent": "the account's, in Azure's public cloud",
@@ -1751,14 +1815,21 @@
           },
           {
             "section": "Advanced",
-            "settings": ["start", "pollIntervalSecs", "endpoint", "authEndpoint", "encoding"]
+            "settings": [
+              "start",
+              "pollIntervalSecs",
+              "readWhen",
+              "endpoint",
+              "authEndpoint",
+              "encoding"
+            ]
           }
         ]
       },
       {
         "type": "sftp",
         "name": "SFTP",
-        "summary": "Reads each file under a prefix of one directory on an SFTP server, its subdirectories included, found by listing it, split into records. A file is read once its modification time is at least a poll interval old, since an upload may be under way. One that changes after it is read is read again, whole. One worker reads it. A record's `__source.bucket` is the directory and its `__source.key` the file's path under it.",
+        "summary": "Reads each file under a prefix of one directory on an SFTP server, its subdirectories included, found by listing it, split into records. A file is read once two listings in a row find it the same, since an upload may be under way; `readWhen` picks another wait. One that changes after it is read is read again, whole. One worker reads it. A record's `__source.bucket` is the directory and its `__source.key` the file's path under it.",
         "settings": [
           {
             "name": "host",
@@ -1948,6 +2019,27 @@
             "what": "Seconds from the start of one listing to the start of the next. At least 1."
           },
           {
+            "name": "readWhen",
+            "type": "string",
+            "absent": "`unchanged`",
+            "examples": ["settled"],
+            "what": "When it reads a file it lists. Read while still being written, a file is read only in part.",
+            "values": [
+              {
+                "value": "immediately",
+                "what": "Reads it at once. For a writer that uploads whole files or renames them into place."
+              },
+              {
+                "value": "unchanged",
+                "what": "Reads it once two listings in a row find it the same."
+              },
+              {
+                "value": "settled",
+                "what": "Reads it once its last-modified time is a poll interval old."
+              }
+            ]
+          },
+          {
             "name": "encoding",
             "type": "string",
             "default": "auto",
@@ -2031,7 +2123,7 @@
           },
           {
             "section": "Advanced",
-            "settings": ["start", "pollIntervalSecs", "encoding"]
+            "settings": ["start", "pollIntervalSecs", "readWhen", "encoding"]
           }
         ]
       },

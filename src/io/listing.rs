@@ -89,7 +89,7 @@ struct State {
     stopping: bool,
     /// For [`ListReady::Unchanged`], what each key held at the last listing that found it new or changed, and that
     /// listing's number; at most [`UNCHANGED_WAITING`] keys.
-    unsteady: HashMap<String, (String, u64)>,
+    waiting: HashMap<String, (String, u64)>,
     /// The pages of the listing under way, or `None` when none is.
     pages: Option<BoxStream<'static, object_store::Result<ObjectMeta>>>,
     /// The number of the last listing started.
@@ -384,7 +384,7 @@ impl Listing {
         .expect("two strings serialize");
         // An empty object holds no record, and a folder marker (`logs/`) is listed as a key with its `/` gone, which
         // no GET finds. Neither is read; delete and move still take an empty object, so the bucket drains, once it is
-        // steady where the listing waits for that: a file just created is empty until it is written.
+        // ready to read: a file just created is empty until it is written.
         if meta.size == 0 {
             let mut state = self.state();
             if self.after_commit != AfterCommit::Keep && self.ready(&mut state, generation, meta, &entry) {
@@ -423,15 +423,15 @@ impl Listing {
         });
     }
 
-    /// Whether `meta`, listed as `entry`, is ready to read by [`Listing::ready`].
+    /// Whether `meta`, listed as `entry`, is ready to read by this listing's [`ListReady`].
     fn ready(&self, state: &mut State, generation: u64, meta: &ObjectMeta, entry: &str) -> bool {
         let key = meta.location.as_ref();
         match self.ready {
             ListReady::Immediately => true,
             ListReady::Settled => SystemTime::from(meta.last_modified) + self.poll_interval <= SystemTime::now(),
-            ListReady::Unchanged => match state.unsteady.get_mut(key) {
+            ListReady::Unchanged => match state.waiting.get_mut(key) {
                 Some((seen, _)) if seen == entry => {
-                    state.unsteady.remove(key);
+                    state.waiting.remove(key);
                     true
                 }
                 Some(seen) => {
@@ -440,8 +440,8 @@ impl Listing {
                 }
                 // A key over the limit is recorded by a later listing, once those waiting are read.
                 None => {
-                    if state.unsteady.len() < UNCHANGED_WAITING {
-                        state.unsteady.insert(key.to_string(), (entry.to_string(), generation));
+                    if state.waiting.len() < UNCHANGED_WAITING {
+                        state.waiting.insert(key.to_string(), (entry.to_string(), generation));
                     }
                     false
                 }
@@ -469,7 +469,7 @@ impl Listing {
         }
         // A listing that started after a delete no longer sees what it deleted.
         state.committed.retain(|_, c| c.generation >= generation);
-        state.unsteady.retain(|_, (_, seen)| *seen == generation);
+        state.waiting.retain(|_, (_, seen)| *seen == generation);
         state.unreadable.retain(|_, r| r.generation == generation);
         // One lapsed and gone is never offered again.
         state
@@ -1285,7 +1285,7 @@ mod tests {
         s.put("a", "12");
         assert!(receive(&listing).is_empty(), "changed since");
         assert_eq!(receive(&listing), ["a"], "the same twice");
-        assert!(listing.state().unsteady.is_empty(), "no longer waiting");
+        assert!(listing.state().waiting.is_empty(), "no longer waiting");
     }
 
     #[test]
@@ -1313,10 +1313,10 @@ mod tests {
             .when_ready(ListReady::Unchanged);
         let read = |listing: &Listing| listing.receive(usize::MAX, Duration::ZERO, HOUR).unwrap().len();
         assert_eq!(read(&listing), 0, "seen once");
-        assert_eq!(listing.state().unsteady.len(), UNCHANGED_WAITING);
+        assert_eq!(listing.state().waiting.len(), UNCHANGED_WAITING);
         assert_eq!(read(&listing), UNCHANGED_WAITING, "those waiting, the same twice");
         assert_eq!(
-            listing.state().unsteady.len(),
+            listing.state().waiting.len(),
             1,
             "the one over the limit, recorded once room was made"
         );
