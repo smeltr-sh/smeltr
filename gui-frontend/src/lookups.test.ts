@@ -52,7 +52,8 @@ it('finds lookup steps that read a table, inside if branches too, by pipeline na
     table,
     input: 'ip',
     keyColumn: 'net',
-    outputs: [{ source: 'asn', field: 'geo.asn' }],
+    into: 'geo',
+    outputs: ['asn'],
   });
   const pipelines = [
     {

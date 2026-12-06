@@ -97,6 +97,10 @@
           {
             "text": "Scripts that cut over, abandon or move the cutover of an authority rotation through the leader's API: a request without `incoming` is refused, with 415 when it has no body and 422 when its body lacks `incoming`. Send `incoming`, the open rotation's incoming fingerprint, as `/api/settings/tls` shows it. A request that names a rotation that is no longer open is refused with 409.",
             "prs": [1216]
+          },
+          {
+            "text": "Lookup steps: a step saved before this release becomes a Code step that does what it did. Its outputs are text unless it gave them a type. In a Code step, a `lookup` output whose column the table gives no type is now a `variant`; convert it where your code needs text.",
+            "prs": []
           }
         ]
       },
@@ -138,6 +142,10 @@
           {
             "text": "A lookup step on an MMDB table lets you pick each output's path from a list of the paths the file holds. Before, you typed it.",
             "prs": [1182]
+          },
+          {
+            "text": "Lookup steps: tick the values to write in a tree of the table's fields, and choose the object they are written into. Each lookup table gives its columns their types, in a type row on Rows, or on an MMDB table's Fields. A Rename or Eval step renames an output or gives it a value on a miss.",
+            "prs": []
           }
         ]
       },

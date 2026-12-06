@@ -1,6 +1,15 @@
 // A lookup table's rows as the editor holds them: a CSV file read into a grid and written back,
 // what each column holds, and which pipeline steps read a table.
 
+import {
+  dataTypeDto,
+  dtoToDataType,
+  shownInto,
+  typeKey,
+  withTypeKey,
+  type TypeKey,
+} from './pipeline';
+
 /** Records of `text`, split on `delimiter` with RFC 4180 quoting: a quoted field may hold the
  * delimiter, a line break, or a doubled `""` for one quote; a record ends at LF or CRLF. A
  * blank line is skipped rather than read as a record, as the leader's own loader does. */
@@ -69,12 +78,29 @@ export function stepsReading(pipelines: { name: string; steps: unknown[] }[], id
         visit(pipeline, s.then);
         visit(pipeline, s.else);
       } else if (s?.type === 'lookup' && s.table === id) {
-        const outputs = (Array.isArray(s.outputs) ? s.outputs : []) as Record<string, unknown>[];
-        const reads = outputs.map((o) => `${o.source} → ${o.field}`).join(', ');
+        const outputs = (Array.isArray(s.outputs) ? s.outputs : []) as string[];
+        const into = typeof s.into === 'string' ? shownInto(s.into) : null;
+        const reads = outputs.map((o) => `${o} → ${into ? `${into}.${o}` : o}`).join(', ');
         found.push([`${pipeline} › ${s.id}`, String(s.input), String(s.keyColumn ?? ''), reads]);
       }
     }
   };
   for (const p of pipelines) visit(p.name, p.steps);
   return found;
+}
+
+type Typed = { name: string; type: unknown }[];
+
+/** The type `fields`, a table's own, gives `name`: `variant` where they name none. */
+export function typeOf(fields: Typed | undefined, name: string): TypeKey {
+  const field = fields?.find((f) => f.name === name);
+  return field ? typeKey(dtoToDataType(field.type, name)) : 'variant';
+}
+
+/** `fields` with `name` typed `key`. A `variant` is the type of a name `fields` leaves out, so it is left out. */
+export function typed(fields: Typed | undefined, name: string, key: TypeKey): Typed {
+  const rest = (fields ?? []).filter((f) => f.name !== name);
+  return key === 'variant'
+    ? rest
+    : [...rest, { name, type: dataTypeDto(withTypeKey({ kind: 'named', name: 'str' }, key)) }];
 }

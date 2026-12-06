@@ -2,6 +2,8 @@
 //! compiles the statements under the step's guard. A parser's or a lookup's fields are declared only where the name
 //! does not already hold their type, so two filtered parsers may name one field (`Held`).
 
+use std::borrow::Cow;
+
 use crate::core::column::DataType;
 use crate::expr::ast::{Expr, ExprKind, Span, Stmt, Value};
 use crate::expr::parse::{declared, move_stmts};
@@ -257,14 +259,13 @@ pub(crate) fn lookup(step: &LookupStep, outputs: &[LookupOutput], held: impl Fn(
         Multiplicity::First => options.push(("first", boolean(true))),
         Multiplicity::All => options.push(("all", boolean(true))),
     }
-    let fields = outputs
-        .iter()
-        .map(|o| {
-            let default = o.default.as_deref().map_or(null(), string);
-            (o.field.as_str(), array(vec![string(&o.source), default]))
-        })
-        .collect();
-    options.push(("fields", object(fields)));
+    let mut fields = object(Vec::new());
+    for o in outputs {
+        let default = o.default.as_deref().map_or(null(), string);
+        let keys: Vec<_> = tree::segments(&o.field).collect();
+        put(&mut fields, &keys, array(vec![string(&o.source), default]));
+    }
+    options.push(("fields", fields));
     let parse = call("lookup", vec![string(table), field(input), object(options)]);
     let all = *multiplicity == Multiplicity::All;
     let typed = outputs.iter().map(|o| {
@@ -481,6 +482,25 @@ fn with_entry(mut options: Expr, key: &str, value: Expr) -> Expr {
         entries.push((Some(key.to_string()), value));
     }
     options
+}
+
+/// `value` at `keys` in the object `into`, inside an object at each key before the last, as `lookup` reads `fields`.
+fn put(into: &mut Expr, keys: &[Cow<str>], value: Expr) {
+    let (ExprKind::Object(entries), Some((key, below))) = (&mut into.kind, keys.split_first()) else {
+        return;
+    };
+    if below.is_empty() {
+        entries.push((Some(key.to_string()), value));
+        return;
+    }
+    let at = entries
+        .iter()
+        .position(|(k, v)| k.as_deref() == Some(key) && matches!(v.kind, ExprKind::Object(_)))
+        .unwrap_or_else(|| {
+            entries.push((Some(key.to_string()), object(Vec::new())));
+            entries.len() - 1
+        });
+    put(&mut entries[at].1, below, value);
 }
 
 fn object(entries: Vec<(&str, Expr)>) -> Expr {

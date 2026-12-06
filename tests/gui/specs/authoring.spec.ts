@@ -2708,8 +2708,8 @@ test('A8: a route sends its unparseable rows where the analyst says, and the pre
   );
 });
 
-/** A pipeline that parses `store` and looks it up in `table` by `keyColumn`, writing `valueColumn` as `region`, and
- * a sample of three stores. */
+/** A pipeline that parses `store` and looks it up in `table` by `keyColumn`, writing `valueColumn` under `region`,
+ * and a sample of three stores. */
 async function storesPipeline(api: Api, table: string, keyColumn: string, valueColumn: string) {
   await api.put(`/api/areas/shared/pipelines/stores${ON}`, {
     id: 'stores',
@@ -2730,7 +2730,8 @@ async function storesPipeline(api: Api, table: string, keyColumn: string, valueC
         matchKind: 'exact',
         multiplicity: 'first',
         keyColumn,
-        outputs: [{ source: valueColumn, field: 'region' }],
+        into: 'region',
+        outputs: [valueColumn],
       },
     ],
   });
@@ -2904,7 +2905,8 @@ test('A9: an uploaded CSV lookup table enriches the records of a pipeline that n
         matchKind: 'exact',
         multiplicity: 'first',
         keyColumn: 'store',
-        outputs: [{ source: 'region', field: 'region' }],
+        into: 'region',
+        outputs: ['region'],
       },
     ],
   });
@@ -2923,9 +2925,9 @@ async function openLookupStep(page: Page) {
   await card.locator(':scope > .card-head > .expander').click({ position: { x: 8, y: 8 } });
 }
 
-// A9, reference data. An MMDB lookup's outputs pick from the paths the file's records hold, and one the file does
-// not hold says so.
-test('A9: an MMDB lookup output picks its path from the paths the file holds', async ({
+// A9, reference data. An MMDB lookup's outputs are ticked in a tree of the paths the file's records hold, and one
+// the file does not hold says so.
+test('A9: an MMDB lookup ticks its outputs in the paths the file holds', async ({
   admin,
   leader,
   api,
@@ -2940,8 +2942,13 @@ test('A9: an MMDB lookup output picks its path from the paths the file holds', a
   await admin.getByRole('tab', { name: 'File' }).click();
   await admin.getByLabel(/^MMDB file/).setInputFiles(MMDB_FIXTURE);
   await expect(admin.getByText('already committed to the branch')).toBeVisible();
+  // The table types a path its records hold.
+  await admin.getByRole('tab', { name: 'Fields' }).click();
+  await admin.getByRole('combobox', { name: 'country.iso_code type' }).selectOption('str');
   await admin.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  const saved = await api.get(`/api/areas/shared${ON}`);
+  expect(saved.config.lookupTables[0].fields).toEqual([{ name: 'country.iso_code', type: 'str' }]);
 
   await api.put(`/api/areas/shared/pipelines/geoip${ON}`, {
     id: 'geoip',
@@ -2962,10 +2969,8 @@ test('A9: an MMDB lookup output picks its path from the paths the file holds', a
         matchKind: 'cidr',
         multiplicity: 'best',
         keyColumn: '',
-        outputs: [
-          { source: 'country.iso_code', field: 'country' },
-          { source: 'country.nosuch', field: 'other' },
-        ],
+        into: 'geo',
+        outputs: ['country.iso_code', 'country.nosuch'],
       },
     ],
   });
@@ -2976,30 +2981,29 @@ test('A9: an MMDB lookup output picks its path from the paths the file holds', a
   });
   await goto(admin, leader, '#/build/pipelines/geoip/for/geo-sample');
   await openLookupStep(admin);
-  const paths = admin.getByRole('combobox', { name: 'path' });
-  await expect(paths.first()).toHaveValue('country.iso_code');
-  // Every path the fixture's records give a value at.
-  await expect(paths.first().getByRole('option')).toHaveText([
-    '(choose a path)',
-    'city.names.en',
-    'country.iso_code',
-    'country.names.en',
-  ]);
+  // Every path the fixture's records give a value at, and the one the file does not hold.
+  for (const path of ['city.names.en', 'country.iso_code', 'country.names.en', 'country.nosuch'])
+    await expect(admin.getByRole('checkbox', { name: path, exact: true })).toBeVisible();
   await expect(
-    paths.nth(1).getByRole('option', { name: 'country.nosuch (not in this file!)' }),
-  ).toHaveCount(1);
+    admin.getByRole('checkbox', { name: 'country.iso_code', exact: true }),
+  ).toBeChecked();
+  await expect(admin.getByRole('checkbox', { name: 'country', exact: true })).not.toBeChecked();
+  await expect(admin.getByText('(not in this file!)')).toBeVisible();
+  await expect(admin.getByText('→ geo.country.iso_code', { exact: true })).toBeVisible();
 
   const row = admin
     .getByRole('table')
-    .filter({ hasText: 'country' })
+    .filter({ hasText: 'geo' })
     .last()
     .getByRole('row', { name: /^row 0 / });
   await expect(row).toContainText('US', { timeout: 15_000 });
-  await expect(row).not.toContainText(/US.*US/);
-  // `other` now reads the country's code too.
-  await paths.nth(1).selectOption('country.iso_code');
-  await expect(row).toContainText(/US.*US/, { timeout: 15_000 });
-  await expect(paths.nth(1).getByRole('option', { name: /not in this file/ })).toHaveCount(0);
+  await expect(row).not.toContainText('United States');
+  // Ticking the country ticks each value under it.
+  await admin.getByRole('checkbox', { name: 'country', exact: true }).check();
+  await expect(
+    admin.getByRole('checkbox', { name: 'country.names.en', exact: true }),
+  ).toBeChecked();
+  await expect(row).toContainText('United States', { timeout: 15_000 });
 });
 
 // A10, sources and destinations from a form.

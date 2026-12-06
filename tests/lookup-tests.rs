@@ -303,6 +303,32 @@ fn a_lookup_step_writes_under_a_closed_object() {
     std::fs::remove_file(path).unwrap();
 }
 
+/// A Lookup step writes an MMDB path at that path under `into`, each key an object.
+#[test]
+fn a_lookup_step_writes_an_mmdb_path_nested() {
+    let lookup = func(
+        1,
+        FunctionKind::Lookup(LookupStep {
+            input: "ip".into(),
+            into: "geo".into(),
+            table: "geo".into(),
+            match_kind: MatchKind::Cidr,
+            multiplicity: Multiplicity::Best,
+            key_column: String::new(),
+            outputs: vec!["city.names.en".into()],
+        }),
+    );
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/lookup/test-data/test-city.mmdb");
+    let plan = compile_ok_with(vec![code(0, r#"ip = "10.1.5.5";"#), lookup], &[("geo", mmdb(path))]);
+    let mut env = Env::new();
+    let mut b = Batch::new(&plan.slot_layout, 1, 0);
+    seed_raw_empty(&mut env, &mut b, 1);
+
+    let rows = env.run_json(&plan, &mut b);
+    assert_eq!(rows[0]["geo"]["city"]["names"]["en"], "Springfield", "{}", rows[0]);
+    b.reclaim(&mut env.pool);
+}
+
 #[test]
 fn a_missing_lookup_file_is_a_compile_error() {
     let errs = compile_err_with(

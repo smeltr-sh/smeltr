@@ -41,6 +41,7 @@
   import { stepMoves } from './stepMoves.svelte';
   import FieldRow from './FieldRow.svelte';
   import RemoveFields from './RemoveFields.svelte';
+  import LookupOutputs from './LookupOutputs.svelte';
   import TypePicker from './TypePicker.svelte';
   import DatetimeFormat from './DatetimeFormat.svelte';
   import {
@@ -53,19 +54,14 @@
     MULTIPLICITY_LABELS,
     type Step,
     type FieldSpec,
-    type LookupOutput,
-    type LookupOutputType,
     type PreviewError,
-    STR_OUTPUT,
     SPLIT_DOTS_DEFAULT,
     PARSER_FORMAT_NAMES,
     splitsDots,
     setSplitDots,
     declaredTypeGroups,
     isDeclared,
-    lookupTypeGroups,
     typeKey,
-    withTypeKey,
     OBJECT_FIELD_TYPE_GROUPS,
     dtoToDataType,
     declaredPath,
@@ -251,39 +247,6 @@
     const t = tableOf(tableId);
     if (t?.type === 'inline') return t.headers;
     return t && fileColumns?.table === t ? fileColumns.columns : null;
-  }
-
-  /** The table's columns with the key column first, where the grid tags it "key", then each output's column that
-   * the file does not have, which the grid marks "(not in this file!)". */
-  function gridColumns(
-    columns: string[],
-    keyColumn: string,
-    outputs: { source: string }[],
-  ): string[] {
-    const missing = outputs.map((o) => o.source).filter((h) => h !== '' && !columns.includes(h));
-    const ordered = columns.includes(keyColumn)
-      ? [keyColumn, ...columns.filter((h) => h !== keyColumn)]
-      : columns;
-    return [...ordered, ...new Set(missing)];
-  }
-
-  /** A lookup output as `key` types it. */
-  function outputTyped(ty: LookupOutputType, key: TypeKey): LookupOutputType {
-    // The picker offers a lookup output only what `lookupTypeGroups` lists, each one value.
-    return withTypeKey(ty, key) as LookupOutputType;
-  }
-
-  /** A known column's row in the grid: `skip` leaves it out of the outputs, any type puts it in. */
-  function setColumnType(outputs: LookupOutput[], column: string, key: TypeKey) {
-    const i = outputs.findIndex((o) => o.source === column);
-    if (key === 'skip') {
-      if (i !== -1) outputs.splice(i, 1);
-    } else if (i === -1) {
-      const ty = outputTyped({ ...STR_OUTPUT }, key);
-      outputs.push({ source: column, field: column, default: '', ty });
-    } else {
-      outputs[i].ty = outputTyped(outputs[i].ty, key);
-    }
   }
 
   // The More menu, which holds the controls a narrow head folds away.
@@ -1407,161 +1370,21 @@
               {/if}
             {/if}
 
-            {#if columns && !isMmdb}
-              <div class="rows">
-                <div class="rows-label">
-                  <span class="field-name"
-                    >enrichment columns
-                    <Help label="enrichment columns">
-                      On a match, each column not typed <em>skip</em> is written onto the row as its output
-                      field. On a miss, the field gets its default on miss; a blank default is null.
-                    </Help></span
-                  >
-                </div>
-                <div class="output-header">
-                  <span>column</span>
-                  <span>output field</span>
-                  <span>type</span>
-                  <span>default on miss</span>
-                </div>
-                {#each gridColumns(columns, step.keyColumn, step.outputs) as h, ci (ci)}
-                  {@const existing = step.outputs.find((o) => o.source === h)}
-                  {@const isKey = h === step.keyColumn}
-                  {@const missing = !columns.includes(h)}
-                  <div class="output-row" class:skipped={!existing}>
-                    <span class="output-col-name" class:field-error={missing}
-                      >{h}{#if missing}&nbsp;(not in this file!){/if}{#if isKey}<span
-                          class="key-tag uppercase-label">key</span
-                        >{/if}</span
-                    >
-                    {#if existing}
-                      <Locked>
-                        <ValidatedField
-                          placeholder="output field name"
-                          schemaPaths
-                          bind:value={existing.field}
-                          errors={stepErrorMessages}
-                          warnings={stepWarningMessages}
-                        />
-                      </Locked>
-                    {:else}
-                      <input type="text" placeholder={h} disabled />
-                    {/if}
-                    <TypePicker
-                      value={existing ? typeKey(existing.ty) : 'skip'}
-                      groups={lookupTypeGroups(true)}
-                      disabled={readOnly}
-                      ariaLabel={`${h} type`}
-                      onpick={(key) => setColumnType(step.outputs, h, key)}
-                    />
-                    {#if existing && !isKey}
-                      <input
-                        disabled={readOnly}
-                        type="text"
-                        placeholder="null"
-                        bind:value={existing.default}
-                      />
-                    {:else}
-                      <span></span>
-                    {/if}
-                    {#if existing && existing.ty.kind === 'datetime'}
-                      {@const dt = existing.ty}
-                      <div class="fmt-row">
-                        <DatetimeFormat bind:format={dt.format} disabled={readOnly} />
-                      </div>
-                    {/if}
-                  </div>
-                {/each}
-              </div>
-            {:else}
-              <div class="rows">
-                <div class="rows-label">
-                  <span class="field-name"
-                    >outputs
-                    <Help label="outputs">
-                      {#if isMmdb}
-                        On a match, each dotted path into the MMDB record, such as
-                        <code>country.iso_code</code>, is written onto the row as its output field.
-                      {:else}
-                        On a match, each table column is written onto the row as its output field.
-                      {/if}
-                      On a miss, the field gets its default; a blank default is null.
-                    </Help></span
-                  >
-                </div>
-                {#each step.outputs as o, i}
-                  <div class="row-pair">
-                    {#if columns}
-                      <select
-                        disabled={readOnly}
-                        aria-label="path"
-                        class:field-error={o.source !== '' && !columns.includes(o.source)}
-                        bind:value={step.outputs[i].source}
-                      >
-                        <option value="">(choose a path)</option>
-                        {#if o.source !== '' && !columns.includes(o.source)}
-                          <option value={o.source}>{o.source} (not in this file!)</option>
-                        {/if}
-                        {#each columns as p (p)}
-                          <option value={p}>{p}</option>
-                        {/each}
-                      </select>
-                    {:else}
-                      <input
-                        disabled={readOnly}
-                        type="text"
-                        placeholder={isMmdb ? 'country.iso_code' : 'column name'}
-                        bind:value={step.outputs[i].source}
-                      />
-                    {/if}
-                    <span class="eq">→︎</span>
-                    <Locked>
-                      <ValidatedField
-                        placeholder="field name"
-                        bind:value={step.outputs[i].field}
-                        errors={stepErrorMessages}
-                        warnings={stepWarningMessages}
-                      />
-                    </Locked>
-                    <TypePicker
-                      value={typeKey(o.ty)}
-                      groups={lookupTypeGroups(false)}
-                      disabled={readOnly}
-                      ariaLabel={`${o.field || 'output'} type`}
-                      onpick={(key) => (o.ty = outputTyped(o.ty, key))}
-                    />
-                    <input
-                      disabled={readOnly}
-                      type="text"
-                      placeholder="default on miss (blank = null)"
-                      bind:value={step.outputs[i].default}
-                    />
-                    {#if !readOnly}
-                      <CrossButton
-                        removes
-                        label="Remove output"
-                        onclick={() => step.outputs.splice(i, 1)}
-                      />
-                    {/if}
-                  </div>
-                  {#if o.ty.kind === 'datetime'}
-                    {@const dt = o.ty}
-                    <div class="fmt-row">
-                      <DatetimeFormat bind:format={dt.format} disabled={readOnly} />
-                    </div>
-                  {/if}
-                {/each}
-                {#if !readOnly}
-                  <button
-                    type="button"
-                    class="add-small"
-                    onclick={() =>
-                      step.outputs.push({ source: '', field: '', default: '', ty: STR_OUTPUT })}
-                    >+ output</button
-                  >
-                {/if}
-              </div>
-            {/if}
+            <Field label="write into">
+              {#snippet help()}
+                Where ticked values are written: inside this object, each at its path in the file.
+                With
+                <code>maxmind</code>, <code>city.names.en</code> becomes
+                <code>maxmind.city.names.en</code>. Blank, or <code>$</code>, writes them at the top
+                of the record.
+              {/snippet}
+              <ValidatedField
+                bind:value={step.into}
+                errors={stepErrorMessages}
+                warnings={stepWarningMessages}
+              />
+            </Field>
+            <LookupOutputs {step} {columns} table={tableOf(step.table)} {readOnly} />
           {:else if step.type === 'call'}
             <Field
               label="pipeline to inline here"
@@ -2048,53 +1871,6 @@
     flex-direction: column;
     gap: 0.3rem;
     padding: 0 0.45rem 0.45rem;
-  }
-
-  .output-header,
-  .output-row {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, max-content) minmax(0, 1fr);
-    align-items: center;
-    gap: 0.5rem;
-  }
-
-  /* A skipped column keeps its row, dimmed, so setting a type brings it back where it was. */
-  .output-row.skipped .output-col-name,
-  .output-row.skipped input {
-    opacity: 0.55;
-  }
-
-  /* Body face, though it sits inside the mono column name: it labels the
-     value, it is not part of it. */
-  .key-tag {
-    margin-left: 0.35rem;
-    font-family: var(--font-body);
-  }
-
-  /* A datetime's format folds out under its row, so the grid keeps its columns. */
-  .fmt-row {
-    grid-column: 2 / -1;
-  }
-
-  .output-header {
-    font-size: var(--text-micro);
-    color: var(--dim);
-  }
-
-  .output-row input[type='text'] {
-    width: 100%;
-    box-sizing: border-box;
-  }
-
-  /* Its column can be narrower than the name, so a long one wraps in place. */
-  .output-col-name {
-    font-family: var(--mono);
-    font-size: var(--text-label);
-    overflow-wrap: anywhere;
-  }
-
-  .output-col-name.field-error {
-    color: var(--error);
   }
 
   .eq {

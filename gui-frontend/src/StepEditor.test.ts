@@ -416,7 +416,7 @@ describe('a lookup card', () => {
   beforeEach(() => vi.stubGlobal('localStorage', { getItem: () => '1', setItem: () => {} }));
   afterEach(() => vi.unstubAllGlobals());
 
-  it('marks a key column and an output its table does not have', () => {
+  it('ticks what it writes, under its object, at the type the table gives it', () => {
     const step: Step = {
       type: 'lookup',
       id: 'stores',
@@ -427,20 +427,29 @@ describe('a lookup card', () => {
       matchKind: 'exact',
       multiplicity: 'first',
       keyColumn: 'store',
-      outputs: [
-        { source: 'region', field: 'region', default: '', ty: { kind: 'named', name: 'str' } },
-      ],
+      into: 'shop',
+      outputs: ['region', 'zone'],
     };
     const { body } = render(StepEditor, {
       props: {
         steps: [step],
         index: 0,
-        lookupTables: [{ id: 'stores', type: 'inline', headers: ['shop', 'city'], rows: [] }],
+        lookupTables: [
+          {
+            id: 'stores',
+            type: 'inline',
+            headers: ['store', 'region', 'city'],
+            rows: [],
+            fields: [{ name: 'region', type: 'i64' }],
+          },
+        ],
       },
     });
-    expect(body).toContain('store (not in this file!)');
-    expect(body).toMatch(
-      /output-col-name[^"]*field-error[^>]*>region<!--\[0-->.\(not in this file!\)/,
-    );
+    expect(body).toMatch(/aria-label="region" checked/);
+    expect(body).not.toMatch(/aria-label="city" checked/);
+    expect(body).toContain('→ shop.region');
+    expect(body).toMatch(/>i64</);
+    expect(body).toMatch(/>variant</);
+    expect(body).toContain('(not in this file!)');
   });
 });
