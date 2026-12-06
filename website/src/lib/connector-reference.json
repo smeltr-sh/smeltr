@@ -726,7 +726,7 @@
             "type": "string",
             "absent": "none",
             "examples": ["worker-1", "onprem-docker"],
-            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`."
+            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`. Its key is RSA, ECDSA P-256 or ML-DSA."
           },
           {
             "name": "trustAnchorArn",
@@ -1086,7 +1086,7 @@
             "type": "string",
             "absent": "none",
             "examples": ["worker-1", "onprem-docker"],
-            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`."
+            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`. Its key is RSA, ECDSA P-256 or ML-DSA."
           },
           {
             "name": "trustAnchorArn",
@@ -6453,7 +6453,7 @@
             "type": "string",
             "absent": "none",
             "examples": ["worker-1", "onprem-docker"],
-            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`."
+            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`. Its key is RSA, ECDSA P-256 or ML-DSA."
           },
           {
             "name": "trustAnchorArn",
@@ -7128,7 +7128,7 @@
             "type": "string",
             "absent": "none",
             "examples": ["worker-1", "onprem-docker"],
-            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`."
+            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`. Its key is RSA, ECDSA P-256 or ML-DSA."
           },
           {
             "name": "trustAnchorArn",
@@ -7431,7 +7431,7 @@
             "type": "string",
             "absent": "none",
             "examples": ["worker-1", "onprem-docker"],
-            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`."
+            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`. Its key is RSA, ECDSA P-256 or ML-DSA."
           },
           {
             "name": "trustAnchorArn",
