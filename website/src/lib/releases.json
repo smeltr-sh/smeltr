@@ -339,6 +339,10 @@
             "prs": [1278]
           },
           {
+            "text": "A Kafka source or object source reading Avro no longer crashes its worker on a value nested deeper than its decoder's 1 MiB of stack holds. A Kafka source's record gets an `Unparsable` exception, and an object source does not read the file. A schema with a record that holds itself, with no union, array or map between, is refused, since no value of it ends. Decoding a record now counts its memory against the worker's limit as it reads. Before, Avro decoding was not counted.",
+            "prs": [1323]
+          },
+          {
             "text": "The source and destination forms mark a value that saving would refuse, beside the field that holds it. Before, only the save refused it, often naming a field that was no longer on screen. The forms also drop a setting that another choice leaves unused.",
             "prs": [1275]
           },
