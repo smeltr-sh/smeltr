@@ -20,6 +20,7 @@ use axum::body::Body;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use futures_util::FutureExt;
 use serde_json::{Value, json};
 
 use smeltr::leader::access::ByAgent;
@@ -401,36 +402,27 @@ async fn begin(
         picked,
     };
     tokio::spawn(async move {
-        let mut ending = Ending {
-            slot: host.slot.clone(),
-            outcome: None,
+        let turn = async {
+            match job {
+                Job::Message(message) => turn(&host, turns, message).await,
+                Job::Fresh { summarize } => fresh(&host, turns, summarize).await,
+            }
         };
-        ending.outcome = Some(match job {
-            Job::Message(message) => turn(&host, turns, message).await,
-            Job::Fresh { summarize } => fresh(&host, turns, summarize).await,
-        });
+        end(&host.slot, turn).await;
     });
     Ok(())
 }
 
-/// Ends the turn in `slot` when dropped: with `outcome`, or as failed where the task panicked before setting one.
-struct Ending {
-    slot: Slot,
-    outcome: Option<Result<Ended, String>>,
-}
-
-impl Drop for Ending {
-    fn drop(&mut self) {
-        if let Some(run) = hold(&self.slot).as_mut() {
-            run.running = false;
-            run.writing.clear();
-            match self.outcome.take() {
-                Some(Ok(ended)) => run.ended = Some(ended),
-                Some(Err(e)) => run.error = Some(e),
-                None => {
-                    run.error = Some("the leader failed while running the turn; send the message again".to_string())
-                }
-            }
+/// Runs `turn`, then ends it in `slot`: with what it returned, or as failed where it panicked.
+async fn end(slot: &Slot, turn: impl Future<Output = Result<Ended, String>>) {
+    let outcome = std::panic::AssertUnwindSafe(turn).catch_unwind().await;
+    if let Some(run) = hold(slot).as_mut() {
+        run.running = false;
+        run.writing.clear();
+        match outcome {
+            Ok(Ok(ended)) => run.ended = Some(ended),
+            Ok(Err(e)) => run.error = Some(e),
+            Err(_) => run.error = Some("the leader failed while running the turn; send the message again".to_string()),
         }
     }
 }
@@ -983,25 +975,22 @@ pub async fn sweep(auth: Auth) {
 mod tests {
     use super::*;
 
-    /// A turn whose task panics ends as failed, so its conversation takes the next message.
-    #[tokio::test]
-    async fn a_turn_whose_task_panics_still_ends() {
-        let slot: Slot = Arc::new(Mutex::new(Some(Run {
+    /// A running conversation's slot.
+    fn running_slot() -> Slot {
+        Arc::new(Mutex::new(Some(Run {
             stop: Arc::new(AtomicBool::new(false)),
             running: true,
             ended: None,
             error: None,
             writing: "half an answer".to_string(),
-        })));
-        let ending = Ending {
-            slot: slot.clone(),
-            outcome: None,
-        };
-        let task = tokio::spawn(async move {
-            let _ending = ending;
-            panic!("a bug in the turn");
-        });
-        assert!(task.await.unwrap_err().is_panic());
+        })))
+    }
+
+    /// A turn whose task panics ends as failed, so its conversation takes the next message.
+    #[tokio::test]
+    async fn a_turn_whose_task_panics_still_ends() {
+        let slot = running_slot();
+        end(&slot, async { panic!("a bug in the turn") }).await;
         let run = hold(&slot);
         let run = run.as_ref().unwrap();
         assert!(!run.running);
@@ -1013,19 +1002,10 @@ mod tests {
     }
 
     /// A turn that returns ends with what it returned.
-    #[test]
-    fn a_turn_that_returns_ends_with_its_outcome() {
-        let slot: Slot = Arc::new(Mutex::new(Some(Run {
-            stop: Arc::new(AtomicBool::new(false)),
-            running: true,
-            ended: None,
-            error: None,
-            writing: String::new(),
-        })));
-        drop(Ending {
-            slot: slot.clone(),
-            outcome: Some(Err("the endpoint failed".to_string())),
-        });
+    #[tokio::test]
+    async fn a_turn_that_returns_ends_with_its_outcome() {
+        let slot = running_slot();
+        end(&slot, async { Err("the endpoint failed".to_string()) }).await;
         let run = hold(&slot);
         assert_eq!(run.as_ref().unwrap().error.as_deref(), Some("the endpoint failed"));
         assert!(!run.as_ref().unwrap().running);
