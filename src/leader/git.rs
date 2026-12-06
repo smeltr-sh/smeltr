@@ -12,10 +12,9 @@
 //! interleave and none of them waits on another. A repack waits until no handle is open before it removes anything
 //! ([`repack`]).
 
-use crate::sync::Mutex;
+use crate::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 use std::time::Duration;
 
 use super::envelope::ErrorKind;
@@ -75,7 +74,7 @@ impl From<GitError> for String {
 /// demand -- so a handle is not worth holding across threads, and `gix::Repository` is `!Sync` anyway. Every handle
 /// on it is opened here, and holds [`OBJECTS`] shared for as long as it is open.
 pub(crate) fn open(repo_path: &Path) -> Result<Repo, GitError> {
-    let objects = OBJECTS.read().unwrap_or_else(PoisonError::into_inner);
+    let objects = OBJECTS.read();
     let repo = gix::open(repo_path).map_err(|e| GitError::failed(format!("opening {}: {e}", repo_path.display())))?;
     Ok(Repo {
         repo,
@@ -3446,9 +3445,17 @@ fn repack(repo_path: &Path) -> Result<(), GitError> {
     // `OBJECTS` held alone no save is part-way, and unchanged refs mean no save finished since `refs` was read.
     // Otherwise this repack removes nothing.
     let Some(_removing) = objects_alone() else {
+        tracing::info!(
+            name: "repack_kept_old_packs", target: "git",
+            "a repository handle stayed open past the wait, so the old packs are kept until the next repack"
+        );
         return Ok(());
     };
     if ref_targets(&repo).map_err(|e| failed(&e))? != refs {
+        tracing::info!(
+            name: "repack_kept_old_packs", target: "git",
+            "a ref moved during the repack, so the old packs are kept until the next repack"
+        );
         return Ok(());
     }
     for (pack, _, _) in before.iter().filter(|(pack, _, _)| !kept.contains(pack)) {
@@ -3460,8 +3467,7 @@ fn repack(repo_path: &Path) -> Result<(), GitError> {
     Ok(())
 }
 
-/// Held shared by every open handle on the repository, and alone by [`repack`] while it removes objects. It guards
-/// no data, so a panic while it is held leaves nothing half-done, and a poisoned lock is taken as it is. One lock for
+/// Held shared by every open handle on any repository, and alone by [`repack`] while it removes objects. One lock for
 /// every repository of this process: a handle on any of them delays a repack of any.
 static OBJECTS: RwLock<()> = RwLock::new(());
 
@@ -3478,14 +3484,13 @@ const OBJECTS_WAIT_AT_MOST: Duration = Duration::from_secs(5);
 fn objects_alone() -> Option<RwLockWriteGuard<'static, ()>> {
     let deadline = std::time::Instant::now() + OBJECTS_WAIT_AT_MOST;
     loop {
-        match OBJECTS.try_write() {
-            Ok(alone) => return Some(alone),
-            Err(TryLockError::Poisoned(alone)) => return Some(alone.into_inner()),
-            Err(TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(OBJECTS_FREE_POLL);
-            }
-            Err(TryLockError::WouldBlock) => return None,
+        if let Some(alone) = OBJECTS.try_write() {
+            return Some(alone);
         }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(OBJECTS_FREE_POLL);
     }
 }
 
@@ -3900,11 +3905,14 @@ mod tests {
 
         let handle = open(&repo).unwrap();
         let repo_for_pass = repo.clone();
-        std::thread::spawn(move || repack(&repo_for_pass))
+        let said = std::thread::spawn(move || crate::logs::said(|| repack(&repo_for_pass).unwrap()))
             .join()
-            .unwrap()
             .unwrap();
         assert!(handle.find_object(old).is_ok(), "nothing went");
+        assert!(
+            said.iter().any(|(_, _, name, _)| name == "repack_kept_old_packs"),
+            "and it says so"
+        );
         drop(handle);
 
         repack(&repo).unwrap();
@@ -3933,7 +3941,7 @@ mod tests {
         let packs = packs_in(&pack_dir).unwrap().len();
         let pass = {
             let repo = repo.clone();
-            std::thread::spawn(move || repack(&repo))
+            std::thread::spawn(move || crate::logs::said(|| repack(&repo).unwrap()))
         };
         super::wait::wait_until("the pass to write its pack", PASS_WAIT, || {
             packs_in(&pack_dir).unwrap().len() > packs
@@ -3946,11 +3954,15 @@ mod tests {
         let saved = commit_edits(&repo, "revert", &main, None, &[edit], "save", &Actor::system()).unwrap();
         assert!(matches!(saved, Committed::At(_)), "the save was made");
         drop(save);
-        pass.join().unwrap().unwrap();
+        let said = pass.join().unwrap();
 
         assert!(
             open(&repo).unwrap().find_object(old).is_ok(),
             "the object the save names stays"
+        );
+        assert!(
+            said.iter().any(|(_, _, name, _)| name == "repack_kept_old_packs"),
+            "and the repack says so"
         );
         check_repo(&repo).unwrap();
         std::fs::remove_dir_all(&data).ok();
