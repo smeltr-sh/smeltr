@@ -43,7 +43,7 @@ impl RecordView<'_> {
     pub(crate) fn text(&self, name: &str, row: usize) -> Option<String> {
         match self.at(name, row)? {
             At::Leaf(col) => scalar_text(col, row),
-            At::Unclaimed(value) => variant_text(value),
+            At::Unclaimed(value) => scalar(|out| write_variant(value, out)),
         }
     }
 
@@ -673,11 +673,6 @@ pub(crate) fn write_scalar(value: &Scalar, out: &mut Vec<u8>) -> bool {
 /// an array or object.
 pub fn scalar_text(col: &Column, row: usize) -> Option<String> {
     scalar(|out| write_value(col, &col.data_type(), row, out))
-}
-
-/// `scalar_text` for one variant.
-fn variant_text(v: Encoded) -> Option<String> {
-    scalar(|out| write_variant(v, out))
 }
 
 /// The string (`as_string`) of the JSON `write` writes for one value; `None` when `write` writes nothing, or writes
@@ -1490,6 +1485,21 @@ mod tests {
             ]
         );
         v.reclaim(&mut pool);
+    }
+
+    /// `scalar_text` gives a declared datetime as its ISO-8601 text, with no quotes, and a null as `None`.
+    #[test]
+    fn scalar_text_gives_a_datetime_as_its_iso_8601_text() {
+        let mut pool = BufferPool::new();
+        let mut t = Column::alloc(&mut pool, &DataType::DateTime, 2);
+        {
+            let f = t.datetime_mut().unwrap();
+            f.values[0] = 0;
+            f.validity.set_valid(1, false);
+        }
+        assert_eq!(scalar_text(&t, 0).as_deref(), Some("1970-01-01T00:00:00.000000Z"));
+        assert_eq!(scalar_text(&t, 1), None);
+        t.reclaim(&mut pool);
     }
 
     // -- arrays ----------------------------------------------------------------
