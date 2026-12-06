@@ -254,6 +254,10 @@
         "title": "Run a fleet",
         "items": [
           {
+            "text": "Messages from the leader and workers now show the names they quote, such as a setting's, as code instead of between backticks. This covers the Issues and Status pages, the error bar, errors shown beside a control, and the map's side panel.",
+            "prs": [1351]
+          },
+          {
             "text": "The release extras include the Windows binary's SBOM and CVE report.",
             "prs": [983]
           },

@@ -20,6 +20,7 @@
 </script>
 
 <script lang="ts">
+  import Ticked from './Ticked.svelte';
   import { Busy } from './busy.svelte';
   import Button, { BUSY, SAVE_FIRST } from './Button.svelte';
   import Dialog from './Dialog.svelte';
@@ -191,7 +192,7 @@
       </table>
     {/if}
     {#each exceptions as e (e)}
-      <p class="exception">{e}</p>
+      <p class="exception"><Ticked text={e} /></p>
     {/each}
   </div>
   {#snippet actions()}
