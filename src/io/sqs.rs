@@ -32,6 +32,19 @@ fn denied(status: http::StatusCode, kind: &str) -> bool {
     status == http::StatusCode::FORBIDDEN || kind.rsplit('#').next().is_some_and(|k| k.starts_with("AccessDenied"))
 }
 
+/// The entries of the batch `answer` that failed, each as its handle in `group` and the reason, except those whose code
+/// is `done`: that code counts as done.
+fn entries_failed(answer: &Value, group: &[String], done: Option<&str>) -> Vec<(String, String)> {
+    let failed = answer["Failed"].as_array().into_iter().flatten();
+    let failed = failed.filter(|f| done.is_none_or(|done| f["Code"] != done));
+    let failed = failed.filter_map(|f| {
+        let handle = group.get(f["Id"].as_str()?.parse::<usize>().ok()?)?;
+        let (code, message) = (f["Code"].as_str().unwrap_or(""), f["Message"].as_str().unwrap_or(""));
+        Some((handle.clone(), format!("{code}: {message}")))
+    });
+    failed.collect()
+}
+
 /// One SQS queue, reached at its URL.
 pub(crate) struct Sqs {
     queue_url: String,
@@ -87,8 +100,15 @@ impl Sqs {
         Ok(answer)
     }
 
-    /// Runs `action` over `handles` in batches, each entry made by `entry`. Answers each handle that failed, and why.
-    fn batch(&self, action: &str, handles: &[String], entry: impl Fn(&str, &str) -> Value) -> Vec<(String, String)> {
+    /// Runs `action` over `handles` in batches, each entry made by `entry`. Answers each handle that failed, and why, as
+    /// [`entries_failed`] does.
+    fn batch(
+        &self,
+        action: &str,
+        handles: &[String],
+        done: Option<&str>,
+        entry: impl Fn(&str, &str) -> Value,
+    ) -> Vec<(String, String)> {
         let mut failed = Vec::new();
         for group in handles.chunks(BATCH_MAX) {
             let entries: Vec<Value> = group
@@ -101,19 +121,7 @@ impl Sqs {
                 json!({"QueueUrl": self.queue_url, "Entries": entries}),
                 Duration::ZERO,
             ) {
-                Ok(answer) => {
-                    for f in answer["Failed"].as_array().into_iter().flatten() {
-                        let index = f["Id"].as_str().and_then(|id| id.parse::<usize>().ok());
-                        if let Some(handle) = index.and_then(|i| group.get(i)) {
-                            let why = format!(
-                                "{}: {}",
-                                f["Code"].as_str().unwrap_or(""),
-                                f["Message"].as_str().unwrap_or("")
-                            );
-                            failed.push((handle.clone(), why));
-                        }
-                    }
-                }
+                Ok(answer) => failed.extend(entries_failed(&answer, group, done)),
                 Err(f) => failed.extend(group.iter().map(|h| (h.clone(), f.why.clone()))),
             }
         }
@@ -159,14 +167,18 @@ impl Queue for Sqs {
         self.batch(
             "ChangeMessageVisibilityBatch",
             handles,
+            None,
             |id, handle| json!({"Id": id, "ReceiptHandle": handle, "VisibilityTimeout": secs}),
         )
     }
 
     fn delete(&self, handles: &[String]) -> Vec<(String, String)> {
+        // A receipt SQS no longer takes is one whose message lapsed and shows again: no retry can delete it, so it
+        // counts as deleted.
         self.batch(
             "DeleteMessageBatch",
             handles,
+            Some("ReceiptHandleIsInvalid"),
             |id, handle| json!({"Id": id, "ReceiptHandle": handle}),
         )
     }
@@ -346,6 +358,21 @@ mod tests {
                 .as_ref(),
             "orders"
         );
+    }
+
+    #[test]
+    fn a_receipt_sqs_no_longer_takes_counts_as_deleted() {
+        let answer = json!({"Successful": [{"Id": "2"}], "Failed": [
+            {"Id": "0", "Code": "ReceiptHandleIsInvalid", "Message": "lapsed"},
+            {"Id": "1", "Code": "InternalError", "Message": "try again"}
+        ]});
+        let group = ["lapsed", "failing", "deleted"].map(String::from);
+        let failing = ("failing".to_string(), "InternalError: try again".to_string());
+        assert_eq!(
+            entries_failed(&answer, &group, Some("ReceiptHandleIsInvalid")),
+            [failing]
+        );
+        assert_eq!(entries_failed(&answer, &group, None).len(), 2);
     }
 
     #[test]
