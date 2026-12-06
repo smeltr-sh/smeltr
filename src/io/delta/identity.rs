@@ -278,7 +278,7 @@ impl Sequences {
                 None => {
                     let why = match error {
                         CommitError::Conflict => "other writers committed first, every time".to_string(),
-                        CommitError::Transient(why) | CommitError::Unknown(why) => why,
+                        CommitError::Transient(why) | CommitError::Unknown(why) | CommitError::Unfit(why) => why,
                     };
                     return Err(format!("no identity values could be reserved: {why}"));
                 }

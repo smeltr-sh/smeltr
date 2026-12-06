@@ -205,7 +205,7 @@ const COVERED: &[&str] = &[
     "commit ok",
     "commit conflict",
     "commit unknown",
-    "commit transient",
+    "commit unfit",
     "footer",
     "other add",
     "other remove",
@@ -1855,8 +1855,9 @@ impl Run {
             Err(CommitError::Conflict) => "commit conflict",
             Err(CommitError::Unknown(_)) => "commit unknown",
             Err(CommitError::Transient(_)) => "commit transient",
+            Err(CommitError::Unfit(_)) => "commit unfit",
         });
-        if matches!(&committed, Err(CommitError::Transient(why)) if why.contains("changed the default")) {
+        if matches!(&committed, Err(CommitError::Unfit(why)) if why.contains("changed the default")) {
             reach("default changed refused");
         }
         match committed {
@@ -1864,6 +1865,10 @@ impl Run {
                 for file in &files {
                     self.acked.insert(key(file));
                 }
+            }
+            // As the file writer does: the files are dropped, and the destination opens the table again.
+            Err(CommitError::Unfit(_)) => {
+                self.open()?;
             }
             Err(_) => self.pending = Some(files),
         }

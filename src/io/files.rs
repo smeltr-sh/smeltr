@@ -32,7 +32,7 @@
 
 use crate::io::settings::{Compression, GzipLevel};
 use crate::memory_bank::MemoryAccount;
-use crate::sync::Mutex;
+use crate::sync::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -203,6 +203,9 @@ pub enum CommitError {
     /// The commit may have landed: its answer was lost. Retried as `Transient`; the committer looks for it in the table
     /// before committing again. A destination that gives up after one keeps its files, which the table may name.
     Unknown(String),
+    /// Another writer changed the table so these files do not fit it. Never retried: the files are deleted, the rows
+    /// sent again, and the destination writes them as [`FileConfig::reopen`] gives.
+    Unfit(String),
 }
 
 /// Commits of one set of files whose answers were lost. Any of them may still land, so each commit of those files
@@ -512,9 +515,11 @@ impl FileEncoder for ParquetEncoder {
 }
 
 pub struct FileConfig {
-    /// How rows become files.
+    /// How rows become files, until the table changes under them (`reopen`).
     pub format: Arc<dyn FileFormat>,
     pub partitioner: Arc<dyn Partitioner>,
+    /// How rows become files once another writer changed the table (`CommitError::Unfit`); None where none can.
+    pub reopen: Option<Reopen>,
     /// How often open files are closed and committed.
     pub commit_interval: Duration,
     /// Bytes a data file may reach before it is closed early.
@@ -534,6 +539,16 @@ pub struct FileConfig {
     pub parts_in_flight: usize,
 }
 
+/// What reads the table again and gives how rows become files of it now.
+pub type Reopen = Box<dyn Fn() -> Result<Layout, String> + Send + Sync>;
+
+/// How rows become files: their format, and the partition each goes to.
+#[derive(Clone)]
+pub struct Layout {
+    pub format: Arc<dyn FileFormat>,
+    pub partitioner: Arc<dyn Partitioner>,
+}
+
 /// One batch's rows that passed admission, by partition, and what they hold of the egress budget.
 struct Job {
     batch: BatchId,
@@ -548,8 +563,8 @@ struct Job {
 }
 
 pub struct FileDestination {
-    format: Arc<dyn FileFormat>,
-    partitioner: Arc<dyn Partitioner>,
+    /// The writer's, which it changes on reopening.
+    layout: Arc<RwLock<Layout>>,
     /// `None` once dropping has closed the channel, which ends the writer thread. Unbounded: what the jobs hold is
     /// the grant's, taken before each is handed over.
     jobs: Option<Sender<Job>>,
@@ -578,8 +593,11 @@ impl FileDestination {
         committer: Box<dyn Committer>,
         account: Arc<MemoryAccount>,
     ) -> FileDestination {
-        let format = config.format.clone();
-        let partitioner = config.partitioner.clone();
+        let layout = Arc::new(RwLock::new(Layout {
+            format: config.format.clone(),
+            partitioner: config.partitioner.clone(),
+        }));
+        let writing = layout.clone();
         let (jobs, inbox) = channel();
         let (reports, results) = channel();
         let open_bytes = Arc::new(AtomicUsize::new(0));
@@ -592,6 +610,7 @@ impl FileDestination {
                 name,
                 subject,
                 config,
+                layout: writing,
                 store,
                 runtime,
                 committer: Mutex::new(committer),
@@ -621,8 +640,7 @@ impl FileDestination {
         })
         .expect("a thread for the table writer");
         FileDestination {
-            format,
-            partitioner,
+            layout,
             jobs: Some(jobs),
             polled: Mutex::new(Polled { results, failed: None }),
             ready: Mutex::new(Vec::new()),
@@ -660,12 +678,13 @@ impl Destination for FileDestination {
         let mut groups: Vec<(Partition, Vec<FileRow>)> = Vec::new();
         let mut at: HashMap<Partition, usize> = HashMap::new();
         let bytes = super::held_bytes(rows) + encoded(rows);
+        let Layout { format, partitioner } = self.layout.read().clone();
         for (i, row) in rows.iter().enumerate() {
             if let Some(why) = &row.unfit {
                 refused.push(Rejection::of(rows, i, why.clone()));
                 continue;
             }
-            let partition = match self.partitioner.partition(row) {
+            let partition = match partitioner.partition(row) {
                 Ok(p) => p,
                 Err(why) => {
                     refused.push(Rejection::of(rows, i, why));
@@ -673,7 +692,7 @@ impl Destination for FileDestination {
                 }
             };
             let mut partition = partition;
-            let admitted = match self.format.admit(row, &mut partition) {
+            let admitted = match format.admit(row, &mut partition) {
                 Ok(r) => r,
                 Err(why) => {
                     refused.push(Rejection::of(rows, i, why));
@@ -776,6 +795,7 @@ struct Shared {
     /// The destination, as its author named it, for its lines.
     subject: String,
     config: FileConfig,
+    layout: Arc<RwLock<Layout>>,
     store: Arc<dyn ObjectStore>,
     runtime: Arc<tokio::runtime::Runtime>,
     /// Names each file as an encoder opens it. The writer commits the files through it, while every encoder is idle.
@@ -802,8 +822,12 @@ impl Shared {
     /// What the open files may hold now: half of `bound`, since the account charges each row's bytes twice, once for
     /// the row and once for the files that encode it (`encoded`), or more where their codecs need it
     /// (`CodecBytes::buffer`). A widening Parquet part raises it as its columns arrive.
+    fn format(&self) -> Arc<dyn FileFormat> {
+        self.layout.read().format.clone()
+    }
+
     fn files_room(&self) -> usize {
-        self.config.format.codec_bytes().buffer(self.bound() / 2)
+        self.format().codec_bytes().buffer(self.bound() / 2)
     }
 }
 
@@ -966,7 +990,7 @@ impl Writer {
             (None, Some(i))
                 if queued(&self.encoders[i]) < BEHIND_BYTES
                     || self.encoders.len() >= self.shared.config.encoders.max(1)
-                    || !(self.shared.config.format.codec_bytes())
+                    || !(self.shared.format().codec_bytes())
                         .fit(self.shared.files_room() / (self.encoders.len() + 1))
                     || !self.core_free() =>
             {
@@ -1112,7 +1136,7 @@ impl Writer {
                                 "a commit failed; trying again until the destination stalls"
                             );
                         }
-                        CommitError::Transient(_) | CommitError::Unknown(_) => {}
+                        CommitError::Transient(_) | CommitError::Unknown(_) | CommitError::Unfit(_) => {}
                     }
                     std::thread::sleep(wait)
                 }
@@ -1124,6 +1148,14 @@ impl Writer {
                         CommitError::Transient(why) | CommitError::Unknown(why) => {
                             format!("commit did not land within {:?}: {why}", config.stall_after)
                         }
+                        CommitError::Unfit(why) => match self.shared.config.reopen.as_ref().map(|reopen| reopen()) {
+                            Some(Ok(layout)) => {
+                                *self.shared.layout.write() = layout;
+                                why
+                            }
+                            Some(Err(e)) => format!("{why}; the table could not be read again: {e}"),
+                            None => why,
+                        },
                     };
                     // Only this line can say the rows may land twice: the stall that follows says the commit failed.
                     tracing::error!(
@@ -1335,7 +1367,7 @@ impl Encoder {
     /// the share can.
     fn make_room(&mut self, writing: &Partition) -> Result<usize, String> {
         let share = self.shared.files_room() / self.shared.started.load(Ordering::Relaxed).max(1);
-        let encoder = self.shared.config.format.codec_bytes().encoder;
+        let encoder = self.shared.format().codec_bytes().encoder;
         let held = |file: &OpenFile| file.encoder.in_progress_bytes() + file.encoder.codec_bytes();
         loop {
             let total = encoder + self.open.values().map(held).sum::<usize>();
@@ -1370,7 +1402,7 @@ impl Encoder {
             &path,
         )?;
         Ok(OpenFile {
-            encoder: shared.config.format.open(&partition),
+            encoder: shared.format().open(&partition),
             upload,
             path,
             partition,
@@ -1443,6 +1475,7 @@ impl Retry {
                 self.conflicts += 1;
                 (self.conflicts <= MAX_CONFLICT_RETRIES).then_some(Duration::ZERO)
             }
+            CommitError::Unfit(_) => None,
             CommitError::Transient(_) | CommitError::Unknown(_) => {
                 if now >= self.deadline {
                     return None;

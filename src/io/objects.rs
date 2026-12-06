@@ -246,6 +246,7 @@ pub fn destination(
             prefix: config.prefix.clone(),
             part_of,
         }),
+        reopen: None,
         commit_interval: config.file_interval,
         max_file_bytes: config.max_object_bytes,
         take_bytes: crate::io::files::TAKE_BYTES,

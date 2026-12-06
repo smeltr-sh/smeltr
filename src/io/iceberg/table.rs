@@ -144,6 +144,7 @@ fn assemble(
     let files = FileConfig {
         format: Arc::new(format),
         partitioner: Arc::new(partitioner),
+        reopen: None,
         commit_interval: config.file_interval,
         max_file_bytes: settings.file_bytes,
         take_bytes: settings.row_group_bytes,

@@ -22,7 +22,7 @@ use parquet::file::metadata::ParquetMetaData;
 use smeltr::core::column::DataType;
 use smeltr::io::files::{
     BACKOFF_MIN, CodecBytes, CommitError, Committer, DataFile, FileConfig, FileDestination, FileEncoder, FileFormat,
-    FileRow, ParquetFormat, Partition, Partitioner, TAKE_BYTES, Unpartitioned,
+    FileRow, Layout, ParquetFormat, Partition, Partitioner, TAKE_BYTES, Unpartitioned,
 };
 use smeltr::io::parquet::{Chunk, Columns, Schema};
 use smeltr::io::settings::Compression;
@@ -147,6 +147,7 @@ enum Answer {
     Conflict,
     Transient,
     Unknown,
+    Unfit,
 }
 
 #[derive(Default)]
@@ -197,6 +198,7 @@ impl Committer for Recording {
             Answer::Conflict => Err(CommitError::Conflict),
             Answer::Transient => Err(CommitError::Transient("the catalog is away".into())),
             Answer::Unknown => Err(CommitError::Unknown("the answer was lost".into())),
+            Answer::Unfit => Err(CommitError::Unfit("another writer changed the table".into())),
         }
     }
 }
@@ -292,6 +294,7 @@ fn config(schema: &Schema, partitioner: Arc<dyn Partitioner>) -> FileConfig {
     FileConfig {
         format: Arc::new(ParquetFormat::new(vec![schema.clone()], Compression::None.into())),
         partitioner,
+        reopen: None,
         commit_interval: INTERVAL,
         max_file_bytes: 64 * 1024 * 1024,
         take_bytes: smeltr::io::files::TAKE_BYTES,
@@ -761,6 +764,39 @@ fn a_commit_transient_past_stall_after_fails_the_destination_and_leaves_no_finis
     // The failure is reported once; egress hands the batch over again.
     assert!(t.completions_within(INTERVAL * 2).unwrap().is_empty());
     assert_eq!(t.objects(), Vec::<String>::new(), "the uncommitted data left a file");
+}
+
+#[test]
+fn files_unfit_for_the_table_fail_the_destination_at_once_and_the_rows_again_are_written_as_reopening_gives() {
+    let schema = raw_schema();
+    let mut c = config(&schema, Arc::new(Unpartitioned));
+    let format = c.format.clone();
+    c.reopen = Some(Box::new(move || {
+        let partitioner: Arc<dyn Partitioner> = Arc::new(ByFirstChar);
+        Ok(Layout {
+            format: format.clone(),
+            partitioner,
+        })
+    }));
+    let mut t = table(c, &[Answer::Unfit, Answer::Ok]);
+    assert!(t.deliver(1, &partitioned_rows(&schema, &["apple"])).is_empty());
+
+    let error = t.error_within(DEADLINE).expect("the destination fails");
+    assert!(
+        error.message.contains("another writer changed the table"),
+        "{}",
+        error.message
+    );
+    assert_eq!(t.commits().len(), 1, "an unfit commit is not tried again");
+    assert_eq!(t.objects(), Vec::<String>::new(), "the unfit file is deleted");
+
+    assert!(t.deliver(2, &partitioned_rows(&schema, &["apple"])).is_empty());
+    assert_eq!(t.completed(1), [2]);
+    assert!(
+        t.commits()[1][0].path.starts_with("data/k=a/"),
+        "{}",
+        t.commits()[1][0].path
+    );
 }
 
 #[test]
