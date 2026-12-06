@@ -28,7 +28,7 @@ use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use crate::heartbeat::LedgerEntry;
 use crate::io::http_api::parse_time;
 use crate::io::object_source::{Message, ObjectRef, Queue, within};
-use crate::io::settings::{AfterCommit, ListReady, ListStart};
+use crate::io::settings::{AfterCommit, ListStart, ReadWhen};
 use crate::io::{IoError, Progress};
 use crate::logs::stamp;
 
@@ -47,8 +47,8 @@ const CHANGES_AT_ONCE: usize = 16;
 /// How many times one version of an object may lapse before it counts as unreadable.
 const MAX_LAPSES: u32 = 5;
 
-/// How many keys [`ListReady::Unchanged`] holds waiting for a second listing, so a listing of many new objects holds
-/// a bounded number.
+/// The most keys [`ReadWhen::Unchanged`] waits on for a second listing, so a listing of many new objects costs a
+/// bounded amount of memory. A key over it is recorded by a later listing, once those waiting are read.
 const UNCHANGED_WAITING: usize = 10_000;
 
 /// The objects under a prefix of one bucket, as a [`Queue`]. A message's handle is its object's key.
@@ -65,7 +65,7 @@ pub struct Listing {
     runtime: Arc<tokio::runtime::Runtime>,
     /// [`PAGE_TIMEOUT`] but in tests.
     page_timeout: Duration,
-    ready: ListReady,
+    read_when: ReadWhen,
     state: Mutex<State>,
     /// Wakes a receive waiting for the next listing when the source closes.
     stopped: Condvar,
@@ -87,8 +87,8 @@ struct State {
     unreadable: HashMap<String, Read>,
     /// The source is closing: no listing goes on, and an object shown again has not lapsed.
     stopping: bool,
-    /// For [`ListReady::Unchanged`], what each key held at the last listing that found it new or changed, and that
-    /// listing's number; at most [`UNCHANGED_WAITING`] keys.
+    /// For [`ReadWhen::Unchanged`], each waiting key's entry at the last listing that found it new or changed, with
+    /// that listing's number; at most [`UNCHANGED_WAITING`] keys.
     waiting: HashMap<String, (String, u64)>,
     /// The pages of the listing under way, or `None` when none is.
     pages: Option<BoxStream<'static, object_store::Result<ObjectMeta>>>,
@@ -218,16 +218,16 @@ impl Listing {
             after_commit,
             runtime,
             page_timeout: PAGE_TIMEOUT,
-            ready: ListReady::Immediately,
+            read_when: ReadWhen::Immediately,
             state: Mutex::default(),
             stopped: Condvar::new(),
         })
     }
 
-    /// Reads an object it lists once `ready` says it is ready. Without it, the listing reads one as soon as it lists
+    /// Reads an object once it is ready by `read_when`. Without this, a listing reads an object as soon as it shows
     /// it.
-    pub fn when_ready(mut self, ready: ListReady) -> Listing {
-        self.ready = ready;
+    pub fn read_when(mut self, read_when: ReadWhen) -> Listing {
+        self.read_when = read_when;
         self
     }
 
@@ -385,11 +385,11 @@ impl Listing {
         })
         .expect("two strings serialize");
         // An empty object holds no record, and a folder marker (`logs/`) is listed as a key with its `/` gone, which
-        // no GET finds. Neither is read; delete and move still take an empty object, so the bucket drains, once it is
-        // ready to read: a file just created is empty until it is written.
+        // no GET finds. Neither is read. Delete and move still take an empty object, so the store drains, but only once
+        // it is ready to read: a file just created is empty until it is written.
         if meta.size == 0 {
             let mut state = self.state();
-            if self.after_commit != AfterCommit::Keep && self.ready(&mut state, generation, meta, &entry) {
+            if self.after_commit != AfterCommit::Keep && self.ready_to_read(&mut state, generation, meta, &entry) {
                 state.empty.push((key.to_string(), meta.e_tag.clone()));
             }
             return;
@@ -414,7 +414,7 @@ impl Listing {
                 return;
             }
         }
-        if state.committed.contains_key(key) || !self.ready(&mut state, generation, meta, &entry) {
+        if state.committed.contains_key(key) || !self.ready_to_read(&mut state, generation, meta, &entry) {
             return;
         }
         state.found.push_back(Found {
@@ -425,13 +425,13 @@ impl Listing {
         });
     }
 
-    /// Whether `meta`, listed as `entry`, is ready to read by this listing's [`ListReady`].
-    fn ready(&self, state: &mut State, generation: u64, meta: &ObjectMeta, entry: &str) -> bool {
+    /// Whether `meta`, listed as `entry`, is ready to read by this listing's [`ReadWhen`].
+    fn ready_to_read(&self, state: &mut State, generation: u64, meta: &ObjectMeta, entry: &str) -> bool {
         let key = meta.location.as_ref();
-        match self.ready {
-            ListReady::Immediately => true,
-            ListReady::Settled => SystemTime::from(meta.last_modified) + self.poll_interval <= SystemTime::now(),
-            ListReady::Unchanged => match state.waiting.get_mut(key) {
+        match self.read_when {
+            ReadWhen::Immediately => true,
+            ReadWhen::Settled => SystemTime::from(meta.last_modified) + self.poll_interval <= SystemTime::now(),
+            ReadWhen::Unchanged => match state.waiting.get_mut(key) {
                 Some((seen, _)) if seen == entry => {
                     state.waiting.remove(key);
                     true
@@ -440,7 +440,7 @@ impl Listing {
                     *seen = (entry.to_string(), generation);
                     false
                 }
-                // A key over the limit is recorded by a later listing, once those waiting are read.
+                // A key over the limit is not recorded; a later listing records it once those waiting are read.
                 None => {
                     if state.waiting.len() < UNCHANGED_WAITING {
                         state.waiting.insert(key.to_string(), (entry.to_string(), generation));
@@ -1235,7 +1235,7 @@ mod tests {
             s.runtime.clone(),
         )
         .unwrap()
-        .when_ready(ListReady::Settled)
+        .read_when(ReadWhen::Settled)
     }
 
     #[test]
@@ -1282,7 +1282,7 @@ mod tests {
         s.put("a", "1");
         let listing = s
             .listing("", ListStart::Everything, AfterCommit::Keep)
-            .when_ready(ListReady::Unchanged);
+            .read_when(ReadWhen::Unchanged);
         assert!(receive(&listing).is_empty(), "seen once");
         s.put("a", "12");
         assert!(receive(&listing).is_empty(), "changed since");
@@ -1296,7 +1296,7 @@ mod tests {
         s.put("a", "");
         let listing = s
             .listing("", ListStart::Everything, AfterCommit::Delete)
-            .when_ready(ListReady::Unchanged);
+            .read_when(ReadWhen::Unchanged);
         assert!(receive(&listing).is_empty());
         assert!(s.exists("a"), "seen once");
         assert!(receive(&listing).is_empty());
@@ -1312,7 +1312,7 @@ mod tests {
         }
         let listing = s
             .listing("", ListStart::Everything, AfterCommit::Delete)
-            .when_ready(ListReady::Unchanged);
+            .read_when(ReadWhen::Unchanged);
         let read = |listing: &Listing| listing.receive(usize::MAX, Duration::ZERO, HOUR).unwrap().len();
         assert_eq!(read(&listing), 0, "seen once");
         assert_eq!(listing.state().waiting.len(), UNCHANGED_WAITING);

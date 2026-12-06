@@ -56,8 +56,8 @@ function isListingType(type: SourceType): type is ListingSource['type'] {
 export function isListing(s: SourceDto): s is ListingSource {
   return isListingType(s.type);
 }
-/** What one listed entry is called, what holds them, and when the kind reads what it lists by default, per listing
- * source. */
+/** For each listing source: what one listed entry is called, what holds them, and when it reads what it lists by
+ * default. */
 export const LISTED: Record<
   ListingSource['type'],
   { noun: string; within: string; readWhen: ReadWhen }

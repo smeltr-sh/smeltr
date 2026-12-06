@@ -231,7 +231,7 @@ pub fn open(
             poll_interval,
             start,
             after_commit,
-            ready,
+            read_when,
         } => {
             let (store, bucket) = match place {
                 ListPlace::S3 { bucket, access } => {
@@ -268,7 +268,7 @@ pub fn open(
                 after_commit.clone(),
                 runtime.clone(),
             )?
-            .when_ready(*ready);
+            .read_when(*read_when);
             let stores = move |_: &str| Ok(store.clone());
             (Arc::new(queue), Box::new(stores))
         }

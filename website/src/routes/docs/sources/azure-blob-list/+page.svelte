@@ -109,7 +109,7 @@
   <p>
     Every <code>pollIntervalSecs</code> it lists the blobs whose names start with
     <code>prefix</code>. The source reads a blob once two listings in a row find it the same, since
-    an append blob grows while something writes it; <code>readWhen</code> picks another wait. It reads
+    an append blob grows while something writes it. <code>readWhen</code> sets another wait. It reads
     the blob whole: it decompresses a gzip, zstd, framed snappy or framed lz4 blob first and reads any
     other as it is. An empty blob holds no record, and the source does not read it.
   </p>

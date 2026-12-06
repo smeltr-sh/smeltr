@@ -997,7 +997,7 @@ export interface ListingSettings extends ReadFormat, FramingSettings {
   afterCommit?: AfterCommit;
   /** Where `move` puts an object, in place of `prefix`. Named with `move` and only then. */
   movePrefix?: string;
-  /** Absent is the kind's own, `LISTED`'s `readWhen`. */
+  /** Absent is the kind's default, `LISTED`'s `readWhen`. */
   readWhen?: ReadWhen;
 }
 

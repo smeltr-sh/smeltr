@@ -1364,11 +1364,11 @@ impl ListStartDto {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum ReadWhenDto {
-    /// As soon as a listing shows it.
+    /// As soon as a listing shows it, for a store or writer that shows only whole objects.
     Immediately,
     /// Once two listings in a row find it unchanged.
     Unchanged,
-    /// Once the poll interval has passed since its last write, by its modified time.
+    /// Once the poll interval has passed since its modified time.
     Settled,
 }
 

@@ -88,7 +88,7 @@
     subdirectory that may hold a path starting with <code>prefix</code>. It reads regular files
     only: it skips a link. A file's version is its size and modification time. The source reads a
     file it finds new or changed once the next listing finds it the same, and reads it again whole
-    if it changes after that; <code>readWhen</code> picks another wait. The source does not see a rewrite
+    if it changes after that. <code>readWhen</code> sets another wait. The source does not see a rewrite
     to the same size within the same second as a change.
   </p>
   <p>

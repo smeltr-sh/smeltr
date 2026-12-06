@@ -17,10 +17,10 @@ pub(super) use crate::io::settings::{
     AccessKey, Acknowledgement, Address, AfterCommit, AssumedRole, AzureAccess, AzureCredential, BulkAction,
     CatalogSignIn, Cloud, ConnectionLimits, DeltaDestinationConfig, DestinationKind, Endpoint, EntraSignIn, GcsAccess,
     HttpDestinationConfig, IcebergDestinationConfig, KafkaDelivery, KafkaDestinationConfig, KafkaProps, KafkaService,
-    KafkaSourceConfig, ListPlace, ListReady, ListStart, LogAnalyticsDestinationConfig, Newlines, ObjectFormat,
-    ObjectQueue, ObjectSourceConfig, ObjectsDestinationConfig, OktaSignIn, OtlpDestinationConfig,
-    PrometheusDestinationConfig, RemoteWriteVersion, RequestBody, S3Access, SftpAccess, SftpCredential, SftpStore,
-    SourceKind, SplunkHecDestinationConfig, StartPosition, StopPosition, Tls, Transport, UnityCatalogTable,
+    KafkaSourceConfig, ListPlace, ListStart, LogAnalyticsDestinationConfig, Newlines, ObjectFormat, ObjectQueue,
+    ObjectSourceConfig, ObjectsDestinationConfig, OktaSignIn, OtlpDestinationConfig, PrometheusDestinationConfig,
+    ReadWhen, RemoteWriteVersion, RequestBody, S3Access, SftpAccess, SftpCredential, SftpStore, SourceKind,
+    SplunkHecDestinationConfig, StartPosition, StopPosition, Tls, Transport, UnityCatalogTable,
 };
 pub(super) use crate::io::trust::Side;
 pub(super) use crate::metrics::MetricsSourceConfig;
@@ -402,17 +402,17 @@ pub(super) fn listed(queue: ObjectQueue, framing: &FramingSettingsDto) -> Source
 
 /// The listing of `prefix` in `place`.
 pub(super) fn to_list(place: ListPlace, listing: &ListingDto) -> ObjectQueue {
-    let ready = match listing.read_when {
-        Some(ReadWhenDto::Immediately) => ListReady::Immediately,
-        Some(ReadWhenDto::Unchanged) => ListReady::Unchanged,
-        Some(ReadWhenDto::Settled) => ListReady::Settled,
+    let read_when = match listing.read_when {
+        Some(ReadWhenDto::Immediately) => ReadWhen::Immediately,
+        Some(ReadWhenDto::Unchanged) => ReadWhen::Unchanged,
+        Some(ReadWhenDto::Settled) => ReadWhen::Settled,
         None => match place {
-            ListPlace::S3 { .. } | ListPlace::Gcs(_) => ListReady::Immediately,
-            ListPlace::Azure(_) | ListPlace::Sftp(_) => ListReady::Unchanged,
+            ListPlace::S3 { .. } | ListPlace::Gcs(_) => ReadWhen::Immediately,
+            ListPlace::Azure(_) | ListPlace::Sftp(_) => ReadWhen::Unchanged,
         },
     };
     ObjectQueue::List {
-        ready,
+        read_when,
         place,
         prefix: listed_prefix(&listing.prefix).to_string(),
         poll_interval: Duration::from_secs(listing.poll_interval_secs.0),

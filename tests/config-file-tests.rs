@@ -3383,7 +3383,7 @@ fn listing_of(o: &smeltr::io::settings::ObjectSourceConfig) -> &smeltr::io::sett
 #[test]
 fn a_minimal_s3_list_source_loads_with_the_defaults() {
     use smeltr::io::framing::Framing;
-    use smeltr::io::settings::{AfterCommit, ListPlace, ListReady, ListStart, ObjectQueue};
+    use smeltr::io::settings::{AfterCommit, ListPlace, ListStart, ObjectQueue, ReadWhen};
 
     let json = s3_list_config("");
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
@@ -3394,7 +3394,7 @@ fn a_minimal_s3_list_source_loads_with_the_defaults() {
         prefix,
         poll_interval,
         start,
-        ready,
+        read_when,
         after_commit,
     } = listing_of(o)
     else {
@@ -3404,7 +3404,7 @@ fn a_minimal_s3_list_source_loads_with_the_defaults() {
     assert_eq!(prefix, "");
     assert_eq!(*poll_interval, std::time::Duration::from_secs(60));
     assert_eq!(*start, ListStart::Everything);
-    assert_eq!(*ready, ListReady::Immediately);
+    assert_eq!(*read_when, ReadWhen::Immediately);
     assert_eq!(*after_commit, AfterCommit::Keep);
     assert_eq!(o.framing, Framing::Lines);
     assert!(access.access_key.is_none() && access.role.is_none() && system.topology.sources[0].tls.is_none());
@@ -3422,7 +3422,7 @@ fn a_minimal_s3_list_source_loads_with_the_defaults() {
 #[test]
 fn an_s3_list_source_loads_with_every_field() {
     use smeltr::io::framing::Framing;
-    use smeltr::io::settings::{AfterCommit, ListPlace, ListReady, ListStart, ObjectQueue};
+    use smeltr::io::settings::{AfterCommit, ListPlace, ListStart, ObjectQueue, ReadWhen};
 
     let json = s3_list_config(
         r#","prefix":"app/","region":"eu-west-1","endpoint":"https://s3.internal","authEndpoint":"https://sts.internal",
@@ -3476,12 +3476,12 @@ fn an_s3_list_source_loads_with_every_field() {
     };
     assert_eq!(*after_commit, AfterCommit::Delete);
     for (when, ready) in [
-        ("immediately", ListReady::Immediately),
-        ("unchanged", ListReady::Unchanged),
-        ("settled", ListReady::Settled),
+        ("immediately", ReadWhen::Immediately),
+        ("unchanged", ReadWhen::Unchanged),
+        ("settled", ReadWhen::Settled),
     ] {
         let system = load_str(&s3_list_config(&format!(r#","readWhen":"{when}""#))).expect("must load");
-        let ObjectQueue::List { ready: loaded, .. } = listing_of(object_source(&system)) else {
+        let ObjectQueue::List { read_when: loaded, .. } = listing_of(object_source(&system)) else {
             unreachable!()
         };
         assert_eq!(*loaded, ready, "{when}");
@@ -3668,7 +3668,7 @@ fn refused_at(json: &str, field: &str, message: &str) -> bool {
 #[test]
 fn a_minimal_gcs_list_source_loads_with_the_defaults() {
     use smeltr::io::framing::Framing;
-    use smeltr::io::settings::{AfterCommit, GcsStore, ListPlace, ListReady, ListStart, ObjectQueue};
+    use smeltr::io::settings::{AfterCommit, GcsStore, ListPlace, ListStart, ObjectQueue, ReadWhen};
     use smeltr::plan::fields::SourceMeta;
 
     let json = gcs_list_config("");
@@ -3680,7 +3680,7 @@ fn a_minimal_gcs_list_source_loads_with_the_defaults() {
         prefix,
         poll_interval,
         start,
-        ready,
+        read_when,
         after_commit,
     } = listing_of(o)
     else {
@@ -3690,7 +3690,7 @@ fn a_minimal_gcs_list_source_loads_with_the_defaults() {
     assert_eq!(prefix, "");
     assert_eq!(*poll_interval, std::time::Duration::from_secs(60));
     assert_eq!(*start, ListStart::Everything);
-    assert_eq!(*ready, ListReady::Immediately);
+    assert_eq!(*read_when, ReadWhen::Immediately);
     assert_eq!(*after_commit, AfterCommit::Keep);
     assert_eq!(o.framing, Framing::Lines);
     assert!(
@@ -3707,7 +3707,7 @@ fn a_minimal_gcs_list_source_loads_with_the_defaults() {
 #[test]
 fn a_gcs_list_source_loads_with_every_field() {
     use smeltr::io::framing::Framing;
-    use smeltr::io::settings::{AfterCommit, GcsStore, ListPlace, ListReady, ListStart, ObjectQueue};
+    use smeltr::io::settings::{AfterCommit, GcsStore, ListPlace, ListStart, ObjectQueue, ReadWhen};
 
     let json = gcs_list_config(
         r#","prefix":"app/","endpoint":"https://storage.example.com",
@@ -3723,14 +3723,14 @@ fn a_gcs_list_source_loads_with_every_field() {
         prefix,
         poll_interval,
         start,
-        ready,
+        read_when,
         after_commit,
     } = listing_of(o)
     else {
         panic!("expected a GCS listing, got {:?}", o.queue)
     };
     assert_eq!(prefix, "app/");
-    assert_eq!(*ready, ListReady::Settled);
+    assert_eq!(*read_when, ReadWhen::Settled);
     assert_eq!(access.endpoint.as_deref(), Some("https://storage.example.com"));
     assert!(access.service_account_key.is_some());
     assert_eq!(*poll_interval, std::time::Duration::from_secs(300));
@@ -3839,7 +3839,7 @@ fn each_cloud_holds_a_store_name_to_its_own_rule() {
 #[test]
 fn a_minimal_azure_blob_list_source_loads_with_the_defaults() {
     use smeltr::io::framing::Framing;
-    use smeltr::io::settings::{AfterCommit, AzureStore, ListPlace, ListReady, ListStart, ObjectQueue};
+    use smeltr::io::settings::{AfterCommit, AzureStore, ListPlace, ListStart, ObjectQueue, ReadWhen};
     use smeltr::plan::fields::SourceMeta;
 
     let json = azure_list_config("");
@@ -3851,7 +3851,7 @@ fn a_minimal_azure_blob_list_source_loads_with_the_defaults() {
         prefix,
         poll_interval,
         start,
-        ready,
+        read_when,
         after_commit,
     } = listing_of(o)
     else {
@@ -3862,7 +3862,7 @@ fn a_minimal_azure_blob_list_source_loads_with_the_defaults() {
     assert_eq!(prefix, "");
     assert_eq!(*poll_interval, std::time::Duration::from_secs(60));
     assert_eq!(*start, ListStart::Everything);
-    assert_eq!(*ready, ListReady::Unchanged);
+    assert_eq!(*read_when, ReadWhen::Unchanged);
     assert_eq!(*after_commit, AfterCommit::Keep);
     assert_eq!(o.framing, Framing::Lines);
     assert!(access.credential.is_none() && access.endpoint.is_none() && system.topology.sources[0].tls.is_none());
@@ -3877,9 +3877,7 @@ fn a_minimal_azure_blob_list_source_loads_with_the_defaults() {
 #[test]
 fn an_azure_blob_list_source_loads_with_every_field() {
     use smeltr::io::framing::Framing;
-    use smeltr::io::settings::{
-        AfterCommit, AzureCredential, AzureStore, ListPlace, ListReady, ListStart, ObjectQueue,
-    };
+    use smeltr::io::settings::{AfterCommit, AzureCredential, AzureStore, ListPlace, ListStart, ObjectQueue, ReadWhen};
 
     let json = azure_list_config(
         r#","prefix":"app/","endpoint":"https://acme.blob.core.usgovcloudapi.net",
@@ -3896,14 +3894,14 @@ fn an_azure_blob_list_source_loads_with_every_field() {
         prefix,
         poll_interval,
         start,
-        ready,
+        read_when,
         after_commit,
     } = listing_of(o)
     else {
         panic!("expected an Azure listing, got {:?}", o.queue)
     };
     assert_eq!(prefix, "app/");
-    assert_eq!(*ready, ListReady::Settled);
+    assert_eq!(*read_when, ReadWhen::Settled);
     assert_eq!(
         access.endpoint.as_deref(),
         Some("https://acme.blob.core.usgovcloudapi.net")
@@ -3975,7 +3973,7 @@ fn sftp_config(extra: &str) -> String {
 #[test]
 fn a_minimal_sftp_source_loads_with_the_defaults() {
     use smeltr::io::framing::Framing;
-    use smeltr::io::settings::{AfterCommit, ListPlace, ListReady, ListStart, ObjectQueue, SftpCredential, SftpStore};
+    use smeltr::io::settings::{AfterCommit, ListPlace, ListStart, ObjectQueue, ReadWhen, SftpCredential, SftpStore};
     use smeltr::plan::fields::SourceMeta;
 
     let json = sftp_config(r#","password":"SFTP_PASSWORD""#);
@@ -3987,7 +3985,7 @@ fn a_minimal_sftp_source_loads_with_the_defaults() {
         prefix,
         poll_interval,
         start,
-        ready,
+        read_when,
         after_commit,
     } = listing_of(o)
     else {
@@ -4002,7 +4000,7 @@ fn a_minimal_sftp_source_loads_with_the_defaults() {
     assert_eq!(prefix, "");
     assert_eq!(*poll_interval, std::time::Duration::from_secs(60));
     assert_eq!(*start, ListStart::Everything);
-    assert_eq!(*ready, ListReady::Unchanged);
+    assert_eq!(*read_when, ReadWhen::Unchanged);
     assert_eq!(*after_commit, AfterCommit::Keep);
     assert_eq!(o.framing, Framing::Lines);
     assert!(system.topology.sources[0].tls.is_none());
@@ -4054,7 +4052,7 @@ fn an_sftp_directory_reads_as_one_path() {
 #[test]
 fn an_sftp_source_loads_with_every_field() {
     use smeltr::io::framing::Framing;
-    use smeltr::io::settings::{AfterCommit, ListPlace, ListReady, ListStart, ObjectQueue, SftpCredential, SftpStore};
+    use smeltr::io::settings::{AfterCommit, ListPlace, ListStart, ObjectQueue, ReadWhen, SftpCredential, SftpStore};
 
     let json = sftp_config(
         r#","port":2222,"privateKey":{"secret":"sftp-key","version":2},
@@ -4069,7 +4067,7 @@ fn an_sftp_source_loads_with_every_field() {
         prefix,
         poll_interval,
         start,
-        ready,
+        read_when,
         after_commit,
     } = listing_of(o)
     else {
@@ -4081,7 +4079,7 @@ fn an_sftp_source_loads_with_every_field() {
     assert_eq!(prefix, "app/");
     assert_eq!(*poll_interval, std::time::Duration::from_secs(300));
     assert_eq!(*start, ListStart::Everything);
-    assert_eq!(*ready, ListReady::Immediately);
+    assert_eq!(*read_when, ReadWhen::Immediately);
     assert_eq!(
         *after_commit,
         AfterCommit::Move {

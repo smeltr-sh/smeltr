@@ -37,14 +37,14 @@
     if (after !== 'move') delete d.movePrefix;
   }
 
-  /** Absent is the kind's own, `byDefault`, so choosing it writes nothing. */
+  /** Choosing `byDefault` writes nothing: absent is the kind's default. */
   export function setReadWhen(d: ListingSettings, when: ReadWhen, byDefault: ReadWhen) {
     if (when === byDefault) delete d.readWhen;
     else d.readWhen = when;
   }
 
-  /** For the Advanced header's marker: whether the half under Advanced is set off its default, where the kind reads
-   * by `readWhen` by default. */
+  /** For the Advanced header's marker: whether the half under Advanced is set off its default, for a kind whose
+   * default read time is `readWhen`. */
   export function listingModified(d: ListingSettings, readWhen: ReadWhen): boolean {
     return (
       (d.pollIntervalSecs ?? LIMITS.pollIntervalSecs.default) !== LIMITS.pollIntervalSecs.default ||
@@ -157,13 +157,15 @@
   </Field>
   <Field field="readWhen" label="read when">
     {#snippet help()}
-      When it reads {noun === 'object' ? 'an' : 'a'}
+      When the source reads {noun === 'object' ? 'an' : 'a'}
       {noun} it lists. <code>immediately</code> reads it at once, for a writer that uploads whole {noun}s
       or renames them into place. <code>unchanged</code> waits until two listings in a row find it
       the same.
-      <code>settled</code> waits until its last-modified time is a poll interval old. Read while
-      still being written, {noun === 'object' ? 'an' : 'a'}
-      {noun} is read only in part.
+      <code>settled</code> waits until its last-modified time is a poll interval old. {noun ===
+      'object'
+        ? 'An'
+        : 'A'}
+      {noun} read while it is still being written is read only in part.
     {/snippet}
     <select
       value={value.readWhen ?? readWhen}

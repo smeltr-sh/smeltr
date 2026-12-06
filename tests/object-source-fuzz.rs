@@ -31,7 +31,7 @@ use smeltr::io::framing::{ByteOrder, Counts, LengthPrefix};
 use smeltr::io::line_breaker::LineBreaker;
 use smeltr::io::object_source::{Message, ObjectRef, ObjectSource, Queue};
 use smeltr::io::settings::{
-    AfterCommit, ListPlace, ListReady, ListStart, ObjectQueue, ObjectSourceConfig, SecretRef, SourceConfig, SourceKind,
+    AfterCommit, ListPlace, ListStart, ObjectQueue, ObjectSourceConfig, ReadWhen, SecretRef, SourceConfig, SourceKind,
 };
 use smeltr::io::{BatchId, IoError, Source, SourceRecord};
 use smeltr::memory_bank::MemoryBank;
@@ -792,7 +792,7 @@ fn check_loaded(draw: &Draw, loaded: &SourceConfig, named: &[SecretRef]) -> Resu
             prefix,
             poll_interval,
             start,
-            ready,
+            read_when,
             after_commit,
         } => {
             cmp.expect("prefix", text(d, "prefix").unwrap_or_default(), prefix);
@@ -807,13 +807,13 @@ fn check_loaded(draw: &Draw, loaded: &SourceConfig, named: &[SecretRef]) -> Resu
             };
             cmp.expect("start", drawn_start, start);
             let drawn_ready = match text(d, "readWhen").as_deref() {
-                Some("immediately") => ListReady::Immediately,
-                Some("unchanged") => ListReady::Unchanged,
-                Some("settled") => ListReady::Settled,
-                _ if matches!(place, ListPlace::Azure(_) | ListPlace::Sftp(_)) => ListReady::Unchanged,
-                _ => ListReady::Immediately,
+                Some("immediately") => ReadWhen::Immediately,
+                Some("unchanged") => ReadWhen::Unchanged,
+                Some("settled") => ReadWhen::Settled,
+                _ if matches!(place, ListPlace::Azure(_) | ListPlace::Sftp(_)) => ReadWhen::Unchanged,
+                _ => ReadWhen::Immediately,
             };
-            cmp.expect("readWhen", drawn_ready, ready);
+            cmp.expect("readWhen", drawn_ready, read_when);
             let drawn_after = match text(d, "afterCommit").as_deref() {
                 Some("delete") => AfterCommit::Delete,
                 Some("move") => AfterCommit::Move {
@@ -2018,7 +2018,7 @@ fn offline_seed(seed: u64, reached: &mut Reached, runtime: &Arc<tokio::runtime::
             place,
             prefix,
             start,
-            ready,
+            read_when,
             after_commit,
             ..
         } = &c.queue
@@ -2029,7 +2029,7 @@ fn offline_seed(seed: u64, reached: &mut Reached, runtime: &Arc<tokio::runtime::
         let open = || {
             // A listing that waits holds an object back across listings or for its poll interval, which a zero
             // interval would never let pass.
-            let poll = if *ready == ListReady::Immediately {
+            let poll = if *read_when == ReadWhen::Immediately {
                 Duration::ZERO
             } else {
                 OFFLINE.poll
@@ -2044,7 +2044,7 @@ fn offline_seed(seed: u64, reached: &mut Reached, runtime: &Arc<tokio::runtime::
                 runtime.clone(),
             )
             .map_err(|e| format!("no listing: {e:?}"))?
-            .when_ready(*ready);
+            .read_when(*read_when);
             in_memory(Arc::new(listing), store.clone(), c, runtime)
         };
         let backend = Backend {
