@@ -499,7 +499,9 @@ pub fn to_byte(s: &str, label: &str) -> Result<u8, String> {
     if bytes.len() == 1 {
         Ok(bytes[0])
     } else {
-        Err(format!("`{label}` must be exactly one ASCII character, got {s:?}"))
+        Err(format!(
+            "`{label}` must be exactly one ASCII character, and {s:?} is not"
+        ))
     }
 }
 
@@ -3612,7 +3614,7 @@ mod tests {
     fn a_separator_longer_than_one_character_is_refused_by_its_label() {
         assert_eq!(
             to_byte("ab", "pair separator").unwrap_err(),
-            r#"`pair separator` must be exactly one ASCII character, got "ab""#
+            r#"`pair separator` must be exactly one ASCII character, and "ab" is not"#
         );
     }
 
