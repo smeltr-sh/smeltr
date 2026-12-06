@@ -23,8 +23,10 @@ pub mod remote_write;
 pub mod routes;
 pub mod sender;
 pub mod tick;
+pub mod wait;
+pub use wait::*;
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use smeltr::core::batch::{Batch, SLOT_LIVE, SLOT_RAW};
 use smeltr::core::buffer::BufferPool;
@@ -43,24 +45,6 @@ use smeltr::plan::output::run_to_json;
 // What `src/fake.rs` reaches the library through.
 use smeltr::{io, plan, sync};
 
-/// How long a waiting test leaves between two looks.
-const LOOK_EVERY: Duration = Duration::from_millis(10);
-
-/// What `look` finds, looking again every [`LOOK_EVERY`] until it finds something. Once `within` has passed, an error
-/// naming `what`, so that a test that must clean up can do so before it fails.
-pub fn wait_for<T>(what: &str, within: Duration, mut look: impl FnMut() -> Option<T>) -> Result<T, String> {
-    let deadline = Instant::now() + within;
-    loop {
-        if let Some(found) = look() {
-            return Ok(found);
-        }
-        if Instant::now() >= deadline {
-            return Err(format!("gave up after {within:?} waiting for {what}"));
-        }
-        std::thread::sleep(LOOK_EVERY);
-    }
-}
-
 /// A name no earlier run used, fit for a bucket, a queue or a directory: lowercase letters, digits and `-`.
 pub fn unique(prefix: &str) -> String {
     // The count keeps apart two names asked for within one tick of a coarse clock.
@@ -71,13 +55,6 @@ pub fn unique(prefix: &str) -> String {
         .unwrap()
         .as_nanos();
     format!("{prefix}-{nanos}-{n}")
-}
-
-/// Waits until `holds`, as [`wait_for`] does, and panics naming `what` once `within` has passed.
-pub fn wait_until(what: &str, within: Duration, mut holds: impl FnMut() -> bool) {
-    if let Err(late) = wait_for(what, within, || holds().then_some(())) {
-        panic!("{late}");
-    }
 }
 
 /// `kind` as source 0, `s`, with no TLS, reading UTF-8. A test that needs other shared settings sets them over this

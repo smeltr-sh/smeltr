@@ -175,8 +175,8 @@ fn served(name: &str) -> bool {
     }
 }
 
-fn open(repo: &Path) -> Result<gix::Repository, Refused> {
-    gix::open(repo).map_err(|e| Refused::Failed(format!("opening {}: {e}", repo.display())))
+fn open(repo: &Path) -> Result<git::Repo, Refused> {
+    git::open(repo).map_err(|e| Refused::Failed(e.message))
 }
 
 /// Each served ref, by full name, with the object it names and what that peels to, `HEAD` first as git lists it.
@@ -288,7 +288,7 @@ fn listing(repo: &Path, arguments: &[String]) -> Result<Vec<u8>, Refused> {
         }
     }
     let mut body = Vec::new();
-    for served in served_refs(&open(repo)?)? {
+    for served in served_refs(&*open(repo)?)? {
         if !prefixes.is_empty() && !prefixes.iter().any(|p| served.name.starts_with(p)) {
             continue;
         }

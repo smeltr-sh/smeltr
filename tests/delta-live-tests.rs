@@ -9,7 +9,7 @@
 use crate::harness;
 use crate::live;
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use smeltr::io::parquet::Columns;
 use smeltr::io::secrets::HeldSecrets;
@@ -41,20 +41,11 @@ fn deliver(d: &mut dyn Destination, batch: u64, rows: Vec<OwnedRecord>) {
     let refused = d.send(batch, &rows).expect("delivered");
     assert!(refused.is_empty(), "{refused:?}");
     d.finish();
-    let deadline = Instant::now() + Duration::from_secs(90);
-    loop {
-        if let Some(c) = d
-            .poll_completions()
-            .expect("landed")
-            .into_iter()
-            .find(|c| c.batch == batch)
-        {
-            assert!(c.rejections.is_empty(), "{:?}", c.rejections);
-            return;
-        }
-        assert!(Instant::now() < deadline, "no completion");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let landed = harness::wait_for("its completion", Duration::from_secs(90), || {
+        (d.poll_completions().expect("landed").into_iter()).find(|c| c.batch == batch)
+    })
+    .unwrap();
+    assert!(landed.rejections.is_empty(), "{:?}", landed.rejections);
 }
 
 /// The keys under `prefix` in the bucket, sorted.
