@@ -1020,7 +1020,7 @@
             "type": "string",
             "absent": "`immediately`",
             "examples": ["settled"],
-            "what": "When the source reads an object it lists. An object read while it is still being written is read only in part: with `keep` it is read again whole once it changes, so the records already read arrive twice, and with `delete` or `move` it is removed once what was read is committed, so the rest may never be read.",
+            "what": "When the source reads an object it lists. An object read while it is still being written is read only in part. With `keep`, it is read again whole once it changes, so the records already read arrive twice. With `delete` or `move`, it is removed once what was read is committed, so the rest may never be read.",
             "values": [
               {
                 "value": "immediately",
@@ -1355,7 +1355,7 @@
             "type": "string",
             "absent": "`immediately`",
             "examples": ["settled"],
-            "what": "When the source reads an object it lists. An object read while it is still being written is read only in part: with `keep` it is read again whole once it changes, so the records already read arrive twice, and with `delete` or `move` it is removed once what was read is committed, so the rest may never be read.",
+            "what": "When the source reads an object it lists. An object read while it is still being written is read only in part. With `keep`, it is read again whole once it changes, so the records already read arrive twice. With `delete` or `move`, it is removed once what was read is committed, so the rest may never be read.",
             "values": [
               {
                 "value": "immediately",
@@ -1694,7 +1694,7 @@
             "type": "string",
             "absent": "`unchanged`",
             "examples": ["settled"],
-            "what": "When the source reads a blob it lists. A blob read while it is still being written is read only in part: with `keep` it is read again whole once it changes, so the records already read arrive twice, and with `delete` or `move` it is removed once what was read is committed, so the rest may never be read.",
+            "what": "When the source reads a blob it lists. A blob read while it is still being written is read only in part. With `keep`, it is read again whole once it changes, so the records already read arrive twice. With `delete` or `move`, it is removed once what was read is committed, so the rest may never be read.",
             "values": [
               {
                 "value": "immediately",
@@ -2023,7 +2023,7 @@
             "type": "string",
             "absent": "`unchanged`",
             "examples": ["settled"],
-            "what": "When the source reads a file it lists. A file read while it is still being written is read only in part: with `keep` it is read again whole once it changes, so the records already read arrive twice, and with `delete` or `move` it is removed once what was read is committed, so the rest may never be read.",
+            "what": "When the source reads a file it lists. A file read while it is still being written is read only in part. With `keep`, it is read again whole once it changes, so the records already read arrive twice. With `delete` or `move`, it is removed once what was read is committed, so the rest may never be read.",
             "values": [
               {
                 "value": "immediately",
