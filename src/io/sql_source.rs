@@ -499,6 +499,9 @@ struct Reached {
     removed: Vec<String>,
 }
 
+/// What a use of the source's driver or grant expects: both are away only while a statement runs.
+const NOT_RUNNING: &str = "no statement is running";
+
 /// What a statement answers: its rows, or why it failed.
 type Answer = Result<Rows, Failed>;
 
@@ -527,8 +530,9 @@ pub struct SqlSource<D: Driver> {
     running: Option<Receiver<(D, MemoryGrant, Answer)>>,
     /// The source's account of the sources' bank: its reserve, and what it borrows.
     account: Arc<MemoryAccount>,
-    /// The grant of `account` that holds the ledger and the pending rows. Handed to the driver while a statement runs.
-    held: MemoryGrant,
+    /// The grant of `account` that holds the ledger and the pending rows. `None` while a statement runs: it is handed
+    /// to the driver and comes back with the answer.
+    held: Option<MemoryGrant>,
     config: SqlSourceConfig,
     /// The result column each field is read from, found on the first result.
     columns: Option<Vec<usize>>,
@@ -578,7 +582,7 @@ impl<D: Driver + 'static> SqlSource<D> {
             running: None,
             ledger: Ledger::new(),
             generation: Generation::default(),
-            held: account.grant(),
+            held: Some(account.grant()),
             account,
             config,
             columns: None,
@@ -703,9 +707,9 @@ impl<D: Driver + 'static> SqlSource<D> {
         let found = self.finding_statement();
         self.finding_from = found.is_some();
         let (statement, values) = found.unwrap_or_else(|| self.next_statement());
-        let mut driver = self.driver.take().expect("no statement is running");
+        let mut driver = self.driver.take().expect(NOT_RUNNING);
         let (answer, running) = mpsc::channel();
-        let held = std::mem::replace(&mut self.held, MemoryGrant::nothing());
+        let held = self.held.take().expect(NOT_RUNNING);
         std::thread::spawn(move || {
             let handed = DriverGrant::new(held);
             // A driver parses what the database sent, so a panic in it is the database's bad answer, reported and
@@ -735,7 +739,7 @@ impl<D: Driver + 'static> SqlSource<D> {
         };
         self.running = None;
         self.driver = Some(driver);
-        self.held = held;
+        self.held = Some(held);
         Some(result)
     }
 
@@ -850,6 +854,8 @@ impl<D: Driver + 'static> SqlSource<D> {
                 // pair.
                 let sorting = pending.entries.len() * std::mem::size_of::<&str>();
                 self.held
+                    .as_mut()
+                    .expect(NOT_RUNNING)
                     .grow_blocking(sorting)
                     .map_err(|e| too_many(Counted::All(rows), &e))?;
                 let mut new: Vec<&str> = pending.entries.iter().map(|e| e.item.as_str()).collect();
@@ -858,13 +864,13 @@ impl<D: Driver + 'static> SqlSource<D> {
                     return Err(twice(pair[0]));
                 }
                 drop(new);
-                drop(self.held.split(sorting));
+                drop(self.held.as_mut().expect(NOT_RUNNING).split(sorting));
                 // The ledger changes only once nothing above can fail the poll, or a changed row would match it unsent.
                 let kept = pending.entries.iter().map(|e| (e.item.as_str(), e.entry.as_str()));
                 self.ledger
-                    .keep(kept, generation, &mut self.held)
+                    .keep(kept, generation, self.held.as_mut().expect(NOT_RUNNING))
                     .map_err(|e| too_many(Counted::All(rows), &e))?;
-                pending.removed = self.ledger.gone(generation, &mut self.held);
+                pending.removed = self.ledger.gone(generation, self.held.as_mut().expect(NOT_RUNNING));
             }
             Mode::EveryPoll => {
                 if result.rows.len() > self.config.batch as usize {
@@ -988,7 +994,8 @@ impl<D: Driver + 'static> SqlSource<D> {
         // A row over `max_bytes` still goes, alone: refusing it would stop the source there.
         let n = n.max(1);
         let rows: Vec<Vec<Value>> = pending.rows.drain(..n).collect();
-        drop(self.held.split(rows.iter().map(|row| held(row)).sum::<usize>()));
+        let rows_held = rows.iter().map(|row| held(row)).sum::<usize>();
+        drop(self.held.as_mut().expect(NOT_RUNNING).split(rows_held));
         let added: Vec<LedgerEntry> = pending.entries.drain(..n.min(pending.entries.len())).collect();
         let last = pending.rows.is_empty();
         let (cursor, removed) = match last {
@@ -1024,9 +1031,10 @@ impl<D: Driver + 'static> SqlSource<D> {
             .as_ref()
             .map_or(0, |p| p.rows.iter().map(|row| held(row)).sum());
         let keep = self.ledger.held() + pending;
-        drop(self.held.split(self.held.bytes().saturating_sub(keep)));
-        let grown = std::mem::replace(&mut self.held, self.account.grant());
-        self.held.join(grown);
+        let held = self.held.as_mut().expect(NOT_RUNNING);
+        drop(held.split(held.bytes().saturating_sub(keep)));
+        let grown = std::mem::replace(held, self.account.grant());
+        held.join(grown);
     }
 
     /// Takes the oldest reads that are finished, and keeps what they reached as progress.
@@ -1140,7 +1148,7 @@ impl<D: Driver + 'static> Source for SqlSource<D> {
 
     fn held_bytes(&self) -> Option<u64> {
         // While a statement runs, its driver holds the grant.
-        Some(self.held.bytes().max(self.ledger.held()) as u64)
+        Some(self.held.as_ref().map_or(0, MemoryGrant::bytes).max(self.ledger.held()) as u64)
     }
 
     fn take_progress(&mut self) -> Option<Progress> {
@@ -1172,11 +1180,13 @@ impl<D: Driver + 'static> Source for SqlSource<D> {
             )));
         }
         for item in from.removed {
-            self.ledger.remove(&item, &mut self.held);
+            self.ledger.remove(&item, self.held.as_mut().expect(NOT_RUNNING));
         }
         let rows = from.added.len();
         let added = from.added.iter().map(|e| (e.item.as_str(), e.entry.as_str()));
-        let kept = self.ledger.keep(added, self.generation, &mut self.held);
+        let kept = self
+            .ledger
+            .keep(added, self.generation, self.held.as_mut().expect(NOT_RUNNING));
         self.trim();
         kept.map_err(|e| IoError::rejected(too_many(Counted::All(rows), &e)))
     }
