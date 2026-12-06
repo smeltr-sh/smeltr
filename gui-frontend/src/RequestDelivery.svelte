@@ -36,16 +36,15 @@
 
 <script lang="ts">
   import type { Snippet } from 'svelte';
-  import BytesInput from './BytesInput.svelte';
+  import LimitedInput from './LimitedInput.svelte';
   import Field from './Field.svelte';
   import { exactBytes } from './bytes';
-  import { numberOrUnset } from './page';
 
   let {
     value: d,
     size = 'maxRequestBytes',
     sizeLabel = 'request size',
-    sizeDefault,
+    sizeLimit,
     sizeHelp,
     requests = 'Requests',
     including = 'retries included',
@@ -53,7 +52,8 @@
     value: RequestDelivery;
     size?: SizeKey;
     sizeLabel?: string;
-    sizeDefault: number;
+    /** The size's least, most and default: a `LIMITS` entry. */
+    sizeLimit: { min: number; max: number; default: number };
     sizeHelp: Snippet;
     /** What is in flight, as "Requests" or "Bulk requests". */
     requests?: string;
@@ -66,32 +66,18 @@
   {#snippet help()}
     {requests} in flight at once when the destination starts, per worker; it adapts from there.
   {/snippet}
-  <input
-    type="number"
-    min={LIMITS.inFlight.min}
-    max={LIMITS.inFlight.max}
-    value={d.inFlight ?? LIMITS.inFlight.default}
-    oninput={(e) => (d.inFlight = numberOrUnset(e.currentTarget))}
-  />
+  <LimitedInput value={d.inFlight} limit={LIMITS.inFlight} onchange={(n) => (d.inFlight = n)} />
 </Field>
 <Field optional field={size} label={sizeLabel} help={sizeHelp}>
-  <BytesInput value={d[size]} fallback={sizeDefault} onchange={(n) => (d[size] = n)} />
+  <LimitedInput bytes value={d[size]} limit={sizeLimit} onchange={(n) => (d[size] = n)} />
 </Field>
 <Field optional field="stallAfterSecs" label="stall after (seconds)">
   {#snippet help()}
     How long one batch may take to deliver, {including}, before this destination counts as stalled.
   {/snippet}
-  <input
-    type="number"
-    min={LIMITS.stallAfterSecs.min}
-    max={LIMITS.stallAfterSecs.max}
-    value={d.stallAfterSecs ?? LIMITS.stallAfterSecs.default}
-    oninput={(e) => (d.stallAfterSecs = numberOrUnset(e.currentTarget))}
+  <LimitedInput
+    value={d.stallAfterSecs}
+    limit={LIMITS.stallAfterSecs}
+    onchange={(n) => (d.stallAfterSecs = n)}
   />
 </Field>
-
-<style>
-  input {
-    font-family: var(--mono);
-  }
-</style>

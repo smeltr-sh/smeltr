@@ -157,7 +157,7 @@ impl Cells<'_> {
         let members = value.map(|v| v.members(path)).transpose()?.unwrap_or_default();
         for (name, ty) in fields {
             let path = at(path, name);
-            let v = members.get(name).filter(|v| !v.is_null());
+            let v = members.get(name).filter(|v| v.shows_in_json());
             match ty {
                 DataType::Struct(inner, inner_open) => Cells {
                     now: self.now,
@@ -226,7 +226,8 @@ fn leaf_cell(
 }
 
 /// `value` as JSON of type `ty`, each value converted as a leaf's is. A null field of a struct is left out, as the JSON
-/// writer leaves it. An open struct's other keys join its members when `other_keys` is true.
+/// writer leaves it, and NaN and the infinities, which JSON cannot hold, are null. An open struct's other keys join
+/// its members when `other_keys` is true.
 fn write_json(
     ty: &DataType,
     value: RowValue,
@@ -235,7 +236,7 @@ fn write_json(
     other_keys: bool,
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
-    if value.is_null() {
+    if !value.shows_in_json() {
         out.extend_from_slice(b"null");
         return Ok(());
     }
@@ -262,12 +263,9 @@ fn write_json(
             out.push(b'{');
             let mut first = true;
             for (name, t) in fields {
-                let Some(v) = members.get(name) else {
+                let Some(v) = members.get(name).filter(|v| v.shows_in_json()) else {
                     continue;
                 };
-                if v.is_null() {
-                    continue;
-                }
                 if !std::mem::take(&mut first) {
                     out.push(b',');
                 }
@@ -372,6 +370,64 @@ mod tests {
             r#"b,1,"{""j"":2}","{""x"":{""y"":""z""}}""#
         );
         assert_eq!(line_with(&record, &OtherKeys::Drop, json).unwrap(), "b,1");
+    }
+
+    /// A NaN or an infinity, which JSON cannot hold, is written as a null is: an empty cell, `null` inside a cell's
+    /// JSON, and left out of a struct.
+    #[test]
+    fn a_nan_is_an_empty_cell_and_null_in_json() {
+        use crate::core::variant::{Encoded, begin_array, begin_object, end, put_f64, put_i64, put_key};
+        let record = of(
+            vec![
+                ("f", DataType::F64),
+                ("a", DataType::Array(Box::new(DataType::F64))),
+                ("v", DataType::Array(Box::new(DataType::Variant))),
+                (
+                    "o",
+                    DataType::Array(Box::new(of(vec![("n", DataType::F64), ("k", DataType::I64)], false))),
+                ),
+                ("w", DataType::Variant),
+            ],
+            false,
+        );
+        let mut json = Vec::new();
+        let open = begin_object(&mut json);
+        put_key(&mut json, "f");
+        put_f64(&mut json, f64::NAN);
+        put_key(&mut json, "a");
+        let list = begin_array(&mut json);
+        put_f64(&mut json, 1.5);
+        put_f64(&mut json, f64::INFINITY);
+        end(&mut json, list, 2);
+        put_key(&mut json, "v");
+        let list = begin_array(&mut json);
+        put_f64(&mut json, 1.0);
+        put_f64(&mut json, f64::NAN);
+        end(&mut json, list, 2);
+        put_key(&mut json, "o");
+        let list = begin_array(&mut json);
+        let member = begin_object(&mut json);
+        put_key(&mut json, "n");
+        put_f64(&mut json, f64::NAN);
+        put_key(&mut json, "k");
+        put_i64(&mut json, 1);
+        end(&mut json, member, 2);
+        let member = begin_object(&mut json);
+        put_key(&mut json, "n");
+        put_f64(&mut json, f64::NAN);
+        end(&mut json, member, 1);
+        end(&mut json, list, 2);
+        put_key(&mut json, "w");
+        put_f64(&mut json, f64::NAN);
+        end(&mut json, open, 5);
+        let written = CsvSchema::of(&record, &OtherKeys::default())
+            .unwrap()
+            .write(RowValue::Variant(Encoded::check(&json)), 0)
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(written).unwrap(),
+            r#","[1.5,null]","[1.0,null]","[{""k"":1},null]","#
+        );
     }
 
     #[test]

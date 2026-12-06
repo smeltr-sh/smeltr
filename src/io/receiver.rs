@@ -3708,9 +3708,9 @@ mod tests {
         assert!(matches!(admit(&shared, records(1)), Admitted::Later(_)));
     }
 
-    /// A request whose records hold more than the receiver's reserve and everything its bank can lend could never be
-    /// taken, so its sender is told it is too large, not to send it again; one that fits in the reserve and what the
-    /// bank lends is taken.
+    /// A request whose records hold more than the receiver's reserve and everything it may borrow from its bank could
+    /// never be taken, so its sender is told it is too large, not to send it again; one that fits in the reserve and
+    /// what it may borrow is taken.
     #[test]
     fn a_request_that_could_never_fit_is_too_large() {
         let blank = |n: usize| (lines(vec![b'\n'; n]), n);
@@ -3772,27 +3772,27 @@ mod tests {
         let shared = Shared::new(bank.open(6));
         let mut first = shared.account.grant();
         assert!(first.try_grow(4).unwrap());
-        assert_eq!(bank.lent(), 0, "all of it from the reserve");
+        assert_eq!(bank.borrowed(), 0, "all of it from the reserve");
         let mut second = shared.account.grant();
         assert!(second.try_grow(6).unwrap());
         let mut third = shared.account.grant();
         assert!(third.try_grow(4).unwrap());
-        assert_eq!(bank.lent(), 10, "the reserve is held, so these borrowed");
+        assert_eq!(bank.borrowed(), 10, "the reserve is held, so these borrowed");
         let mut fourth = shared.account.grant();
         assert!(
             !fourth.try_grow(1).unwrap(),
-            "the bank lends nothing more, and another grant holds the reserve"
+            "nothing more may be borrowed, and another grant holds the reserve"
         );
         drop(first);
         assert!(fourth.try_grow(1).unwrap(), "the reserve was let go");
         drop(second);
         drop(third);
         drop(fourth);
-        assert_eq!(bank.lent(), 0);
+        assert_eq!(bank.borrowed(), 0);
         assert_eq!(shared.account.held(), 0);
         assert!(
             shared.account.grant().try_grow(17).is_err(),
-            "more than its reserve and all the bank lends"
+            "more than its reserve and all it may borrow"
         );
     }
 

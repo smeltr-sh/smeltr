@@ -807,7 +807,7 @@ fn seed(
     let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
     let mut d = smeltr::io::build_destination(
         &destination_config,
-        crate::harness::tick::QUEUE_BYTES,
+        &crate::harness::queue_account(),
         metrics,
         &secrets,
         Some(&records),

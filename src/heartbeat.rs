@@ -1181,16 +1181,24 @@ impl<'de> Deserialize<'de> for Invited {
 
 /// What one worker captured. Posted to the leader, which merges every worker's answer into one sample.
 ///
-/// Posted more than once: a worker still filling posts its growth so far, with `finished: None`, on the same
-/// schedule it checks in on everything else. `finished: Some(reason)` is the last one -- why it stopped, for the
-/// leader to show beside the count -- and the leader stops waiting on this worker once it sees one.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Posted more than once. A worker numbers its reports of a session, and each carries the rows no earlier one
+/// carried. A worker still filling posts one on the same schedule it checks in
+/// on everything else, with `finished: None`. `finished: Some(reason)` is the last one -- why it stopped, for the
+/// leader to show beside the count -- and the leader stops waiting on this worker once it sees one. A report the leader
+/// has not answered is posted again under its number, and the leader takes each number once, in whatever order it
+/// arrives.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CaptureReport {
     pub session: String,
     pub worker_id: String,
-    /// What the worker holds for the session, as batches: one at a source, one per route at a destination.
+    /// The rows no earlier report of its session carried, as batches: one at a source, one per route at a
+    /// destination.
     pub batches: Vec<CaptureBatch>,
+    /// The report's number among its worker's reports of its session, from 1. `None` until the worker's supervisor numbers it, and from a worker
+    /// older than this field, whose rows the leader does not take.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished: Option<CaptureEnd>,
     /// What Run found out about an SQL source's query, beyond its rows. `None` from any other source.

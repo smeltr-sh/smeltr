@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::core::batch::{Batch, SLOT_RAW};
+use crate::core::batch::{Batch, SLOT_LIVE, SLOT_RAW};
 use crate::core::bits;
 use crate::core::buffer::BufferPool;
 use crate::core::column::{Column, DataType};
@@ -9,8 +9,8 @@ use crate::core::ctx::Ctx;
 use crate::core::error::{ErrorSink, ExceptionKind, Read};
 use crate::core::id::DestId;
 use crate::core::time::DateTime;
-use crate::format::json::Writer;
 use crate::format::record::RecordView;
+use crate::io::forms::Forms;
 use crate::io::parquet::{self, Chunk, Columns};
 use crate::io::{RecordOf, RowSchemas, SourceRecord};
 use crate::metrics::MetricsHandle;
@@ -85,11 +85,6 @@ pub(crate) enum Cause {
 }
 
 pub(crate) struct EncodedRecord {
-    /// The row's JSON document, where a destination it is bound for, or a DLQ down a chain from one, writes it.
-    pub(crate) bytes: Vec<u8>,
-    /// Each of `Columnar::fields` on this row, where a destination it is bound for, or a DLQ down a chain from one,
-    /// writes text. `None` is a field the row does not have.
-    pub(crate) texts: Vec<Option<String>>,
     /// Index into `Encoded::sets`.
     pub(crate) set: u32,
     /// The row's value of each `Placement`, in `Placement::ALL` order.
@@ -103,18 +98,16 @@ pub(crate) struct EncodedRecord {
     pub(crate) origin: u32,
     /// The row as columns, where a destination it is bound for, or a DLQ down a chain from one, writes them.
     pub(crate) columns: Option<Columns>,
-    /// The row encoded in each format with its own fields that a destination it is bound for writes, or a DLQ down a
-    /// chain from one, or why that format cannot hold it.
-    pub(crate) fields: Vec<(Payload, Result<Vec<u8>, String>)>,
+    /// The row as each payload a destination it is bound for sends, or a DLQ down a chain from one.
+    /// `Payload::Bytes` is the source record's own and is not written here. `io::forms::Forms` writes the rest, or
+    /// says why a row has none.
+    pub(crate) forms: Vec<(Payload, Result<Vec<u8>, String>)>,
 }
 
 impl EncodedRecord {
-    /// The row encoded as `payload`, a format with its own fields, or why that format cannot hold it.
-    pub(crate) fn fields_as(&self, payload: &Payload) -> Option<&Result<Vec<u8>, String>> {
-        self.fields
-            .iter()
-            .find(|(p, _)| p == payload)
-            .map(|(_, encoded)| encoded)
+    /// The row as `payload`, or why it has none. `None` when no destination the row is bound for sends `payload`.
+    pub(crate) fn form(&mut self, payload: &Payload) -> Option<&mut Result<Vec<u8>, String>> {
+        self.forms.iter_mut().find(|(p, _)| p == payload).map(|(_, form)| form)
     }
 
     /// The identity `dest` files this row under: the value of its own `id_field` where it names one, the pipeline's
@@ -168,24 +161,20 @@ impl Arrived<'_> {
         self.decoded.map_or(row, |decoded| decoded.payload[row] as usize)
     }
 
-    /// Row `row` in the form `payload` names: the record as it arrived, the document a pipeline with no steps would
-    /// write for it, one of that document's fields, or the record in a format with its own fields. `schemas` is the
-    /// route's `RowSchemas`, which Avro and CSV write with. `Err` says why there is none: a field the record does not
-    /// have, or a record its format cannot hold.
-    pub(crate) fn form(&self, payload: &Payload, row: usize, schemas: Option<&RowSchemas>) -> Result<Vec<u8>, String> {
-        let form = match (payload, self.decoded) {
-            (Payload::Bytes { field }, _) => self.bytes(row, field),
-            (_, None) => None,
-            (Payload::Record, Some(decoded)) => Some(decoded.record_json(self.meta, row)),
-            (Payload::Text { field }, Some(decoded)) => decoded.record_text(self.meta, row, field),
-            (
-                Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro { .. } | Payload::Csv { .. },
-                Some(decoded),
-            ) => {
-                return decoded.record_fields(self.meta, row, payload, schemas);
-            }
+    /// The record of each row, where it was decoded.
+    pub(crate) fn view(&self) -> Option<RecordView<'_>> {
+        Some(self.decoded?.record(self.meta))
+    }
+
+    /// Row `row` as `payload`, or why it has none: for `Payload::Bytes` the bytes it names, held as its wrap says,
+    /// and for any other what `forms`, which writes this batch's records (`Arrived::view`), makes of it. A record not
+    /// decoded has no `forms`, and only its bytes.
+    pub(crate) fn form(&self, forms: Option<&mut Forms<'_>>, payload: &Payload, row: usize) -> Result<Vec<u8>, String> {
+        let written = match payload {
+            Payload::Bytes { field, wrap } => self.bytes(row, field).map(|bytes| crate::io::forms::wrap(wrap, bytes)),
+            _ => forms.and_then(|forms| forms.write(payload, row)),
         };
-        form.ok_or_else(|| crate::io::no_form(payload))
+        written.unwrap_or_else(|| Err(crate::io::no_form(payload)))
     }
 
     /// What a destination writing `field`'s bytes takes of row `row`: its `__source.bytes`, read off its record as
@@ -266,8 +255,6 @@ pub(crate) struct RouteColumns<'a> {
     pub(crate) rows: Option<&'a Arc<RowSchemas>>,
     /// What each destination writes.
     topology: &'a CompiledTopology,
-    /// `CompiledTopology::text_fields`: what a row's `texts` hold, in this order.
-    fields: &'a [String],
 }
 
 impl Columnar {
@@ -331,20 +318,13 @@ impl Columnar {
         }
     }
 
-    /// `Columnar` for the record type `of`, given what `topology` says each destination writes and `fields`, the
-    /// `text_fields`.
-    pub(crate) fn route<'a>(
-        &'a self,
-        of: RecordOf,
-        topology: &'a CompiledTopology,
-        fields: &'a [String],
-    ) -> RouteColumns<'a> {
+    /// `Columnar` for the record type `of`, given what `topology` says each destination writes.
+    pub(crate) fn route<'a>(&'a self, of: RecordOf, topology: &'a CompiledTopology) -> RouteColumns<'a> {
         RouteColumns {
             dests: &self.dests,
             schema: self.schemas.get(&of),
             rows: self.rows.get(&of),
             topology,
-            fields,
         }
     }
 }
@@ -352,43 +332,27 @@ impl Columnar {
 /// What a row bound for a set of destinations is read as there, or at a DLQ down a chain from there.
 #[derive(Clone)]
 pub(crate) struct Reads {
-    json: bool,
     pub(crate) columns: bool,
-    /// One of `Columnar::fields`.
-    text: bool,
-    /// Each payload of a format with its own fields, once.
-    fields: Vec<Payload>,
-    /// The route's row schemas, which `Payload::Avro` and `Payload::Csv` are written with.
-    pub(crate) rows: Option<Arc<RowSchemas>>,
+    /// Each payload `io::forms::Forms` writes, once.
+    forms: Vec<Payload>,
 }
 
 impl RouteColumns<'_> {
     pub(crate) fn reads(&self, set: &[DestId], dlq_of: &HashMap<DestId, Vec<DestId>>) -> Reads {
         let chains = set.iter().flat_map(|d| dlq_of.get(d).into_iter().flatten());
-        let (mut json, mut columns, mut text, mut fields) = (false, false, false, Vec::new());
+        let (mut columns, mut forms) = (false, Vec::new());
         for d in set.iter().chain(chains) {
             match self.topology.payload(*d) {
                 _ if self.dests.contains(d) => columns = self.schema.is_some(),
-                Payload::Record => json = true,
-                Payload::Text { .. } => text = true,
                 Payload::Bytes { .. } => {}
-                p @ (Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro { .. } | Payload::Csv { .. }) => {
-                    if !fields.contains(&p) {
-                        fields.push(p);
+                p => {
+                    if !forms.contains(&p) {
+                        forms.push(p);
                     }
                 }
             }
         }
-        let writes_rows = fields
-            .iter()
-            .any(|p| matches!(p, Payload::Avro { .. } | Payload::Csv { .. }));
-        Reads {
-            json,
-            columns,
-            text,
-            rows: writes_rows.then(|| self.rows.cloned()).flatten(),
-            fields,
-        }
+        Reads { columns, forms }
     }
 }
 
@@ -420,7 +384,7 @@ pub(crate) fn run_and_encode(
     let entries = &errors.entries()[err_start..];
     // A row the pipeline itself dropped is not this setting's to answer for.
     let (answers, marked) = {
-        let live = batch.peek(plan.live_slot).bool().unwrap();
+        let live = batch.peek(SLOT_LIVE).bool().unwrap();
         answer_rows(entries, on_exception, &live, rows, &slot_names, &plan.step_ids)
     };
     let raised = err_start..errors.len();
@@ -472,7 +436,7 @@ pub(crate) fn run_and_encode(
             }
         }
     };
-    let live = batch.peek(plan.live_slot).bool().unwrap();
+    let live = batch.peek(SLOT_LIVE).bool().unwrap();
     let is_live = |row: usize| live.validity.is_valid(row) && bits::get_row(live.values, row);
     let origin = batch.peek(plan.origin_slot()).i64().unwrap().values;
     // A row no rule takes meets the route's `Unmatched` answer. Under block nothing of the run is sent, so that is
@@ -518,17 +482,13 @@ pub(crate) fn run_and_encode(
         RecordView::new(&plan.tree, |slot| batch.peek(slot)).with_field(&on_exception.tag_field, batch.peek(tag_slot));
     let plain = RecordView::new(&plan.tree, |slot| batch.peek(slot));
 
-    let fields = egress.columns.map_or(&[][..], |c| c.fields);
     let (watched, counted) = (!egress.taps.is_empty(), ingest.senders.is_some());
     let mut placed = Placed::default();
     let mut dests: Vec<DestId> = Vec::new();
     let (mut no_rule, mut no_rule_dropped) = (0u64, 0u64);
-    // Every payload is written here first, then copied out at its own length. The buffer keeps its capacity across
-    // the batch, so the growth series is paid once. The copies live on in `Encoded`, so each is sized to the row
-    // it holds; a buffer sized from a neighbor would make every row carry the largest row's size.
-    let mut doc: Vec<u8> = Vec::new();
-    let mut plain_writer = Writer::new(&plain, rows);
-    let mut tagged_writer = None;
+    let schemas = egress.columns.and_then(|c| c.rows).map(|rows| &**rows);
+    let mut plain_forms = Forms::new(&plain, rows, schemas, now.as_micros());
+    let mut tagged_forms = None;
     for row in 0..rows {
         if !is_live(row) || answers[row] == Answer::Drop {
             continue;
@@ -557,15 +517,13 @@ pub(crate) fn run_and_encode(
         let encoder = tag_or_not(&tagged, &plain, &marked, row);
         let Reached { reads, id_fields } = &placed.reached[set as usize];
         let mut out = EncodedRecord {
-            bytes: Vec::new(),
-            texts: Vec::new(),
             set,
             placements: Default::default(),
             doc_id: None,
             doc_id_by_dest: Vec::new(),
             origin: origin[row] as u32,
             columns: None,
-            fields: Vec::new(),
+            forms: Vec::with_capacity(reads.forms.len()),
         };
         if by_rules {
             out.placements = plan
@@ -576,24 +534,14 @@ pub(crate) fn run_and_encode(
                 .map(|(dest, name)| (*dest, encoder.text(name, row)))
                 .collect();
         }
-        if reads.json {
-            match marked.contains_key(&(row as u32)) {
-                true => tagged_writer.get_or_insert_with(|| Writer::new(&tagged, rows)),
-                false => &mut plain_writer,
-            }
-            .write_row(row, &mut doc);
-            out.bytes = doc.as_slice().to_vec();
+        let forms = match marked.contains_key(&(row as u32)) {
+            true => tagged_forms.get_or_insert_with(|| Forms::new(&tagged, rows, schemas, now.as_micros())),
+            false => &mut plain_forms,
+        };
+        for payload in &reads.forms {
+            let form = forms.write(payload, row).expect("`Reads` holds no `Payload::Bytes`");
+            out.forms.push((payload.clone(), form));
         }
-        if reads.text {
-            out.texts = fields.iter().map(|f| encoder.text(f, row)).collect();
-        }
-        out.fields = (reads.fields.iter())
-            .map(|p| {
-                let encoded =
-                    crate::io::encode_fields(p, encoder.row_value(row), reads.rows.as_deref(), now.as_micros());
-                (p.clone(), encoded.expect("a format with its own fields"))
-            })
-            .collect();
         placed.push(out, row, reads.columns, watched, counted);
     }
     if let Some(Senders { tally, fields, first }) = ingest.senders {
@@ -751,7 +699,7 @@ fn marked_block(
 
 /// What a set of destinations reaches, counting the DLQs down a chain from each.
 struct Reached {
-    /// The forms a row bound for the set is read in: JSON, columns, text.
+    /// The forms a row bound for the set is read in.
     reads: Reads,
     /// Each of `Egress::id_fields` whose destination the set reaches. A chosen destination's DLQ counts:
     /// `offer_salvage` sends there after the columns are gone, so a row's identity is read while it is placed.
@@ -786,11 +734,8 @@ impl Placed {
                 reads: match egress.columns {
                     Some(c) => c.reads(dests, egress.dlq_of),
                     None => Reads {
-                        json: true,
                         columns: false,
-                        text: false,
-                        fields: Vec::new(),
-                        rows: None,
+                        forms: vec![Payload::Record],
                     },
                 },
                 // A destination whose `id_field` names nothing this pipeline produces is not an error: the same

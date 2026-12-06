@@ -216,13 +216,14 @@ fn key_of(prefix: &str, id: &str, extension: &str) -> String {
 pub(crate) fn open(
     c: &ObjectsDestinationConfig,
     d: &DestinationConfig,
+    account: &Arc<crate::memory_bank::MemoryAccount>,
     records: Option<&Records>,
     secrets: &HeldSecrets,
 ) -> Result<Box<dyn super::Destination>, IoError> {
     let runtime = runtime()?;
     let store = store(c, d, secrets, &runtime)?;
     Ok(Box::new(
-        destination(c, d, records, store, runtime).map_err(IoError::transient)?,
+        destination(c, d, account, records, store, runtime).map_err(IoError::transient)?,
     ))
 }
 
@@ -233,6 +234,7 @@ pub(crate) fn open(
 pub fn destination(
     config: &ObjectsDestinationConfig,
     d: &DestinationConfig,
+    account: &Arc<crate::memory_bank::MemoryAccount>,
     records: Option<&Records>,
     store: Arc<dyn ObjectStore>,
     runtime: Arc<tokio::runtime::Runtime>,
@@ -247,7 +249,6 @@ pub fn destination(
         commit_interval: config.file_interval,
         max_file_bytes: config.max_object_bytes,
         take_bytes: crate::io::files::TAKE_BYTES,
-        buffer_bytes: crate::io::settings::FILE_BUFFER_BYTES,
         stall_after: d.stall_after,
         attributes: attributes(
             content_type(&config.format, config.compression),
@@ -265,6 +266,7 @@ pub fn destination(
         Box::new(ObjectsCommitter {
             extension: extension(&config.format, config.compression),
         }),
+        account.clone(),
     ))
 }
 
