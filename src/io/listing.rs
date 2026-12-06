@@ -4,8 +4,8 @@
 //! ```text
 //!   list, page by page ──► new or changed? ──► receive: one object per message ──► ObjectSource reads it
 //!         │                                                                                  │
-//!         └── a ledger key unseen: gone ◄── ledger ◄── keep ◄── delete: every record committed ┘
-//!                                                       └─ or delete the object, or move it under another prefix
+//!         └── a ledger key unseen: gone ◄── ledger ◄── record: every record committed ◄───────┘
+//!                                                       └─ or delete: delete the object, or move it under another prefix
 //! ```
 //!
 //! What is read is kept in a ledger of key and version, handed to the leader as [`Progress`], so whichever worker
@@ -576,21 +576,23 @@ impl Queue for Listing {
         Vec::new()
     }
 
-    /// Every record of each is committed: keeps it in the ledger, or deletes or moves it.
-    fn delete(&self, handles: &[String]) -> Vec<(String, String)> {
-        if self.after_commit == AfterCommit::Keep {
-            let mut state = self.state();
-            let state = &mut *state;
-            for handle in handles {
-                // One no longer in flight lapsed and went from the bucket: nothing is left to keep.
-                let Some(f) = state.in_flight.remove(handle) else {
-                    continue;
-                };
-                let generation = state.generation;
-                state.keep(handle.clone(), f.entry, generation);
-            }
-            return Vec::new();
+    /// Under `Keep`, puts the object into the ledger and answers false, as nothing is left to delete; otherwise answers
+    /// true.
+    fn record(&self, handle: &str) -> bool {
+        if self.after_commit != AfterCommit::Keep {
+            return true;
         }
+        let mut state = self.state();
+        // One no longer in flight lapsed and went from the bucket: nothing is left to keep.
+        if let Some(f) = state.in_flight.remove(handle) {
+            let generation = state.generation;
+            state.keep(handle.to_string(), f.entry, generation);
+        }
+        false
+    }
+
+    /// Deletes or moves each.
+    fn delete(&self, handles: &[String]) -> Vec<(String, String)> {
         let objects: Vec<(String, Option<String>)> = {
             let state = self.state();
             let in_flight = |h| state.in_flight.get(h).map(|f| f.e_tag.clone());
@@ -748,6 +750,12 @@ mod tests {
         keys
     }
 
+    /// Records each of `handles` as the object source does once committed, and deletes those still to delete.
+    fn commit(listing: &Listing, handles: &[String]) -> Vec<(String, String)> {
+        let to_delete: Vec<String> = handles.iter().filter(|h| listing.record(h)).cloned().collect();
+        listing.delete(&to_delete)
+    }
+
     fn handles(keys: &[&str]) -> Vec<String> {
         keys.iter().map(|k| k.to_string()).collect()
     }
@@ -764,7 +772,7 @@ mod tests {
         let listing = s.listing("", ListStart::Everything, AfterCommit::Keep);
         assert_eq!(receive(&listing), ["a", "b"]);
         assert!(receive(&listing).is_empty(), "in flight");
-        assert!(listing.delete(&handles(&["a", "b"])).is_empty());
+        assert!(commit(&listing, &handles(&["a", "b"])).is_empty());
         assert_eq!(listing.take_progress().unwrap().cursor.as_deref(), Some(LISTED));
         let progress = listing.take_progress().unwrap();
         assert_eq!((progress.cursor.as_deref(), items(&progress)), (None, vec!["a", "b"]));
@@ -784,12 +792,12 @@ mod tests {
         s.put("a", "1");
         let listing = s.listing("", ListStart::Everything, AfterCommit::Keep);
         assert_eq!(receive(&listing), ["a"]);
-        listing.delete(&handles(&["a"]));
+        commit(&listing, &handles(&["a"]));
         listing.take_progress();
         let first = listing.take_progress().unwrap().added;
         s.put("a", "2");
         assert_eq!(receive(&listing), ["a"]);
-        listing.delete(&handles(&["a"]));
+        commit(&listing, &handles(&["a"]));
         let second = listing.take_progress().unwrap();
         assert_eq!(items(&second), ["a"]);
         assert_ne!(second.added[0].entry, first[0].entry);
@@ -802,7 +810,7 @@ mod tests {
         s.put("b", "2");
         let listing = s.listing("", ListStart::Everything, AfterCommit::Keep);
         receive(&listing);
-        listing.delete(&handles(&["a", "b"]));
+        commit(&listing, &handles(&["a", "b"]));
         listing.take_progress();
         listing.take_progress();
         s.remove("a");
@@ -907,7 +915,7 @@ mod tests {
         s.put("b", "2");
         let first = s.listing("", ListStart::Everything, AfterCommit::Keep);
         assert_eq!(receive(&first), ["a", "b"]);
-        first.delete(&handles(&["a"]));
+        commit(&first, &handles(&["a"]));
         let cursor = first.take_progress().unwrap();
         let progress = first.take_progress().unwrap();
 
@@ -939,7 +947,7 @@ mod tests {
         s.put("other", "2");
         let listing = s.listing("in/", ListStart::Everything, AfterCommit::Delete);
         assert_eq!(receive(&listing), ["in/a"]);
-        assert!(listing.delete(&handles(&["in/a"])).is_empty());
+        assert!(commit(&listing, &handles(&["in/a"])).is_empty());
         assert_eq!((s.exists("in/a"), s.exists("other")), (false, true));
         assert!(receive(&listing).is_empty());
         assert_eq!(listing.take_progress(), None);
@@ -1005,7 +1013,7 @@ mod tests {
             },
         );
         assert_eq!(receive(&listing), ["in/a"]);
-        assert!(listing.delete(&handles(&["in/a"])).is_empty());
+        assert!(commit(&listing, &handles(&["in/a"])).is_empty());
         assert_eq!((s.exists("in/a"), s.exists("archive/a")), (false, true));
         assert!(receive(&listing).is_empty());
         assert_eq!(listing.take_progress(), None);
@@ -1018,21 +1026,21 @@ mod tests {
         s.put("a", "1");
         let listing = s.listing("", ListStart::Everything, AfterCommit::Keep);
         receive(&listing);
-        listing.delete(&handles(&["a"]));
+        commit(&listing, &handles(&["a"]));
         listing.take_progress();
         listing.take_progress();
         s.remove("a");
         receive(&listing);
         s.put("a", "2");
         assert_eq!(receive(&listing), ["a"]);
-        listing.delete(&handles(&["a"]));
+        commit(&listing, &handles(&["a"]));
         let progress = listing.take_progress().unwrap();
         assert_eq!((&progress.removed, items(&progress)), (&handles(&["a"]), vec!["a"]));
 
         // Gone before it was sent, an addition is never sent.
         s.put("b", "1");
         assert_eq!(receive(&listing), ["b"]);
-        listing.delete(&handles(&["b"]));
+        commit(&listing, &handles(&["b"]));
         s.remove("b");
         receive(&listing);
         let progress = listing.take_progress().unwrap();
@@ -1137,7 +1145,7 @@ mod tests {
 
         s.put("in/a", "2");
         assert_eq!(receive(&listing), ["in/a"]);
-        assert!(listing.delete(&handles(&["in/a"])).is_empty());
+        assert!(commit(&listing, &handles(&["in/a"])).is_empty());
         assert!(!s.exists("in/a"));
     }
 
@@ -1219,10 +1227,10 @@ mod tests {
         let listing = s.listing("in/", ListStart::Everything, AfterCommit::Delete);
         assert_eq!(receive(&listing), ["in/a"]);
         s.put("in/a", "2");
-        assert!(listing.delete(&handles(&["in/a"])).is_empty());
+        assert!(commit(&listing, &handles(&["in/a"])).is_empty());
         assert!(s.exists("in/a"));
         assert_eq!(receive(&listing), ["in/a"], "the new version is read");
-        assert!(listing.delete(&handles(&["in/a"])).is_empty());
+        assert!(commit(&listing, &handles(&["in/a"])).is_empty());
         assert!(!s.exists("in/a"));
     }
 
@@ -1242,11 +1250,11 @@ mod tests {
         // A try whose answer was lost: copied and deleted.
         s.put("archive/a", "1");
         s.remove("in/a");
-        assert!(listing.delete(&handles(&["in/a"])).is_empty());
+        assert!(commit(&listing, &handles(&["in/a"])).is_empty());
 
         // Gone, and never copied: nothing is left to move, so no retry is asked for.
         s.remove("in/b");
-        assert!(listing.delete(&handles(&["in/b"])).is_empty());
+        assert!(commit(&listing, &handles(&["in/b"])).is_empty());
     }
 
     #[test]

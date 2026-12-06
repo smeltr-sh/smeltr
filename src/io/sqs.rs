@@ -164,11 +164,15 @@ impl Queue for Sqs {
     }
 
     fn delete(&self, handles: &[String]) -> Vec<(String, String)> {
-        self.batch(
+        let mut failed = self.batch(
             "DeleteMessageBatch",
             handles,
             |id, handle| json!({"Id": id, "ReceiptHandle": handle}),
-        )
+        );
+        // A receipt SQS no longer takes is one whose message lapsed and shows again: no retry can delete it, so it
+        // counts as deleted.
+        failed.retain(|(_, why)| !why.starts_with("ReceiptHandleIsInvalid:"));
+        failed
     }
 
     /// Denied once SQS refuses `sqs:GetQueueAttributes`.
