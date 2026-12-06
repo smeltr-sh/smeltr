@@ -14,6 +14,7 @@ import { pasted } from '../samples';
 import { Rng, seeds } from '../fuzz';
 import { THEMES, VIEWPORTS } from '../gui-fuzz';
 import {
+  ARRAY_CALLEE,
   CALLEES,
   ON,
   PIPELINE,
@@ -23,7 +24,9 @@ import {
   pauseOnScreen,
   strayCards,
   RAWS,
+  noteErrors,
   SAMPLE,
+  TABLE,
   newModel,
   nextMove,
   onScreenSteps,
@@ -49,9 +52,14 @@ for (const seed of seeds(PIPELINE_SEEDS)) {
         name: id,
         // An object, so a Remove step after the call lists a tree.
         steps: [
-          { type: 'eval', id: `${id}-set`, assignments: [{ target: `${id}.at`, expr: '1' }] },
+          {
+            type: 'eval',
+            id: `${id}-set`,
+            assignments: [{ target: `${id}.at`, expr: id === ARRAY_CALLEE ? '[1, 2]' : '1' }],
+          },
         ],
       });
+    await api.put(`/api/areas/shared/lookups${ON}`, [TABLE]);
     await api.put(`/api/areas/shared/samples/${encodeURIComponent(SAMPLE)}${ON}`, {
       id: SAMPLE,
       name: SAMPLE,
@@ -77,7 +85,11 @@ for (const seed of seeds(PIPELINE_SEEDS)) {
         // Named before it runs, so a move that fails is the last one a replay lists.
         steps.push(move.name);
         steps[steps.length - 1] = await move.run(journey);
+        noteErrors(model);
         made.add(move.name);
+        // Each type a step is added as is reached too.
+        const added = /^add (\w+) /.exec(steps[steps.length - 1]);
+        if (added) made.add(`add ${added[1]}`);
         await expect.poll(() => onScreenSteps(page), { timeout: 5_000 }).toEqual(expected(model));
         await expect.poll(() => strayCards(page), { timeout: 5_000 }).toEqual([]);
         await expect
