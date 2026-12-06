@@ -580,11 +580,13 @@ impl DeltaCommitter {
             .clone();
         self.advance().map_err(IoError::transient)?;
         if let Some(why) = &self.unfit {
-            return Err(IoError::rejected(why));
+            return Err(IoError::transient(why));
         }
         let evolved = evolved(&self.log, &mut self.snapshot, widened, &self.other_keys, &arrow, None)?;
         if evolved.identities != self.identities {
-            return Err(IoError::rejected("another writer changed the table's identity columns"));
+            return Err(IoError::transient(
+                "another writer changed the table's identity columns",
+            ));
         }
         let generating = generated(&self.identities, &self.arrow, &self.snapshot.metadata.partition_columns)
             .map_err(IoError::rejected)?;
@@ -670,7 +672,7 @@ fn evolved(
     let mut checkpoint_due = false;
     let mut tries = 0;
     let (schema, identities, generated) = loop {
-        fits(snapshot).map_err(rejected)?;
+        fits(snapshot).map_err(IoError::transient)?;
         let current = StructType::parse(&snapshot.metadata.schema_string).map_err(rejected)?;
         // Before the record's columns are committed: a table this writer refuses keeps its log as it was.
         let identities = identity::columns(&current).map_err(rejected)?;
@@ -687,7 +689,7 @@ fn evolved(
         .map_err(rejected)?;
         if evolution.mapping != mapping && snapshot.metadata.property("delta.columnMapping.maxColumnId").is_none() {
             // An id above the schema's may still be in the files of a column another writer dropped.
-            return Err(IoError::rejected(
+            return Err(IoError::transient(
                 "the table maps columns and has no delta.columnMapping.maxColumnId, so the record's new columns \
                  can take no id",
             ));
@@ -1689,7 +1691,7 @@ mod tests {
         let mut committer = table.open_with(&route, &[], &OtherKeys::Each).unwrap();
         let widened = DataType::Struct(vec![("a".into(), DataType::Str), ("k".into(), DataType::Variant)], true);
         let why = committer.widen(&widened).unwrap_err();
-        assert!(why.message.contains('k'), "{why}");
+        assert!(why.message.contains('k') && why.is_rejection(), "{why}");
         assert!(table.commit(1).is_none());
     }
 
@@ -2104,6 +2106,31 @@ mod tests {
         let why = table.refused(&writes, &[]);
         assert!(why.contains("the record writes id"), "{why}");
         assert!(table.commit(1).is_none());
+    }
+
+    /// A key refused because another writer changed the table is refused for now, not for good: the table may change
+    /// back, so the next row that brings the key tries again.
+    #[test]
+    fn a_key_refused_while_another_writer_changes_the_table_is_refused_for_now() {
+        let record = st(&[("host", DataType::Str)]);
+        let identity = json!({"delta.identity.start": 1, "delta.identity.step": 1});
+        let table = identity_table(&record, &[], true, identity);
+        let route = DataType::Struct(vec![("host".into(), DataType::Str)], true);
+        let mut committer = table.open_with(&route, &[], &OtherKeys::Each).unwrap();
+        let mut meta = action(&table.commit(0).unwrap(), "metaData").clone();
+        let schema = meta["schemaString"]
+            .as_str()
+            .unwrap()
+            .replace("\"delta.identity.step\":1", "\"delta.identity.step\":3");
+        meta["schemaString"] = json!(schema);
+        table.put(1, &[json!({"metaData": meta})]);
+        let widened = DataType::Struct(
+            vec![("host".into(), DataType::Str), ("k".into(), DataType::Variant)],
+            true,
+        );
+        let why = committer.widen(&widened).unwrap_err();
+        assert!(why.message.contains("identity columns"), "{why}");
+        assert!(!why.is_rejection(), "{why}");
     }
 
     #[test]
