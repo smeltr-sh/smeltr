@@ -265,7 +265,7 @@ impl SymbolTable {
         scope
     }
 
-    /// Close `scope`, putting back what its name was before the scope opened, unless `take_hidden_fields` took it.
+    /// Close `scope`, putting back what its name was before the scope opened, except a field `take_hidden_fields` took.
     pub(crate) fn close_scope(&mut self, scope: &Scope) {
         let saved = match self.open.iter().rposition(|s| s.name == scope.name) {
             Some(i) => self.open.remove(i).saved,
@@ -322,8 +322,8 @@ impl SymbolTable {
         out
     }
 
-    /// Takes the slots of the record's fields an open local hides, less smeltr's own `__` fields, so the blocks' ends
-    /// put none back. A local that hides a local outside it hides no field.
+    /// Takes and returns the slots of the record's fields an open local hides, less smeltr's own `__` fields, so no
+    /// block's end puts one back. A local that hides a local outside it hides no field.
     pub(crate) fn take_hidden_fields(&mut self) -> Vec<SlotId> {
         let mut out = Vec::new();
         for i in 0..self.open.len() {

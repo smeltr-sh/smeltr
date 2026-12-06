@@ -6775,7 +6775,7 @@ fn a_copy_of_an_unrolled_array_stays_whole() {
     assert_eq!(cols(&rows, &["items", "copy"]), rows![[1, [1, 2]], [2, [1, 2]]]);
 }
 
-/// `$ = …` replaces the record, a field a `let` hides too: the block's end does not put it back.
+/// `$ = …` replaces the record and the fields a `let` hides, so the block's end puts none back.
 #[test]
 fn replacing_the_record_drops_a_field_a_let_hides() {
     for replace in ["$ = {z: 1};", "$ = json(_raw);"] {

@@ -2348,7 +2348,7 @@ impl Compiler<'_> {
         let Here { guard, id } = here;
         let blended = guard.is_some() || self.in_loop();
         if !blended {
-            // The record goes, with the fields its locals hide, so no block's end puts one back.
+            // The record goes, and with it the fields a local hides, so no block's end puts one back.
             self.syms.take_hidden_fields();
         }
         // `$ = f(text)`: the text is read, the record goes, and the parse writes a new one.
@@ -3790,8 +3790,8 @@ impl Compiler<'_> {
             .iter()
             .cloned()
             .partition(|(p, _)| keep_parent_fields || p.name().starts_with("__") || syms.is_local(p.name()));
-        // A name the unroll keeps takes a slot of its own where it shares one the unroll may empty: the array it
-        // consumes, a parent field, or a field a local hides.
+        // A name the unroll keeps takes a slot of its own when it shares one the unroll may empty: the array's, a
+        // parent field's, or a hidden field's.
         let hidden = syms.hidden_slots();
         for (place, slot) in &kept {
             let emptied = *slot == array_slot || hidden.contains(slot) || leaving.iter().any(|(_, s)| s == slot);
