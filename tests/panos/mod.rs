@@ -10,8 +10,6 @@
 //! body, three enrichment lookups, and the field mapping that turns
 //! vendor names into ECS ones.
 
-#![allow(dead_code)]
-
 use crate::reference::{Clock, csv, keyed, lookup_file, mix, mmdb, people};
 
 pub mod threat;
