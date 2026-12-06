@@ -42,7 +42,8 @@ impl Seen {
         (self.at.iter().find(|(p, _)| p == path)).map_or(&[], |(_, keys)| keys)
     }
 
-    /// Adds `key` at `path`; false if it was added there, or is never written: a `__` key at the top, or `OTHER_KEYS`.
+    /// Adds `key` at `path`. True if it is new there; false if it was added there already, or is never written: a
+    /// `__` key of the record itself, or one named `OTHER_KEYS`.
     pub(crate) fn add(&mut self, path: &str, key: &str) -> bool {
         if (path.is_empty() && crate::plan::tree::is_internal(key))
             || key == OTHER_KEYS
