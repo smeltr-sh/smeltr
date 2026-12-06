@@ -108,45 +108,52 @@ pub(crate) fn one_record(records: Option<&Records>) -> Result<&DataType, String>
 }
 
 /// `names`, a path of the table's columns, as the chunk of `record` names it: where the table's column holds an open
-/// struct's other keys, the chunk's is `OTHER_KEYS` (`OtherKeys::Column`).
+/// struct's other keys, the chunk's is `OTHER_KEYS` (`OtherKeys::Column`); where it holds one of them as a column of
+/// its own (`OtherKeys::Each`), the chunk's is that key in `OTHER_KEYS`.
 pub(crate) fn in_chunk(record: &DataType, other_keys: &OtherKeys, names: &[String]) -> Vec<String> {
     let mut ty = Some(record);
     (names.iter())
-        .map(|name| match ty {
+        .flat_map(|name| match ty {
             Some(DataType::Struct(fields, open)) => match fields.iter().find(|(n, _)| n == name) {
                 Some((_, t)) => {
                     ty = Some(t);
-                    name.clone()
+                    vec![name.clone()]
                 }
                 None => {
                     ty = None;
                     match other_keys {
-                        OtherKeys::Column(column) if *open && **column == **name => OTHER_KEYS.to_string(),
-                        _ => name.clone(),
+                        OtherKeys::Column(column) if *open && **column == **name => vec![OTHER_KEYS.to_string()],
+                        OtherKeys::Each if *open => vec![OTHER_KEYS.to_string(), name.clone()],
+                        _ => vec![name.clone()],
                     }
                 }
             },
             _ => {
                 ty = None;
-                name.clone()
+                vec![name.clone()]
             }
         })
         .collect()
 }
 
-/// The column at `names` in `batch`, or None when the record does not write it, or a struct on the way to it is null
-/// on row `at`: a column the table keeps and the record does not write is null in its files.
+/// The column at `names` in `batch` and the row of it that row `at` reads: row `at`, or row 0 of the one-row column of
+/// a key of `OTHER_KEYS`. None when the record does not write it, a struct on the way to it is null on row `at`, or the
+/// row holds no such key: a column the table keeps and the record does not write is null in its files.
 pub(crate) fn column_at(
     batch: &arrow_array::RecordBatch,
     names: &[String],
     at: usize,
-) -> Result<Option<ArrayRef>, String> {
+) -> Result<Option<(ArrayRef, usize)>, String> {
     let Some(mut column) = batch.column_by_name(&names[0]).cloned() else {
         return Ok(None);
     };
-    for name in &names[1..] {
+    for (k, name) in names.iter().enumerate().skip(1) {
         if column.is_null(at) {
             return Ok(None);
+        }
+        if names[k - 1] == OTHER_KEYS {
+            let key = crate::io::parquet::other_key(column.as_string::<i32>().value(at), name);
+            return Ok(key.map(|key| (key, 0)));
         }
         let Some(parent) = column.as_struct_opt() else {
             return Err(format!(
@@ -160,7 +167,7 @@ pub(crate) fn column_at(
             None => return Ok(None),
         }
     }
-    Ok(Some(column))
+    Ok(Some((column, at)))
 }
 
 /// `valid_date_days` for parts read as signed numbers; None for a negative or oversized one.
@@ -425,8 +432,9 @@ mod tests {
 
     use super::*;
 
-    /// A partition on the name of the other keys' column is read from the chunk's `OTHER_KEYS` at that open struct;
-    /// every other name is read as it is.
+    /// A partition on the name of the other keys' column is read from the chunk's `OTHER_KEYS` at that open struct, and
+    /// under `each` a partition on a key's name is read from that key in `OTHER_KEYS`; every other name is read as it
+    /// is.
     #[test]
     fn the_other_keys_column_is_read_from_the_chunk_s_own() {
         let names = |path: &[&str]| path.iter().map(|n| n.to_string()).collect::<Vec<_>>();
@@ -437,8 +445,16 @@ mod tests {
         assert_eq!(in_chunk(&record, &column, &names(&["o", "extra"])), ["o", OTHER_KEYS]);
         assert_eq!(in_chunk(&record, &column, &names(&["o", "k"])), ["o", "k"]);
         assert_eq!(in_chunk(&record, &OtherKeys::Drop, &names(&["extra"])), ["extra"]);
+        let each = OtherKeys::Each;
+        assert_eq!(in_chunk(&record, &each, &names(&["extra"])), [OTHER_KEYS, "extra"]);
+        assert_eq!(
+            in_chunk(&record, &each, &names(&["o", "extra"])),
+            ["o", OTHER_KEYS, "extra"]
+        );
+        assert_eq!(in_chunk(&record, &each, &names(&["o", "k"])), ["o", "k"]);
         let closed = DataType::Struct(vec![("a".into(), DataType::Str)], false);
         assert_eq!(in_chunk(&closed, &column, &names(&["extra"])), ["extra"]);
+        assert_eq!(in_chunk(&closed, &each, &names(&["extra"])), ["extra"]);
     }
 
     #[test]

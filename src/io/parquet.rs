@@ -444,7 +444,7 @@ impl Chunk {
         Chunk::new(concat(&schema.arrow, batches), variants, unfit)
     }
 
-    fn new(batch: RecordBatch, variants: Option<RecordBatch>, unfit: Vec<(u32, String)>) -> Chunk {
+    pub(crate) fn new(batch: RecordBatch, variants: Option<RecordBatch>, unfit: Vec<(u32, String)>) -> Chunk {
         let mut sizes = vec![0; batch.num_rows()];
         for column in batch.columns() {
             add_sizes(column, &mut sizes);
@@ -769,6 +769,13 @@ impl RowKeys {
     fn get(&self) -> Encoded<'_> {
         self.0.get()
     }
+}
+
+/// The member `key` of `text`, a row's other keys as a JSON object: a one-row column of the JSON text the key's own
+/// column holds (`expanded`). None when `text` holds no object, or the object holds no member `key`.
+pub(crate) fn other_key(text: &str, key: &str) -> Option<ArrayRef> {
+    let keys = RowKeys::parse(text)?;
+    Some(json_text([variant::member(keys.get(), key)?], json::write_variant))
 }
 
 /// Each other key of `columns`' row, by the path of the open struct that holds it (`other_keys::Seen`): the members of
@@ -2433,6 +2440,36 @@ mod tests {
         assert_eq!(o.column(1).as_string::<i32>().value(0), "3");
         assert!(o.column(2).is_null(0), "a key the row does not hold");
         assert_eq!(batch.column(2).as_string::<i32>().value(0), "1");
+    }
+
+    /// Under `each`, a table's partition reads a key as the file writes the key's column: the key's member of the other
+    /// keys of its struct, as JSON text. A key the row does not hold reads as None.
+    #[test]
+    fn under_each_a_partition_reads_a_key_as_its_column_holds_it() {
+        use crate::io::table::{column_at, in_chunk};
+        use arrow_array::cast::AsArray;
+        let record = record_with_other_keys();
+        let route = Schema::route(&record).unwrap();
+        let row = row_with_other_keys(&route, 2);
+        let o = st(&[("k", DataType::I64), ("j", DataType::Variant)], true);
+        let widened = st(&[("a", DataType::I64), ("o", o), ("x", DataType::Variant)], true);
+        let file = written_file(&route.with_keys(&widened).unwrap(), &row);
+        let read = |path: &[&str]| {
+            let names = in_chunk(
+                &record,
+                &OtherKeys::Each,
+                &path.iter().map(|n| n.to_string()).collect::<Vec<_>>(),
+            );
+            let column = column_at(row.chunk.batch(), &names, 0).unwrap();
+            column.map(|(c, at)| c.as_string::<i32>().value(at).to_string())
+        };
+        assert_eq!(
+            read(&["x"]).as_deref(),
+            Some(file.column(2).as_string::<i32>().value(0))
+        );
+        let j = file.column(1).as_struct().column(1).as_string::<i32>().value(0);
+        assert_eq!(read(&["o", "j"]).as_deref(), Some(j));
+        assert_eq!(read(&["o", "q"]), None, "a key the row does not hold");
     }
 
     /// Under `each`, an open struct no key has reached writes nothing; a record of nothing else refuses its rows.

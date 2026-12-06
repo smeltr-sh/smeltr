@@ -505,13 +505,14 @@ impl Partitioner for TablePartitioner {
                 Some((source, source_type, result)) => {
                     let value = match lacked_from(batch.schema_ref(), source) {
                         None => (column_at(batch, source, at)?)
-                            .map(|c| read(&c, at, source_type, source))
+                            .map(|(c, at)| read(&c, at, source_type, source))
                             .transpose()?
                             .flatten(),
                         // Where the record lacks the source, the file holds its default, under structs a row holds.
-                        Some(k) => (k == 0 || column_at(batch, &source[..k], at)?.is_some_and(|p| p.is_valid(at)))
-                            .then(|| field.lacked[k].clone())
-                            .flatten(),
+                        Some(k) => (k == 0
+                            || column_at(batch, &source[..k], at)?.is_some_and(|(p, at)| p.is_valid(at)))
+                        .then(|| field.lacked[k].clone())
+                        .flatten(),
                     };
                     let value = value.and_then(|v| apply(&field.transform, &v));
                     path_text(value.as_ref(), result, &field.transform)
@@ -1000,6 +1001,40 @@ mod tests {
         let rows = rows();
         let by_ratio = TablePartitioner::new(&spec(&[("ratio", Transform::Identity, 9)]), &table_schema()).unwrap();
         assert_eq!(by_ratio.partition(&rows[0]).unwrap().path, ["ratio=null"]);
+    }
+
+    /// Under `each`, a source column the record does not declare takes the row's key of its name as the key's own
+    /// column holds it; a row without the key partitions as null.
+    #[test]
+    fn under_each_a_source_column_the_record_lacks_reads_the_key() {
+        use arrow_array::{ArrayRef, RecordBatch, StringArray};
+        let p = Type::Primitive;
+        let table = Schema {
+            fields: vec![
+                field(1, "a", p(Primitive::String)),
+                field(2, "region", p(Primitive::String)),
+            ],
+            ..table_schema()
+        };
+        let route = DataType::Struct(vec![("a".into(), DataType::Str)], true);
+        let by_region = (TablePartitioner::new(&spec(&[("region", Transform::Identity, 2)]), &table).unwrap())
+            .reading(&route, &OtherKeys::Each);
+        let schema = parquet::Schema::route(&route).unwrap();
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(StringArray::from(vec!["x", "y"])),
+            Arc::new(StringArray::from(vec![Some(r#"{"region":"us"}"#), None])),
+        ];
+        let batch = RecordBatch::try_new(schema.arrow().clone(), columns).unwrap();
+        let chunk = Arc::new(Chunk::new(batch, None, Vec::new()));
+        let row = |row| OwnedRecord {
+            columns: Some(Columns {
+                chunk: chunk.clone(),
+                row,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(by_region.partition(&row(0)).unwrap().path, ["region=%22us%22"]);
+        assert_eq!(by_region.partition(&row(1)).unwrap().path, ["region=null"]);
     }
 
     #[test]
