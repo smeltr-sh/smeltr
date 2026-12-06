@@ -26,6 +26,10 @@ struct Calls {
     /// Extended by zero: shown again at once.
     shown: Vec<String>,
     deleted: Vec<String>,
+    /// A delete waits while this is set.
+    deletes_wait: bool,
+    /// How many deletes fail before one succeeds.
+    deletes_failing: usize,
     /// What a depth call answers, or none for a queue that cannot count.
     depth: Option<Result<i64, String>>,
 }
@@ -60,7 +64,15 @@ impl Queue for FakeQueue {
     }
 
     fn delete(&self, handles: &[String]) -> Vec<(String, String)> {
-        self.0.lock().deleted.extend_from_slice(handles);
+        while self.0.lock().deletes_wait {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut calls = self.0.lock();
+        if calls.deletes_failing > 0 {
+            calls.deletes_failing -= 1;
+            return handles.iter().map(|h| (h.clone(), "refused".to_string())).collect();
+        }
+        calls.deleted.extend_from_slice(handles);
         Vec::new()
     }
 
@@ -131,6 +143,16 @@ impl Setup {
 
     fn deleted(&self) -> Vec<String> {
         self.queue.0.lock().deleted.clone()
+    }
+
+    /// What the queue was asked to delete, once it was asked for `n`. The source deletes on a thread of its own,
+    /// started and answered when the source is tended, so this tends it while it waits.
+    fn deleted_once(&self, source: &mut ObjectSource, n: usize) -> Vec<String> {
+        crate::harness::wait_for("the source to delete what it finished", WAIT, || {
+            source.keep_membership(Duration::ZERO).unwrap();
+            Some(self.deleted()).filter(|deleted| deleted.len() >= n)
+        })
+        .unwrap_or_default()
     }
 }
 
@@ -235,11 +257,12 @@ fn lines_become_records_whatever_their_compression() {
     s.announce("empty", &["empty.log"]);
     let mut source = s.source(Framing::Lines, HOUR);
     // Read in one poll, and deleted by a later one.
-    let deadline = Instant::now() + WAIT;
-    while s.deleted().is_empty() && Instant::now() < deadline {
-        assert!(poll_briefly(&mut source).is_empty());
-    }
-    assert_eq!(s.deleted(), ["empty"], "an empty object is done once read");
+    assert!(poll_briefly(&mut source).is_empty());
+    assert_eq!(
+        s.deleted_once(&mut source, 1),
+        ["empty"],
+        "an empty object is done once read"
+    );
 }
 
 #[test]
@@ -251,7 +274,7 @@ fn an_object_framed_whole_is_one_record() {
     let records = poll(&mut source);
     assert_eq!(raw(&records), ["{\"Records\":[\n{},\n{}]}\n"]);
     commit(&mut source, &records);
-    assert_eq!(s.deleted(), ["m"]);
+    assert_eq!(s.deleted_once(&mut source, 1), ["m"]);
 }
 
 /// An escapedLines object's lines come back as the bytes a bytes destination escaped; a `\\` before any other byte stays.
@@ -285,7 +308,11 @@ fn a_line_breaker_keeps_a_stack_trace_in_one_record() {
         ]
     );
     commit(&mut source, &records);
-    assert_eq!(s.deleted(), ["m"], "the object's last event is its last record");
+    assert_eq!(
+        s.deleted_once(&mut source, 1),
+        ["m"],
+        "the object's last event is its last record"
+    );
 }
 
 fn broken(line_breaker: &str) -> Framing {
@@ -301,7 +328,7 @@ fn a_line_breaker_cuts_an_object_where_its_group_matches() {
     let records = poll(&mut source);
     assert_eq!(raw(&records), ["<e>1</e>", "<e>2</e>", "<e>3</e>"]);
     commit(&mut source, &records);
-    assert_eq!(s.deleted(), ["m"]);
+    assert_eq!(s.deleted_once(&mut source, 1), ["m"]);
 }
 
 #[test]
@@ -313,7 +340,7 @@ fn a_line_breaker_passes_over_an_event_of_only_whitespace() {
     let records = poll(&mut source);
     assert_eq!(raw(&records), ["a", "b"]);
     commit(&mut source, &records);
-    assert_eq!(s.deleted(), ["m"]);
+    assert_eq!(s.deleted_once(&mut source, 1), ["m"]);
 }
 
 /// More bytes than one read and one search take, so breaks fall across both.
@@ -333,7 +360,7 @@ fn a_line_breaker_cuts_events_across_reads() {
     let records = fake::poll(&mut source, 20_000, 1 << 20, Duration::from_secs(10)).unwrap();
     assert_eq!(raw(&records), want);
     commit(&mut source, &records);
-    assert_eq!(s.deleted(), ["m"]);
+    assert_eq!(s.deleted_once(&mut source, 1), ["m"]);
 }
 
 #[test]
@@ -367,7 +394,7 @@ fn an_object_streams_across_polls_under_a_byte_cap() {
     }
     assert_eq!(raw(&all), lines.iter().map(String::as_str).collect::<Vec<_>>());
     assert!(all.iter().enumerate().all(|(i, r)| r.offset == i as i64));
-    assert_eq!(s.deleted(), ["m"]);
+    assert_eq!(s.deleted_once(&mut source, 1), ["m"]);
 }
 
 #[test]
@@ -406,7 +433,7 @@ fn a_message_is_deleted_once_every_record_of_every_object_is_committed() {
         "the second read of a is not committed to its end"
     );
     commit(&mut source, &batches[5]);
-    assert_eq!(s.deleted(), ["m"]);
+    assert_eq!(s.deleted_once(&mut source, 1), ["m"]);
 }
 
 /// Each object is finished on its own: a message whose objects are done is deleted while one announced before it
@@ -423,9 +450,9 @@ fn an_object_is_finished_once_its_batches_are_done_whatever_was_read_before_it()
     assert_eq!((raw(&a), raw(&b)), (vec!["1"], vec!["2"]));
     assert!(poll_briefly(&mut source).is_empty());
     commit(&mut source, &b);
-    assert_eq!(s.deleted(), ["second"]);
+    assert_eq!(s.deleted_once(&mut source, 1), ["second"]);
     commit(&mut source, &a);
-    assert_eq!(s.deleted(), ["second", "first"]);
+    assert_eq!(s.deleted_once(&mut source, 2), ["second", "first"]);
 }
 
 /// Objects are fetched side by side ahead of the one being read, so a store's round trips overlap rather than add up.
@@ -547,13 +574,16 @@ fn an_unreadable_object_leaves_its_message_on_the_queue() {
     let mut source = s.source(Framing::Lines, visibility);
     let records = poll(&mut source);
     assert_eq!(raw(&records), ["x", "x"]);
+    // The test event is finished and kept hidden until its delete answers; the unreadable are left to lapse.
     let extended = extended(&s);
     assert!(
-        !extended.is_empty() && extended.iter().all(|h| h == "fine"),
+        !extended.is_empty() && extended.iter().all(|h| h == "fine" || h == "test-event"),
         "{extended:?}"
     );
     commit(&mut source, &records);
-    assert_eq!(s.deleted(), ["test-event", "fine"]);
+    let mut deleted = s.deleted_once(&mut source, 2);
+    deleted.sort();
+    assert_eq!(deleted, ["fine", "test-event"]);
 }
 
 #[test]
@@ -628,6 +658,73 @@ fn a_held_message_is_extended_past_half_its_time_and_while_blocked() {
     assert_eq!(raw(&poll(&mut source)), ["1"]);
 }
 
+/// A delete runs on a thread of the source's own: commit and poll return while it waits, and the next message is
+/// read meanwhile.
+#[test]
+fn a_slow_delete_holds_back_neither_commit_nor_poll() {
+    let s = Setup::new();
+    s.put("a", b"1\n");
+    s.put("b", b"2\n");
+    s.announce("first", &["a"]);
+    let mut source = s.source(Framing::Lines, HOUR);
+    let first = poll(&mut source);
+    s.queue.0.lock().deletes_wait = true;
+    s.announce("second", &["b"]);
+    commit(&mut source, &first);
+    assert_eq!(raw(&poll(&mut source)), ["2"]);
+    assert!(s.deleted().is_empty(), "read while the delete waits");
+    s.queue.0.lock().deletes_wait = false;
+    assert_eq!(s.deleted_once(&mut source, 1), ["first"]);
+}
+
+/// A finished message is kept hidden while its delete is under way, so no one reads it again before it is gone.
+#[test]
+fn a_finished_message_is_extended_until_its_delete_answers() {
+    let s = Setup::new();
+    s.put("a", b"1\n");
+    s.announce("m", &["a"]);
+    let visibility = Duration::from_millis(400);
+    let mut source = s.source(Framing::Lines, visibility);
+    let records = poll(&mut source);
+    s.queue.0.lock().deletes_wait = true;
+    commit(&mut source, &records);
+    s.queue.0.lock().extended.clear();
+    let extended = extended(&s);
+    assert!(
+        !extended.is_empty() && extended.iter().all(|h| h == "m"),
+        "{extended:?}"
+    );
+    s.queue.0.lock().deletes_wait = false;
+    assert_eq!(s.deleted_once(&mut source, 1), ["m"]);
+}
+
+/// A delete that fails is tried again, and a source closed meanwhile does not show a committed message again.
+#[test]
+fn a_failed_delete_is_tried_again_and_never_shown_again() {
+    let s = Setup::new();
+    s.put("a", b"1\n");
+    s.announce("m", &["a"]);
+    let mut source = s.source(Framing::Lines, HOUR);
+    let records = poll(&mut source);
+    s.queue.0.lock().deletes_failing = 1;
+    commit(&mut source, &records);
+    assert_eq!(s.deleted_once(&mut source, 1), ["m"], "tried again on a later tend");
+
+    s.put("b", b"2\n");
+    s.announce("n", &["b"]);
+    let records = poll(&mut source);
+    s.queue.0.lock().deletes_failing = usize::MAX;
+    commit(&mut source, &records);
+    drop(source);
+    let calls = s.queue.0.lock();
+    assert_eq!(calls.deleted, ["m"]);
+    assert!(
+        calls.shown.is_empty(),
+        "a committed message was shown again: {:?}",
+        calls.shown
+    );
+}
+
 /// A bucket's listing as the queue: each object is read once, and once committed is in the progress a later holder
 /// resumes from.
 #[test]
@@ -683,7 +780,12 @@ fn a_listed_object_is_read_and_its_progress_taken_once_committed() {
         "nothing committed yet"
     );
     commit(&mut source, &records);
-    let progress = source.take_progress().expect("progress once committed");
+    // Kept by the delete, which runs on a thread of the source's own.
+    let progress = crate::harness::wait_for("progress once committed", WAIT, || {
+        source.keep_membership(Duration::ZERO).unwrap();
+        source.take_progress()
+    })
+    .unwrap();
     let mut items: Vec<&str> = progress.added.iter().map(|e| e.item.as_str()).collect();
     items.sort();
     assert_eq!(items, ["in/a.log", "in/b.log"]);
@@ -723,8 +825,12 @@ fn a_queues_depth_is_its_lag_and_each_deleted_message_is_finished() {
 
     let records = poll(&mut source);
     commit(&mut source, &records);
+    let finished = crate::harness::wait_for("the delete to be taken", WAIT, || {
+        source.keep_membership(Duration::ZERO).unwrap();
+        Some(source.take_finished()).filter(|n| *n > 0)
+    });
+    assert_eq!(finished, Ok(1));
     assert_eq!(s.deleted(), ["m1"]);
-    assert_eq!(source.take_finished(), 1);
     assert_eq!(source.take_finished(), 0, "counted once");
 }
 
