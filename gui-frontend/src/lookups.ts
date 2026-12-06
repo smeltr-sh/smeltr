@@ -105,7 +105,7 @@ export function typeOf(fields: Typed | undefined, name: string): TypeKey {
   return field ? typeKey(dtoToDataType(field.type, name)) : 'variant';
 }
 
-/** `fields` with `from`'s type moved to `to`, or dropped where there is no `to`. */
+/** `fields` with the type of column `from` moved to `to`; with no `to`, the column is gone and its type is dropped. */
 export function renamed(fields: Typed | undefined, from: string, to?: string): Typed | undefined {
   return fields?.flatMap((f) =>
     f.name !== from ? [f] : to === undefined ? [] : [{ ...f, name: to }],
