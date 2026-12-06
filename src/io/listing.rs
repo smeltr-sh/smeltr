@@ -61,8 +61,8 @@ pub struct Listing {
     runtime: Arc<tokio::runtime::Runtime>,
     /// [`PAGE_TIMEOUT`] but in tests.
     page_timeout: Duration,
-    /// An object is read only once it has gone unwritten for a poll interval: what a file server shows may be an upload
-    /// under way.
+    /// An object is read only once the listing's poll interval has passed since its last write: what a file server
+    /// shows may be an upload under way.
     steady: bool,
     state: Mutex<State>,
     /// Wakes a receive waiting for the next listing when the source closes.
@@ -219,7 +219,7 @@ impl Listing {
         })
     }
 
-    /// Reads an object only once it has gone unwritten for a poll interval.
+    /// Reads an object only once the poll interval has passed since its last write.
     pub fn when_steady(mut self) -> Listing {
         self.steady = true;
         self
@@ -1188,7 +1188,7 @@ mod tests {
         assert!(receive(&listing).is_empty());
     }
 
-    /// The poll interval of a steady listing in these tests, which is also how long an object must go unwritten.
+    /// The poll interval of a steady listing in these tests.
     const SETTLE: Duration = Duration::from_millis(300);
 
     fn steady(s: &Setup, after_commit: AfterCommit) -> Listing {

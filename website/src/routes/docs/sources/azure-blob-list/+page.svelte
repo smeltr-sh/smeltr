@@ -108,10 +108,10 @@
   <h2 id="how-it-works">How it works</h2>
   <p>
     Every <code>pollIntervalSecs</code> it lists the blobs whose names start with
-    <code>prefix</code>. The source reads a blob once two listings in a row find it unchanged, since
-    an append blob grows while something writes it. It reads the blob whole: it decompresses a gzip,
-    zstd, framed snappy or framed lz4 blob first and reads any other as it is. An empty blob holds
-    no record, and the source does not read it.
+    <code>prefix</code>. The source reads a blob once its last-modified time is at least a poll
+    interval old, since an append blob grows while something writes it. It reads the blob whole: it
+    decompresses a gzip, zstd, framed snappy or framed lz4 blob first and reads any other as it is.
+    An empty blob holds no record, and the source does not read it.
   </p>
   <p>
     One worker of the group reads it at a time, the one the leader holds it for; the others read
@@ -169,8 +169,10 @@
   <h2 id="verify">Verify</h2>
   <p>
     Upload a blob with a line you can recognize under the prefix, then find that line at the
-    destination after two listings. On the Sources page, the source's <strong>worker</strong> column
-    names the worker that holds it, and with <code>keep</code> how many blobs its ledger holds. With
+    destination once the source has read it, within two poll intervals. On the Sources page, the
+    source's <strong>worker</strong> column names the worker that holds it, and with
+    <code>keep</code>
+    how many blobs its ledger holds. With
     <code>delete</code> or <code>move</code>, the blob leaves the prefix once it is delivered.
   </p>
 

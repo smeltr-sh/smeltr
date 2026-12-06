@@ -235,6 +235,10 @@
           {
             "text": "Amazon S3, Google Cloud Storage, Azure Blob Storage and SFTP sources that read by listing can set `start` to `new` whatever `afterCommit` is. `new` reads only what arrives or changes after the source first starts. A source that already started from `new` keeps reading from where it is.",
             "prs": [1326]
+          },
+          {
+            "text": "Azure Blob Storage and SFTP sources that read by listing no longer hold every new blob or file in memory while they wait to read it. They read one once its modified time is at least a poll interval old. Before, they read one once two listings in a row found it unchanged.",
+            "prs": [0]
           }
         ]
       },

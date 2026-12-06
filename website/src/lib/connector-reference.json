@@ -1424,7 +1424,7 @@
       {
         "type": "azureBlobList",
         "name": "Azure Blob Storage",
-        "summary": "Reads each blob under a prefix of one container, found by listing it, split into records. A blob is read once two listings in a row find it unchanged, since an append blob grows; one that changes after it is read is read again whole. One worker reads it. Use Azure Blob via Storage queue when the account can notify; otherwise delete or move each blob once it is delivered.",
+        "summary": "Reads each blob under a prefix of one container, found by listing it, split into records. A blob is read once its last-modified time is at least a poll interval old, since an append blob grows. One that changes after it is read is read again, whole. One worker reads it. Use Azure Blob via Storage queue when the account can notify; otherwise delete or move each blob once it is delivered.",
         "settings": [
           {
             "name": "container",
@@ -1758,7 +1758,7 @@
       {
         "type": "sftp",
         "name": "SFTP",
-        "summary": "Reads each file under a prefix of one directory on an SFTP server, its subdirectories included, found by listing it, split into records. A file is read once two listings in a row find it unchanged, since an upload may be under way; one that changes after it is read is read again whole. One worker reads it. A record's `__source.bucket` is the directory and its `__source.key` the file's path under it.",
+        "summary": "Reads each file under a prefix of one directory on an SFTP server, its subdirectories included, found by listing it, split into records. A file is read once its modification time is at least a poll interval old, since an upload may be under way. One that changes after it is read is read again, whole. One worker reads it. A record's `__source.bucket` is the directory and its `__source.key` the file's path under it.",
         "settings": [
           {
             "name": "host",

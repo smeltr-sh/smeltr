@@ -30,9 +30,9 @@
     and splits it into records.
   </p>
   <p>
-    The source finds files by listing the directory every poll interval. It reads a file once two
-    listings in a row find it unchanged, since an upload to it may still be under way. Only one
-    worker of each group reads this source at a time.
+    The source finds files by listing the directory every poll interval. It reads a file once its
+    modification time is at least a poll interval old, since an upload to it may still be under way.
+    Only one worker of each group reads this source at a time.
   </p>
 
   <h2 id="example">Example</h2>
@@ -165,8 +165,10 @@
   <h2 id="verify">Verify</h2>
   <p>
     Upload a file with a line you can recognize to the directory, under the prefix, then find that
-    line at the destination once the next two listings have passed. With <code>delete</code> the
-    file then leaves the directory; with <code>move</code> it is under <code>movePrefix</code>.
+    line at the destination once the source has read it, within two poll intervals. With <code
+      >delete</code
+    >
+    the file then leaves the directory; with <code>move</code> it is under <code>movePrefix</code>.
   </p>
   <p>
     On the Sources page, the <strong>worker</strong> column names the worker holding the source, and
@@ -196,8 +198,8 @@
     </dd>
     <dt><strong>Nothing arrives</strong></dt>
     <dd>
-      The source reads a file only once two listings in a row find it the same, so allow two poll
-      intervals. Check that the file's path under <code>directory</code> starts with
+      The source reads a file only once its modification time is at least a poll interval old, so
+      allow two poll intervals. Check that the file's path under <code>directory</code> starts with
       <code>prefix</code>, and the worker log for the reason a listing failed. With
       <code>keep</code>, a subdirectory under the prefix that the user may not read fails the whole
       listing; with <code>delete</code> or
