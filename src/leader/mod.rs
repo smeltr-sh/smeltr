@@ -283,18 +283,41 @@ fn secrets_at(repo: &std::path::Path, rev: &str, group_id: &str) -> Result<Quote
     Ok(Quoted { secrets, certificates })
 }
 
-/// The purposes the newest version of the certificate `name` has that `chain` lacks. A connector naming `name` may
-/// present it from any side it is usable from, and a worker refuses a restart onto a version it cannot present and
-/// keeps running the old one, so a new version keeps every purpose the newest has.
+/// A use of a certificate, and whether a chain is fit for it.
+struct Purpose {
+    /// The use, as the words after "usable" in a refusal.
+    name: &'static str,
+    /// Whether the chain is fit for the use.
+    fits: fn(&str) -> bool,
+}
+
+/// The purposes the newest version of the certificate `name` has that `chain` lacks. A connector that names `name`
+/// presents it as a server's or a client's, or signs with it. A worker refuses a restart onto a version that cannot be
+/// used the way the connector uses it, and keeps running the old one; so a new version keeps every purpose the newest
+/// has.
 fn purposes_lost(store: &Store, name: &str, chain: &str) -> Result<Vec<&'static str>, StoreError> {
-    use crate::io::trust::{Side, refuse_unless_usable};
+    use crate::io::trust::{Side, signs, usable};
     let Some((_, newest)) = newest_chain(store, name)? else {
         return Ok(Vec::new());
     };
-    Ok([(Side::Server, "server"), (Side::Client, "client")]
+    let purposes = [
+        Purpose {
+            name: "as a server certificate",
+            fits: |pem| usable(pem, Side::Server).is_ok(),
+        },
+        Purpose {
+            name: "as a client certificate",
+            fits: |pem| usable(pem, Side::Client).is_ok(),
+        },
+        Purpose {
+            name: "for signing",
+            fits: |pem| signs(pem).is_ok(),
+        },
+    ];
+    Ok(purposes
         .into_iter()
-        .filter(|(side, _)| refuse_unless_usable(&newest, *side).is_ok() && refuse_unless_usable(chain, *side).is_err())
-        .map(|(_, purpose)| purpose)
+        .filter(|p| (p.fits)(&newest) && !(p.fits)(chain))
+        .map(|p| p.name)
         .collect())
 }
 
@@ -3034,7 +3057,7 @@ pub async fn replace_certificate(
             };
             if !lost.is_empty() {
                 return Envelope::refused(Refusal::conflict(format!(
-                    "{name:?} is usable as a {} certificate, and this version is not. To use this certificate, \
+                    "{name:?} is usable {}, and this version is not. To use this certificate, \
                      add it under another name",
                     lost.join(" and ")
                 )));
@@ -6440,6 +6463,33 @@ mod certificate_list_tests {
             "signs without client authentication"
         );
         assert!(!listed(&state, "encrypts").await.for_signing);
+    }
+
+    /// A certificate that is neither a server's nor a client's but signs, as one for IAM Roles Anywhere may be, is
+    /// refused a new version that cannot sign.
+    #[tokio::test]
+    async fn a_version_that_no_longer_signs_is_refused() {
+        use rcgen::KeyUsagePurpose::{DigitalSignature, KeyEncipherment};
+        let state = issuing("replace-signing");
+        let only_signing = |usages| {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let mut params = rcgen::CertificateParams::new(vec!["worker-1".to_string()]).unwrap();
+            params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::CodeSigning];
+            params.key_usages = usages;
+            CertificateRequest {
+                name: "acme".to_string(),
+                description: String::new(),
+                certificate: params.self_signed(&key).unwrap().pem(),
+                private_key: key.serialize_pem(),
+            }
+        };
+        let first = only_signing(vec![DigitalSignature]);
+        let created = create_certificate(State(state.clone()), None, Json(NewCertificate::Supplied(first))).await;
+        assert!(created.succeeded(), "{:?}", created.errors);
+        let replace = |req| replace_certificate(State(state.clone()), None, Path("acme".to_string()), Json(req));
+        let refused = replace(only_signing(vec![KeyEncipherment])).await;
+        assert!(refused.errors[0].message.contains("usable for signing"), "{refused:?}");
+        assert!(replace(only_signing(vec![DigitalSignature])).await.succeeded());
     }
 
     /// The kind says which fields a new certificate has, and a field the kind does not have is refused.
