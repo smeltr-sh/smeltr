@@ -499,7 +499,7 @@ struct Reached {
     removed: Vec<String>,
 }
 
-/// What a use of the source's driver or grant expects: both are away only while a statement runs.
+/// The message for expecting the source's driver or grant to be present: both are away only while a statement runs.
 const NOT_RUNNING: &str = "no statement is running";
 
 /// What a statement answers: its rows, or why it failed.
