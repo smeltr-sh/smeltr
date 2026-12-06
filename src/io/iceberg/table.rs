@@ -1699,7 +1699,7 @@ mod tests {
         let mut committer = committer(&url, &config, &route, &store);
         let widened = DataType::Struct(vec![("a".into(), DataType::Str), ("k".into(), DataType::Variant)], true);
         let why = committer.widen(&config, &route, &widened).unwrap_err();
-        assert!(why.message.contains('k'), "{why}");
+        assert!(why.message.contains('k') && why.is_rejection(), "{why}");
     }
 
     #[test]
