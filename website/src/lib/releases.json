@@ -182,7 +182,7 @@
           },
           {
             "text": "Sources reading Avro, and PostgreSQL and MySQL sources, convert a value into its declared field's type the way a parser does: `5.0` or `\"5\"` declared `i64` is `5`, `5.5` is `6`, and `\"true\"` declared `bool` is `true`. Before, any value of another type was null with an `UnparsableField` exception; now only a value that does not convert is.",
-            "prs": []
+            "prs": [1327]
           },
           {
             "text": "The HTTP receiver and HTTP API source take `framing`, like the other sources that read bytes, such as `lines` for one record per line. Without it, a request's body or an answer is one record, which a pipeline reads with `json` and splits with `unroll`.",
