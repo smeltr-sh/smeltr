@@ -733,7 +733,8 @@ fn client(config: &IcebergDestinationConfig, d: &DestinationConfig, secrets: &He
 
 /// Under `each`, partitions rows of `record` by `lacked_str`, a string column of `table` that `record` lacks. A row's
 /// partition is its key named `lacked_str`, as a string, or the column's write default where the row has no such key
-/// or holds null for it.
+/// or holds null for it. Its rows are the same on every seed, one for each case; the seed draws only whether `table`
+/// holds `lacked_str` and whether that column has a write default.
 fn partition_by_key(table: &Schema, record: &DataType, reached: &mut Vec<String>) -> Result<(), String> {
     use crate::io::files::Partitioner as _;
     use arrow_array::{ArrayRef, RecordBatch, StringArray, new_null_array};
