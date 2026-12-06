@@ -283,7 +283,7 @@ pub(super) fn lookup_tables(code: &str) -> impl Iterator<Item = String> + '_ {
 }
 
 /// Where each table a `lookup("<id>", …)` in `code` names sits, as a byte range. A lookup names its table as a string
-/// literal, so a search of the text finds it; one in a comment or a string is found too.
+/// literal, so a search of the text finds it, including a call in a comment or a string.
 pub(super) fn lookup_table_spans(code: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
     code.match_indices("lookup(").filter_map(|(i, call)| {
         let id = code[i + call.len()..].trim_start().strip_prefix('"')?;

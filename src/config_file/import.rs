@@ -447,7 +447,7 @@ fn renamed_pattern(text: &str, from: &str, to: &str) -> String {
     renamed(text, pattern_name_spans(text), from, to)
 }
 
-/// `text` with each of `spans` that holds `from` holding `to` instead.
+/// `text` with `to` in place of `from` in each of `spans` whose text is `from`.
 fn renamed(text: &str, spans: impl Iterator<Item = std::ops::Range<usize>>, from: &str, to: &str) -> String {
     let (mut renamed, mut copied) = (String::new(), 0);
     for span in spans.filter(|span| &text[span.clone()] == from) {
@@ -505,8 +505,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// An export of `fw-normalize` with its route: it calls `common`, which reads `sites`, in a lookup step and in code,
-    /// and names `%{FW_LINE}`.
+    /// An export of `fw-normalize` and its route. `fw-normalize` calls `common`, which names `%{FW_LINE}` and reads
+    /// `sites` in a lookup step and in code.
     fn imported() -> Objects {
         let file = serde_json::from_value(json!({
             "version": 1,
