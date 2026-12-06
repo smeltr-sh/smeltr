@@ -16,7 +16,7 @@ use crate::live;
 use smeltr::io::settings::{DestinationConfig, GzipLevel, IgzipLevel};
 
 use std::io::Read;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
@@ -346,14 +346,7 @@ fn live_an_avro_object_lands_and_is_read_back() {
     )
     .expect("built");
     source.resume(smeltr::io::Progress::default()).expect("resumed");
-    let mut records = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while records.len() < 2 {
-        assert!(Instant::now() < deadline, "only {} records", records.len());
-        records.extend(
-            crate::harness::fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(500)).expect("polled"),
-        );
-    }
+    let records = read(source.as_mut(), 2);
     let meta = loaded.meta();
     let rows: Vec<serde_json::Value> = (records.iter())
         .map(|r| serde_json::from_slice(&meta.record_json(r)).unwrap())
@@ -589,14 +582,7 @@ fn live_an_announced_object_is_read_and_its_message_deleted() {
         "the message waits"
     );
 
-    let mut records = harness::fake::Batches::default();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while records.len() < 3 {
-        assert!(Instant::now() < deadline, "only {:?}", records.records);
-        records.extend(
-            crate::harness::fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(500)).expect("polled"),
-        );
-    }
+    let records = read(source.as_mut(), 3);
     let lines: Vec<&[u8]> = records.iter().map(|r| r.bytes().unwrap()).collect();
     assert_eq!(lines, [&b"one"[..], b"two", b"three"]);
     assert_eq!(&*records[0].topic, format!("{bucket}/{key}"));
@@ -680,14 +666,7 @@ fn live_a_listed_object_is_read_and_deleted_once_committed() {
     .expect("built");
     source.resume(smeltr::io::Progress::default()).expect("resumed");
 
-    let mut records = harness::fake::Batches::default();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while records.len() < 2 {
-        assert!(Instant::now() < deadline, "only {:?}", records.records);
-        records.extend(
-            crate::harness::fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(500)).expect("polled"),
-        );
-    }
+    let records = read(source.as_mut(), 2);
     let lines: Vec<&[u8]> = records.iter().map(|r| r.bytes().unwrap()).collect();
     assert_eq!(lines, [&b"one"[..], b"two"]);
     assert_eq!(&*records[0].topic, format!("{bucket}/in/2024-01.log"));
@@ -830,14 +809,7 @@ fn live_an_announced_blob_is_read_and_its_message_deleted() {
         (name.to_string(), 0, 1),
         "the message waits"
     );
-    let mut records = harness::fake::Batches::default();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while records.len() < 3 {
-        assert!(Instant::now() < deadline, "only {:?}", records.records);
-        records.extend(
-            crate::harness::fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(500)).expect("polled"),
-        );
-    }
+    let records = read(source.as_mut(), 3);
     let lines: Vec<&[u8]> = records.iter().map(|r| r.bytes().unwrap()).collect();
     assert_eq!(lines, [&b"one"[..], b"two", b"three"]);
     assert_eq!(&*records[0].topic, format!("{container}/in/a b.log"));
@@ -861,14 +833,17 @@ fn live_a_message_received_too_often_is_moved_to_the_poison_queue() {
 
     let mut source = azure_source(&queue, &blobs, Duration::from_secs(1), 1);
     let poison = format!("{queue}-poison");
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while azure_count(&poison) != Some(1) {
-        assert!(Instant::now() < deadline, "the message was never moved to {poison}");
-        let records =
-            crate::harness::fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(500)).expect("polled");
-        assert!(records.is_empty(), "{records:?}");
-    }
-    assert_eq!(azure_count(&queue), Some(0), "the message left its queue");
+    harness::wait_until(
+        &format!("the message to move to {poison}"),
+        Duration::from_secs(30),
+        || {
+            let records =
+                crate::harness::fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(500)).expect("polled");
+            assert!(records.is_empty(), "{records:?}");
+            // Copied to the poison queue first, then deleted from its own.
+            azure_count(&poison) == Some(1) && azure_count(&queue) == Some(0)
+        },
+    );
     let (_, _, peeked) = azure("GET", &format!("{poison}/messages?peekonly=true"), &[], "");
     assert!(peeked.contains(&text), "{peeked}");
 }
@@ -972,14 +947,7 @@ fn live_an_announced_gcs_object_is_read_at_its_generation_and_acknowledged() {
     )
     .expect("built");
 
-    let mut records = harness::fake::Batches::default();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while records.len() < 3 {
-        assert!(Instant::now() < deadline, "only {:?}", records.records);
-        records.extend(
-            crate::harness::fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(500)).expect("polled"),
-        );
-    }
+    let records = read(source.as_mut(), 3);
     let lines: Vec<&[u8]> = records.iter().map(|r| r.bytes().unwrap()).collect();
     assert_eq!(lines, [&b"one"[..], b"two", b"three"]);
     assert_eq!(&*records[0].topic, format!("{bucket}/{key}"));
@@ -1042,17 +1010,23 @@ fn listing_source(
 
 /// Reads `source` until it gives exactly `want` lines, checks they came from `topic`, and commits the last.
 fn read_and_commit(source: &mut dyn smeltr::io::Source, topic: &str, want: &[&[u8]]) {
-    let mut records = harness::fake::Batches::default();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while records.len() < want.len() {
-        assert!(Instant::now() < deadline, "only {:?}", records.records);
-        records.extend(crate::harness::fake::poll(source, 100, 1 << 20, Duration::from_millis(500)).expect("polled"));
-    }
+    let records = read(source, want.len());
     let lines: Vec<&[u8]> = records.iter().map(|r| r.bytes().unwrap()).collect();
     assert_eq!(lines, want);
     assert!(records.iter().all(|r| &*r.topic == topic), "{records:?}");
 
     source.commit(&records.ids).expect("committed");
+}
+
+/// At least `n` records from `source`. Each poll waits half a second: after shorter ones, a commit of the records
+/// left their message in its queue.
+fn read(source: &mut dyn smeltr::io::Source, n: usize) -> harness::fake::Batches {
+    let mut records = harness::fake::Batches::default();
+    harness::wait_until(&format!("{n} records"), Duration::from_secs(30), || {
+        records.extend(harness::fake::poll(source, 100, 1 << 20, Duration::from_millis(500)).expect("polled"));
+        records.len() >= n
+    });
+    records
 }
 
 /// Every key in `store`.
@@ -1476,13 +1450,13 @@ fn live_an_sftp_server_with_another_host_key_is_refused() {
     sftp_put(&store, "app.log", "one\n");
 
     let mut source = sftp_source(store, "", smeltr::io::settings::AfterCommit::Keep);
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let error = loop {
-        assert!(Instant::now() < deadline, "no error");
+    let error = harness::wait_for("an error", Duration::from_secs(30), || {
         match crate::harness::fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(500)) {
             Ok(records) => assert!(records.is_empty(), "read through a wrong host key: {records:?}"),
-            Err(e) => break e.to_string(),
+            Err(e) => return Some(e.to_string()),
         }
-    };
+        None
+    })
+    .unwrap();
     assert!(error.contains("host key"), "{error}");
 }
