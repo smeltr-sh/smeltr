@@ -7,7 +7,7 @@ use super::id::{SlotId, Slots};
 use crate::core::buffer::BufferPool;
 use crate::core::column::{Column, DataType};
 
-/// The prefix every plan's layout begins with, so `gather` and Drop need no special case for it: one column, the
+/// The prefix every plan's layout begins with, so `gather` and `Leave` need no special case for it: one column, the
 /// pipeline's mask. The record follows it -- whatever fields the source declares (`plan::fields::SourceMeta`) -- and
 /// the source's `__source` fields follow the record.
 ///

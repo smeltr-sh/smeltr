@@ -40,7 +40,7 @@ struct MetricsScope<'a> {
 ///
 /// With `metrics`, records `smeltr_function_calls_total` per instruction dispatched -- a loop body's included, so a step's
 /// count is how many waves its loop took -- `smeltr_function_seconds_total` per top-level instruction, `smeltr_rows_dropped_total`
-/// per `drop()`, and `smeltr_rows_errored_total` per `(function, kind)` over the exceptions this call
+/// for the rows each `drop()` takes, and `smeltr_rows_errored_total` per `(function, kind)` over the exceptions this call
 /// added.
 pub fn run_scoped<'a>(
     plan: &'a Plan,
