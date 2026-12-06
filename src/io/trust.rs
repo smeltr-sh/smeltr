@@ -47,7 +47,7 @@ pub(crate) fn roots(tls: Option<&Tls>) -> Result<Vec<CertificateDer<'static>>, I
         return Ok(public().to_vec());
     };
     let authorities = match &tls.authorities {
-        Some(pem) => certificates(tls, pem, "what it trusts")?,
+        Some(pem) => certificates(&tls.of, pem, "what it trusts")?,
         None => Vec::new(),
     };
     Ok(trusting(authorities, tls.trust_public))
@@ -130,32 +130,38 @@ pub(crate) struct Presented {
 /// What `tls` presents, or `None` when it names no certificate. A certificate this worker cannot obtain is an
 /// error here, never a connection that silently falls back to presenting nothing.
 pub(crate) fn presented(tls: &Tls, secrets: &HeldSecrets) -> Result<Option<Presented>, IoError> {
-    let Some(name) = &tls.certificate else {
-        return Ok(None);
-    };
-    let named = |what: &str| IoError::transient(format!("{}: {what}", tls.of));
+    tls.certificate
+        .as_deref()
+        .map(|name| held_certificate(&tls.of, name, secrets))
+        .transpose()
+}
+
+/// The certificate `name` from Admin -> Certificates, as this worker holds it. `of` names the connector presenting
+/// it, as `source "in"`, for an operator reading the failure.
+pub(crate) fn held_certificate(of: &str, name: &str, secrets: &HeldSecrets) -> Result<Presented, IoError> {
+    let named = |what: &str| IoError::transient(format!("{of}: {what}"));
     let (chain_pem, key_pem) = secrets.certificate(name).ok_or_else(|| {
         named(&format!(
             "it presents the certificate {name:?}, which this worker does not have"
         ))
     })?;
-    let chain = certificates(tls, &chain_pem, "its certificate")?;
+    let chain = certificates(of, &chain_pem, "its certificate")?;
     // Every accepted key format is unencrypted PEM: an encrypted one reaches here as a parse failure, and saying so
     // is the difference between a fixable message and a handshake nobody can explain.
     let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
         .map_err(|e| named(&format!("its private key is not an unencrypted PEM private key: {e}")))?;
-    Ok(Some(Presented {
+    Ok(Presented {
         chain,
         key,
         chain_pem,
         key_pem,
-    }))
+    })
 }
 
-/// Every certificate in `pem`, one of `tls`'s fields, in the order it was written. `what` names the field for an
-/// operator reading the failure.
-pub(crate) fn certificates(tls: &Tls, pem: &str, what: &str) -> Result<Vec<CertificateDer<'static>>, IoError> {
-    let named = |why: String| IoError::transient(format!("{}: {what} {why}", tls.of));
+/// Every certificate in `pem`, one of the TLS fields of the connector `of` names, in the order it was written.
+/// `what` names the field for an operator reading the failure.
+pub(crate) fn certificates(of: &str, pem: &str, what: &str) -> Result<Vec<CertificateDer<'static>>, IoError> {
+    let named = |why: String| IoError::transient(format!("{of}: {what} {why}"));
     let all = CertificateDer::pem_slice_iter(pem.as_bytes())
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| named(format!("is not a certificate: {e}")))?;

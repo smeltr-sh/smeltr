@@ -14,7 +14,7 @@ pub(super) use crate::io::framing::{ByteOrder, Counts, LengthPrefix};
 pub(super) use crate::io::line_breaker::{LineBreaker, PER_LINE};
 pub(super) use crate::io::logs::LogsSourceConfig;
 pub(super) use crate::io::settings::{
-    AccessKey, Acknowledgement, Address, AfterCommit, AssumedRole, AzureAccess, AzureCredential, BulkAction,
+    AccessKey, Acknowledgement, Address, AfterCommit, AssumedBy, AssumedRole, AzureAccess, AzureCredential, BulkAction,
     CatalogSignIn, Cloud, ConnectionLimits, DeltaDestinationConfig, DestinationKind, Endpoint, EntraSignIn, GcsAccess,
     HttpDestinationConfig, IcebergDestinationConfig, KafkaDelivery, KafkaDestinationConfig, KafkaProps, KafkaService,
     KafkaSourceConfig, ListPlace, ListStart, LogAnalyticsDestinationConfig, Newlines, ObjectFormat, ObjectQueue,
@@ -527,7 +527,17 @@ pub(super) fn to_s3_access(dto: &S3AccessDto) -> S3Access {
         },
         role: dto.role_arn.as_ref().map(|arn| AssumedRole {
             arn: arn.clone(),
-            external_id: dto.external_id.clone(),
+            by: match (&dto.roles_anywhere_certificate, &dto.trust_anchor_arn, &dto.profile_arn) {
+                (Some(certificate), Some(trust_anchor_arn), Some(profile_arn)) => AssumedBy::RolesAnywhere {
+                    certificate: certificate.trim().to_string(),
+                    trust_anchor_arn: trust_anchor_arn.clone(),
+                    profile_arn: profile_arn.clone(),
+                },
+                // Part of a Roles Anywhere sign-in is refused where the fields are checked.
+                _ => AssumedBy::Sts {
+                    external_id: dto.external_id.clone(),
+                },
+            },
         }),
     }
 }

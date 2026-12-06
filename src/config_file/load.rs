@@ -381,21 +381,21 @@ fn named_by(file: &FileConfig) -> (Vec<NamedSecret>, Vec<NamedCertificate>) {
     let sources = file
         .sources
         .iter()
-        .map(|s| (format!("source {:?}", s.id), s.secrets(), s.tls()));
+        .map(|s| (format!("source {:?}", s.id), s.secrets(), s.certificates()));
     let destinations = file
         .destinations
         .iter()
-        .map(|d| (format!("destination {:?}", d.id), d.secrets(), d.tls()));
+        .map(|d| (format!("destination {:?}", d.id), d.secrets(), d.certificates()));
     let mut named = Vec::new();
     let mut certificates = Vec::new();
-    for (owner, secrets, tls) in sources.chain(destinations) {
+    for (owner, secrets, named_certificates) in sources.chain(destinations) {
         for (field, reference) in secrets {
             named.push(NamedSecret {
                 reference: to_secret_ref(reference),
                 what: format!("{owner}: {field}"),
             });
         }
-        if let Some(name) = tls.as_ref().and_then(|t| t.certificate.as_deref()) {
+        for (_, name) in named_certificates {
             certificates.push(NamedCertificate {
                 name: name.trim().to_string(),
                 what: owner.clone(),

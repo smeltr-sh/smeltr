@@ -2135,7 +2135,7 @@ mod tests {
                 }),
                 role: Some(crate::io::settings::AssumedRole {
                     arn: "arn:aws:iam::123456789012:role/writer".into(),
-                    external_id: None,
+                    by: crate::io::settings::AssumedBy::Sts { external_id: None },
                 }),
                 ..S3Access::default()
             }),

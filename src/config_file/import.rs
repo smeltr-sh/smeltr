@@ -376,17 +376,17 @@ impl Objects {
             s.secrets()
                 .into_iter()
                 .for_each(|(_, r)| add(false, r.name(), format!("Source {}", s.id)));
-            if let Some(name) = s.tls().and_then(|t| t.certificate) {
-                add(true, &name, format!("Source {}", s.id));
-            }
+            s.certificates()
+                .into_iter()
+                .for_each(|(_, name)| add(true, &name, format!("Source {}", s.id)));
         }
         for d in &self.file.destinations {
             d.secrets()
                 .into_iter()
                 .for_each(|(_, r)| add(false, r.name(), format!("Destination {}", d.id)));
-            if let Some(name) = d.tls().and_then(|t| t.certificate) {
-                add(true, &name, format!("Destination {}", d.id));
-            }
+            d.certificates()
+                .into_iter()
+                .for_each(|(_, name)| add(true, &name, format!("Destination {}", d.id)));
         }
         (found.into_iter())
             .map(|((certificate, name), named_by)| Credential {

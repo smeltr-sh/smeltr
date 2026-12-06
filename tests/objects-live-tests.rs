@@ -24,7 +24,7 @@ use smeltr::core::column::DataType;
 use smeltr::io::parquet::Columns;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
-    AccessKey, AssumedRole, AzureAccess, AzureCredential, AzureStore, Cloud, Compression, DestinationKind, GcsAccess,
+    AccessKey, AssumedBy, AssumedRole, AzureAccess, AzureCredential, AzureStore, Cloud, Compression, DestinationKind, GcsAccess,
     GcsStore, ObjectFormat, ObjectsDestinationConfig, S3Access, S3Store, SecretRef,
 };
 use smeltr::io::{Destination, OwnedRecord};
@@ -379,7 +379,9 @@ fn live_an_assumed_role_writes() {
     let Cloud::S3(s3) = &mut c.cloud else { unreachable!() };
     s3.access.role = Some(AssumedRole {
         arn: "arn:aws:iam::000000000000:role/writer".to_string(),
-        external_id: Some("smeltr-live".to_string()),
+        by: AssumedBy::Sts {
+            external_id: Some("smeltr-live".to_string()),
+        },
     });
     let mut d = open(c);
 

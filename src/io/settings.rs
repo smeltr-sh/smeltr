@@ -880,11 +880,11 @@ pub struct S3Access {
     pub region: Option<String>,
     /// An S3-compatible service's address. `None` is AWS.
     pub endpoint: Option<String>,
-    /// Where credentials are obtained: STS, for assuming a role. `None` is the region's own.
+    /// Where a role is assumed: STS, or IAM Roles Anywhere. `None` is the region's own.
     pub auth_endpoint: Option<String>,
     /// `None` takes the host's credentials: its environment, a web identity, the container's or the instance's.
+    /// Always `None` with a role assumed through Roles Anywhere, which signs in with a certificate instead.
     pub access_key: Option<AccessKey>,
-    /// A role to assume with the credentials above, for a bucket in another account.
     pub role: Option<AssumedRole>,
 }
 
@@ -1380,12 +1380,39 @@ pub struct AccessKey {
     pub secret: SecretRef,
 }
 
-/// A role in another account, assumed through STS.
+/// A role whose credentials sign every request.
 #[derive(Clone, Debug)]
 pub struct AssumedRole {
     pub arn: String,
-    /// What the role's trust policy asks the caller to quote.
-    pub external_id: Option<String>,
+    pub by: AssumedBy,
+}
+
+impl AssumedRole {
+    /// What STS is asked to quote. None through Roles Anywhere, which quotes none.
+    pub fn external_id(&self) -> Option<&str> {
+        match &self.by {
+            AssumedBy::Sts { external_id } => external_id.as_deref(),
+            AssumedBy::RolesAnywhere { .. } => None,
+        }
+    }
+}
+
+/// How a role is assumed.
+#[derive(Clone, Debug)]
+pub enum AssumedBy {
+    /// Through STS, with the access key or the host's credentials.
+    Sts {
+        /// What the role's trust policy asks the caller to quote.
+        external_id: Option<String>,
+    },
+    /// Through IAM Roles Anywhere, with a certificate from Admin -> Certificates, so a host with no AWS identity
+    /// needs no long-term key.
+    RolesAnywhere {
+        /// The certificate's name.
+        certificate: String,
+        trust_anchor_arn: String,
+        profile_arn: String,
+    },
 }
 
 /// What an object holds.

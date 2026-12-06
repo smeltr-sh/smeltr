@@ -196,6 +196,10 @@ impl DestinationSpec for DeltaDestinationDto {
         Some(self.tls.clone())
     }
 
+    fn access_certificates(&self) -> Vec<(&'static str, &str)> {
+        self.access.certificates()
+    }
+
     fn stall_after(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.stall_after_secs.0)
     }

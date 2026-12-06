@@ -674,7 +674,7 @@ pub struct S3AccessDto {
     /// An S3-compatible service's address. Absent is AWS.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) endpoint: Option<String>,
-    /// Where credentials are obtained: STS, for assuming a role. Absent is the region's own.
+    /// Where a role is assumed: STS, or IAM Roles Anywhere. Absent is the region's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) auth_endpoint: Option<String>,
     /// Both or neither. Neither takes the host's credentials.
@@ -687,6 +687,14 @@ pub struct S3AccessDto {
     pub(crate) role_arn: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) external_id: Option<String>,
+    /// The three name the role's IAM Roles Anywhere sign-in, all or none: the certificate, from Admin ->
+    /// Certificates, that signs it in place of an access key, and the trust anchor and profile that admit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) roles_anywhere_certificate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) trust_anchor_arn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) profile_arn: Option<String>,
 }
 
 impl S3AccessDto {
@@ -700,8 +708,20 @@ impl S3AccessDto {
             secret_access_key,
             role_arn,
             external_id,
+            roles_anywhere_certificate,
+            trust_anchor_arn,
+            profile_arn,
         } = self;
-        [region, endpoint, auth_endpoint, role_arn, external_id]
+        [
+            region,
+            endpoint,
+            auth_endpoint,
+            role_arn,
+            external_id,
+            roles_anywhere_certificate,
+            trust_anchor_arn,
+            profile_arn,
+        ]
             .iter()
             .all(|v| v.is_none())
             && access_key_id.is_none()
