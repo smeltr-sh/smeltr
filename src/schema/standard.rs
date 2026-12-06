@@ -135,7 +135,13 @@ mod tests {
                 "{version}"
             );
             for class in &release.classes {
-                let fields = crate::schema::ocsf::read(&ocsf, &class.name, &Default::default()).unwrap();
+                let fields = crate::schema::ocsf::read(
+                    &ocsf,
+                    &class.name,
+                    &Default::default(),
+                    crate::schema::MOST_SCHEMA_BYTES,
+                )
+                .unwrap();
                 assert!(!fields.is_empty(), "{version} {}", class.name);
             }
         }
@@ -157,7 +163,8 @@ mod tests {
                     profiles: profiles.iter().map(|p| p.to_string()).collect(),
                     ..Default::default()
                 };
-                let fields = crate::schema::ocsf::read(&ocsf, &class.name, &cut).unwrap();
+                let fields =
+                    crate::schema::ocsf::read(&ocsf, &class.name, &cut, crate::schema::MOST_SCHEMA_BYTES).unwrap();
                 fields.into_iter().map(|f| f.field).collect::<Vec<_>>()
             };
             let bare = read(&[]);

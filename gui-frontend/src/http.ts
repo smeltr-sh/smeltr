@@ -1,14 +1,41 @@
-// What an HTTP destination's headers and URL may be, in the terms the form asks them in.
+// What an HTTP destination's or HTTP API source's headers and URL may be, in the terms the form asks them in.
 //
 // The Rust side is the authority: `config_file::load` refuses each of these. Everything here says the same thing
 // earlier, in the row or field that caused it.
 
-import type { DestinationDto, TlsDto } from './api';
+import type { DestinationDto, SourceDto, TlsDto } from './api';
 
 export type HttpDestination = Extract<DestinationDto, { type: 'http' }>;
 /** A destination that POSTs to a URL with headers: `http`, `prometheus` with the remote_write body, and `otlp`
  * with an OTLP export. */
 export type HeaderedDestination = Extract<DestinationDto, { type: 'http' | 'prometheus' | 'otlp' }>;
+
+/** A source that polls an HTTP API with headers, and may sign in as an app for a token. */
+export type HttpApiSource = Extract<SourceDto, { type: 'httpApi' }>;
+
+/** How an HTTP API source signs in: with only its headers, or as an OAuth app proven by a secret or a key. */
+export type HttpSignIn = 'none' | 'secret' | 'key';
+export const httpSignIn = (s: HttpApiSource): HttpSignIn =>
+  s.privateKey !== undefined
+    ? 'key'
+    : s.clientId !== undefined || s.clientSecret !== undefined
+      ? 'secret'
+      : 'none';
+
+/** The fields of an HTTP API source's app sign-in; any one set sends a token. `AppSignInDto::is_empty` reads the
+ * same fields. */
+const APP_SIGN_IN = [
+  'clientId',
+  'clientSecret',
+  'privateKey',
+  'keyId',
+  'tokenUrl',
+  'issuer',
+  'scope',
+] as const;
+
+/** Headers an HTTP API source's client sets on every request. Mirrors `config_file::load::SOURCE_HEADERS`. */
+const SOURCE_OWNED_HEADERS = new Set(['content-length', 'transfer-encoding', 'host']);
 
 /** Headers smeltr writes from the batch itself, or that the client owns. */
 const OWNED_HEADERS = new Set([
@@ -26,20 +53,33 @@ const PROMETHEUS_OWNED_HEADERS = new Set([...OWNED_HEADERS, 'x-prometheus-remote
 /** RFC 7230's `token`: what a header name is made of. */
 const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
-/** Why a header row cannot be saved, or nothing. `maps` is the destination's two tables as saved: header names are
- * case-insensitive, so two spellings across or within them are one header with two values. */
+/** Why a header row cannot be saved, or nothing. `maps` is the destination's or source's two tables as saved:
+ * header names are case-insensitive, so two spellings across or within them are one header with two values. */
 export function headerRefusal(
   name: string,
-  maps: Pick<HeaderedDestination, 'headers' | 'credentials'> & {
-    type?: HeaderedDestination['type'];
-  },
+  maps:
+    | (Pick<HeaderedDestination, 'headers' | 'credentials'> & {
+        type?: HeaderedDestination['type'];
+      })
+    | HttpApiSource,
 ): string | undefined {
   const trimmed = name.trim();
   if (trimmed === '') return undefined;
   if (!TOKEN.test(trimmed)) return "not a header name: letters, digits and !#$%&'*+-.^_`|~ only";
   const lower = trimmed.toLowerCase();
-  const owned = maps.type === 'prometheus' ? PROMETHEUS_OWNED_HEADERS : OWNED_HEADERS;
+  const owned =
+    maps.type === 'httpApi'
+      ? SOURCE_OWNED_HEADERS
+      : maps.type === 'prometheus'
+        ? PROMETHEUS_OWNED_HEADERS
+        : OWNED_HEADERS;
   if (owned.has(lower)) return 'smeltr sets this header itself';
+  if (
+    maps.type === 'httpApi' &&
+    APP_SIGN_IN.some((k) => maps[k] !== undefined) &&
+    lower === 'authorization'
+  )
+    return 'the app sign-in sends its token in this header; remove this one or the sign-in';
   const names = [...Object.keys(maps.headers ?? {}), ...Object.keys(maps.credentials ?? {})];
   if (names.filter((k) => k.toLowerCase() === lower).length > 1)
     return 'set twice; give it one value';

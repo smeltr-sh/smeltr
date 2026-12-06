@@ -20,7 +20,8 @@ use crate::ops::pieces::{Piece, build_from_pieces};
 use crate::plan::compile::{ArrayFold, Call, Instr, Loop, Op, Output, Plan, TryStep};
 use crate::plan::config::{ParserKind, TimeSource};
 
-/// Run every instruction, with `__live` primed all-true. `__source.offset` and `_raw` must already be in the batch.
+/// Run every instruction, with the pipeline's mask primed all-true. `__source.offset` and `_raw` must already be in
+/// the batch.
 pub fn run<'a>(plan: &'a Plan, batch: &mut Batch, ctx: &mut Ctx<'a>) {
     let rows = batch.rows();
     let live = all_true(ctx.pool, rows);
@@ -34,12 +35,12 @@ struct MetricsScope<'a> {
     metrics: Option<&'a MetricsHandle>,
 }
 
-/// `run` with `__live` primed to `initial_live` (a route's match mask): a row the route did not match starts already
-/// dropped.
+/// `run` with the pipeline's mask primed to `initial_live` (a route's match mask): a row the route did not match
+/// starts already dropped.
 ///
 /// With `metrics`, records `smeltr_function_calls_total` per instruction dispatched -- a loop body's included, so a step's
 /// count is how many waves its loop took -- `smeltr_function_seconds_total` per top-level instruction, `smeltr_rows_dropped_total`
-/// for a `Drop` step's instruction, and `smeltr_rows_errored_total` per `(function, kind)` over the exceptions this call
+/// for the rows each `drop()` takes, and `smeltr_rows_errored_total` per `(function, kind)` over the exceptions this call
 /// added.
 pub fn run_scoped<'a>(
     plan: &'a Plan,
@@ -49,7 +50,14 @@ pub fn run_scoped<'a>(
     metrics: Option<&MetricsHandle>,
 ) {
     ctx.patterns = &plan.compiled_patterns;
-    batch.put(SLOT_LIVE, initial_live, ctx.pool);
+    let live = clearable(initial_live, ctx.pool);
+    batch.put(SLOT_LIVE, live, ctx.pool);
+    let pipeline_region = OpenRegion {
+        region: Region::Pipeline,
+        mask: SLOT_LIVE,
+        mark: ctx.errors.len(),
+    };
+    ctx.regions.push(Some(pipeline_region));
 
     // Positional, resolved to the author's own id at the wire (`Plan::id`).
     let pipeline = plan.id_label.as_str();
@@ -59,12 +67,6 @@ pub fn run_scoped<'a>(
     let own_start = ctx.errors.len();
 
     for instr in &plan.instrs {
-        // A `Drop` step's instruction is the one whose output slot is named `__live`.
-        let redefines_live = metrics.is_some() && plan.provenance.get(instr.out).is_some_and(|o| o.name == "__live");
-        let live_before = match (redefines_live, instr.live) {
-            (true, Some(live)) => live_popcount(batch, live),
-            _ => 0,
-        };
         let started = metrics.map(|_| Instant::now());
         // One `Scratch` per top-level instruction: a loop's is charged for everything its trips hold.
         let scratch = Scratch::begin(ctx.pool.budget());
@@ -73,10 +75,6 @@ pub fn run_scoped<'a>(
         drop(scratch);
 
         if let Some(m) = metrics {
-            if redefines_live {
-                let dropped = live_before.saturating_sub(live_popcount(batch, instr.out));
-                incr_per_function(m, pipeline, instr.function, "smeltr_rows_dropped_total", dropped);
-            }
             // A loop is timed here, at its own dispatch, and not inside: its body runs once per wave over a
             // handful of live rows, so per-wave timing cost more than the instruction it measured. One reading of
             // the whole loop per run says what that was trying to.
@@ -93,6 +91,11 @@ pub fn run_scoped<'a>(
         }
     }
 
+    let closed = ctx.regions.pop().flatten();
+    debug_assert!(
+        closed.is_some_and(|r| r.region == Region::Pipeline),
+        "the pipeline's region closes last"
+    );
     if let Some(m) = metrics {
         record_error_metrics(m, pipeline, ctx.errors, own_start);
     }
@@ -126,7 +129,7 @@ fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &m
             outputs,
             call,
         } => {
-            let (input, taken) = (*input, spread::selected(batch, *guard, instr.live));
+            let (input, taken) = (*input, spread::selected(batch, *guard, pipeline_mask(ctx)));
             match call {
                 Call::Parse { kind, matcher, objects } => match kind {
                     ParserKind::Json { split_dots } => {
@@ -159,14 +162,14 @@ fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &m
             }
         }
         Op::Loop(l) => {
-            let taken = spread::selected(batch, instr.guard, instr.live);
+            let taken = spread::selected(batch, instr.guard, pipeline_mask(ctx));
             run_loop(layout, l, batch, ctx, &taken, scope)
         }
         Op::ArrayFold(l) => {
-            let taken = spread::selected(batch, instr.guard, instr.live);
+            let taken = spread::selected(batch, instr.guard, pipeline_mask(ctx));
             run_array_fold(layout, l, batch, ctx, &taken, scope)
         }
-        Op::Unroll { array, live, clear } => run_unroll(*array, *live, clear, instr.out, batch, layout, ctx),
+        Op::Unroll { array, clear } => run_unroll(*array, clear, instr.out, batch, layout, ctx),
         Op::Begin { region, mask } => {
             let col = match mask {
                 Some(mask) => clearable(eval(mask, batch, ctx), ctx.pool),
@@ -185,9 +188,21 @@ fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &m
             ctx.regions.pop().flatten().expect("a region is open");
         }
         Op::Leave { to, rows } => {
-            let leaving: Vec<u32> = (0..batch.rows() as u32)
-                .filter(|&r| row_is_live(batch, Some(*rows), r as usize))
-                .collect();
+            // A row a `drop()` took before has left already, so no `Leave` takes it again.
+            let taken = spread::selected(batch, Some(*rows), pipeline_mask(ctx));
+            let leaving: Vec<u32> = (0..batch.rows() as u32).filter(|&r| taken[r as usize]).collect();
+            let drops = *to == Region::Pipeline;
+            if drops {
+                if let Some(m) = scope.metrics {
+                    let dropped = leaving.len() as u64;
+                    incr_per_function(m, scope.pipeline, instr.function, "smeltr_rows_dropped_total", dropped);
+                }
+                if let Some(dropped_by) = ctx.dropped_by.as_deref_mut() {
+                    for &row in &leaving {
+                        dropped_by[row as usize] = Some(instr.function);
+                    }
+                }
+            }
             leave(batch, ctx, &leaving, Some(*to));
         }
         Op::Try(TryStep::Throw { caught, rows, handled }) => {
@@ -268,15 +283,6 @@ fn incr_per_function(metrics: &MetricsHandle, pipeline: &str, function: Function
         &[("pipeline", pipeline), ("function", function_label.as_str())],
         delta,
     );
-}
-
-fn live_popcount(batch: &Batch, slot: SlotId) -> u64 {
-    batch
-        .peek(slot)
-        .bool()
-        .ok()
-        .map(|b| bits::popcount(b.values) as u64)
-        .unwrap_or(0)
 }
 
 /// One step of a `try`, writing `out`. The mark is the error sink's length when the `try` began: the exceptions since it
@@ -423,7 +429,7 @@ fn retract_masked(instr: &Instr, start: usize, batch: &Batch, ctx: &mut Ctx) {
         _ => instr.guard,
     };
     if ctx.errors.len() > start {
-        let taken = spread::selected(batch, guard, instr.live);
+        let taken = spread::selected(batch, guard, pipeline_mask(ctx));
         ctx.errors.retract_from(start, |row| taken[row as usize]);
     }
 }
@@ -460,6 +466,11 @@ fn skipped(instr: &Instr, batch: &Batch) -> Option<Vec<SlotId>> {
     let mut taken = vec![0u64; words];
     bits::and_into(&mut taken, g.validity.bits(), g.values, rows);
     (bits::popcount(&taken) == 0).then_some(written)
+}
+
+/// The pipeline's mask where `ctx` runs the pipeline's own batch. `None` in a loop's wave, whose rows are its own.
+fn pipeline_mask(ctx: &Ctx) -> Option<SlotId> {
+    ctx.regions.iter().all(Option::is_some).then_some(SLOT_LIVE)
 }
 
 /// Whether `row` is selected by `guard` (`None` selects every row).
@@ -829,13 +840,14 @@ fn explode_array(
 /// `_raw`) into each of its N output rows is quadratic in the fan-out of one record.
 fn run_unroll(
     array: SlotId,
-    live: SlotId,
     clear: &[SlotId],
     out: SlotId,
     batch: &mut Batch,
     layout: &Slots<DataType>,
     ctx: &mut Ctx,
 ) {
+    // The rows are numbered afresh, so a step's drops after this cannot be noted against the rows before it.
+    ctx.dropped_by = None;
     let rows = batch.rows();
     let element_ty = match batch.peek(array).data_type() {
         DataType::Array(t) => *t,
@@ -845,13 +857,7 @@ fn run_unroll(
     let offsets: Vec<u32> = list.as_ref().map_or(vec![0; rows + 1], |l| l.offsets.to_vec());
     let null_row = |row: usize| list.as_ref().is_some_and(|l| !l.validity.is_valid(row));
 
-    let live_col = batch.peek(live).bool().ok();
-    let is_live_row = |row: usize| -> bool {
-        match &live_col {
-            Some(b) => b.validity.is_valid(row) && bits::get_row(b.values, row),
-            None => true,
-        }
-    };
+    let is_live_row = |row: usize| row_is_live(batch, Some(SLOT_LIVE), row);
 
     let mut survivors: Vec<u32> = Vec::new();
     let element_row: Vec<u32> = (0..rows)

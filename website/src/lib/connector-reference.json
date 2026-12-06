@@ -848,7 +848,7 @@
             "type": "string",
             "default": "",
             "examples": ["app/", "AWSLogs/111122223333/CloudTrail/", "logs/2026/"],
-            "what": "Only objects whose key starts with it. It does not start with `/`. Empty is the whole bucket."
+            "what": "Only objects whose key starts with it. Empty is the whole bucket."
           },
           {
             "name": "accessKeyId",
@@ -989,7 +989,7 @@
             "type": "string",
             "absent": "none",
             "examples": ["done/", "archive/2026/", "processed/app/"],
-            "what": "Where `move` puts an object, in place of `prefix`. Only with `move`, and outside `prefix`. It does not start with `/`, and ends in `/` when `prefix` does or is empty, and only then."
+            "what": "Where `move` puts an object, in place of `prefix`. Only with `move`, and outside `prefix`."
           },
           {
             "name": "start",
@@ -1174,7 +1174,7 @@
             "type": "string",
             "default": "",
             "examples": ["app/", "cloudaudit.googleapis.com/activity/", "logs/2026/"],
-            "what": "Only objects whose name starts with it. It does not start with `/`. Empty is the whole bucket."
+            "what": "Only objects whose name starts with it. Empty is the whole bucket."
           },
           {
             "name": "serviceAccountKey",
@@ -1302,7 +1302,7 @@
             "type": "string",
             "absent": "none",
             "examples": ["done/", "archive/2026/", "processed/app/"],
-            "what": "Where `move` puts an object, in place of `prefix`. Only with `move`, and outside `prefix`. It does not start with `/`, and ends in `/` when `prefix` does or is empty, and only then."
+            "what": "Where `move` puts an object, in place of `prefix`. Only with `move`, and outside `prefix`."
           },
           {
             "name": "start",
@@ -1445,7 +1445,7 @@
             "type": "string",
             "default": "",
             "examples": ["app/", "resourceId=/SUBSCRIPTIONS/", "logs/2026/"],
-            "what": "Only blobs whose name starts with it. It does not start with `/`. Empty is the whole container."
+            "what": "Only blobs whose name starts with it. Empty is the whole container."
           },
           {
             "name": "accessKey",
@@ -1620,7 +1620,7 @@
             "type": "string",
             "absent": "none",
             "examples": ["done/", "archive/2026/", "processed/app/"],
-            "what": "Where `move` puts a blob, in place of `prefix`. Only with `move`, and outside `prefix`. It does not start with `/`, and ends in `/` when `prefix` does or is empty, and only then."
+            "what": "Where `move` puts a blob, in place of `prefix`. Only with `move`, and outside `prefix`."
           },
           {
             "name": "start",
@@ -1829,7 +1829,7 @@
             "type": "string",
             "default": "",
             "examples": ["app/", "incoming/", "logs/2026/"],
-            "what": "Only files whose path under `directory` starts with it. It does not start with `/`. Empty is every file under `directory`."
+            "what": "Only files whose path under `directory` starts with it. Empty is every file under `directory`."
           },
           {
             "name": "framing",
@@ -1921,7 +1921,7 @@
             "type": "string",
             "absent": "none",
             "examples": ["done/", "archive/2026/", "processed/app/"],
-            "what": "Where `move` puts a file under `directory`, in place of `prefix`. Only with `move`, and outside `prefix`. It does not start with `/`, and ends in `/` when `prefix` does or is empty, and only then."
+            "what": "Where `move` puts a file under `directory`, in place of `prefix`. Only with `move`, and outside `prefix`."
           },
           {
             "name": "start",

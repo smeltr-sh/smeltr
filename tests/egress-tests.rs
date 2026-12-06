@@ -1185,7 +1185,7 @@ fn dropping_an_egress_ends_the_capture_at_its_destination() {
 
     drop(egress);
     assert!(!captures.sends_to("es"));
-    let report = captures.finished("w1").remove(0);
+    let report = captures.reports("w1").remove(0);
     assert!(
         matches!(report.finished, Some(smeltr::heartbeat::CaptureEnd::Failed(_))),
         "{report:?}"
@@ -1247,7 +1247,7 @@ fn a_capture_at_a_blocking_destination_sees_its_held_rows_once() {
     assert_eq!(done.len(), 1, "done once the refused row landed");
     // Written later in the pass that reported the batch done.
     wait_until("no row to be held once it landed", timeout(), || kept() == Some(0.0));
-    let report = captures.progress("w1").remove(0);
+    let report = captures.reports("w1").remove(0);
     let [batch] = &report.batches[..] else {
         panic!("one batch, got {:?}", report.batches)
     };
@@ -1327,15 +1327,15 @@ fn budget(registry: &Metrics, id: u32) -> Option<usize> {
 fn a_paced_queue_grows_from_one_batch_while_its_source_presses() {
     let registry = Arc::new(Metrics::new());
     let row = vec![b'x'; 64 * 1024];
-    let lends = 64 * 1024 * 1024;
-    let bank = MemoryBank::new(row.len() + lends);
+    let borrowable = 64 * 1024 * 1024;
+    let bank = MemoryBank::new(row.len() + borrowable);
     let dest = AsyncDestination::new();
     let egress = Egress::start(
         DestId::new(0),
         "d",
         Box::new(dest.clone()),
         timeout(),
-        lends,
+        borrowable,
         bank.open(row.len()),
         MetricsHandle::new(registry.clone(), "egress-0"),
     )
@@ -1356,7 +1356,7 @@ fn a_paced_queue_grows_from_one_batch_while_its_source_presses() {
         most = most.max(budget(&registry, 0).unwrap_or(0));
     }
     assert!(most >= 8 * row.len(), "the budget grew from one batch: {most}");
-    assert!(most <= row.len() + lends, "never past the share: {most}");
+    assert!(most <= row.len() + borrowable, "never past the share: {most}");
 }
 
 /// Two paced queues on one pool smaller than either would hold alone. The first, alone, grows over most of it; once
@@ -1366,9 +1366,9 @@ fn a_paced_queue_grows_from_one_batch_while_its_source_presses() {
 fn paced_queues_on_one_pool_settle_near_an_equal_share_and_a_stall_starves_neither() {
     let registry = Arc::new(Metrics::new());
     let row = vec![b'x'; 64 * 1024];
-    let lends = 8 * 64 * 1024;
-    let bank = MemoryBank::new(2 * row.len() + lends);
-    let batches = lends / row.len();
+    let borrowable = 8 * 64 * 1024;
+    let bank = MemoryBank::new(2 * row.len() + borrowable);
+    let batches = borrowable / row.len();
     let dests = [AsyncDestination::new(), AsyncDestination::new()];
     let egresses: Vec<Egress> = dests
         .iter()
@@ -1380,7 +1380,7 @@ fn paced_queues_on_one_pool_settle_near_an_equal_share_and_a_stall_starves_neith
                 "d",
                 Box::new(d.clone()),
                 timeout(),
-                lends,
+                borrowable,
                 bank.open(row.len()),
                 metrics,
             )
@@ -1481,12 +1481,7 @@ fn only_the_rows_that_did_not_land_are_sent_again() {
     assert_eq!(units.len(), 2, "both batches reached the destination");
     let (first, beside) = (units[0].0, units[1].0);
 
-    let refused = smeltr::io::Rejection {
-        doc: 0,
-        reason: "refused it".into(),
-        kind: smeltr::io::RejectionKind::Refused,
-        record: None,
-    };
+    let refused = smeltr::io::Rejection::of(&[], 0, "refused it");
     dest.fail_rows(first, vec![1], vec![refused], "the connection was reset");
     dest.complete(beside);
     let units = units_within(3);

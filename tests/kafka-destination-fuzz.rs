@@ -625,12 +625,8 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig) -> Result<(), String> {
     let field = s("field");
     let payload = match s("format").as_deref() {
         None | Some("json") => Payload::Record,
-        Some("text") => Payload::Text {
-            field: field.unwrap_or_else(|| "_raw".into()).into(),
-        },
-        _ => Payload::Bytes {
-            field: field.unwrap_or_else(|| "__source.bytes".into()).into(),
-        },
+        Some("text") => Payload::text(&field.unwrap_or_else(|| "_raw".into())),
+        _ => Payload::bytes(&field.unwrap_or_else(|| "__source.bytes".into())),
     };
     expect("format", format!("{payload:?}"), format!("{:?}", c.payload));
     let compression = s("compression").unwrap_or_else(|| "none".into());
@@ -1061,7 +1057,7 @@ fn offline_seed(seed: u64, reached: &mut Reached, pki: &Pki) -> Result<(), Strin
     let secrets = secrets_held(&draw, pki);
     let build = || {
         let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
-        smeltr::io::build_destination(&config, crate::harness::tick::QUEUE_BYTES, metrics, &secrets, None)
+        smeltr::io::build_destination(&config, &crate::harness::queue_account(), metrics, &secrets, None)
     };
     if draw.unheld {
         // Refused before it reaches for a broker, naming where the credential was to come from.
@@ -1295,7 +1291,7 @@ fn live_seed(seed: u64, brokers: &str, reached: &mut Reached, pki: &Pki) -> Resu
     let checked = (|| {
         let secrets = secrets_held(&draw, pki);
         let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
-        let mut d = smeltr::io::build_destination(&config, crate::harness::tick::QUEUE_BYTES, metrics, &secrets, None)
+        let mut d = smeltr::io::build_destination(&config, &crate::harness::queue_account(), metrics, &secrets, None)
             .map_err(|e| format!("does not build: {e:?}"))?;
         let marker = format!("{run}:");
         let sent = batches(&mut rng, reached, c, &marker, &other_topic);
