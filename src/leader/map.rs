@@ -713,7 +713,6 @@ mod tests {
                 tls: Default::default(),
                 start: Default::default(),
                 stop: None,
-                fetch_bytes: Default::default(),
                 encoding: Default::default(),
                 props: Default::default(),
             }),
@@ -739,7 +738,6 @@ mod tests {
                 acks: Default::default(),
                 idempotent: false,
                 stall_after_secs: Default::default(),
-                buffer_bytes: Default::default(),
                 props: Default::default(),
             }),
             accepts: vec![],
@@ -807,10 +805,7 @@ mod tests {
     }
 
     fn raw(file: FileConfig) -> RawBundle {
-        RawBundle {
-            file,
-            unreadable: Vec::new(),
-        }
+        RawBundle::current(file)
     }
 
     fn empty_shared() -> (RawBundle, config_file::BundleAt) {

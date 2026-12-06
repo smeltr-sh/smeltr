@@ -306,6 +306,7 @@
   let sharedPipelineIds = $derived(new Set(sharedPipelines.map((p) => p.id)));
   let pipelineNames = $derived(Object.fromEntries(otherPipelines.map((p) => [p.id, p.name])));
   let lookupTables = $derived([...sharedLookupTables, ...ownLookupTables]);
+  let sharedLookupTableIds = $derived(new Set(sharedLookupTables.map((t) => t.id)));
   let grokPatterns = $derived([...sharedGrokPatterns, ...ownGrokPatterns]);
   let configLoaded = $state(false);
   /** The bundle's read has answered, loaded or not: the preview waits for it. */
@@ -1693,6 +1694,7 @@
             {pipelineIds}
             {pipelineNames}
             {sharedPipelineIds}
+            {sharedLookupTableIds}
             {lookupTables}
             {grokPatterns}
             parsedFields={lastGoodResult?.parsed_fields}

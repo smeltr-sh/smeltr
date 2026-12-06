@@ -22,7 +22,7 @@ use serde_json::json;
 use smeltr::io::kafka::KafkaSource;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{Compression, DestinationKind, KafkaService, SourceKind};
-use smeltr::io::{Destination, Dispatched, OutgoingRecord, OwnedRecord, Source};
+use smeltr::io::{OutgoingRecord, OwnedRecord, Source};
 
 /// The emulator's published connection string, the same on every install.
 const CONNECTION_STRING: &str = "Endpoint=sb://localhost;SharedAccessKeyName=RootManageSharedAccessKey;\
@@ -79,12 +79,11 @@ fn settings(rng: &mut Rng, namespace: &str) -> Settings {
         "defaultEventHub".into(),
         "connectionString".into(),
     ];
-    let pools: [(&str, &[serde_json::Value]); 6] = [
+    let pools: [(&str, &[serde_json::Value]); 5] = [
         ("format", &[json!("json"), json!("text"), json!("bytes")]),
         ("field", &[json!("message"), json!("_raw")]),
         ("compression", &[json!("none"), json!("gzip")]),
         ("compressionLevel", &[json!(1), json!(9)]),
-        ("bufferBytes", &[json!(4 * 1024 * 1024), json!("64 MiB")]),
         ("stallAfterSecs", &[json!(10), json!(30)]),
     ];
     for (key, pool) in pools {
@@ -176,8 +175,14 @@ fn write(
         return Err(format!("loaded as {:?}", config.service));
     }
     let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
-    let mut dest = smeltr::io::kafka::KafkaDestination::new(&system.topology.destinations[0], metrics, secrets, None)
-        .map_err(|e| format!("building: {e}"))?;
+    let dest = smeltr::io::kafka::KafkaDestination::new(
+        &system.topology.destinations[0],
+        crate::harness::tick::QUEUE_BYTES,
+        metrics,
+        secrets,
+        None,
+    )
+    .map_err(|e| format!("building: {e}"))?;
 
     let marker = format!("{}-{seed}:", std::process::id());
     // Every row taken, by value, with the hub it must be on.
@@ -206,8 +211,7 @@ fn write(
                 OwnedRecord::from(&out)
             })
             .collect();
-        let (dispatched, rejections) = dest
-            .send(batch, Cow::Owned(owned))
+        let rejections = crate::harness::fake::hand_over(&dest, batch, &owned)
             .map_err(|e| format!("delivering batch {batch}: {e}"))?;
         let rejected: BTreeSet<usize> = rejections.iter().map(|r| r.doc).collect();
         for (i, (v, placement, unfit)) in rows.iter().enumerate() {
@@ -235,14 +239,12 @@ fn write(
                 taken.insert(v.clone(), placement.unwrap_or(&config.default_topic).to_string());
             }
         }
-        if dispatched == Dispatched::InFlight {
-            in_flight.insert(batch);
-        }
+        in_flight.insert(batch);
     }
     // The emulator, like Event Hubs' Basic and Standard tiers, refuses gzip: what was compressed comes back
     // undelivered with its batch, and the error says why.
     if matches!(config.compression, Compression::Gzip(_)) {
-        let done = crate::harness::fake::answered(&mut dest, in_flight.len())
+        let done = crate::harness::fake::answered(&dest, in_flight.len())
             .map_err(|e| format!("gzip on the emulator: {e:?}"))?;
         let errors: Vec<String> = done
             .into_iter()
@@ -264,7 +266,7 @@ fn write(
         }
         return Ok(());
     }
-    for c in crate::harness::fake::answered(&mut dest, in_flight.len()).map_err(|e| format!("completions: {e}"))? {
+    for c in crate::harness::fake::answered(&dest, in_flight.len()).map_err(|e| format!("completions: {e}"))? {
         if !c.rejections.is_empty() {
             return Err(format!("batch {} refused late: {:?}", c.batch, c.rejections));
         }
@@ -316,8 +318,6 @@ fn live_generated_rows_reach_their_event_hub_once_or_are_refused() {
         r#"compression="gzip""#,
         "compressionLevel=1",
         "compressionLevel=9",
-        "bufferBytes=4194304",
-        r#"bufferBytes="64 MiB""#,
         "stallAfterSecs=10",
         "stallAfterSecs=30",
         "default hub",

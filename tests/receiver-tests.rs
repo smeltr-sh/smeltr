@@ -28,6 +28,9 @@ const WITHIN: Duration = Duration::from_secs(5);
 /// Long enough for a receiver that answers on receipt to have answered.
 const ANSWERED: Duration = Duration::from_millis(200);
 
+/// Long enough for a reset on loopback to have reached the sender.
+const RESET_ARRIVED: Duration = Duration::from_millis(200);
+
 /// Long enough for a collector to send an export again when it was refused or never answered: it does so after five
 /// seconds.
 const COLLECTOR_RESENT: Duration = Duration::from_secs(8);
@@ -48,6 +51,11 @@ fn open(config: ReceiverConfig, secrets: &HeldSecrets) -> Box<dyn Source> {
 
 /// `config` serving `tls`.
 fn open_under(config: ReceiverConfig, tls: Option<Tls>, secrets: &HeldSecrets) -> Box<dyn Source> {
+    open_on(config, tls, secrets, 0)
+}
+
+/// `config` serving `tls`, its sources' bank holding `capacity` bytes, its reserve among them.
+fn open_on(config: ReceiverConfig, tls: Option<Tls>, secrets: &HeldSecrets, capacity: usize) -> Box<dyn Source> {
     let registry = Arc::new(smeltr::metrics::Metrics::new());
     let subjects = Arc::new(smeltr::metrics::Subjects::default());
     let source = SourceConfig {
@@ -59,7 +67,7 @@ fn open_under(config: ReceiverConfig, tls: Option<Tls>, secrets: &HeldSecrets) -
         &registry,
         &subjects,
         secrets,
-        &smeltr::memory_bank::MemoryBank::new(0),
+        &smeltr::memory_bank::MemoryBank::new(capacity),
     )
     .expect("opens")
 }
@@ -221,6 +229,49 @@ fn a_body_past_its_limit_is_refused_whole() {
         send(at, "/ingest", Some("s3cret"), &[b'x'; 2000]).0,
         413,
         "past maxRequestBytes"
+    );
+    assert!(
+        fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(100))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// A request larger than a receiver keeps for one of its own is taken up to its maxRequestBytes, borrowing the rest
+/// from the sources' bank, and refused 413 when it can never be borrowed.
+#[test]
+fn a_request_past_the_inbox_borrows_up_to_its_limit() {
+    let largest = smeltr::io::receiver::INBOX_BYTES + (1 << 20);
+    let body = vec![b'x'; largest - 1024];
+    let opened = |at, capacity| {
+        let mut secrets = HeldSecrets::default();
+        secrets.set_stored([("hook".to_string(), 1, "s3cret".to_string())]);
+        let config = ReceiverConfig {
+            receiver: Receiver::Http(HttpReceiverConfig {
+                path: "/ingest".into(),
+                framing: Framing::Object,
+            }),
+            listen: at,
+            tokens: vec![("ci".into(), token())],
+            max_request_bytes: largest,
+            answer_after_delivery: false,
+            connections: Default::default(),
+        };
+        open_on(config, None, &secrets, capacity)
+    };
+    let at = free_loopback();
+    let mut source = opened(at, 2 * largest);
+    assert_eq!(send(at, "/ingest", Some("s3cret"), &body).0, 200);
+    let records = poll_until(&mut source, 1);
+    assert_eq!(records[0].bytes().unwrap().len(), body.len());
+    drop(source);
+
+    let at = free_loopback();
+    let mut source = opened(at, 0);
+    assert_eq!(
+        send(at, "/ingest", Some("s3cret"), &body).0,
+        413,
+        "the bank holds only the reserve"
     );
     assert!(
         fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(100))
@@ -1044,6 +1095,28 @@ fn a_grpc_receiver_refuses_in_grpcs_codes() {
             .unwrap()
             .is_empty()
     );
+}
+
+/// A request refused before its body is read is answered, and its connection ends cleanly once the sender has sent
+/// the body: a close with the body unread would reset it, and a reset discards the answer on Windows.
+#[test]
+fn a_request_refused_unread_ends_without_a_reset() {
+    let at = free_loopback();
+    let _logs = otlp_receiver(at);
+    let mut exporter = TcpStream::connect(at).unwrap();
+    write!(
+        exporter,
+        "POST /v1/metrics HTTP/1.1\r\nHost: receiver\r\n{OTLP_JSON}Content-Length: 2\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut answer = Vec::new();
+    exporter.read_to_end(&mut answer).unwrap();
+    assert!(String::from_utf8_lossy(&answer).starts_with("HTTP/1.1 404"));
+
+    exporter.write_all(b"{}").unwrap();
+    exporter.shutdown(std::net::Shutdown::Write).unwrap();
+    std::thread::sleep(RESET_ARRIVED);
+    assert_eq!(exporter.read(&mut [0; 16]).map_err(|e| e.kind()), Ok(0));
 }
 
 /// An exporter sends every signal to one port. The receiver of each signal there takes its own exports, as its own

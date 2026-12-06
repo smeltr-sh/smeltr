@@ -121,7 +121,6 @@ fn two_lanes_to(
     let transform = Transform::new(
         lanes.clone(),
         ready,
-        0,
         topology,
         dests.iter_mut().map(Target::handle).collect(),
         MemoryBudget::unlimited(),
@@ -207,6 +206,7 @@ fn a_lane_waiting_on_a_full_destination_leaves_the_pool_to_the_others() {
             Box::new(probe_dest.clone()),
             stall_after,
             16_000_000,
+            crate::harness::account(16_000_000),
             MetricsHandle::new(registry.clone(), "egress-0"),
         );
         let mut probe_dests = [
@@ -227,6 +227,7 @@ fn a_lane_waiting_on_a_full_destination_leaves_the_pool_to_the_others() {
         Box::new(slow.clone()),
         stall_after,
         one_unit,
+        crate::harness::account(one_unit),
         MetricsHandle::new(Arc::new(Metrics::new()), "egress-0"),
     );
     let mut dests = [
@@ -265,10 +266,19 @@ fn a_lane_waiting_on_a_full_destination_leaves_the_pool_to_the_others() {
     });
     assert_eq!(slow.outstanding().len(), 1, "nothing was re-run against the full queue");
 
-    // Past the threshold, the wait is a stall and the reader is told, once.
+    // Past the threshold, the wait is a stall and the reader is told, once, though the other lane has a batch for
+    // every step: a step looks at every lane once its timeout has passed, busy or not.
     std::thread::sleep(stall_after);
-    for _ in 0..4 {
-        let _ = transform.step(Duration::ZERO);
+    let sweep = stall_after / 4;
+    let busy_until = Instant::now() + 3 * sweep;
+    let mut batch = 300;
+    while Instant::now() < busy_until {
+        push(&lanes[1], batch, br#"{"lane":"B"}"#);
+        batch += 1;
+        assert_eq!(transform.step(sweep).unwrap(), 1, "lane 1 has a batch for every step");
+        for b in fast.outstanding() {
+            fast.complete(b);
+        }
     }
     let blocks = acks[0]
         .drain()
@@ -368,7 +378,7 @@ fn spawn(w: TickDriver) -> Running {
                 }
             }
             while !reader_done.load(Ordering::Relaxed) {
-                transform.answer_returned();
+                let _ = transform.step(Duration::ZERO);
                 std::thread::sleep(Duration::from_millis(2));
             }
             drop(egress);
@@ -449,6 +459,90 @@ fn a_batch_in_flight_at_shutdown_is_still_committed() {
         !src.committed().is_empty(),
         "a batch acknowledged during shutdown still has to be committed"
     );
+}
+
+/// A source whose batches transform fills is polled by nobody: its reader serves it, transform fills and runs each
+/// batch, and the reader commits it once the destination acknowledges it.
+#[test]
+fn a_filled_batch_runs_on_transform_and_commits_after_the_destination_acknowledges() {
+    let src = FakeSource::filling((0..4).map(record));
+    let dest = AsyncDestination::new();
+    let mut w = worker(&src, &dest);
+    let short = Duration::from_millis(10);
+
+    assert!(
+        matches!(w.poll(100, usize::MAX, short).unwrap(), Polled::Idle),
+        "the reader polls nothing"
+    );
+    assert_eq!(src.serves(), 1, "the reader serves the source");
+    let mut ran = 0;
+    for _ in 0..4 {
+        ran += w.transform().step(Duration::ZERO).unwrap();
+    }
+    assert_eq!(ran, 4, "transform fills every record");
+    until("the batches to reach the destination", || {
+        dest.sent() == 4 && dest.outstanding().len() == 4
+    });
+    w.apply_reports();
+    assert_eq!(w.reader().commits.depth(), 4, "the reader tracks each filled batch");
+    assert!(
+        src.committed().is_empty(),
+        "nothing commits before the destination answers"
+    );
+
+    for batch in dest.outstanding() {
+        dest.complete(batch);
+    }
+    w.settle().unwrap();
+    let tp = TopicPartition::new("t".into(), 0);
+    assert_eq!(src.committed().last().map(|m| m[&tp]), Some(3));
+}
+
+/// Transform fills no more than the reader's depth allows, and each batch the reader retires gives one more fill its
+/// room.
+#[test]
+fn fills_stop_at_the_readers_depth_until_a_batch_retires() {
+    let src = FakeSource::filling((0..8).map(record));
+    let dest = AsyncDestination::new();
+    let mut w = worker(&src, &dest);
+
+    // The driver's batches hold one record, and its reader takes `MAX_IN_FLIGHT` batches and one more past it.
+    for _ in 0..=smeltr::runtime::MAX_IN_FLIGHT {
+        assert_eq!(w.transform().step(Duration::ZERO).unwrap(), 1);
+    }
+    assert_eq!(
+        w.transform().step(Duration::ZERO).unwrap(),
+        0,
+        "the depth stops the next fill"
+    );
+
+    until("the batches to reach the destination", || {
+        dest.outstanding().len() == smeltr::runtime::MAX_IN_FLIGHT + 1
+    });
+    dest.complete(dest.outstanding()[0]);
+    w.settle_until("the first batch to retire", |r| {
+        r.commits.depth() == smeltr::runtime::MAX_IN_FLIGHT
+    })
+    .unwrap();
+    assert_eq!(
+        w.transform().step(Duration::ZERO).unwrap(),
+        1,
+        "a retired batch frees one fill"
+    );
+    assert_eq!(w.transform().step(Duration::ZERO).unwrap(), 0);
+}
+
+/// A serve that fails is a failed poll: the step says so, and the next serves again.
+#[test]
+fn a_failed_serve_fails_the_readers_step() {
+    let src = FakeSource::filling((0..1).map(record));
+    let dest = AsyncDestination::new();
+    let mut w = worker(&src, &dest);
+    src.fail_serves(1);
+    let short = Duration::from_millis(10);
+    assert!(w.poll(100, usize::MAX, short).is_err());
+    assert!(matches!(w.poll(100, usize::MAX, short).unwrap(), Polled::Idle));
+    assert_eq!(src.serves(), 2);
 }
 
 /// A record big enough that two do not fit in the handoff together.
@@ -662,7 +756,6 @@ fn capturing_routes(
     let transform = Transform::new(
         vec![lane.clone()],
         ready,
-        0,
         topology,
         vec![target.handle()],
         MemoryBudget::unlimited(),
@@ -693,7 +786,7 @@ fn at_destination(filter: Option<&str>) -> smeltr::heartbeat::CaptureInvitation 
 #[test]
 fn a_destination_capture_keeps_the_finished_rows_its_filter_matches() {
     let dest = AsyncDestination::new();
-    let captures = Arc::new(smeltr::worker::capture::session::Captures::default());
+    let captures = crate::harness::captures();
     captures.admit(&[at_destination(Some("doubled > 2"))]);
     let (mut transform, lane, _dest) = capturing(&dest, &captures);
 
@@ -703,7 +796,7 @@ fn a_destination_capture_keeps_the_finished_rows_its_filter_matches() {
         let _ = transform.step(Duration::ZERO);
     }
 
-    let report = captures.progress("w1").remove(0);
+    let report = captures.reports("w1").remove(0);
     let [batch] = &report.batches[..] else {
         panic!("one route, one batch: {report:?}")
     };
@@ -726,14 +819,14 @@ fn a_destination_capture_keeps_the_finished_rows_its_filter_matches() {
 #[test]
 fn a_destination_filter_a_route_cannot_read_ends_the_capture() {
     let dest = AsyncDestination::new();
-    let captures = Arc::new(smeltr::worker::capture::session::Captures::default());
+    let captures = crate::harness::captures();
     captures.admit(&[at_destination(Some("nothing_here > 1"))]);
     let (mut transform, lane, _dest) = capturing(&dest, &captures);
 
     push(&lane, 1, br#"{"n":1}"#);
     let _ = transform.step(Duration::ZERO);
 
-    let report = captures.finished("w1").remove(0);
+    let report = captures.reports("w1").remove(0);
     assert!(
         matches!(&report.finished, Some(smeltr::heartbeat::CaptureEnd::Failed(why)) if why.contains("on route orders:")),
         "{report:?}"
@@ -745,7 +838,7 @@ fn a_destination_filter_a_route_cannot_read_ends_the_capture() {
 #[test]
 fn a_destination_filter_reads_the_routes_it_compiles_on() {
     let dest = AsyncDestination::new();
-    let captures = Arc::new(smeltr::worker::capture::session::Captures::default());
+    let captures = crate::harness::captures();
     captures.admit(&[at_destination(Some("doubled > 2"))]);
     let route = |id: &str, pipeline| RouteConfig {
         id: id.to_string(),
@@ -771,7 +864,7 @@ fn a_destination_filter_reads_the_routes_it_compiles_on() {
         let _ = transform.step(Duration::ZERO);
     }
 
-    let report = captures.progress("w1").remove(0);
+    let report = captures.reports("w1").remove(0);
     assert_eq!(report.finished, None, "{report:?}");
     let rows: Vec<_> = report.batches.iter().flat_map(|b| &b.rows).collect();
     assert_eq!(rows.len(), 1, "{report:?}");
@@ -785,14 +878,14 @@ fn a_destination_filter_reads_the_routes_it_compiles_on() {
 #[test]
 fn a_destination_filter_reads_the_source_s_fields() {
     let dest = AsyncDestination::new();
-    let captures = Arc::new(smeltr::worker::capture::session::Captures::default());
+    let captures = crate::harness::captures();
     captures.admit(&[at_destination(Some(r#"__source.topic == "t""#))]);
     let (mut transform, lane, _dest) = capturing(&dest, &captures);
 
     push(&lane, 1, br#"{"n":1}"#);
     let _ = transform.step(Duration::ZERO);
 
-    let report = captures.progress("w1").remove(0);
+    let report = captures.reports("w1").remove(0);
     assert_eq!(report.batches[0].rows.len(), 1, "{report:?}");
 }
 
@@ -800,25 +893,24 @@ fn a_destination_filter_reads_the_source_s_fields() {
 #[test]
 fn a_destination_capture_carries_the_row_s_internal_fields() {
     let dest = AsyncDestination::new();
-    let captures = Arc::new(smeltr::worker::capture::session::Captures::default());
+    let captures = crate::harness::captures();
     captures.admit(&[at_destination(None)]);
     let (mut transform, lane, _dest) = capturing(&dest, &captures);
 
     push(&lane, 1, br#"{"n":1}"#);
     let _ = transform.step(Duration::ZERO);
 
-    let report = captures.progress("w1").remove(0);
+    let report = captures.reports("w1").remove(0);
     let batch = &report.batches[0];
     let column = |name: &str| batch.column(name).unwrap_or_else(|| panic!("no {name}: {report:?}"));
     assert_eq!(batch.rows[0].values[column("__source.topic")], serde_json::json!("t"));
-    assert_eq!(batch.column("__live"), None, "true on every row sent: {report:?}");
 }
 
 /// A transform thread copies no more than a capture's bytes still hold, whatever its count allows.
 #[test]
 fn a_destination_capture_copies_no_more_than_its_bytes_allow() {
     let dest = AsyncDestination::new();
-    let captures = Arc::new(smeltr::worker::capture::session::Captures::default());
+    let captures = crate::harness::captures();
     captures.admit(&[smeltr::heartbeat::CaptureInvitation {
         max_bytes: 1,
         ..at_destination(None)
@@ -830,7 +922,7 @@ fn a_destination_capture_copies_no_more_than_its_bytes_allow() {
     push(&lane, 1, br#"{"n":1}"#);
     let _ = transform.step(Duration::ZERO);
 
-    let report = captures.finished("w1").remove(0);
+    let report = captures.reports("w1").remove(0);
     assert_eq!(report.finished, Some(smeltr::heartbeat::CaptureEnd::Bytes));
     assert!(report.batches.iter().all(|b| b.rows.is_empty()), "{report:?}");
 }
@@ -850,7 +942,6 @@ fn at_source() -> smeltr::heartbeat::CaptureInvitation {
                 tls: Default::default(),
                 start: Default::default(),
                 stop: None,
-                fetch_bytes: Default::default(),
                 encoding: Default::default(),
                 props: Default::default(),
             }),
@@ -894,7 +985,7 @@ fn held_column(report: &smeltr::heartbeat::CaptureReport, name: &str) -> Vec<ser
 #[test]
 fn a_capture_of_a_blocked_source_is_shown_the_records_that_blocked() {
     let dest = AsyncDestination::new();
-    let captures = Arc::new(smeltr::worker::capture::session::Captures::default());
+    let captures = crate::harness::captures();
     let route = RouteConfig {
         id: "orders".to_string(),
         name: "orders".to_string(),
@@ -914,7 +1005,7 @@ fn a_capture_of_a_blocked_source_is_shown_the_records_that_blocked() {
         transform.step(Duration::ZERO).expect("a held batch is not run again");
     }
 
-    let report = captures.progress("w1").remove(0);
+    let report = captures.reports("w1").remove(0);
     let why = held_column(&report, smeltr::worker::capture::rows::EXCEPTION_MESSAGE);
     assert_eq!(why.len(), 1, "the one record that blocked, once: {report:?}");
     assert!(why[0].as_str().unwrap().contains("json"), "{why:?}");
@@ -926,7 +1017,7 @@ fn a_capture_of_a_blocked_source_is_shown_the_records_that_blocked() {
 #[test]
 fn a_capture_of_a_source_blocked_on_unmatched_records_is_shown_them() {
     let dest = AsyncDestination::new();
-    let captures = Arc::new(smeltr::worker::capture::session::Captures::default());
+    let captures = crate::harness::captures();
     let route = RouteConfig {
         id: "orders".to_string(),
         name: "orders".to_string(),
@@ -943,7 +1034,7 @@ fn a_capture_of_a_source_blocked_on_unmatched_records_is_shown_them() {
     captures.admit(&[at_source()]);
     transform.step(Duration::ZERO).expect("a held batch is not run again");
 
-    let report = captures.progress("w1").remove(0);
+    let report = captures.reports("w1").remove(0);
     assert_eq!(
         held_column(&report, smeltr::worker::capture::rows::EXCEPTION_MESSAGE),
         [serde_json::json!("matched no route")]

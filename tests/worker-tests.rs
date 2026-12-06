@@ -16,12 +16,11 @@ use smeltr::io::{Destination, OutgoingRecord, OwnedRecord};
 use smeltr::leader::registry::Registry;
 use smeltr::leader::store::Store;
 use smeltr::leader::{AppState, router};
-use std::borrow::Cow;
 
 /// Hands `rows` over as one batch and waits until it is acknowledged.
 fn hand(dest: &mut dyn Destination, rows: &[OutgoingRecord<'_>]) {
     let rows: Vec<OwnedRecord> = rows.iter().map(OwnedRecord::from).collect();
-    dest.send(0, Cow::Owned(rows)).unwrap();
+    dest.send(0, &rows).unwrap();
     crate::harness::fake::answered(dest, 1).unwrap();
 }
 
@@ -472,6 +471,7 @@ fn standalone_leader_runs_its_own_embedded_worker() {
                 avro: None,
             }))
         },
+        crate::harness::tick::QUEUE_BYTES,
         kafka_metrics(),
         &Default::default(),
         None,
@@ -602,6 +602,7 @@ fn a_restarted_worker_runs_nothing_until_the_leader_answers() {
                 avro: None,
             }))
         },
+        crate::harness::tick::QUEUE_BYTES,
         kafka_metrics(),
         &Default::default(),
         None,
@@ -786,6 +787,7 @@ fn a_revoked_worker_keeps_processing_records_after_revocation() {
                 avro: None,
             }))
         },
+        crate::harness::tick::QUEUE_BYTES,
         kafka_metrics(),
         &Default::default(),
         None,

@@ -10,6 +10,8 @@
 pub mod fake;
 #[path = "../../src/fuzz.rs"]
 pub mod fuzz;
+#[path = "../../src/iceberg_read_back.rs"]
+pub mod iceberg_read_back;
 
 pub mod destination;
 pub mod docker;
@@ -22,7 +24,7 @@ pub mod tick;
 
 use std::time::{Duration, Instant};
 
-use smeltr::core::batch::{Batch, SLOT_RAW};
+use smeltr::core::batch::{Batch, SLOT_LIVE, SLOT_RAW};
 use smeltr::core::buffer::BufferPool;
 use smeltr::core::column::{StrBuilder, VarType};
 use smeltr::core::ctx::Ctx;
@@ -57,6 +59,18 @@ pub fn wait_for<T>(what: &str, within: Duration, mut look: impl FnMut() -> Optio
     }
 }
 
+/// A name no earlier run used, fit for a bucket, a queue or a directory: lowercase letters, digits and `-`.
+pub fn unique(prefix: &str) -> String {
+    // The count keeps apart two names asked for within one tick of a coarse clock.
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    format!("{prefix}-{nanos}-{n}")
+}
+
 /// Waits until `holds`, as [`wait_for`] does, and panics naming `what` once `within` has passed.
 pub fn wait_until(what: &str, within: Duration, mut holds: impl FnMut() -> bool) {
     if let Err(late) = wait_for(what, within, || holds().then_some(())) {
@@ -76,7 +90,24 @@ pub fn source(kind: SourceKind) -> SourceConfig {
     }
 }
 
-/// `kind` as destination 0, `d`, with no TLS, a 30-second stall and a 64 MiB buffer. A test that needs other shared
+/// An account of `bytes` alone on its bank: one egress queue's memory, with no other destination on the worker.
+pub fn account(bytes: usize) -> std::sync::Arc<smeltr::memory_bank::MemoryAccount> {
+    smeltr::memory_bank::MemoryBank::new(bytes).open(bytes)
+}
+
+/// The account of a test's egress queue: [`tick::QUEUE_BYTES`] alone on its bank.
+pub fn queue_account() -> std::sync::Arc<smeltr::memory_bank::MemoryAccount> {
+    account(tick::QUEUE_BYTES)
+}
+
+/// Captures charged to a bank that always has room, for a test that is not about memory.
+pub fn captures() -> std::sync::Arc<smeltr::worker::capture::session::Captures> {
+    let captures = smeltr::worker::capture::session::Captures::default();
+    captures.charge_to(&smeltr::memory_bank::MemoryBank::new(usize::MAX), 0);
+    std::sync::Arc::new(captures)
+}
+
+/// `kind` as destination 0, `d`, with no TLS and a 30-second stall. A test that needs other shared
 /// settings sets them over this one.
 pub fn destination(kind: DestinationKind) -> DestinationConfig {
     DestinationConfig {
@@ -86,7 +117,6 @@ pub fn destination(kind: DestinationKind) -> DestinationConfig {
         on_reject: Answer::Block,
         tls: None,
         stall_after: Duration::from_secs(30),
-        buffer_bytes: 64 * 1024 * 1024,
     }
 }
 
@@ -242,10 +272,38 @@ pub fn payloads(payload: &plan::config::Payload, documents: &[&str]) -> Vec<Resu
     })
 }
 
+/// The row transform hands a destination writing `payload` for the record that is `document` and nothing else: its
+/// payload, or no value and why it has none. Unlike [`encoded`]'s record, it keeps no `_raw` the document lacks.
+pub fn written(payload: &plan::config::Payload, document: &str) -> io::OwnedRecord {
+    thread_local! {
+        static DOCUMENT: Plan = compile_ok(vec![code(0, "let d = json(_raw); _raw = null; Object.assign($, d);")]);
+    }
+    DOCUMENT.with(|plan| {
+        let mut env = Env::new();
+        let mut batch = raw_batch(plan, &[document], &mut env.pool);
+        let mut ctx = Ctx::new(&mut env.pool, &mut env.errors);
+        let encoded = smeltr::plan::output::run_to_payloads(plan, &mut batch, &mut ctx, payload).remove(0);
+        batch.reclaim(&mut env.pool);
+        handed(payload, encoded)
+    })
+}
+
 /// The row transform hands a destination writing `payload`, a format with its own fields, for the record `document`
 /// is: its payload, or no value and why the format cannot hold it.
 pub fn encoded(payload: &plan::config::Payload, document: &str) -> io::OwnedRecord {
     handed(payload, payloads(payload, &[document]).remove(0))
+}
+
+/// The row transform hands a destination writing `payload` of `value`: for text or bytes, `value` held as the payload's
+/// wrap says, or no value and why it cannot be; for any other payload, `value` as it is, the record already written in
+/// that form.
+pub fn wrapped(payload: &plan::config::Payload, value: &[u8]) -> io::OwnedRecord {
+    use plan::config::Payload;
+    let form = match payload {
+        Payload::Text { wrap, .. } | Payload::Bytes { wrap, .. } => smeltr::io::forms::wrap(wrap, value.to_vec()),
+        _ => Ok(value.to_vec()),
+    };
+    handed(payload, form)
 }
 
 /// The row transform hands a destination writing `payload` of a record `encoded` into it: its payload, or no value
@@ -274,7 +332,7 @@ pub fn cut(plan: &Plan, texts: &[&str]) -> std::sync::Arc<smeltr::io::parquet::C
     let mut env = Env::new();
     let mut batch = raw_batch(plan, texts, &mut env.pool);
     env.exec(plan, &mut batch);
-    let live = batch.peek(plan.live_slot).bool().unwrap();
+    let live = batch.peek(SLOT_LIVE).bool().unwrap();
     let rows: Vec<u32> = (0..batch.rows() as u32)
         .filter(|&r| live.validity.is_valid(r as usize) && smeltr::core::bits::get_row(live.values, r as usize))
         .collect();

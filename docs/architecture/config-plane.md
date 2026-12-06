@@ -19,9 +19,11 @@ object is keyed by a string id, unique in its scope.
 
 ## Validation
 
-One rule governs the plane: **what is stored is always valid and runnable**.
-Validation happens at save time and refuses a change that would produce a
-broken configuration, with a reason. Configuration moves in one direction,
+One rule governs the plane: **a save or a deploy never makes the
+configuration worse than it was**. A save is refused, with a reason, when it
+adds an error; a deploy, when it leaves a group not loading that loads in the
+fleet now, or that is new. A person rolling back may confirm a deploy past
+that. Configuration moves in one direction,
 from the wire format through validation into a resolved topology and then into
 live objects, and no runtime concern reaches back into the file format. A
 save edits the files it read and writes them back; nothing reconstructs a file
@@ -142,12 +144,14 @@ so it is reviewed and deployed against what is running. Git merges the tree.
 Git merges lines, not objects, so a section file both sides changed keeps
 git's merge only when each object in it holds what each side did to it.
 Otherwise, or when git could not merge it, the file is merged again by object
-id, so two changes to different objects of one section both stand. An object kept from either side keeps the
+id, so two changes to different objects of one section both stand. A pipeline
+or schema file both sides changed is the author's choice: git can put one
+side's edit into the other side's copy of a step or field it changed. An object kept from either side keeps the
 bytes it was saved with.
 
 ```mermaid
 flowchart LR
-  M[git tree merge] --> F{file git could not merge,<br/>or section file it merged<br/>without keeping each side?}
+  M[git tree merge] --> F{file git could not merge,<br/>section file it merged<br/>without keeping each side,<br/>or pipeline or schema<br/>both sides changed?}
   F -- no --> K[git's result]
   F -- yes --> S{section file both<br/>sides still have?}
   S -- no --> A[author keeps a side]

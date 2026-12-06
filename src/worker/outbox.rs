@@ -1,0 +1,255 @@
+//! The capture reports a worker owes the leader, numbered in each session.
+//!
+//! ```mermaid
+//! flowchart LR
+//!   runtime[runtime: a report per tick] -->|owe| waiting[reports, oldest first]
+//!   waiting -->|next: oldest first| sending[being sent]
+//!   sending -->|answered| gone[let go]
+//!   sending -->|not answered| waiting
+//! ```
+//!
+//! 1. A report is numbered when it is owed: one more than the number last given in its session, from 1.
+//! 2. Reports go oldest first, several at once, a session's side by side. One the leader did not answer goes back
+//!    first, under its number: the leader may have taken it, and takes each number once.
+//! 3. Past [`CAPTURES_WAITING`] reports, the oldest session with a report that is not final loses every report that
+//!    is not final; its final report, which says why its worker stopped, stays. Only when every waiting report is
+//!    final does the oldest go. The rows the dropped reports carried are not in the sample.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::heartbeat::CaptureReport;
+
+/// How many capture uploads may be in flight. Each is allowed a budget far past a heartbeat's, so one that spends
+/// it must not be what a session behind it waits on.
+const CAPTURE_UPLOADS_AT_ONCE: usize = 4;
+
+/// How many reports may wait for a leader that is not taking them. Each is bounded by the ceilings the leader set when
+/// it invited its capture, so this bounds the memory a worker spends holding them.
+pub(crate) const CAPTURES_WAITING: usize = 32;
+
+#[derive(Default)]
+pub(crate) struct Outbox {
+    pub(super) waiting: Vec<CaptureReport>,
+    /// The number each session gave its newest report.
+    numbered: HashMap<String, u64>,
+    /// The session of each report being sent.
+    sending: Vec<String>,
+}
+
+impl Outbox {
+    /// Owes the leader `report`, numbered (rule 1), and drops what is past the bound (rule 3).
+    pub(crate) fn owe(&mut self, mut report: CaptureReport) {
+        let numbered = self.numbered.entry(report.session.clone()).or_insert(0);
+        *numbered += 1;
+        report.seq = Some(*numbered);
+        self.waiting.push(report);
+        self.trim();
+    }
+
+    /// The reports to send now: the oldest waiting, at most [`CAPTURE_UPLOADS_AT_ONCE`] (rule 2).
+    pub(crate) fn next(&mut self) -> Vec<CaptureReport> {
+        let take = CAPTURE_UPLOADS_AT_ONCE.min(self.waiting.len());
+        let out: Vec<_> = self.waiting.drain(..take).collect();
+        self.sending.extend(out.iter().map(|r| r.session.clone()));
+        out
+    }
+
+    /// Whether a report of `session` waits or is being sent.
+    pub(crate) fn holds(&self, session: &str) -> bool {
+        self.sending.iter().any(|s| s == session) || self.waiting.iter().any(|o| o.session == session)
+    }
+
+    /// The leader answered `report`.
+    pub(crate) fn answered(&mut self, report: &CaptureReport) {
+        self.not_sending(&report.session);
+        if report.finished.is_some() {
+            self.numbered.remove(&report.session);
+        }
+    }
+
+    /// The leader did not answer `report`: it goes back first (rule 2).
+    pub(crate) fn unanswered(&mut self, report: CaptureReport) {
+        self.not_sending(&report.session);
+        self.waiting.insert(0, report);
+        self.trim();
+    }
+
+    /// One report of `session` is no longer being sent.
+    fn not_sending(&mut self, session: &str) {
+        if let Some(at) = self.sending.iter().position(|s| s == session) {
+            self.sending.swap_remove(at);
+        }
+    }
+
+    /// Keeps only the reports the leader still wants: every final, which says why its worker stopped, and any report
+    /// of a session in `listed`.
+    pub(crate) fn keep_listed(&mut self, listed: &HashSet<String>) {
+        self.waiting
+            .retain(|o| o.finished.is_some() || listed.contains(&o.session));
+        let held: HashSet<&String> = self.waiting.iter().map(|o| &o.session).collect();
+        self.numbered
+            .retain(|session, _| listed.contains(session) || held.contains(session) || self.sending.contains(session));
+    }
+
+    /// Rule 3.
+    fn trim(&mut self) {
+        let mut dropped = 0;
+        while self.waiting.len() > CAPTURES_WAITING {
+            let before = self.waiting.len();
+            match self.waiting.iter().position(|o| o.finished.is_none()) {
+                Some(at) => {
+                    let oldest = self.waiting[at].session.clone();
+                    (self.waiting).retain(|o| o.session != oldest || o.finished.is_some());
+                }
+                None => drop(self.waiting.remove(0)),
+            }
+            dropped += before - self.waiting.len();
+        }
+        if dropped > 0 {
+            tracing::warn!(
+                name: "dropped", target: "captures",
+                dropped,
+                waiting = CAPTURES_WAITING,
+                "more capture reports are waiting for the leader than this worker will hold, so the oldest are dropped"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::heartbeat::{CaptureBatch, CaptureColumn, CaptureEnd, CapturedRow};
+
+    fn report(session: &str, raws: &[&str], finished: Option<CaptureEnd>) -> CaptureReport {
+        CaptureReport {
+            session: session.to_string(),
+            worker_id: "w1".to_string(),
+            batches: vec![CaptureBatch {
+                columns: vec![CaptureColumn {
+                    name: "_raw".to_string(),
+                    ty: "str".to_string(),
+                }],
+                rows: (raws.iter())
+                    .map(|raw| CapturedRow {
+                        values: vec![serde_json::json!(raw)],
+                        ..Default::default()
+                    })
+                    .collect(),
+            }],
+            seq: None,
+            finished,
+            sql: None,
+            avro: Vec::new(),
+        }
+    }
+
+    fn raws(report: &CaptureReport) -> Vec<String> {
+        (report.batches.iter())
+            .flat_map(|b| b.rows.iter().map(|r| r.values[0].as_str().unwrap().to_string()))
+            .collect()
+    }
+
+    /// Rule 1: each session numbers its reports from 1.
+    #[test]
+    fn a_report_is_numbered_in_its_stream() {
+        let mut outbox = Outbox::default();
+        outbox.owe(report("s1", &["a"], None));
+        let first = outbox.next().remove(0);
+        outbox.answered(&first);
+        outbox.owe(report("s1", &["b"], None));
+        outbox.owe(report("s2", &["x"], None));
+        let numbers: Vec<_> = outbox.waiting.iter().map(|o| (o.session.as_str(), o.seq)).collect();
+        assert_eq!(first.seq, Some(1));
+        assert_eq!(numbers, [("s1", Some(2)), ("s2", Some(1))]);
+    }
+
+    /// Rule 2: a report not answered goes back first, under its number.
+    #[test]
+    fn a_report_not_answered_goes_again_as_it_was() {
+        let mut outbox = Outbox::default();
+        outbox.owe(report("s1", &["a"], None));
+        let sent = outbox.next().remove(0);
+        outbox.owe(report("s1", &["b"], None));
+        outbox.unanswered(sent);
+        let again: Vec<_> = outbox.next().iter().map(|r| (r.seq, raws(r))).collect();
+        assert_eq!(
+            again,
+            [(Some(1), vec!["a".to_string()]), (Some(2), vec!["b".to_string()])]
+        );
+    }
+
+    /// Rule 2: reports go oldest first, a session's side by side, at most `CAPTURE_UPLOADS_AT_ONCE` at once.
+    #[test]
+    fn reports_go_side_by_side() {
+        let mut outbox = Outbox::default();
+        for session in ["s1", "s2", "s3", "s4", "s5"] {
+            outbox.owe(report(session, &["a"], None));
+        }
+        let first: Vec<_> = outbox.next().into_iter().map(|r| r.session).collect();
+        assert_eq!(first, ["s1", "s2", "s3", "s4"]);
+        outbox.owe(report("s1", &["b"], None));
+        let then: Vec<_> = outbox.next().into_iter().map(|r| (r.session, r.seq)).collect();
+        assert_eq!(then, [("s5".to_string(), Some(1)), ("s1".to_string(), Some(2))]);
+    }
+
+    /// Rule 3: past the bound, the oldest session's reports that are not final go, all of them, and its final stays.
+    #[test]
+    fn past_the_bound_the_oldest_session_loses_its_progress() {
+        let mut outbox = Outbox::default();
+        outbox.owe(report("old", &["a"], None));
+        outbox.next();
+        outbox.unanswered(report("old", &["a"], None));
+        outbox.owe(report("done", &["z"], Some(CaptureEnd::Matches)));
+        outbox.owe(report("old", &["b"], None));
+        outbox.owe(report("old", &["c"], Some(CaptureEnd::Deadline)));
+        for n in 0..CAPTURES_WAITING - 3 {
+            outbox.owe(report(&format!("s{n}"), &["x"], None));
+        }
+        let left = |outbox: &Outbox, session: &str| {
+            (outbox.waiting.iter())
+                .filter(|o| o.session == session)
+                .map(raws)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(left(&outbox, "old"), [["c"]], "its progress went, its final stayed");
+        assert_eq!(left(&outbox, "done"), [["z"]]);
+        assert_eq!(outbox.waiting.len(), CAPTURES_WAITING - 1);
+    }
+
+    /// Rule 3: when every report waiting is final, the oldest goes.
+    #[test]
+    fn past_the_bound_with_only_finals_the_oldest_goes() {
+        let mut outbox = Outbox::default();
+        for n in 0..CAPTURES_WAITING + 1 {
+            outbox.owe(report(&format!("s{n}"), &["x"], Some(CaptureEnd::Matches)));
+        }
+        assert_eq!(outbox.waiting.len(), CAPTURES_WAITING);
+        assert_eq!(outbox.waiting[0].session, "s1");
+    }
+
+    /// A session with a report waiting or being sent is held.
+    #[test]
+    fn a_session_with_a_report_out_is_held() {
+        let mut outbox = Outbox::default();
+        outbox.owe(report("s1", &["a"], None));
+        let first = outbox.next().remove(0);
+        outbox.owe(report("s1", &["b"], None));
+        let second = outbox.next().remove(0);
+        outbox.answered(&first);
+        assert!(outbox.holds("s1"), "the second is being sent");
+        outbox.answered(&second);
+        assert!(!outbox.holds("s1"));
+    }
+
+    /// A session the leader no longer lists keeps only its final report.
+    #[test]
+    fn an_unlisted_session_keeps_only_its_final() {
+        let mut outbox = Outbox::default();
+        outbox.owe(report("s1", &["a"], None));
+        outbox.owe(report("s2", &["b"], Some(CaptureEnd::Matches)));
+        outbox.keep_listed(&HashSet::new());
+        let left: Vec<&str> = outbox.waiting.iter().map(|o| o.session.as_str()).collect();
+        assert_eq!(left, ["s2"]);
+    }
+}

@@ -109,9 +109,9 @@ pub(crate) struct Deployment {
     /// That this deployment's memory ceilings add up to more than the worker's limit, logged again while it runs
     /// ([`Deployment::relog_memory_warning`]). `None` when they fit.
     memory_warning: Option<memory::Overcommit>,
-    /// The banks sized to the worker's memory, the destination queues' and the sources', and where what they have
-    /// lent is reported ([`Deployment::note_banks`]).
-    banks: (Option<Arc<MemoryBank>>, Option<Arc<MemoryBank>>),
+    /// The banks sized to the worker's memory, the destination queues' and the sources', and where what their accounts
+    /// have borrowed is reported ([`Deployment::note_banks`]).
+    banks: (Arc<MemoryBank>, Arc<MemoryBank>),
     registry: Arc<Metrics>,
 }
 
@@ -140,16 +140,16 @@ impl Deployment {
         }
     }
 
-    /// Reports what each bank has lent and what the process's allocations hold, for the runtime's report loop to call
-    /// each pass. A bank lent to its capacity is what limits the pace, not a destination or a sender.
+    /// Reports what each bank's accounts borrowed and the process's allocations, for the runtime's report loop to call
+    /// each pass. A bank whose accounts have borrowed all of it limits the pace, not a destination or a sender.
     pub(crate) fn note_banks(&self) {
         let ((destinations, sources), registry) = (&self.banks, &self.registry);
-        if let Some(bank) = destinations {
-            registry_gauge(registry, "smeltr_destination_shared_memory_bytes", bank.lent() as f64);
-        }
-        if let Some(bank) = sources {
-            registry_gauge(registry, "smeltr_source_shared_memory_bytes", bank.lent() as f64);
-        }
+        registry_gauge(
+            registry,
+            "smeltr_destination_shared_memory_bytes",
+            destinations.borrowed() as f64,
+        );
+        registry_gauge(registry, "smeltr_source_shared_memory_bytes", sources.borrowed() as f64);
         let allocated = crate::core::buffer::allocated_bytes();
         registry_gauge(registry, "smeltr_memory_allocated_bytes", allocated as f64);
     }
@@ -257,7 +257,7 @@ fn run_reader_loop(
     let deadline = stop.drain_by().unwrap_or_else(Instant::now);
     let mut handing = true;
     while Instant::now() < deadline {
-        handing = handing && reader.source.stop_taking();
+        handing = handing && reader.stop_taking();
         if handing {
             let _ = reader.step(&lane.batches, &acks, TICK_MAX_ROWS, batch_bytes, TICK_TIMEOUT);
         }
@@ -265,7 +265,7 @@ fn run_reader_loop(
         if reader.retire_and_commit().is_err() {
             break;
         }
-        if !handing && reader.commits.is_empty() {
+        if !handing && reader.drained() {
             break;
         }
         // A source blocked by a route or a refusal commits nothing more until a new config or the destination takes the
@@ -275,7 +275,7 @@ fn run_reader_loop(
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    if !reader.commits.is_empty() {
+    if !reader.drained() {
         tracing::info!(name: "drain_incomplete", target: "pipelines", subject = %reader.source_id, "a source stopped with some in-flight batches uncommitted, so they are read again by the next deployment");
     }
     reader.report_in_flight();
@@ -309,29 +309,19 @@ pub(crate) fn lane_depth(threads: usize, lanes: usize) -> usize {
     1 + threads / lanes.max(1)
 }
 
-/// Bytes a reader may have outstanding for the acknowledgment round trip: the largest queue among its destinations,
-/// as `queue_budget` gives it, so every queue binds before the reader does. The queues are the designed backpressure,
-/// each on its own. A destination that acknowledges only when its buffer fills or its interval ends needs its whole
-/// queue outstanding to fill it. Bytes, not batches: a source's batches are as small as what arrives within one poll, and such a
-/// destination holds many of them.
+/// Bytes a reader may have outstanding for the acknowledgment round trip: the most one egress queue may hold, so every
+/// queue binds before the reader does. The queues are the designed backpressure, each on its own. A destination that
+/// acknowledges only when it has buffered enough, or its interval ends, needs its whole queue outstanding to fill it.
+/// Bytes, not batches: a source's batches are as small as what arrives within one poll, and such a destination holds
+/// many of them.
 ///
-/// Only the destinations the routes deliver to count. A batch also waits on the DLQs its refused rows go to, but they
-/// carry only the rows destinations refuse, a trickle, so their queues are never the ones that bind, and a DLQ sized
-/// small for that trickle would hold every reader to its size. A destination that is both a delivery target and a DLQ
-/// counts. With no destination, the depth is 0, and the reader's batch floor (`runtime::MAX_IN_FLIGHT`) alone binds.
-pub(crate) fn reader_depth(
-    topology: &crate::topology::CompiledTopology,
-    destinations: &[crate::io::settings::DestinationConfig],
-    source: SourceId,
-    queue_budget: impl Fn(&crate::io::settings::DestinationConfig) -> usize,
-) -> usize {
-    let delivered_to = topology.delivery_destinations_from(source);
-    destinations
-        .iter()
-        .filter(|d| delivered_to.contains(&d.id))
-        .map(queue_budget)
-        .max()
-        .unwrap_or(0)
+/// A source whose routes deliver nowhere has no flow to size for: its depth is 0, and the reader's batch floor
+/// (`runtime::MAX_IN_FLIGHT`) alone binds.
+pub(crate) fn reader_depth(topology: &crate::topology::CompiledTopology, source: SourceId, queue_most: usize) -> usize {
+    match topology.delivery_destinations_from(source).is_empty() {
+        true => 0,
+        false => queue_most,
+    }
 }
 
 /// What every thread of one deployment shares: where metrics land, the gate the pool waits on, the refusals a
@@ -436,7 +426,7 @@ pub(crate) fn deploy(
     topology: Arc<crate::topology::CompiledTopology>,
     thread_limit: usize,
     heartbeat_interval: Duration,
-    fitted: Option<memory::Fit>,
+    fit: memory::Fit,
     runtime: &child::Runtime,
 ) -> Result<Deployment, String> {
     let child::Runtime {
@@ -467,62 +457,51 @@ pub(crate) fn deploy(
     // is never connected.
     let mut egress = Vec::new();
     let wanted = delivered(system, &topology);
-    // The destinations share a bank, which holds their reserves and lends the rest (`memory::fit`).
-    let fitted_ids = &system.topology.fitted.destinations;
-    let reserve_of = |d: &crate::io::settings::DestinationConfig, f: &memory::Fit| {
-        memory::reserve(d, fitted_ids.contains(&d.id), f.batch_bytes)
-    };
-    let egress_reserves: usize = fitted.map_or(0, |f| {
-        (system.topology.destinations.iter())
-            .filter(|d| wanted.contains(&d.id))
-            .map(|d| reserve_of(d, &f))
-            .sum()
-    });
-    let egress_bank = fitted.map(|f| MemoryBank::new(egress_reserves.saturating_add(f.egress)));
-    // The sources share a bank of their own, which holds their reserves and lends the rest.
+    // The destinations share a bank, which holds their reserves and lets them borrow the rest (`memory::fit`).
+    // Each delivered destination reserves one batch.
+    let egress_reserves = (system.topology.destinations.iter())
+        .filter(|d| wanted.contains(&d.id))
+        .count()
+        * fit.batch_bytes;
+    let egress_bank = MemoryBank::new(egress_reserves.saturating_add(fit.egress));
+    // The sources share a bank of their own, which holds their reserves and lets them borrow the rest.
     let reserves: usize = system
         .topology
         .sources
         .iter()
         .filter_map(|s| memory::source_reserve(&s.kind))
         .sum();
-    let source_bank = fitted.map(|f| MemoryBank::new(reserves.saturating_add(f.sources)));
-    // A destination may borrow up to the whole egress bank above its reserve, so the bank is the most its queue may hold
-    // and what a reader may have outstanding toward it; its pacing holds it to what its throughput asks.
-    let queue_budget = |d: &crate::io::settings::DestinationConfig| match fitted {
-        Some(f) => reserve_of(d, &f).max(f.egress),
-        None => d.buffer_bytes,
-    };
-    let batch_bytes = fitted.map_or(TICK_MAX_BYTES, |f| f.batch_bytes);
-    for d in system.topology.destinations.iter().filter(|d| wanted.contains(&d.id)) {
+    // The captures' reserve is part of the sources' bank: what a capture holds is records read, as a source's payloads
+    // are.
+    let source_bank = MemoryBank::new(
+        reserves
+            .saturating_add(memory::CAPTURE_RESERVE)
+            .saturating_add(fit.sources),
+    );
+    captures.charge_to(&source_bank, memory::CAPTURE_RESERVE);
+    let batch_bytes = fit.batch_bytes;
+    // Every account is open before any is asked the most it may hold, since each reserve is taken out of what the
+    // others may borrow.
+    let accounts: Vec<_> = (system.topology.destinations.iter())
+        .filter(|d| wanted.contains(&d.id))
+        .map(|d| (d, egress_bank.open(fit.batch_bytes)))
+        .collect();
+    // A queue may borrow the whole bank above its reserve, so that is what a reader may have outstanding toward it;
+    // its pacing holds it to what its throughput asks.
+    let queue_most = accounts.first().map_or(0, |(_, account)| account.largest());
+    for (d, account) in accounts {
         let handle = MetricsHandle::new(registry.clone(), format!("egress-{}", d.id));
         // A paced Kafka producer is sized at build for the most its queue may hold, since librdkafka fixes its
         // queue's bound then; the egress queue holds it to the target from the first send.
-        let built = match &d.kind {
-            crate::io::settings::DestinationKind::Kafka(_) if egress_bank.is_some() => {
-                std::borrow::Cow::Owned(crate::io::settings::DestinationConfig {
-                    buffer_bytes: queue_budget(d),
-                    ..d.clone()
-                })
-            }
-            _ => std::borrow::Cow::Borrowed(d),
-        };
-        let client = crate::io::build_destination(&built, handle.clone(), secrets, topology.records.get(&d.id))
+        let client = crate::io::build_destination(d, &account, handle.clone(), secrets, topology.records.get(&d.id))
             .map_err(|e| format!("destination {:?} could not be built: {e}", d.name))?;
-        // Each sender a destination spawns past those it starts with takes its own share of its queue's account.
-        let stage = Egress::start(d.id, &d.name, client, d.stall_after, queue_budget(d), handle)
+        let stage = Egress::start(d.id, &d.name, client, d.stall_after, queue_most, account, handle)
             .with_pool(ready.clone())
             .with_captures(captures.clone())
-            .with_refusals(refusals.clone())
-            .charging_senders(memory::sender_bytes(d));
-        let stage = match (&egress_bank, fitted) {
-            (Some(bank), Some(f)) => stage.borrowing(bank.open(reserve_of(d, &f))),
-            _ => stage,
-        };
-        // Every destination but one that writes files is paced: up to its share of the egress bank on a worker that
-        // knows its memory, else up to the buffer it states or its kind's default. A file destination acknowledges a
-        // batch only once its file commits, at most of its buffer, so what it holds is the file it is building, not
-        // what is on the wire.
+            .with_refusals(refusals.clone());
+        // Every destination but one that writes files is paced, up to its share of the egress bank. A file destination
+        // acknowledges a batch only once its file commits, so what it holds is the file it is building, not what is on
+        // the wire.
         let stage = if d.kind.writes_files() {
             stage
         } else {
@@ -576,12 +555,9 @@ pub(crate) fn deploy(
         captures: captures.clone(),
         subjects: subjects.clone(),
         held: held.clone(),
-        // Unfitted, the sources share one inbox above their reserves: a stream receiver's connection holds more than
-        // its reserve while it frames.
-        sources: source_bank
-            .clone()
-            .unwrap_or_else(|| MemoryBank::new(reserves + crate::io::receiver::INBOX_BYTES)),
-        kafka: Arc::default(),
+        sources: source_bank.clone(),
+        // Each Kafka source has a fill queue for each transform thread that fills its batches.
+        kafka: Arc::new(crate::io::kafka::Clients::with_fill_queues(thread_limit)),
     };
     let depth = lane_depth(thread_limit, system.topology.sources.len());
     let mut readers = Vec::new();
@@ -594,7 +570,7 @@ pub(crate) fn deploy(
             Depth {
                 lane: depth,
                 batch_bytes,
-                ack: reader_depth(&topology, &system.topology.destinations, source_cfg.id, queue_budget),
+                ack: reader_depth(&topology, source_cfg.id, queue_most),
             },
             secrets,
         ) {
@@ -611,7 +587,7 @@ pub(crate) fn deploy(
                     subjects,
                     streams: streams.clone(),
                     memory_warning: None,
-                    banks: (None, None),
+                    banks: (egress_bank.clone(), source_bank.clone()),
                     registry: registry.clone(),
                 });
                 return Err(format!(
@@ -638,7 +614,7 @@ pub(crate) fn deploy(
                         subjects,
                         streams: streams.clone(),
                         memory_warning: None,
-                        banks: (None, None),
+                        banks: (egress_bank.clone(), source_bank.clone()),
                         registry: registry.clone(),
                     });
                     return Err(e);
@@ -647,7 +623,6 @@ pub(crate) fn deploy(
             let transform = Transform::new(
                 lanes.clone(),
                 ready.clone(),
-                i,
                 topology.clone(),
                 destinations,
                 memory.clone(),
@@ -677,7 +652,7 @@ pub(crate) fn deploy(
                         subjects,
                         streams: streams.clone(),
                         memory_warning: None,
-                        banks: (None, None),
+                        banks: (egress_bank.clone(), source_bank.clone()),
                         registry: registry.clone(),
                     });
                     return Err(format!("transform thread {i} did not start: {e}"));
@@ -695,6 +670,7 @@ pub(crate) fn deploy(
     let mut ceilings: Vec<memory::Part> = ["supervisor", "runtime"]
         .map(|process| memory::Part::worker(format!("{process} process"), process, memory::BASELINE_BYTES))
         .into();
+    ceilings.push(memory::Part::worker("captures", "captures", memory::CAPTURE_RESERVE));
     for s in &system.topology.sources {
         if let Some(reserve) = memory::source_reserve(&s.kind) {
             ceilings.push(memory::Part::source(s, "reserve", reserve));
@@ -707,35 +683,34 @@ pub(crate) fn deploy(
         lanes.len() * depth * batch_bytes,
     ));
     for d in system.topology.destinations.iter().filter(|d| wanted.contains(&d.id)) {
-        match fitted {
-            Some(f) => ceilings.extend(memory::reserve_parts(d, fitted_ids.contains(&d.id), f.batch_bytes)),
-            None => ceilings.extend(memory::destination_parts(d)),
-        }
+        ceilings.extend(memory::reserve_parts(d, fit.batch_bytes));
     }
     // The reserves are counted above, each its destination's.
-    if let Some(lends) = fitted.map(|f| f.egress).filter(|&lends| lends > 0) {
+    if fit.egress > 0 {
         ceilings.push(memory::Part::worker(
             "destination shared memory",
             "destination shared memory",
-            lends,
+            fit.egress,
         ));
     }
     // The reserves are counted above, each its source's.
-    if let Some(lends) = fitted.map(|f| f.sources).filter(|&lends| lends > 0) {
+    if fit.sources > 0 {
         ceilings.push(memory::Part::worker(
             "source shared memory",
             "source shared memory",
-            lends,
+            fit.sources,
         ));
     }
-    if let Some(f) = fitted {
-        registry_gauge(
-            &registry,
-            "smeltr_destination_shared_memory_budget_bytes",
-            f.egress as f64,
-        );
-        registry_gauge(&registry, "smeltr_source_shared_memory_budget_bytes", f.sources as f64);
-    }
+    registry_gauge(
+        &registry,
+        "smeltr_destination_shared_memory_budget_bytes",
+        fit.egress as f64,
+    );
+    registry_gauge(
+        &registry,
+        "smeltr_source_shared_memory_budget_bytes",
+        fit.sources as f64,
+    );
     // Only the transform threads spend the columnar budget, and a deployment with no source starts none.
     if let Some(limit) = memory.limit().filter(|_| !pool.is_empty()) {
         ceilings.push(memory::Part::worker("columnar budget", "columnar", limit));
@@ -892,7 +867,7 @@ mod tests {
                 ]],
             }),
             memory_warning: None,
-            banks: (None, None),
+            banks: (MemoryBank::new(0), MemoryBank::new(0)),
             registry: registry.clone(),
         });
 

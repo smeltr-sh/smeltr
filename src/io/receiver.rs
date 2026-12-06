@@ -59,15 +59,15 @@ use crate::format::json::write_json_string;
 use crate::format::json_scan::{Next, Reader};
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{ConnectionLimits, Listen, Receiver, ReceiverConfig, Tls, Transport};
-use crate::memory_bank::{MemoryAccount, MemoryBank, MemoryGrant};
+use crate::memory_bank::{MemoryAccount, MemoryBank, MemoryGrant, TooLarge};
 use crate::plan::fields::Signal;
 
 /// Where a receiver answers whether it takes requests: 200 while it does, 503 while it is busy, blocked or stopping.
 /// What a balancer's health check or a Kubernetes readiness probe asks.
 pub(crate) const HEALTH_PATH: &str = "/health";
 
-/// What a receiver holds that its reader has not taken. One request may be as large as this
-/// (`MaxRequestBytes::MAX`), so a receiver with room takes any request it may be sent.
+/// The most a receiver keeps for one request of its own: its reserve's bound. A request may be larger, up to the
+/// receiver's `max_request_bytes`, and borrows the rest from the sources' shared memory.
 pub const INBOX_BYTES: usize = 64 * 1024 * 1024;
 
 /// How long a sender has to send a request's whole body. One that sends slower holds read budget other senders need.
@@ -80,18 +80,24 @@ const RETRY_AFTER_SECS: &str = "1";
 #[cfg(unix)]
 pub(crate) const SOCKETS_ENV: &str = "SMELTR_RECEIVER_SOCKETS";
 
-/// What a receiver started from `config` keeps for its turn: the most one request holds, decoded where its protocol
-/// decodes it, or for a receiver that streams, what framing one request holds and the room a connection takes before
-/// it reads on; and the inflater's state, which a gzip request holds while it is read.
+/// What a receiver started from `config` keeps for its turn: one request, up to [`INBOX_BYTES`], decoded where its
+/// protocol decodes it, or for a receiver that streams, what framing one request holds and the room a connection takes
+/// before it reads on; and the inflater's state, which a gzip request holds while it is read.
 pub(crate) fn reserve(config: &ReceiverConfig) -> usize {
-    let request = match config.receiver {
+    holds(config, config.max_request_bytes.min(INBOX_BYTES))
+}
+
+/// What one request of `request` bytes holds in a receiver started from `config`.
+fn holds(config: &ReceiverConfig, request: usize) -> usize {
+    let held = match config.receiver {
         // A HEC receiver also takes a forwarder's `httpout` requests, which it inflates and decodes whole.
-        Receiver::Otlp(_) | Receiver::Prometheus | Receiver::Elastic | Receiver::Hec(_) => INBOX_BYTES,
+        Receiver::Otlp(_) | Receiver::Prometheus | Receiver::Elastic | Receiver::Hec(_) => request.max(INBOX_BYTES),
         // A stream holds its unframed rest twice while it frames it, and again for the read that follows.
-        Receiver::S2s(_) | Receiver::Socket(_) => 2 * config.max_request_bytes + STREAM_STEP,
-        Receiver::Http(_) => config.max_request_bytes,
+        Receiver::S2s(_) | Receiver::Socket(_) => request.saturating_mul(2).saturating_add(STREAM_STEP),
+        // Its records' column, whose allocation is the next power of two of their bytes.
+        Receiver::Http(_) => request.checked_next_power_of_two().unwrap_or(usize::MAX),
     };
-    request + crate::io::gzip::INFLATE_STATE_BYTES
+    held.saturating_add(crate::io::gzip::INFLATE_STATE_BYTES)
 }
 
 /// What a connection of a receiver that streams takes room for before it reads on, above what it holds: its read and
@@ -798,16 +804,13 @@ impl Source for ReceiverSource {
         max_bytes: usize,
         timeout: Duration,
     ) -> Result<Vec<SourceRecord>, IoError> {
-        let taken = self.shared.take(batch, max_rows, max_bytes, timeout);
-        let records = taken.into_iter().map(|q| SourceRecord {
-            chunk: q.chunk,
-            row: q.row,
-            offset: q.offset,
-            partition: 0,
-            topic: q.remote,
-            headers: q.filed.map(Arc::unwrap_or_clone),
-        });
-        Ok(records.collect())
+        Ok(records(self.shared.take(batch, max_rows, max_bytes, timeout)))
+    }
+
+    fn filler(&self) -> Option<Arc<dyn super::Fill>> {
+        Some(Arc::new(Filler {
+            shared: Arc::downgrade(&self.shared),
+        }))
     }
 
     fn take_dropped(&mut self) -> u64 {
@@ -852,10 +855,44 @@ impl Source for ReceiverSource {
 
     fn release(&mut self) -> Result<(), IoError> {
         self.shared.state.lock().blocked = false;
-        self.shared.arrived.notify_all();
+        self.shared.woken(Duration::ZERO);
         self.shared.room.notify_waiters();
         Ok(())
     }
+}
+
+/// A receiver's batches, filled by transform threads from its inbox.
+struct Filler {
+    /// Weak, so a lane that outlives its receiver holds nothing of it.
+    shared: Weak<Shared>,
+}
+
+impl super::Fill for Filler {
+    fn fill(&self, batch: BatchId, max_rows: usize, max_bytes: usize) -> super::Filled {
+        super::Filled {
+            records: (self.shared.upgrade()).map_or_else(Vec::new, |s| records(s.take_now(batch, max_rows, max_bytes))),
+            serve: false,
+        }
+    }
+
+    fn wake_with(&self, wake: Box<dyn Fn() + Send + Sync>) {
+        if let Some(shared) = self.shared.upgrade() {
+            let _ = shared.fillers.set(Arc::from(wake));
+        }
+    }
+}
+
+/// What a receiver took from its inbox, as records.
+fn records(taken: Vec<Queued>) -> Vec<SourceRecord> {
+    let records = taken.into_iter().map(|q| SourceRecord {
+        chunk: q.chunk,
+        row: q.row,
+        offset: q.offset,
+        partition: 0,
+        topic: q.remote,
+        headers: q.filed.map(Arc::unwrap_or_clone),
+    });
+    records.collect()
 }
 
 /// What the server and the reader share.
@@ -866,6 +903,8 @@ struct Shared {
     /// Times a taker found no room, once for each wait, since the reader last asked.
     full: std::sync::atomic::AtomicU64,
     arrived: Condvar,
+    /// What wakes the transform threads that fill from the inbox, once its lane is made.
+    fillers: OnceLock<Arc<dyn Fn() + Send + Sync>>,
     /// Woken when the inbox may take what it could not: bytes taken, the source released, or the receiver closed.
     room: Notify,
     /// Datagrams let go for want of room since the reader last asked.
@@ -930,9 +969,9 @@ impl Inbox {
         !self.closed && !self.blocked && !self.stopping
     }
 
-    /// Queues a request. `answer` hears when it is delivered, if anyone waits for it. Returns whether a reader waiting
-    /// on `arrived` needs waking ([`BatchWait::arrived`]).
-    fn queue(&mut self, mut request: Request, answer: Option<Answer>) -> bool {
+    /// Queues a request. `answer` hears when it is delivered, if anyone waits for it. When whoever takes from the inbox
+    /// needs waking, returns how long until what it holds can be taken ([`BatchWait::arrived`]).
+    fn queue(&mut self, mut request: Request, answer: Option<Answer>) -> Option<Duration> {
         request.key = self.next_request;
         self.next_request += 1;
         if let Some(answer) = answer {
@@ -942,7 +981,8 @@ impl Inbox {
         let before = self.queued_bytes;
         self.queued_bytes += request.bytes.bytes();
         self.queued.push_back(request);
-        self.wait.arrived(first, before, self.queued_bytes)
+        let wake = self.wait.arrived(first, before, self.queued_bytes);
+        wake.then(|| self.wait.left(self.queued_bytes))
     }
 }
 
@@ -1024,7 +1064,7 @@ impl Rest {
             .iter()
             .enumerate()
             .filter(|(i, under)| *i == 0 || !Arc::ptr_eq(under, &filed[i - 1]));
-        let size = out.size() + shared.map(|(_, under)| filed_size(under)).sum::<usize>();
+        let size = out.held() + shared.map(|(_, under)| filed_size(under)).sum::<usize>();
         let rows = ChunkRows::new(out.into_records().into_chunk());
         Some((Rest { rows, filed }, size))
     }
@@ -1062,6 +1102,9 @@ enum Admitted {
     Acked(u64),
     /// No room, or the source is blocked or stopping. The sender is told to send it again.
     Busy,
+    /// The request holds more than the receiver could ever hold, however much room is given back, so its sender is
+    /// told it is too large.
+    TooLarge,
 }
 
 impl Shared {
@@ -1126,9 +1169,13 @@ impl Shared {
         if !inbox.open() {
             return Admitted::Busy;
         }
-        if !resize(&mut charge, bytes.max(cut)) {
-            self.note_full();
-            return Admitted::Busy;
+        match resize(&mut charge, bytes.max(cut)) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.note_full();
+                return Admitted::Busy;
+            }
+            Err(_) => return Admitted::TooLarge,
         }
         let (answer, admitted) = match channel {
             None if !waits => (None, Admitted::Now),
@@ -1151,8 +1198,8 @@ impl Shared {
             answer,
         );
         drop(inbox);
-        if wake {
-            self.arrived.notify_all();
+        if let Some(after) = wake {
+            self.woken(after);
         }
         admitted
     }
@@ -1190,8 +1237,8 @@ impl Shared {
                 if inbox.open() {
                     let wake = inbox.queue(request, Some(Answer::Held(answer)));
                     drop(inbox);
-                    if wake {
-                        self.arrived.notify_all();
+                    if let Some(after) = wake {
+                        self.woken(after);
                     }
                     return Ok(delivered);
                 }
@@ -1200,9 +1247,26 @@ impl Shared {
         }
     }
 
-    /// Up to `max_rows` records and `max_bytes` of them, the first whatever its size, waiting up to `timeout` for
-    /// the first to arrive, and then as [`BatchWait`] says for a batch's worth. Nothing while blocked: a blocked source
-    /// stops supplying.
+    /// Wakes whoever takes from the inbox: a reader waiting on `arrived` now, and the transform threads that fill from
+    /// it once `after` has passed, when what it holds can be taken. Every arrival runs on the receiver's runtime, which
+    /// keeps the timer.
+    fn woken(&self, after: Duration) {
+        self.arrived.notify_all();
+        let Some(fillers) = self.fillers.get().cloned() else {
+            return;
+        };
+        if after.is_zero() {
+            fillers();
+        } else {
+            tokio::spawn(async move {
+                tokio::time::sleep(after).await;
+                fillers();
+            });
+        }
+    }
+
+    /// As [`take_now`](Self::take_now), waiting up to `timeout` for the first record to arrive, and then as
+    /// [`BatchWait`] says for a batch's worth.
     fn take(&self, batch: BatchId, max_rows: usize, max_bytes: usize, timeout: Duration) -> Vec<Queued> {
         let deadline = Instant::now() + timeout;
         let mut inbox = self.state.lock();
@@ -1220,7 +1284,15 @@ impl Shared {
             }
             inbox = self.arrived.wait_timeout(inbox, left).0;
         }
-        if inbox.queued.is_empty() {
+        drop(inbox);
+        self.take_now(batch, max_rows, max_bytes)
+    }
+
+    /// Up to `max_rows` records and `max_bytes` of them, the first whatever its size, once [`BatchWait`] lets what the
+    /// inbox holds go. Nothing while blocked: a blocked source stops supplying.
+    fn take_now(&self, batch: BatchId, max_rows: usize, max_bytes: usize) -> Vec<Queued> {
+        let mut inbox = self.state.lock();
+        if inbox.queued.is_empty() || inbox.blocked || !inbox.wait.left(inbox.queued_bytes).is_zero() {
             return Vec::new();
         }
         let inbox = &mut *inbox;
@@ -1310,6 +1382,7 @@ impl Shared {
             account,
             full: std::sync::atomic::AtomicU64::default(),
             arrived: Condvar::default(),
+            fillers: OnceLock::default(),
             room: Notify::default(),
             dropped: std::sync::atomic::AtomicU64::default(),
             refused: Mutex::default(),
@@ -1332,12 +1405,12 @@ impl Shared {
 }
 
 /// Holds `bytes` in all, taking or giving back the difference. Returns whether it could.
-fn resize(grant: &mut MemoryGrant, bytes: usize) -> bool {
+fn resize(grant: &mut MemoryGrant, bytes: usize) -> Result<bool, TooLarge> {
     match bytes.checked_sub(grant.bytes()) {
-        Some(more) => grant.try_grow(more).unwrap_or(false),
+        Some(more) => grant.try_grow(more),
         None => {
             drop(grant.split(grant.bytes() - bytes));
-            true
+            Ok(true)
         }
     }
 }
@@ -1407,6 +1480,12 @@ enum Outcome {
 }
 
 impl Server {
+    /// The most one request holds decoded: `max_request_bytes`, or [`INBOX_BYTES`] when that is more, as [`reserve`]
+    /// counts it.
+    fn decodes(&self) -> usize {
+        self.max_request_bytes.max(INBOX_BYTES)
+    }
+
     fn token(&self, headers: &HeaderMap) -> Token {
         if self.tokens.is_empty() {
             return Token::Admitted { acknowledges: false };
@@ -1536,7 +1615,11 @@ impl Server {
     }
 
     fn too_large(&self) -> String {
-        format!("a request body is read whole up to {} bytes", self.max_request_bytes)
+        format!(
+            "the request is too large: its body may be at most {} bytes, and its records, which can hold more than \
+             the body, must fit in the memory the receiver may hold; send fewer records in each request",
+            self.max_request_bytes
+        )
     }
 }
 
@@ -1595,8 +1678,8 @@ async fn receive(
     let Speaks::Http(framing) = &server.speaks else {
         unreachable!("only an HTTP receiver routes here")
     };
-    // A body is held whole before it is framed, so a frame is never longer than the most a receiver takes.
-    let cut = |body, _: &mut Holding<'_>| match frame_whole(framing.clone(), INBOX_BYTES, body) {
+    // A body is held whole before it is framed, so a frame is never longer than `max_request_bytes`.
+    let cut = |body, _: &mut Holding<'_>| match frame_whole(framing.clone(), server.max_request_bytes, body) {
         Ok(framed) => Ok(Cutter::Framed(framed)),
         Err(why) => Err(Box::new(
             (StatusCode::BAD_REQUEST, format!("the body is unreadable: {why}\n")).into_response(),
@@ -1707,10 +1790,11 @@ async fn elastic_take(
     // it holds at most before it is read, and the inbox counts it so.
     let cut = |body: Vec<u8>, holding: &mut Holding<'_>| {
         let holds = elastic_receiver::holds(&body);
-        if holds > INBOX_BYTES {
+        if holds > server.decodes() {
             let why = format!(
-                "a request's actions and their answers hold up to {holds} bytes, and a receiver holds at most \
-                 {INBOX_BYTES}; send fewer actions to a request"
+                "a request's actions and their answers hold up to {holds} bytes, and this receiver holds at most \
+                 {}; send fewer actions to a request",
+                server.decodes()
             );
             let too_large = elastic_error(StatusCode::PAYLOAD_TOO_LARGE, "content_too_long", &why);
             return Err(Box::new(too_large));
@@ -1780,10 +1864,9 @@ async fn hec_raw(
         };
         // An event per line where the sourcetype names no line breaker, as an indexer breaks one.
         let line_breaker = line_breaker.unwrap_or(LineBreaker::per_line()).clone();
-        // A body is at most `MaxRequestBytes::MAX`, which is `INBOX_BYTES`, so no event is longer than a frame may be
-        // and framing cannot fail.
-        let framed =
-            frame_whole(Framing::LineBreaker(line_breaker), INBOX_BYTES, body).expect("a body within INBOX_BYTES");
+        // A body is at most `max_request_bytes`, so no event is longer than a frame may be and framing cannot fail.
+        let framed = frame_whole(Framing::LineBreaker(line_breaker), server.max_request_bytes, body)
+            .expect("a body within max_request_bytes");
         Ok(Cutter::Filed(framed, Arc::new(hec::raw_filed(&query))))
     };
     let named = hec_channel(&headers, &query);
@@ -1806,9 +1889,9 @@ async fn hec_s2s(
     };
     let cut = |body: Vec<u8>, holding: &mut Holding<'_>| {
         let refused = |outcome| Box::new(server.answer(outcome));
-        // What it holds past an inbox is never taken, so it is refused as too large rather than as busy.
+        // What it holds past [`Server::decodes`] is never taken, so it is refused as too large rather than as busy.
         let hold = |bytes: usize| match bytes {
-            bytes if bytes > INBOX_BYTES => Err(Outcome::TooLarge),
+            bytes if bytes > server.decodes() => Err(Outcome::TooLarge),
             bytes => holding.hold(bytes),
         };
         let records = match s2s_receiver::httpout(&body, sourcetypes, server.max_request_bytes, hold) {
@@ -1858,7 +1941,7 @@ async fn otlp_export(
         &headers,
         named,
         Incoming::Http(body),
-        |body, _| otlp_cut(signal, body, wire),
+        |body, _| otlp_cut(&server, signal, body, wire),
         |outcome| otlp_answer(&server, outcome, wire),
     )
     .await
@@ -1895,7 +1978,7 @@ async fn otlp_grpc(
         &headers,
         Ok(None),
         Incoming::Grpc(body),
-        |body, _| otlp_cut(signal, body, Wire::Grpc),
+        |body, _| otlp_cut(&server, signal, body, Wire::Grpc),
         |outcome| otlp_answer(&server, outcome, Wire::Grpc),
     )
     .await
@@ -1929,7 +2012,7 @@ async fn prometheus_write(
     .await
 }
 
-/// A request decompressed within what an inbox holds, as one payload filed under its content type, refused with 413
+/// A request decompressed within what the receiver takes, as one payload filed under its content type, refused with 413
 /// where it would hold more decoded than a request decodes within. The snappy header says what decompressing holds
 /// before it starts, so the read budget takes that first, and the inbox counts the request as its decompressed body.
 fn prometheus_cut(
@@ -1940,10 +2023,11 @@ fn prometheus_cut(
 ) -> Result<Cutter, Box<Response>> {
     let refused = |outcome| Box::new(server.answer(outcome));
     let len = prometheus::decompressed_len(&body).map_err(|why| refused(Outcome::Unreadable(why)))?;
-    if body.len().saturating_add(len) > INBOX_BYTES {
+    if body.len().saturating_add(len) > server.decodes() {
         let why = format!(
-            "a request holds {len} bytes decompressed, and a receiver holds at most {INBOX_BYTES}; lower \
-             max_samples_per_send in this remote_write's queue_config"
+            "a request holds {len} bytes decompressed, and this receiver holds at most {}; lower \
+             max_samples_per_send in this remote_write's queue_config",
+            server.decodes()
         );
         return Err(Box::new(
             (StatusCode::PAYLOAD_TOO_LARGE, format!("{why}\n")).into_response(),
@@ -1953,7 +2037,7 @@ fn prometheus_cut(
     let body = prometheus::decompress(&body).map_err(|why| refused(Outcome::Unreadable(why)))?;
     // A request that does not read is taken, and decoding notes why.
     if let Ok(version) = prometheus::readable(Some(content_type))
-        && let Some(why) = prometheus::too_large(&body, version, INBOX_BYTES)
+        && let Some(why) = prometheus::too_large(&body, version, server.decodes())
     {
         let why = format!("{why}; lower max_samples_per_send in this remote_write's queue_config");
         return Err(Box::new(
@@ -1966,8 +2050,8 @@ fn prometheus_cut(
 
 /// An export as one payload, refused with 413 where it would hold more while it is decoded than a request decodes
 /// within, which its wire form says before it is taken. One that does not read is taken, and decoding notes why.
-fn otlp_cut(signal: Signal, body: Vec<u8>, wire: Wire) -> Result<Cutter, Box<Response>> {
-    if let Some(why) = otlp::too_large(signal, wire.encoding(), &body, INBOX_BYTES) {
+fn otlp_cut(server: &Server, signal: Signal, body: Vec<u8>, wire: Wire) -> Result<Cutter, Box<Response>> {
+    if let Some(why) = otlp::too_large(signal, wire.encoding(), &body, server.decodes()) {
         let why = format!("{why}; send it in smaller exports");
         return Err(Box::new(otlp_refused(StatusCode::PAYLOAD_TOO_LARGE, &why, wire)));
     }
@@ -2336,6 +2420,7 @@ async fn answer_request(
         },
         Admitted::Acked(id) => Outcome::Acked(id),
         Admitted::Busy => Outcome::Busy,
+        Admitted::TooLarge => Outcome::TooLarge,
     })
 }
 
@@ -2361,8 +2446,8 @@ struct Holding<'a> {
 }
 
 impl Holding<'_> {
-    /// Takes the read budget for holding `bytes` in all, or busy when the budget has no room for them. At most
-    /// `INBOX_BYTES`.
+    /// Takes the read budget for holding `bytes` in all, or busy when the budget has no room for them. At most what the
+    /// receiver decodes (`Server::decodes`).
     fn hold(&mut self, bytes: usize) -> Result<(), Outcome> {
         if let Some(more) = bytes.checked_sub(self.taken).filter(|n| *n > 0) {
             budget(&mut self.reading, self.shared, more)?;
@@ -2514,7 +2599,7 @@ async fn read_into(
             ));
         }
         drop(inflater);
-        resize(&mut taken.reading, taken.body.len());
+        let _ = resize(&mut taken.reading, taken.body.len());
     }
     Ok((taken.body, taken.reading))
 }
@@ -2672,6 +2757,7 @@ impl Inlet {
         Held {
             grant: self.shared.account.grant(),
             shared: self.shared.clone(),
+            remote: self.remote.clone(),
         }
     }
 }
@@ -2681,6 +2767,8 @@ impl Inlet {
 pub(super) struct Held {
     grant: MemoryGrant,
     shared: Arc<Shared>,
+    /// The connection's sender, named when what it holds can never fit.
+    remote: Arc<str>,
 }
 
 impl Held {
@@ -2704,7 +2792,18 @@ impl Held {
                 Ok(true) => return Ok(()),
                 // A connection whose next step this worker could never hold ends rather than wait for room that never
                 // comes.
-                Err(_) => return Err(Closed),
+                Err(too_large) => {
+                    tracing::warn!(
+                        name: "connection_too_large",
+                        target: "sources",
+                        subject = %self.remote,
+                        "a connection is closed: what it holds and its next read need {} bytes, and the receiver \
+                         holds at most {}",
+                        too_large.bytes,
+                        too_large.most
+                    );
+                    return Err(Closed);
+                }
                 Ok(false) => {}
             }
             if !waited {
@@ -2732,6 +2831,7 @@ impl Held {
         Held {
             grant: shared.account.grant(),
             shared,
+            remote: Arc::from("alone"),
         }
     }
 }
@@ -2811,7 +2911,9 @@ impl Shared {
         // Nothing waits on delivery: there is no one to tell.
         let charge = self.account.grant();
         let remote = Arc::from(peer.to_string());
-        if let Admitted::Busy = self.admit(records, length + DATAGRAM_COST, remote, None, false, charge) {
+        if let Admitted::Busy | Admitted::TooLarge =
+            self.admit(records, length + DATAGRAM_COST, remote, None, false, charge)
+        {
             self.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
@@ -2925,15 +3027,16 @@ async fn serve_streams<H, F>(
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A sender's TLS handshake on `io`, within [`HANDSHAKE_TIMEOUT`]. When `acceptor` refuses it, the connection is
-/// closed so the sender reads why ([`close_after_alert`]). `Err` says why it failed.
-async fn handshake<I: AsyncRead + AsyncWrite + Unpin>(
+/// closed so the sender reads why. `Err` says why it failed.
+async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
     acceptor: &tokio_rustls::TlsAcceptor,
-    io: I,
-) -> Result<tokio_rustls::server::TlsStream<I>, String> {
+    io: Marked<S>,
+) -> Result<tokio_rustls::server::TlsStream<Marked<S>>, String> {
     match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(io).into_fallible()).await {
         Ok(Ok(stream)) => Ok(stream),
-        Ok(Err((e, io))) => {
-            close_after_alert(io).await;
+        Ok(Err((e, mut io))) => {
+            // The shutdown lingers, so the sender reads the alert the handshake sent it.
+            let _ = tokio::io::AsyncWriteExt::shutdown(&mut io).await;
             Err(e.to_string())
         }
         Err(_) => Err(format!("none within {}s", HANDSHAKE_TIMEOUT.as_secs())),
@@ -2944,32 +3047,22 @@ async fn handshake<I: AsyncRead + AsyncWrite + Unpin>(
 #[derive(Clone)]
 struct Handshaking(tokio_rustls::TlsAcceptor);
 
-impl<I, S> axum_server::accept::Accept<I, S> for Handshaking
+impl<I, S> axum_server::accept::Accept<Marked<I>, S> for Handshaking
 where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     S: Send + 'static,
 {
-    type Stream = tokio_rustls::server::TlsStream<I>;
+    type Stream = tokio_rustls::server::TlsStream<Marked<I>>;
     type Service = S;
     type Future = std::pin::Pin<Box<dyn Future<Output = std::io::Result<(Self::Stream, S)>> + Send>>;
 
-    fn accept(&self, io: I, service: S) -> Self::Future {
+    fn accept(&self, io: Marked<I>, service: S) -> Self::Future {
         let acceptor = self.0.clone();
         Box::pin(async move {
             let stream = handshake(&acceptor, io).await.map_err(std::io::Error::other)?;
             Ok((stream, service))
         })
     }
-}
-
-/// Closes `tcp`, whose TLS handshake failed, so that the sender reads the alert the handshake sent it. A close with the
-/// sender's bytes unread resets the connection, and a reset may discard the alert before the sender reads it: Windows
-/// does. So it closes its own side, then reads what the sender sent until the sender closes too, for a second at most.
-async fn close_after_alert(mut tcp: impl AsyncRead + AsyncWrite + Unpin) {
-    use tokio::io::AsyncWriteExt;
-    let _ = tcp.shutdown().await;
-    let mut sink = tokio::io::sink();
-    let _ = tokio::time::timeout(Duration::from_secs(1), tokio::io::copy(&mut tcp, &mut sink)).await;
 }
 
 /// What a receiver says of the connections its limits close or refuse: each kind once, then again every
@@ -3446,6 +3539,75 @@ mod tests {
         }
     }
 
+    /// How long a test waits for a wake it expects.
+    const WAKE_WITHIN: Duration = Duration::from_secs(5);
+
+    /// A filler of `shared`, and the channel each wake it gets sends its time on.
+    fn filler(shared: &Arc<Shared>) -> (Filler, std::sync::mpsc::Receiver<Instant>) {
+        use crate::io::Fill;
+        let fill = Filler {
+            shared: Arc::downgrade(shared),
+        };
+        let (woke, wakes) = std::sync::mpsc::channel();
+        fill.wake_with(Box::new(move || {
+            let _ = woke.send(Instant::now());
+        }));
+        (fill, wakes)
+    }
+
+    /// A lone small request is filled once its batch wait ends, and the fillers are woken then.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_lone_small_request_wakes_its_fillers_once_its_batch_wait_ends() {
+        use crate::io::Fill;
+        let shared = Arc::new(Shared::default());
+        let (fill, wakes) = filler(&shared);
+        let sent = Instant::now();
+        admit(&shared, records(1));
+        let early = fill.fill(BATCH, 10, 1 << 20).records;
+        assert!(
+            early.is_empty() || sent.elapsed() >= SMALL_BATCH_WAIT,
+            "taken before its wait ended"
+        );
+        assert!(wakes.try_recv().is_err(), "nothing to fill yet");
+        let woken = wakes.recv_timeout(WAKE_WITHIN).expect("woken once the wait ends");
+        assert!(woken - sent >= SMALL_BATCH_WAIT, "woken after {:?}", woken - sent);
+        assert_eq!(early.len() + fill.fill(BATCH, 10, 1 << 20).records.len(), 1);
+    }
+
+    /// A request that makes a batch's worth wakes the fillers at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_batchs_worth_wakes_the_fillers_at_once() {
+        use crate::io::Fill;
+        let shared = Arc::new(Shared::default());
+        let (fill, wakes) = filler(&shared);
+        let line = format!("{}\n", "x".repeat(1000));
+        let body = line.repeat(crate::worker::LEAST_BATCH_BYTES / 1000 + 1).into_bytes();
+        let bytes = body.len();
+        admit(&shared, (lines(body), bytes));
+        assert!(wakes.try_recv().is_ok(), "woken as it arrived");
+        assert!(!fill.fill(BATCH, 1, 1 << 20).records.is_empty());
+    }
+
+    /// A blocked receiver fills nothing, and its release wakes the fillers for what it held.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_blocked_receiver_fills_nothing_and_its_release_wakes_the_fillers() {
+        use crate::io::Fill;
+        let shared = Arc::new(Shared::default());
+        let mut source = ReceiverSource {
+            shared: shared.clone(),
+            serving: None,
+            _port: None,
+        };
+        let (fill, wakes) = filler(&shared);
+        admit(&shared, records(1));
+        wakes.recv_timeout(WAKE_WITHIN).expect("woken once the wait ends");
+        source.block().unwrap();
+        assert!(fill.fill(BATCH, 10, 1 << 20).records.is_empty(), "blocked");
+        source.release().unwrap();
+        assert!(wakes.try_recv().is_ok(), "the release wakes the fillers");
+        assert_eq!(fill.fill(BATCH, 10, 1 << 20).records.len(), 1);
+    }
+
     /// A stopping receiver takes nothing new, hands over what it holds, and answers its senders once that lands.
     #[test]
     fn a_stopping_receiver_refuses_new_requests_and_hands_over_the_rest() {
@@ -3469,10 +3631,11 @@ mod tests {
         let Admitted::Later(mut held) = admit(&shared, records(3)) else {
             panic!()
         };
+        let queued = shared.state.lock().queued_bytes;
         assert_eq!(shared.take(1, 2, 1 << 20, Duration::ZERO).len(), 2);
         assert_eq!(
             shared.state.lock().queued_bytes,
-            9,
+            queued,
             "its body is held until its last record is taken"
         );
         shared.answer_done(&[1]);
@@ -3515,7 +3678,9 @@ mod tests {
             shared.admit(Cutter::Filed(lines, Arc::new(filed)), 6, remote(), None, true, charge),
             Admitted::Later(_)
         ));
-        assert!(shared.state.lock().queued_bytes < 1100);
+        // The filed host is held once, beside the column of its three lines: three copies would be 3,000 bytes.
+        let queued = shared.state.lock().queued_bytes;
+        assert!(queued < 2000, "{queued}");
     }
 
     #[test]
@@ -3525,17 +3690,33 @@ mod tests {
 
     #[test]
     fn a_full_inbox_answers_busy_and_takes_one_again_once_drained() {
-        let shared = Shared::default();
-        let big = Cutter::Framed(frame_whole(Framing::Object, INBOX_BYTES, vec![b'x'; INBOX_BYTES]).unwrap());
-        assert!(matches!(admit(&shared, (big, INBOX_BYTES)), Admitted::Later(_)));
+        let big = || {
+            let framed = frame_whole(Framing::Object, INBOX_BYTES, vec![b'x'; INBOX_BYTES / 2]).unwrap();
+            (Cutter::Framed(framed), INBOX_BYTES / 2)
+        };
+        // An inbox with room for one big request: the request is charged its column's allocation.
+        let probe = Shared::default();
+        assert!(matches!(admit(&probe, big()), Admitted::Later(_)));
+        let shared = Shared::new(MemoryBank::new(probe.account.held()).open(0));
+        assert!(matches!(admit(&shared, big()), Admitted::Later(_)));
         assert!(matches!(admit(&shared, records(1)), Admitted::Busy));
-        assert!(!shared.ready());
         assert_eq!(
             shared.take(BATCH, 10, 1, Duration::ZERO).len(),
             1,
             "one record comes back whatever its size"
         );
         assert!(matches!(admit(&shared, records(1)), Admitted::Later(_)));
+    }
+
+    /// A request whose records hold more than the receiver's reserve and everything it may borrow from its bank could
+    /// never be taken, so its sender is told it is too large, not to send it again; one that fits in the reserve and
+    /// what it may borrow is taken.
+    #[test]
+    fn a_request_that_could_never_fit_is_too_large() {
+        let blank = |n: usize| (lines(vec![b'\n'; n]), n);
+        let shared = Shared::new(MemoryBank::new(64 * 1024).open(1024));
+        assert!(matches!(admit(&shared, blank(4096)), Admitted::Later(_)));
+        assert!(matches!(admit(&shared, blank(64 * 1024)), Admitted::TooLarge));
     }
 
     /// A connection takes the receiver's reserve first while no other connection holds it, then borrows past it, so
@@ -3591,27 +3772,27 @@ mod tests {
         let shared = Shared::new(bank.open(6));
         let mut first = shared.account.grant();
         assert!(first.try_grow(4).unwrap());
-        assert_eq!(bank.lent(), 0, "all of it from the reserve");
+        assert_eq!(bank.borrowed(), 0, "all of it from the reserve");
         let mut second = shared.account.grant();
         assert!(second.try_grow(6).unwrap());
         let mut third = shared.account.grant();
         assert!(third.try_grow(4).unwrap());
-        assert_eq!(bank.lent(), 10, "the reserve is held, so these borrowed");
+        assert_eq!(bank.borrowed(), 10, "the reserve is held, so these borrowed");
         let mut fourth = shared.account.grant();
         assert!(
             !fourth.try_grow(1).unwrap(),
-            "the bank lends nothing more, and another grant holds the reserve"
+            "nothing more may be borrowed, and another grant holds the reserve"
         );
         drop(first);
         assert!(fourth.try_grow(1).unwrap(), "the reserve was let go");
         drop(second);
         drop(third);
         drop(fourth);
-        assert_eq!(bank.lent(), 0);
+        assert_eq!(bank.borrowed(), 0);
         assert_eq!(shared.account.held(), 0);
         assert!(
             shared.account.grant().try_grow(17).is_err(),
-            "more than its reserve and all the bank lends"
+            "more than its reserve and all it may borrow"
         );
     }
 
@@ -4061,7 +4242,7 @@ mod tests {
         let mut charge = shared.account.grant();
         assert!(charge.try_grow(300).unwrap());
         assert_eq!(source.held_bytes(), Some(300));
-        assert!(resize(&mut charge, 100));
+        assert!(resize(&mut charge, 100).unwrap());
         assert_eq!(source.held_bytes(), Some(100));
         drop(charge);
         assert_eq!(source.held_bytes(), Some(0));
@@ -4206,5 +4387,29 @@ mod tests {
         assert!(!serves("0.0.0.0:8081".parse().unwrap(), every));
         assert!(!serves("0.0.0.0:8080".parse().unwrap(), "[::1]:8080".parse().unwrap()));
         assert!(!serves("127.0.0.1:8080".parse().unwrap(), every));
+    }
+
+    /// An HTTP receiver whose requests are up to `max_request_bytes`.
+    fn http_config(max_request_bytes: usize) -> ReceiverConfig {
+        ReceiverConfig {
+            receiver: Receiver::Http(crate::io::settings::HttpReceiverConfig {
+                path: "/".into(),
+                framing: Framing::Object,
+            }),
+            listen: "127.0.0.1:0".parse().unwrap(),
+            tokens: Vec::new(),
+            max_request_bytes,
+            answer_after_delivery: false,
+            connections: ConnectionLimits::default(),
+        }
+    }
+
+    #[test]
+    fn a_receiver_keeps_at_most_the_inbox() {
+        let inflate = crate::io::gzip::INFLATE_STATE_BYTES;
+        let small = http_config(1 << 20);
+        assert_eq!(reserve(&small), (1 << 20) + inflate);
+        let large = http_config(4 * INBOX_BYTES);
+        assert_eq!(reserve(&large), INBOX_BYTES + inflate);
     }
 }

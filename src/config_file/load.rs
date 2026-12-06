@@ -51,8 +51,7 @@ pub fn load_str_at(json: &str, declared_at: &DeclaredAt) -> Result<super::Loaded
 }
 
 /// Every problem a save refuses `file` for: what `validate` reports, structural first and compile errors only once
-/// the structure resolves, then what only a save refuses (`LoadedSystem::refused_on_save`). Empty means `file` can be
-/// saved.
+/// the structure resolves. Empty means `file` can be saved.
 pub fn validation_errors(file: FileConfig) -> Vec<ValidationError> {
     validation_errors_at(file, &DeclaredAt::new())
 }
@@ -60,7 +59,7 @@ pub fn validation_errors(file: FileConfig) -> Vec<ValidationError> {
 /// `validation_errors` for a bundle read from a directory, so a relative lookup path resolves.
 pub fn validation_errors_at(file: FileConfig, declared_at: &DeclaredAt) -> Vec<ValidationError> {
     match super::validate(file, declared_at) {
-        Ok(system) => system.refused_on_save(system.compiled.as_ref().expect("`validate` compiles what it loads")),
+        Ok(_) => Vec::new(),
         Err(LoadError::Validation(errs)) => errs,
         Err(e) => vec![e.to_string().into()],
     }
@@ -271,20 +270,6 @@ pub(crate) fn from_file_config_at(
         topology: TopologyConfig {
             named_secrets,
             named_certificates,
-            fitted: crate::topology::Fitted {
-                sources: file
-                    .sources
-                    .iter()
-                    .filter(|s| s.kind.leaves_fetch())
-                    .map(|s| maps.sources[&s.id])
-                    .collect(),
-                destinations: file
-                    .destinations
-                    .iter()
-                    .filter(|d| !d.kind.states_buffer())
-                    .map(|d| maps.destinations[&d.id])
-                    .collect(),
-            },
             sources,
             destinations,
             routes,
@@ -755,7 +740,6 @@ fn to_destination(dto: &DestinationDto, id: DestId) -> DestinationConfig {
         on_reject: Answer::Block,
         tls: spec.loaded_tls(&of),
         stall_after: spec.stall_after(),
-        buffer_bytes: spec.buffer_bytes(),
     }
 }
 
@@ -955,12 +939,7 @@ pub fn refuse_outside_lookups(path: &str) -> Result<(), String> {
 
 fn to_lookup_source(dto: &LookupSourceDto, at: Option<&BundleAt>) -> Result<LookupSource, String> {
     Ok(match dto {
-        // `headers` is a GUI hint; the compiler reads the file.
-        LookupSourceDto::Csv {
-            path,
-            delimiter,
-            headers: _,
-        } => LookupSource::Csv {
+        LookupSourceDto::Csv { path, delimiter } => LookupSource::Csv {
             file: resolve_lookup_file(path, at, "lookup csv source")?,
             delimiter: to_byte(delimiter, "lookup csv delimiter")?,
         },
@@ -2463,9 +2442,9 @@ mod tests {
     #[test]
     fn the_gui_offers_the_bounds_a_save_enforces() {
         use crate::config_file::dto::{
-            BufferBytes as Buffer, BulkBytes as Bulk, FetchBytes as Fetch, FileInterval as File, HttpRequestBytes,
-            InFlight, MaxDeliveries as Deliveries, MaxRequestBytes as Receiver, ObjectBytes as Object,
-            PollIntervalSecs, RequestBytes, StallAfter as Stall, VisibilitySecs as Visibility,
+            BulkBytes as Bulk, FileInterval as File, HttpRequestBytes, InFlight, MaxDeliveries as Deliveries,
+            MaxRequestBytes as Receiver, ObjectBytes as Object, PollIntervalSecs, RequestBytes, SqlBatch,
+            StallAfter as Stall, VisibilitySecs as Visibility,
         };
         use crate::io::settings::MAX_SENDERS;
         type Request = RequestBytes;
@@ -2514,12 +2493,7 @@ mod tests {
                 Some(LOG_ANALYTICS_MAX_REQUEST_BYTES as u64),
                 Request::DEFAULT as u64,
             ),
-            (
-                "receiverRequestBytes",
-                Receiver::MIN,
-                Some(Receiver::MAX),
-                Receiver::DEFAULT,
-            ),
+            ("receiverRequestBytes", Receiver::MIN, None, Receiver::DEFAULT),
             (
                 "maxObjectBytes",
                 Object::MIN as u64,
@@ -2527,25 +2501,7 @@ mod tests {
                 Object::DEFAULT as u64,
             ),
             ("stallAfterSecs", Stall::MIN, Some(Stall::MAX), Stall::DEFAULT),
-            (
-                "bufferBytes",
-                Buffer::MIN as u64,
-                Some(Buffer::MAX as u64),
-                Buffer::DEFAULT as u64,
-            ),
             ("fileIntervalSecs", File::MIN, Some(File::MAX), File::DEFAULT),
-            (
-                "objectBufferBytes",
-                Buffer::MIN as u64,
-                Some(Buffer::OBJECT_MAX as u64),
-                Buffer::OBJECT_DEFAULT as u64,
-            ),
-            (
-                "fetchBytes",
-                Fetch::MIN as u64,
-                Some(Fetch::MAX as u64),
-                Fetch::DEFAULT as u64,
-            ),
             (
                 "visibilitySecs",
                 Visibility::MIN,
@@ -2566,6 +2522,7 @@ mod tests {
             ),
             // The loader refuses only 0.
             ("pollIntervalSecs", 1, None, PollIntervalSecs::DEFAULT),
+            ("sqlBatch", 1, Some(SqlBatch::MAX.into()), SqlBatch::DEFAULT.into()),
         ]
         .into_iter()
         .map(|(name, min, max, default)| (name, min, max, Some(default)))
@@ -2583,14 +2540,12 @@ mod tests {
         let source = include_str!("../../gui-frontend/src/api.ts");
         let table = &source[source.find("export const LIMITS = {").expect("LIMITS")..];
         let table = &table[..table.find("} as const;").expect("the end of LIMITS")];
-        // `64 * 1024 * 1024` or `43_200`; `Number.MAX_SAFE_INTEGER` is no bound.
-        let number = |text: &str| -> Option<u64> {
+        // A number as `LIMITS` writes it: `64 * 1024 * 1024` or `43_200`.
+        let number = |text: &str| -> u64 {
             let text = text.trim();
-            (text != "Number.MAX_SAFE_INTEGER").then(|| {
-                text.split('*')
-                    .map(|n| n.trim().replace('_', "").parse::<u64>().expect(text))
-                    .product()
-            })
+            text.split('*')
+                .map(|n| n.trim().replace('_', "").parse::<u64>().expect(text))
+                .product()
         };
         let offered: Vec<(&str, u64, Option<u64>, Option<u64>)> = table
             .split("},")
@@ -2604,9 +2559,9 @@ mod tests {
                 };
                 (
                     name,
-                    field("min").expect("a min"),
-                    field("max"),
-                    entry.contains("default:").then(|| field("default").expect("a default")),
+                    field("min"),
+                    entry.contains("max:").then(|| field("max")),
+                    entry.contains("default:").then(|| field("default")),
                 )
             })
             .collect();
@@ -3554,7 +3509,6 @@ mod tests {
         assert_eq!(c.compression, crate::io::settings::Compression::Zstd(3));
         assert_eq!(c.in_flight, InFlight::default().0);
         assert_eq!(c.max_object_bytes, ObjectBytes::default().0);
-        assert_eq!(dest.buffer_bytes, BufferBytes::OBJECT_DEFAULT);
         assert_eq!(
             dest.stall_after,
             std::time::Duration::from_secs(StallAfter::default().0)

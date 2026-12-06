@@ -41,8 +41,6 @@
     type SecretDto,
     type BulkAction,
     type Compression,
-    type SchemaRegistry,
-    type OtherKeys,
     type OtlpSignal,
     type Acks,
     type KafkaFacts,
@@ -51,11 +49,9 @@
     ACKS,
     STORAGE_CLASSES,
     SFTP_MIN_STALL_AFTER,
-    BUFFER_HELP,
   } from './api';
-  import { numberOrUnset } from './page';
-  import BytesInput from './BytesInput.svelte';
-  import { byteCount, exactBytes } from './bytes';
+  import LimitedInput from './LimitedInput.svelte';
+  import { exactBytes } from './bytes';
   import {
     httpModified,
     isCloud,
@@ -65,6 +61,8 @@
     prefixOf,
     OBJECT_PREFIX,
     sendsCredential,
+    setFormat,
+    type Formatted,
   } from './destinations';
 
   let {
@@ -99,8 +97,7 @@
       d.compressionLevel !== undefined ||
       (d.acks ?? 'all') !== 'all' ||
       d.idempotent === true ||
-      (d.stallAfterSecs ?? LIMITS.stallAfterSecs.default) !== LIMITS.stallAfterSecs.default ||
-      byteCount(d.bufferBytes, LIMITS.bufferBytes.default) !== LIMITS.bufferBytes.default
+      (d.stallAfterSecs ?? LIMITS.stallAfterSecs.default) !== LIMITS.stallAfterSecs.default
     );
   }
 
@@ -110,8 +107,7 @@
       accessModified('eventHubs', d) ||
       (d.compression ?? 'none') !== 'none' ||
       d.compressionLevel !== undefined ||
-      (d.stallAfterSecs ?? LIMITS.stallAfterSecs.default) !== LIMITS.stallAfterSecs.default ||
-      byteCount(d.bufferBytes, LIMITS.bufferBytes.default) !== LIMITS.bufferBytes.default
+      (d.stallAfterSecs ?? LIMITS.stallAfterSecs.default) !== LIMITS.stallAfterSecs.default
     );
   }
 
@@ -134,20 +130,6 @@
       requestDeliveryModified(d, 'maxRequestBytes', LIMITS.maxRequestBytes.default)
     );
   }
-
-  /** What the shared format select edits: a destination's `format`, the `field` only `text` and `bytes` write,
-   * the `newlines` only `text` and `bytes` read, the `variant` only `parquet` reads, the other keys only `parquet`,
-   * `avro` and `csv` write, the `compressionLevel` whose range `parquet` changes, the `schemaRegistry` only a
-   * stream's `avro` registers in, and the `compression` an Avro file has no `lz4` of. */
-  type Formatted = OtherKeys & {
-    format?: string;
-    field?: string;
-    newlines?: Newlines;
-    variant?: string;
-    compressionLevel?: number;
-    schemaRegistry?: SchemaRegistry;
-    compression?: Compression;
-  };
 
   const STREAM_FORMATS = ['json', 'text', 'bytes'] as const;
   /** A Kafka or Event Hubs destination's: Avro registers its schema in a schema registry. */
@@ -259,28 +241,10 @@
         {#snippet help()}
           How long one batch may take to deliver before this destination counts as stalled.
         {/snippet}
-        <input
-          type="number"
-          min={LIMITS.stallAfterSecs.min}
-          max={LIMITS.stallAfterSecs.max}
-          value={destination.stallAfterSecs ?? LIMITS.stallAfterSecs.default}
-          oninput={(e) => {
-            if (destination.type === 'kafka')
-              destination.stallAfterSecs = numberOrUnset(e.currentTarget);
-          }}
-        />
-      </Field>
-      <Field optional field="bufferBytes" label="buffer">
-        {#snippet help()}
-          {BUFFER_HELP}
-        {/snippet}
-        <BytesInput
-          value={destination.bufferBytes}
-          fallback={LIMITS.bufferBytes.default}
-          auto
-          onchange={(n) => {
-            if (destination.type === 'kafka') destination.bufferBytes = n;
-          }}
+        <LimitedInput
+          value={destination.stallAfterSecs}
+          limit={LIMITS.stallAfterSecs}
+          onchange={(n) => destination.type === 'kafka' && (destination.stallAfterSecs = n)}
         />
       </Field>
       <KafkaPropsEditor value={destination} {secrets} {kafka} hasTls={tlsSet(destination)} />
@@ -339,28 +303,10 @@
         {#snippet help()}
           How long one batch may take to deliver before this destination counts as stalled.
         {/snippet}
-        <input
-          type="number"
-          min={LIMITS.stallAfterSecs.min}
-          max={LIMITS.stallAfterSecs.max}
-          value={destination.stallAfterSecs ?? LIMITS.stallAfterSecs.default}
-          oninput={(e) => {
-            if (destination.type === 'eventHubs')
-              destination.stallAfterSecs = numberOrUnset(e.currentTarget);
-          }}
-        />
-      </Field>
-      <Field optional field="bufferBytes" label="buffer">
-        {#snippet help()}
-          {BUFFER_HELP}
-        {/snippet}
-        <BytesInput
-          value={destination.bufferBytes}
-          fallback={LIMITS.bufferBytes.default}
-          auto
-          onchange={(n) => {
-            if (destination.type === 'eventHubs') destination.bufferBytes = n;
-          }}
+        <LimitedInput
+          value={destination.stallAfterSecs}
+          limit={LIMITS.stallAfterSecs}
+          onchange={(n) => destination.type === 'eventHubs' && (destination.stallAfterSecs = n)}
         />
       </Field>
     </Advanced>
@@ -395,7 +341,7 @@
     <Advanced label="Advanced" modified={logAnalyticsModified(l)}>
       <TlsFields value={l} farEnd="destination" />
       <ConnectorAccess store="logAnalytics" value={l} show="advanced" />
-      <RequestDelivery value={l} sizeDefault={LIMITS.logAnalyticsRequestBytes.default}>
+      <RequestDelivery value={l} sizeLimit={LIMITS.logAnalyticsRequestBytes}>
         {#snippet sizeHelp()}
           A request is sent as soon as it reaches this size. The service refuses a request over {exactBytes(
             LIMITS.logAnalyticsRequestBytes.default,
@@ -454,7 +400,7 @@
         value={destination}
         size="maxBulkBytes"
         sizeLabel="bulk size"
-        sizeDefault={LIMITS.maxBulkBytes.default}
+        sizeLimit={LIMITS.maxBulkBytes}
         requests="Bulk requests"
       >
         {#snippet sizeHelp()}
@@ -614,7 +560,7 @@
       <RequestCompression value={destination} />
       <RequestDelivery
         value={destination}
-        sizeDefault={LIMITS.maxRequestBytes.default}
+        sizeLimit={LIMITS.maxRequestBytes}
         including="its acknowledgement included"
       >
         {#snippet sizeHelp()}
@@ -769,7 +715,7 @@
       {/if}
       <RequestDelivery
         value={h}
-        sizeDefault={(h.type === 'http' ? LIMITS.httpRequestBytes : LIMITS.maxRequestBytes).default}
+        sizeLimit={h.type === 'http' ? LIMITS.httpRequestBytes : LIMITS.maxRequestBytes}
       >
         {#snippet sizeHelp()}
           A request is sent as soon as it reaches this size. Keep it under the largest body the
@@ -938,12 +884,10 @@
         {#snippet help()}
           How many parts of one file upload at once.
         {/snippet}
-        <input
-          type="number"
-          min={LIMITS.inFlight.min}
-          max={LIMITS.inFlight.max}
-          value={o.inFlight ?? LIMITS.inFlight.default}
-          oninput={(e) => (o.inFlight = numberOrUnset(e.currentTarget))}
+        <LimitedInput
+          value={o.inFlight}
+          limit={LIMITS.inFlight}
+          onchange={(n) => (o.inFlight = n)}
         />
       </Field>
       <Field optional field="maxObjectBytes" label="largest file">
@@ -951,21 +895,11 @@
           The largest file this destination writes, compressed. Set it to what the tools that read
           the files handle best.
         {/snippet}
-        <BytesInput
+        <LimitedInput
+          bytes
           value={o.maxObjectBytes}
-          fallback={LIMITS.maxObjectBytes.default}
+          limit={LIMITS.maxObjectBytes}
           onchange={(n) => (o.maxObjectBytes = n)}
-        />
-      </Field>
-      <Field optional field="bufferBytes" label="buffer">
-        {#snippet help()}
-          {BUFFER_HELP}
-        {/snippet}
-        <BytesInput
-          value={o.bufferBytes}
-          fallback={LIMITS.objectBufferBytes.default}
-          auto
-          onchange={(n) => (o.bufferBytes = n)}
         />
       </Field>
       <Field optional field="stallAfterSecs" label="stall after (seconds)">
@@ -974,12 +908,12 @@
           stall. {#if o.type === 'sftp'}At least {SFTP_MIN_STALL_AFTER} on SFTP, so a sign-in finishes
             within it.{/if}
         {/snippet}
-        <input
-          type="number"
-          min={o.type === 'sftp' ? SFTP_MIN_STALL_AFTER : LIMITS.stallAfterSecs.min}
-          max={LIMITS.stallAfterSecs.max}
-          value={o.stallAfterSecs ?? LIMITS.stallAfterSecs.default}
-          oninput={(e) => (o.stallAfterSecs = numberOrUnset(e.currentTarget))}
+        <LimitedInput
+          value={o.stallAfterSecs}
+          limit={o.type === 'sftp'
+            ? { ...LIMITS.stallAfterSecs, min: SFTP_MIN_STALL_AFTER }
+            : LIMITS.stallAfterSecs}
+          onchange={(n) => (o.stallAfterSecs = n)}
         />
       </Field>
       <Field
@@ -997,12 +931,10 @@
           destination is held open for up to this long, and after a crash reads up to this long of
           records again.
         {/snippet}
-        <input
-          type="number"
-          min={LIMITS.fileIntervalSecs.min}
-          max={LIMITS.fileIntervalSecs.max}
-          value={o.fileIntervalSecs ?? LIMITS.fileIntervalSecs.default}
-          oninput={(e) => (o.fileIntervalSecs = numberOrUnset(e.currentTarget))}
+        <LimitedInput
+          value={o.fileIntervalSecs}
+          limit={LIMITS.fileIntervalSecs}
+          onchange={(n) => (o.fileIntervalSecs = n)}
         />
       </Field>
     </Advanced>
@@ -1040,29 +972,13 @@
   <Field field="format" label="format" help={formatHelp}>
     <select
       value={d.format ?? fallback}
-      onchange={(e) => {
-        const v = e.currentTarget.value;
-        const was = d.format ?? fallback;
-        // text and bytes default their field apart, so one named for either does not carry to the other.
-        if (v !== was) delete d.field;
-        if (v === fallback) delete d.format;
-        else d.format = v;
-        // Only text and bytes read newlines; the load refuses it beside any other format.
-        if (v !== 'text' && v !== 'bytes') delete d.newlines;
-        // Only parquet reads variant.
-        if (v !== 'parquet') delete d.variant;
-        // Only a format that writes the record type writes other keys.
-        if (v !== 'parquet' && v !== 'avro' && v !== 'csv') {
-          delete d.otherKeys;
-          delete d.otherKeysColumn;
-        }
-        // The parquet writer compresses a parquet file, and its levels are not smeltr's.
-        if ((v === 'parquet') !== (was === 'parquet')) delete d.compressionLevel;
-        // Only a stream's Avro registers in a schema registry, and an Avro file has no lz4.
-        if (v !== 'avro') delete d.schemaRegistry;
-        else if (formats === AVRO_STREAM_FORMATS) d.schemaRegistry ??= { url: '' };
-        if (v === 'avro' && d.compression === 'lz4') delete d.compression;
-      }}
+      onchange={(e) =>
+        setFormat(
+          d,
+          e.currentTarget.value,
+          fallback,
+          formats === OBJECT_FORMATS ? 'file' : 'stream',
+        )}
     >
       {#each formats as f (f)}<option value={f}>{f}</option>{/each}
     </select>

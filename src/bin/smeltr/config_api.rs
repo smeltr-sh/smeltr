@@ -23,8 +23,8 @@ use axum::extract::Query;
 use axum::extract::State;
 use axum::extract::{FromRequestParts, RawPathParams};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::IntoResponse;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 
 use smeltr::config_file::{
     self, DestinationDto, FileConfig, FileSet, LookupSourceDto, LookupTableDto, PipelineDto, RawBundle, RouteDto,
@@ -33,7 +33,8 @@ use smeltr::config_file::{
 use smeltr::leader::envelope::{ApiError, Envelope, Refusal};
 use smeltr::leader::store::Actor;
 use smeltr::leader::tree::TreeFiles;
-use smeltr::leader::{blocking, blocking_answer, git};
+use smeltr::leader::{blocking, blocking_answer, git, streamed};
+use smeltr::lookup::mmdb::{MmdbTable, Survey};
 use smeltr::plan::config::LookupFile;
 use smeltr::startup_config::leader_data_dir;
 
@@ -731,7 +732,7 @@ fn edits_for(file: &FileConfig, old: &RawBundle, touches: Touches) -> Result<Vec
             }));
             return Ok(edits);
         }
-        Touches::OnlyManifest => return section("system.json", config_file::manifest_bytes(file)),
+        Touches::OnlyManifest => return section("system.json", config_file::manifest_bytes(file, old.files_at)),
         Touches::OnlyPipelines => {}
         Touches::Every => {
             let changed = |of: fn(&FileConfig) -> Vec<u8>| of(file) != of(&old.file);
@@ -1179,8 +1180,8 @@ fn moved_since_you_loaded_it(base: &str, now: Option<&str>) -> NotWritten {
 ///
 /// A branch is allowed to be broken, and has to be: bringing `main` in can leave a reference dangling, and the edit
 /// that repairs it names what only `main` held, so a rule of "no errors at all" leaves the author unable to merge
-/// and unable to fix. What must always run is `main`, and the deploy refuses a tree that does not load
-/// (`leader::git::groups_that_do_not_load`), which is where that belongs.
+/// and unable to fix. A deploy keeps the same rule for what runs: it refuses a commit that breaks a group the fleet
+/// runs now (`leader::git::worse_than_running`).
 fn refuse_worse(
     new_errors: Vec<config_file::ValidationError>,
     old_errors: Vec<config_file::ValidationError>,
@@ -1509,12 +1510,7 @@ fn with_contents(
     text: String,
     naming: Naming,
 ) -> Result<git::FileEdit, Refusal> {
-    let LookupSourceDto::Csv {
-        path,
-        delimiter,
-        headers,
-    } = &mut table.source
-    else {
+    let LookupSourceDto::Csv { path, delimiter } = &mut table.source else {
         return Err(Refusal::invalid("only a csv table carries `contents`"));
     };
     let delimiter = config_file::to_byte(delimiter, "delimiter").map_err(Refusal::invalid)?;
@@ -1523,7 +1519,6 @@ fn with_contents(
     std::io::Write::write_all(&mut incoming, text.as_bytes()).map_err(stored_error)?;
     let stored = store_lookup_file(repo, prefix, &format!("{}.csv", table.id), incoming, delimiter, naming)?;
     *path = stored.path;
-    *headers = stored.headers.unwrap_or_default();
     Ok(stored.edit)
 }
 
@@ -1533,8 +1528,6 @@ pub struct StoredLookup {
     pub path: String,
     /// The pointer to commit at `path`.
     pub edit: git::FileEdit,
-    /// A CSV's header row; `None` for an MMDB.
-    pub headers: Option<Vec<String>>,
 }
 
 /// How a stored lookup file's pointer is named in the bundle.
@@ -1545,8 +1538,8 @@ pub enum Naming {
     ByContent,
 }
 
-/// Names `incoming` in `repo`'s store as the file `filename` of the bundle at `prefix`, reading a CSV's headers with
-/// `delimiter`. Blocking.
+/// Names `incoming` in `repo`'s store as the file `filename` of the bundle at `prefix`, reading a CSV with `delimiter`.
+/// Blocking.
 pub fn store_lookup_file(
     repo: &Path,
     prefix: &str,
@@ -1568,15 +1561,14 @@ pub fn store_lookup_file(
         Naming::ByContent => format!("{}-{}", &pointer.oid[..16], sanitize_filename(filename)),
     };
 
-    let headers = if unique_name.to_ascii_lowercase().ends_with(".mmdb") {
-        None
-    } else {
+    // A CSV is read whole here, so a file a table could not load is refused before anything names it.
+    if !unique_name.to_ascii_lowercase().ends_with(".mmdb") {
         let stored = smeltr::lookup::store::path_of(repo, &pointer.oid);
-        let read = smeltr::lookup::store::map(&stored)
+        smeltr::lookup::store::map(&stored)
             .map_err(|e| smeltr::lookup::LookupError(e.to_string()))
-            .and_then(|map| smeltr::lookup::csv_headers(&unique_name, &map, delimiter));
-        Some(read.map_err(|e| Refusal::invalid(format!("couldn't read it as a lookup table: {e}")))?)
-    };
+            .and_then(|map| smeltr::lookup::csv_headers(&unique_name, &map, delimiter))
+            .map_err(|e| Refusal::invalid(format!("couldn't read it as a lookup table: {e}")))?;
+    }
 
     // Relative to the bundle that will name it: the same commit is checked out at a different absolute path on the
     // leader and on every worker, so an absolute path here would resolve nowhere on a worker.
@@ -1585,7 +1577,7 @@ pub fn store_lookup_file(
         path: path.clone(),
         content: Some(pointer.text().into_bytes()),
     };
-    Ok(StoredLookup { path, edit, headers })
+    Ok(StoredLookup { path, edit })
 }
 
 /// Only characters safe in a filename everywhere; the rest become `_`.
@@ -1618,32 +1610,42 @@ pub struct LookupFileQuery {
     at: Option<String>,
 }
 
-/// Runs `read` off the executor, since it reads git's files, and answers its fields or why not.
-async fn lookup_read(
-    area: String,
-    q: LookupFileQuery,
-    read: fn(&Path, &str, &LookupFileQuery) -> Result<serde_json::Value, Refusal>,
-) -> Envelope<serde_json::Value> {
-    blocking_answer(move || read(&leader_data_dir(), &area, &q).into()).await
+/// A CSV lookup file's text, for the editor to page, search and change, and the commit it was read at. The text is
+/// written into the answer from the mapped file as it is sent, so the leader holds no copy of it.
+pub async fn get_lookup_file(AxPath(area): AxPath<String>, Query(q): Query<LookupFileQuery>) -> Response {
+    lookup_file_in(leader_data_dir(), area, q).await
 }
 
-/// A CSV lookup file's text, for the editor to page, search and change, and the commit it was read at.
-pub async fn get_lookup_file(
-    AxPath(area): AxPath<String>,
-    Query(q): Query<LookupFileQuery>,
-) -> Envelope<serde_json::Value> {
-    lookup_read(area, q, lookup_text_in).await
+async fn lookup_file_in(data_dir: PathBuf, area: String, q: LookupFileQuery) -> Response {
+    let (map, commit) = match blocking(move || lookup_text_in(&data_dir, &area, &q)).await {
+        Ok(found) => found,
+        Err(e) => return Envelope::<()>::refused(e).into_response(),
+    };
+    let body = streamed(move |out| {
+        let text = std::str::from_utf8(&map).map_err(std::io::Error::other)?;
+        Ok(Envelope::ok(LookupFileText { commit: &commit, text }).write_json(out)?)
+    });
+    ([(header::CONTENT_TYPE, "application/json")], body).into_response()
 }
 
-fn lookup_text_in(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Result<serde_json::Value, Refusal> {
+/// A lookup file's text and the commit it was read at: the data of the answer.
+#[derive(serde::Serialize)]
+struct LookupFileText<'a> {
+    text: &'a str,
+    commit: &'a str,
+}
+
+/// A CSV lookup file, mapped and checked to be UTF-8, and the commit it was read at.
+fn lookup_text_in(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Result<(memmap2::Mmap, String), Refusal> {
     let (file, commit) = read_lookup_file_in(data_dir, area, q)?;
-    let text = String::from_utf8(file.map().map_err(|e| Refusal::internal(e.to_string()))?.to_vec()).map_err(|e| {
+    let map = file.map().map_err(|e| Refusal::internal(e.to_string()))?;
+    std::str::from_utf8(&map).map_err(|e| {
         Refusal::invalid(format!(
             "`{}` is not UTF-8 text, so it cannot be edited as a table: {e}",
             q.path
         ))
     })?;
-    Ok(serde_json::json!({ "text": text, "commit": commit }))
+    Ok((map, commit))
 }
 
 /// A lookup file at the branch's current commit or at `at`, and that commit. Only a path in `lookups/` is read.
@@ -1674,13 +1676,31 @@ pub async fn get_lookup_mmdb(
     AxPath(area): AxPath<String>,
     Query(q): Query<LookupFileQuery>,
 ) -> Envelope<serde_json::Value> {
-    lookup_read(area, q, mmdb_info_in).await
+    blocking_answer(move || mmdb_info_in(&leader_data_dir(), &area, &q).into()).await
 }
 
-/// Network counts by the stored file's hash. A count is a walk of the whole trie, so each file is walked once per
-/// process.
-static NETWORK_COUNTS: std::sync::LazyLock<smeltr::sync::Mutex<std::collections::HashMap<String, u64>>> =
+/// Surveys by the stored file's hash. A survey walks the whole trie, so each file is walked once per process.
+static SURVEYS: std::sync::LazyLock<smeltr::sync::Mutex<std::collections::HashMap<String, Survey>>> =
     std::sync::LazyLock::new(Default::default);
+
+/// The MMDB file `q` names, opened, and its survey.
+fn surveyed_mmdb(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Result<(MmdbTable, Survey), Refusal> {
+    let (file, _) = read_lookup_file_in(data_dir, area, q)?;
+    let internal = |e: String| Refusal::internal(e);
+    let oid = file.pointer().map_err(|e| internal(e.to_string()))?.map(|p| p.oid);
+    let map = file.map().map_err(|e| internal(e.to_string()))?;
+    let table = MmdbTable::from_map(&q.path, map).map_err(|e| Refusal::invalid(e.to_string()))?;
+    // Only a stored file has a hash to key the cache by; a file committed raw is surveyed each time.
+    let cached = oid.as_ref().and_then(|oid| SURVEYS.lock().get(oid).cloned());
+    let survey = match cached {
+        Some(survey) => survey,
+        None => table.survey().map_err(|e| internal(e.to_string()))?,
+    };
+    if let Some(oid) = oid {
+        SURVEYS.lock().insert(oid, survey.clone());
+    }
+    Ok((table, survey))
+}
 
 fn mmdb_info_in(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Result<serde_json::Value, Refusal> {
     let ip: Option<std::net::IpAddr> = (q.ip.as_deref())
@@ -1690,20 +1710,8 @@ fn mmdb_info_in(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Result<serd
                 .map_err(|_| Refusal::invalid(format!("{ip:?} is not an IP address")))
         })
         .transpose()?;
-    let (file, _) = read_lookup_file_in(data_dir, area, q)?;
-    let internal = |e: String| Refusal::internal(e);
-    let oid = file
-        .pointer()
-        .map_err(|e| internal(e.to_string()))?
-        .map(|p| p.oid)
-        .unwrap_or_default();
-    let map = file.map().map_err(|e| internal(e.to_string()))?;
-    let table = smeltr::lookup::mmdb::MmdbTable::from_map(&q.path, map).map_err(|e| Refusal::invalid(e.to_string()))?;
-    let cached = NETWORK_COUNTS.lock().get(&oid).copied();
-    let networks = cached
-        .map_or_else(|| table.count_networks(), Ok)
-        .map_err(|e| internal(e.to_string()))?;
-    NETWORK_COUNTS.lock().insert(oid, networks);
+    let (table, survey) = surveyed_mmdb(data_dir, area, q)?;
+    let networks = survey.networks;
     let meta = table.metadata();
     let mut info = serde_json::json!({
         "databaseType": meta.database_type,
@@ -1724,6 +1732,47 @@ fn mmdb_info_in(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Result<serd
     Ok(info)
 }
 
+/// What a file-backed lookup table is read as.
+#[derive(serde::Deserialize, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+pub enum LookupFileKind {
+    Csv,
+    Mmdb,
+}
+
+#[derive(serde::Deserialize)]
+pub struct LookupColumnsQuery {
+    #[serde(flatten)]
+    file: LookupFileQuery,
+    #[serde(rename = "type")]
+    kind: LookupFileKind,
+    /// A CSV's delimiter, one character; a comma when absent.
+    delimiter: Option<String>,
+}
+
+/// The columns a lookup step can read from a lookup file: a CSV's header row, or every path an MMDB file's records
+/// give a value at.
+pub async fn get_lookup_columns(
+    AxPath(area): AxPath<String>,
+    Query(q): Query<LookupColumnsQuery>,
+) -> Envelope<serde_json::Value> {
+    blocking_answer(move || columns_in(&leader_data_dir(), &area, &q).into()).await
+}
+
+fn columns_in(data_dir: &Path, area: &str, q: &LookupColumnsQuery) -> Result<serde_json::Value, Refusal> {
+    let columns = match q.kind {
+        LookupFileKind::Mmdb => surveyed_mmdb(data_dir, area, &q.file)?.1.paths,
+        LookupFileKind::Csv => {
+            let delimiter =
+                config_file::to_byte(q.delimiter.as_deref().unwrap_or(","), "delimiter").map_err(Refusal::invalid)?;
+            let (file, _) = read_lookup_file_in(data_dir, area, &q.file)?;
+            let map = file.map().map_err(|e| Refusal::internal(e.to_string()))?;
+            smeltr::lookup::csv_headers(&q.file.path, &map, delimiter).map_err(|e| Refusal::invalid(e.to_string()))?
+        }
+    };
+    Ok(serde_json::json!({ "columns": columns }))
+}
+
 // -- pipelines --------------------------------------------------------------
 
 #[derive(Default, serde::Serialize)]
@@ -1733,24 +1782,20 @@ pub struct Pipelines {
     commit: Option<String>,
 }
 
-pub async fn list_pipelines(AxPath(area): AxPath<String>, Query(q): Query<BranchQuery>) -> Envelope<Pipelines> {
-    let branch = q.name().to_string();
-    let reading = match blocking(move || open_for_read(&branch, &area)).await {
-        Ok(reading) => reading,
-        Err(e) => return Envelope::refused(e),
+pub async fn list_pipelines(AxPath(area): AxPath<String>, Query(branch): Query<BranchQuery>) -> Envelope<Pipelines> {
+    let q = ConfigQuery { branch, at: None };
+    blocking_answer(move || pipelines_in(&leader_data_dir(), &area, &q)).await
+}
+
+/// The area's pipelines, read as [`config_in`] reads the whole area, with the same problems beside them, at the same
+/// status.
+fn pipelines_in(data_dir: &Path, area: &str, q: &ConfigQuery) -> Envelope<Pipelines> {
+    let read = config_in(data_dir, area, q);
+    let body = Pipelines {
+        pipelines: read.body.config.map(|file| file.pipelines).unwrap_or_default(),
+        commit: read.body.commit,
     };
-    let raw = reading.raw();
-    let mut errors = unreadable_errors(&raw);
-    errors.extend(errors_of_read(&reading, &raw).iter().map(ApiError::from_validation));
-    let status = read_status(&raw.unreadable);
-    Envelope::with(
-        Pipelines {
-            pipelines: raw.file.pipelines,
-            commit: Some(reading.commit),
-        },
-        status,
-        errors,
-    )
+    Envelope::with(body, read.status, read.errors)
 }
 
 #[derive(Default, serde::Serialize)]
@@ -2772,10 +2817,7 @@ mod tests {
             grok_patterns: vec![],
             schemas: vec![],
         };
-        let old = RawBundle {
-            file: file.clone(),
-            unreadable: vec![],
-        };
+        let old = RawBundle::current(file.clone());
 
         let err = edits_for(&file, &old, Touches::OnlyPipelines).expect_err("one file, two pipelines");
         assert!(
@@ -2875,6 +2917,28 @@ mod tests {
         assert!(files[1].why.starts_with("invalid JSON:"), "{}", files[1].why);
 
         assert_eq!(listed(&data, "shared"), vec![("shared/system.json".to_string(), true)]);
+        std::fs::remove_dir_all(&data).ok();
+    }
+
+    /// The pipeline list answers what a read of the whole area answers: its pipelines, its commit, and every problem
+    /// beside them at the same status.
+    #[test]
+    fn a_pipeline_list_answers_as_the_area_s_read_does() {
+        let data = a_repo_with_files_that_do_not_load("pipelines-listed");
+        let work = read_of("work", None);
+        let area = config_in(&data, "west", &work);
+        let listed = pipelines_in(&data, "west", &work);
+        assert_eq!(listed.status, area.status);
+        assert!(!listed.errors.is_empty());
+        assert_eq!(listed.errors, area.errors);
+        assert_eq!(listed.body.commit, area.body.commit);
+        assert_eq!(
+            as_json(&listed.body.pipelines),
+            as_json(&area.body.config.as_ref().map(|file| &file.pipelines))
+        );
+
+        let refused = pipelines_in(&data, ".hidden", &work);
+        assert!(!refused.succeeded() && refused.body.commit.is_none() && refused.body.pipelines.is_empty());
         std::fs::remove_dir_all(&data).ok();
     }
 
@@ -3264,10 +3328,7 @@ mod tests {
             grok_patterns: vec![],
             schemas: vec![],
         };
-        let old = RawBundle {
-            file: file.clone(),
-            unreadable: vec![],
-        };
+        let old = RawBundle::current(file.clone());
         let mut changed = file;
         changed.pipelines.retain(|p| p.id != "remove");
         changed.pipelines[1].name = "edited".to_string();
@@ -4260,8 +4321,48 @@ mod tests {
         };
         lookup_text_in(&data, config_file::SHARED_DIR, &work(None)).expect_err("gone at the tip");
         assert_eq!(
-            lookup_text_in(&data, config_file::SHARED_DIR, &work(Some(&held))).unwrap()["text"],
-            "ip,host\n"
+            lookup_text_in(&data, config_file::SHARED_DIR, &work(Some(&held)))
+                .unwrap()
+                .0[..],
+            *b"ip,host\n"
+        );
+        std::fs::remove_dir_all(&data).ok();
+    }
+
+    /// The answer is the whole file's text and the commit it was read at, with `ok` and `errors` as every answer has;
+    /// a file that is not text is refused with 422 instead of answered 200.
+    #[tokio::test]
+    async fn a_lookup_file_answers_its_text_and_commit() {
+        let data = a_repo_holding(
+            "lookup-answer",
+            &[
+                ("lookups/a.csv", b"ip,host\n10.0.0.1,\"a \\\"b\\\"\"\n"),
+                ("lookups/b.bin", b"\xff"),
+            ],
+        );
+        let commit = Reading::open_in(&data, "work", "shared").unwrap().commit;
+        let answer = lookup_file_in(
+            data.clone(),
+            config_file::SHARED_DIR.to_string(),
+            query("lookups/a.csv", None),
+        )
+        .await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({"ok": true, "errors": [], "text": "ip,host\n10.0.0.1,\"a \\\"b\\\"\"\n", "commit": commit})
+        );
+        let refused = lookup_file_in(
+            data.clone(),
+            config_file::SHARED_DIR.to_string(),
+            query("lookups/b.bin", None),
+        )
+        .await;
+        assert_eq!(
+            refused.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "refused before the answer starts"
         );
         std::fs::remove_dir_all(&data).ok();
     }
@@ -4273,8 +4374,10 @@ mod tests {
             &[("lookups/a.csv", b"ip,host\n"), ("lookups/b.bin", b"\xff")],
         );
         assert_eq!(
-            lookup_text_in(&data, config_file::SHARED_DIR, &query("lookups/a.csv", None)).unwrap()["text"],
-            "ip,host\n"
+            lookup_text_in(&data, config_file::SHARED_DIR, &query("lookups/a.csv", None))
+                .unwrap()
+                .0[..],
+            *b"ip,host\n"
         );
         for refused in ["system.json", "lookups/../system.json", "/etc/passwd", "lookups/b.bin"] {
             lookup_text_in(&data, config_file::SHARED_DIR, &query(refused, None)).expect_err(refused);
@@ -4304,6 +4407,47 @@ mod tests {
                 .message()
                 .contains("10.1.5")
         );
+        std::fs::remove_dir_all(&data).ok();
+    }
+
+    /// A CSV's columns are its header row, read with the table's delimiter; an MMDB's are the paths its survey
+    /// finds. A file that is neither is refused with its reason.
+    #[test]
+    fn a_lookup_files_columns_are_read_from_the_file() {
+        let data = a_repo_holding(
+            "lookup-columns",
+            &[
+                ("lookups/hosts.csv", b"ip;host\n10.0.0.1;web\n"),
+                (
+                    "lookups/city.mmdb",
+                    include_bytes!("../../lookup/test-data/test-city.mmdb"),
+                ),
+            ],
+        );
+        let columns = |path: &str, kind, delimiter: Option<&str>| {
+            columns_in(
+                &data,
+                config_file::SHARED_DIR,
+                &LookupColumnsQuery {
+                    file: query(path, None),
+                    kind,
+                    delimiter: delimiter.map(str::to_string),
+                },
+            )
+        };
+        let csv = columns("lookups/hosts.csv", LookupFileKind::Csv, Some(";")).unwrap();
+        assert_eq!(csv["columns"], serde_json::json!(["ip", "host"]));
+        let comma = columns("lookups/hosts.csv", LookupFileKind::Csv, None).unwrap();
+        assert_eq!(
+            comma["columns"],
+            serde_json::json!(["ip;host"]),
+            "a comma when none is named"
+        );
+        let mmdb = columns("lookups/city.mmdb", LookupFileKind::Mmdb, None).unwrap();
+        let paths = mmdb["columns"].as_array().unwrap();
+        assert!(paths.contains(&"country.iso_code".into()), "{paths:?}");
+        assert!(columns("lookups/hosts.csv", LookupFileKind::Mmdb, None).is_err());
+        assert!(columns("lookups/nosuch.csv", LookupFileKind::Csv, None).is_err());
         std::fs::remove_dir_all(&data).ok();
     }
 
@@ -4363,10 +4507,9 @@ mod tests {
         let log = git::log(&git::repo_path(&data), "work", 10).unwrap();
         assert_eq!(log.len(), 3, "main's first commit, the seed, and this save");
         let raw = Reading::open_in(&data, "work", "shared").unwrap().raw();
-        let LookupSourceDto::Csv { path, headers, .. } = &raw.file.lookup_tables[0].source else {
+        let LookupSourceDto::Csv { path, .. } = &raw.file.lookup_tables[0].source else {
             panic!()
         };
-        assert_eq!(headers, &["ip", "host"]);
         assert_eq!(path, "lookups/hosts.csv");
         for file in [
             "shared/lookup-tables.json",
@@ -4508,6 +4651,41 @@ mod tests {
             "{refused:?}"
         );
         assert!(!git::branch_exists(&git::repo_path(&data), "work").unwrap());
+        std::fs::remove_dir_all(&data).ok();
+    }
+
+    /// A manifest save writes `system.json` alone, so it keeps the version the files beside it were written at,
+    /// and they are still brought to this build's when read.
+    #[test]
+    fn a_manifest_save_keeps_the_version_its_files_were_written_at() {
+        let data = a_repo("manifest-version");
+        commit_to(
+            &data,
+            "work",
+            &[
+                ("system.json", br#"{"version":4}"#.to_vec()),
+                (
+                    "lookup-tables.json",
+                    br#"[{"id":"hosts","type":"csv","path":"lookups/h.csv","delimiter":",","headers":["ip"]}]"#
+                        .to_vec(),
+                ),
+                ("lookups/h.csv", b"ip\n".to_vec()),
+            ],
+        );
+        let body: ManifestBody =
+            serde_json::from_str(r#"{"exceptions":{"categories":{"math":"drop"}}}"#).expect("a manifest body");
+        let response = Writing::open_in(&data, "work", None, "shared").unwrap().save(
+            Touches::OnlyManifest,
+            "edit manifest",
+            &Actor::system(),
+            |file| body.apply(file),
+        );
+        assert!(response.succeeded(), "saved: {response:?}");
+
+        let raw = Reading::open_in(&data, "work", "shared").unwrap().raw();
+        assert!(raw.unreadable.is_empty(), "{:?}", raw.unreadable);
+        assert_eq!(raw.files_at, 4);
+        assert_eq!(raw.file.lookup_tables[0].id, "hosts");
         std::fs::remove_dir_all(&data).ok();
     }
 

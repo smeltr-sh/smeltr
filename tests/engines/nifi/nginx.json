@@ -1,0 +1,1 @@
+{"type": "sh.smeltr.bench.NormalizeNginx", "properties": {"GeoIP Database": "/etc/engine/lookups/city.mmdb"}}

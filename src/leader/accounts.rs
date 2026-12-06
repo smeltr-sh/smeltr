@@ -438,26 +438,47 @@ pub fn changed(fields: &[(bool, &str)]) -> String {
     }
 }
 
-/// Say one security event on its own, for something with no write of its own to ride along with: a sign-in, a
-/// sign-out, a refused attempt. A write says its own once its transaction commits.
-pub fn record(store: &Store, actor: &Actor, action: &str, target: &str, outcome: &str) {
+/// Say one security event from code already on the blocking pool. It waits on the store's connection, so async code
+/// calls [`record_async`].
+pub(crate) fn record(store: &Store, actor: &Actor, action: &str, target: &str, outcome: &str) {
     store.record_security_event(&event_for(actor, action, target, outcome));
 }
 
-/// [`record`] from async code: on the blocking pool, where the store reads the names the line carries, and awaited,
-/// so the line is said before the answer goes out.
+/// Say one security event on its own, for something with no write of its own to ride along with: a sign-in, a
+/// sign-out, a refused attempt. A write says its own once its transaction commits.
+///
+/// The store reads the names the line carries on the blocking pool, and the line is said before this returns, so
+/// before the answer goes out.
 pub async fn record_async(store: std::sync::Arc<Store>, actor: &Actor, action: &str, target: &str, outcome: &str) {
-    let (actor, action, target, outcome) = (
-        actor.clone(),
-        action.to_string(),
-        target.to_string(),
-        outcome.to_string(),
-    );
-    let _ = super::blocking(move || {
-        record(store.as_ref(), &actor, &action, &target, &outcome);
-        Ok::<(), StoreError>(())
+    let event = event_for(actor, action, target, outcome);
+    let _ = audited(store, async { Ok::<(), StoreError>(()) }, move |_| Some(event)).await;
+}
+
+/// Runs `change` and, once it succeeds, says the security event `event` returns for its result, if any. Both run in a
+/// task of their own, so a request dropped while `change` runs still says who did what `change` did. A change that
+/// fails says nothing, and one that panics fails with `Panicked`.
+pub async fn audited<T, E>(
+    store: std::sync::Arc<Store>,
+    change: impl Future<Output = Result<T, E>> + Send + 'static,
+    event: impl FnOnce(&T) -> Option<SecurityEvent> + Send + 'static,
+) -> Result<T, E>
+where
+    T: Send + 'static,
+    E: From<super::Panicked> + Send + 'static,
+{
+    tokio::spawn(async move {
+        let done = change.await?;
+        if let Some(event) = event(&done) {
+            let _ = super::blocking(move || {
+                store.record_security_event(&event);
+                Ok::<(), StoreError>(())
+            })
+            .await;
+        }
+        Ok(done)
     })
-    .await;
+    .await
+    .unwrap_or_else(|e| Err(E::from(super::Panicked(format!("internal error: {e}")))))
 }
 
 #[cfg(test)]

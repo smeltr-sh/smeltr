@@ -9,13 +9,12 @@
 use crate::harness;
 use crate::live;
 
-use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
 use smeltr::io::parquet::Columns;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{AccessKey, Compression, DeltaDestinationConfig, DestinationKind, S3Access, SecretRef};
-use smeltr::io::{Destination, Dispatched, OwnedRecord};
+use smeltr::io::{Destination, OwnedRecord};
 
 const BUCKET: &str = "delta-live";
 
@@ -39,11 +38,8 @@ fn stored(name: &str) -> SecretRef {
 
 /// Hands `rows` over as batch `batch`, commits, and waits until the commit lands.
 fn deliver(d: &mut dyn Destination, batch: u64, rows: Vec<OwnedRecord>) {
-    let (dispatched, refused) = d.send(batch, Cow::Owned(rows)).expect("delivered");
+    let refused = d.send(batch, &rows).expect("delivered");
     assert!(refused.is_empty(), "{refused:?}");
-    if dispatched == Dispatched::Complete {
-        return;
-    }
     d.finish();
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
@@ -141,10 +137,8 @@ fn live_rows_are_committed_to_a_delta_log_it_creates() {
     let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), record)]);
     let build = || {
         smeltr::io::build_destination(
-            &smeltr::io::settings::DestinationConfig {
-                buffer_bytes: 4 * 1024 * 1024,
-                ..crate::harness::destination(DestinationKind::Delta(config.clone()))
-            },
+            &crate::harness::destination(DestinationKind::Delta(config.clone())),
+            &crate::harness::queue_account(),
             metrics.clone(),
             &secrets,
             Some(&records),
@@ -332,10 +326,8 @@ fn live_a_unity_catalog_table_is_written_with_the_credentials_it_vends() {
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
     let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), record)]);
     let mut d = smeltr::io::build_destination(
-        &smeltr::io::settings::DestinationConfig {
-            buffer_bytes: 4 * 1024 * 1024,
-            ..crate::harness::destination(DestinationKind::Delta(config))
-        },
+        &crate::harness::destination(DestinationKind::Delta(config)),
+        &crate::harness::queue_account(),
         metrics,
         &secrets,
         Some(&records),

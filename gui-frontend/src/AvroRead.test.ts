@@ -19,6 +19,15 @@ describe("a source's format", () => {
     expect(d).toEqual({ format: 'avro', fields: [] });
   });
 
+  it('drops a length prefix or a fixed size, which only their own framing reads', () => {
+    const prefixed: Read = { framing: 'lengthPrefix', lengthPrefix: { bytes: 4 } };
+    setFormat(prefixed, 'avro', false);
+    expect(prefixed).toEqual({ format: 'avro', fields: [] });
+    const fixed: Read = { framing: 'fixed', fixedBytes: 64 };
+    setFormat(fixed, 'avro', false);
+    expect(fixed).toEqual({ format: 'avro', fields: [] });
+  });
+
   it('writes nothing for text, the default, and drops what only Avro takes', () => {
     const d: Read = {
       format: 'avro',

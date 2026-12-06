@@ -1,7 +1,5 @@
-// The status rollup behind the Cluster page's Workers table. `ThreadHealth`
-// only reflects a thread that is currently heartbeating, so a credential
-// with no matching thread is "not heartbeating now", a state distinct from
-// "never existed"; this is what makes it visible.
+// The rows of the Workers tables: each worker as the leader serves it, with what its freshest thread says about the
+// worker as a whole.
 
 import type {
   DirectiveAction,
@@ -9,31 +7,11 @@ import type {
   PartitionRef,
   ResourceReport,
   ThreadHealth,
-  WorkerCredentialDto,
   WarningDto,
   WarningSeverity,
-  WorkerKind,
+  WorkerDto,
+  WorkerStatus,
 } from './api';
-
-export type WorkerStatus = 'revoked' | 'online' | 'silent' | 'neverHeartbeated' | 'stopped';
-
-/** Revoked beats everything; then the freshest of the worker's own
- * threads decides, against the leader's own `silentAfterMs` so this page
- * and `workerSilent` agree. `neverHeartbeated` covers both "enrolled but never started" and
- * "was heartbeating before the leader restarted": the registry is
- * ephemeral and cannot tell those apart. `stopped` is a worker whose last
- * heartbeat said it was stopping: its quiet since is what it announced. */
-export function computeWorkerStatus(
-  worker: WorkerCredentialDto,
-  threads: ThreadHealth[],
-  silentAfterMs: number,
-): WorkerStatus {
-  if (worker.revoked) return 'revoked';
-  const ownThreads = threads.filter((t) => t.workerId === worker.workerId);
-  if (ownThreads.length === 0) return 'neverHeartbeated';
-  if (freshest(ownThreads)?.stoppedAtMillis !== undefined) return 'stopped';
-  return ownThreads.some((t) => t.lastSeenMillisAgo <= silentAfterMs) ? 'online' : 'silent';
-}
 
 /** How many of these are threads. A `worker` report is the process
  * itself -- the bootstrap placeholder, or the deploy-time gauges -- and
@@ -56,14 +34,7 @@ function freshest(threads: ThreadHealth[]): ThreadHealth | undefined {
 }
 
 /** One row of the Workers table. */
-export type WorkerRow = {
-  workerId: string;
-  status: WorkerStatus;
-  /** What its being gone means, from the enrollment code that brought it in;
-   * `null` for a worker heartbeating without a roster entry. */
-  kind: WorkerKind | null;
-  /** Ordered by thread id so the list does not reshuffle between polls. */
-  threads: ThreadHealth[];
+export type WorkerRow = WorkerDto & {
   /** What its threads own, while it is online. A worker that is not online owns nothing now,
    * whatever it last reported. */
   partitionsOwned: PartitionRef[];
@@ -92,17 +63,33 @@ export type WorkerRow = {
   listens: Listening[];
   /** The name its host goes by, or `null` where the host would not say. */
   hostName: string | null;
-  /** What it does when asked; empty for a worker that does nothing. */
-  accepts: DirectiveAction[];
-  /** What it has been asked and has not yet taken. */
-  asked: DirectiveAction | null;
 };
+
+/** Each worker's row, in the leader's order. */
+export function rowsOf(workers: WorkerDto[]): WorkerRow[] {
+  return workers.map((w) => {
+    const latest = freshest(w.threads);
+    return {
+      ...w,
+      partitionsOwned: w.status === 'online' ? w.threads.flatMap((t) => t.partitionsOwned) : [],
+      groupId: latest?.groupId ?? null,
+      lastSeenMillisAgo: latest?.lastSeenMillisAgo ?? null,
+      stopAfterUnreachableSecs: latest?.stopAfterUnreachableSecs ?? null,
+      commit: latest?.commit ?? null,
+      smeltrVersion: latest?.smeltrVersion ?? null,
+      release: latest?.release ?? null,
+      resources: latest?.resources ?? null,
+      listens: latest?.supervising?.listens ?? [],
+      hostName: latest?.supervising?.hostName ?? null,
+    };
+  });
+}
 
 /** What a worker can be asked right now: only while it is heartbeating. A
  * silent worker may be gone without a word, and would take the request
  * whenever it came back. */
 export function canAsk(row: WorkerRow, action: DirectiveAction): boolean {
-  return row.status === 'online' && row.accepts.includes(action);
+  return row.status === 'online' && !!row.accepts?.includes(action);
 }
 
 /** Whether a worker can be removed: not while it is heartbeating, since its
@@ -111,73 +98,44 @@ export function canRemove(row: WorkerRow): boolean {
   return row.status !== 'online';
 }
 
-/** The union of the credential roster and the live threads, each worker
- * with its own threads attached. The roster is the only place a worker
- * that never started, or was revoked, appears; the threads are the only
- * place live detail lives, and they survive a failed store read, which
- * is when `workers` arrives `null`. A worker heartbeating without a
- * roster entry is assumed not revoked. */
-export function rollupWorkers(
-  workers: WorkerCredentialDto[] | null,
-  threads: ThreadHealth[],
-  silentAfterMs: number,
-): WorkerRow[] {
-  const byId = new Map<string, WorkerCredentialDto>();
-  for (const w of workers ?? []) byId.set(w.workerId, w);
-  for (const t of threads) {
-    if (!byId.has(t.workerId)) byId.set(t.workerId, { workerId: t.workerId, revoked: false });
-  }
-
-  return [...byId.values()]
-    .map((w) => {
-      const own = threads
-        .filter((t) => t.workerId === w.workerId)
-        .sort((a, b) => a.threadId.localeCompare(b.threadId));
-      const latest = freshest(own);
-      const status = computeWorkerStatus(w, threads, silentAfterMs);
-      return {
-        workerId: w.workerId,
-        status,
-        kind: w.kind ?? null,
-        threads: own,
-        partitionsOwned: status === 'online' ? own.flatMap((t) => t.partitionsOwned) : [],
-        groupId: latest?.groupId ?? null,
-        lastSeenMillisAgo: latest?.lastSeenMillisAgo ?? null,
-        stopAfterUnreachableSecs: latest?.stopAfterUnreachableSecs ?? null,
-        commit: latest?.commit ?? null,
-        smeltrVersion: latest?.smeltrVersion ?? null,
-        release: latest?.release ?? null,
-        resources: latest?.resources ?? null,
-        listens: latest?.supervising?.listens ?? [],
-        hostName: latest?.supervising?.hostName ?? null,
-        accepts: w.accepts ?? [],
-        asked: w.asked ?? null,
-      };
-    })
-    .sort((a, b) => a.workerId.localeCompare(b.workerId));
-}
 /** How a worker's row reads on Status: the worst of its heartbeat and the issues on what it runs. */
 export type WorkerHealth = 'healthy' | WarningSeverity;
 
-/** The worst of the worker's heartbeat (silent, never heartbeated and revoked are failed), the
- * warnings about the worker itself, and the warnings about the sources, destinations,
- * pipelines and group of its group. A warning names a group, not the worker running
- * its subject, so an object's warning lands on every worker in that group. */
-export function workerHealth(row: WorkerRow, warnings: WarningDto[]): WorkerHealth {
-  if (row.status === 'silent' || row.status === 'neverHeartbeated' || row.status === 'revoked') {
-    return 'failed';
+/** Each row's health: the worst of the worker's heartbeat (silent, never heartbeated and revoked
+ * are failed), the warnings about the worker itself, and the warnings about the sources,
+ * destinations, pipelines and group of its group. A warning names a group, not the worker running
+ * its subject, so a warning about a source, destination or pipeline, or the group itself, applies
+ * to every worker in that group. */
+export function workerHealths(
+  rows: WorkerRow[],
+  warnings: WarningDto[],
+): Map<string, WorkerHealth> {
+  // The worst warning on each worker and on each group, so a row's health is two lookups.
+  const onWorker = new Map<string, WorkerHealth>();
+  const onGroup = new Map<string, WorkerHealth>();
+  for (const w of warnings) {
+    const [worst, key] =
+      w.subjectKind === 'worker'
+        ? [onWorker, w.subjectId]
+        : [onGroup, GROUP_OBJECTS.has(w.subjectKind) ? w.group : null];
+    if (key !== null && worst.get(key) !== 'failed')
+      worst.set(key, w.severity === 'failed' ? 'failed' : 'warning');
   }
-  const own = warnings.filter((w) =>
-    w.subjectKind === 'worker'
-      ? w.subjectId === row.workerId
-      : // A stopped worker runs nothing in its group.
-        row.status === 'online' &&
-        GROUP_OBJECTS.has(w.subjectKind) &&
-        row.groupId !== null &&
-        w.group === row.groupId,
+  return new Map(
+    rows.map((row) => {
+      if (row.status === 'silent' || row.status === 'neverHeartbeated' || row.status === 'revoked')
+        return [row.workerId, 'failed'];
+      // A stopped worker runs nothing in its group.
+      const found = [
+        onWorker.get(row.workerId),
+        row.status === 'online' && row.groupId !== null ? onGroup.get(row.groupId) : undefined,
+      ];
+      return [
+        row.workerId,
+        found.includes('failed') ? 'failed' : found.some(Boolean) ? 'warning' : 'healthy',
+      ];
+    }),
   );
-  if (own.some((w) => w.severity === 'failed')) return 'failed';
-  return own.length > 0 ? 'warning' : 'healthy';
 }
 
 const GROUP_OBJECTS: ReadonlySet<WarningDto['subjectKind']> = new Set([

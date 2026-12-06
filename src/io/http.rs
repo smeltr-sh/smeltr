@@ -10,13 +10,12 @@
 //! as a stall rather than waited on.
 
 use crate::sync::Mutex;
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::pipelined::{self, Pool};
-use super::{BatchCompletion, BatchId, Destination, Dispatched, IoError, OwnedRecord, Rejection};
+use super::{BatchCompletion, BatchId, Destination, IoError, OwnedRecord, Rejection, Unsent};
 use crate::core::id::DestId;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{IgzipLevel, Tls};
@@ -143,6 +142,16 @@ impl Response {
         let start: String = String::from_utf8_lossy(&self.body).chars().take(400).collect();
         format!("HTTP {}: {start}", self.status)
     }
+
+    /// The error for an answer a protocol reads nothing more from, `who` naming the service that gave it.
+    pub(crate) fn failure(&self, who: &str) -> IoError {
+        let said = if matches!(self.status, 401 | 403) {
+            "refused this destination's credentials:"
+        } else {
+            "answered"
+        };
+        IoError::of_status(self.status, format!("{who} {said} {}", self.describe()))
+    }
 }
 
 /// Writes `s` as a JSON string. A value that can come from a pipeline expression (`__destination.topic`) is escaped as
@@ -168,16 +177,21 @@ pub trait Protocol: Clone + Send + Sync + 'static {
     /// What one row becomes, kept until the service confirms it: a retry is rebuilt from the items that failed.
     type Item: Clone + Send + 'static;
 
-    /// How many copies of its rows a request holds while it is in flight, each up to what the rows add to it: the
-    /// items a retry is built from, the body made of them, and what the body becomes on the way, compressed or framed.
-    /// `tests/sender-memory-tests.rs` measures it.
+    /// How many copies of its rows' bytes a request holds while it is in flight, beside its items: the body made of
+    /// them, and what the body becomes on the way, compressed or framed. `tests/sender-memory-tests.rs` measures it.
     const COPIES: usize;
 
-    /// What `row` adds to a request that holds it alone: the size of its item. A row the service could never take adds
-    /// nothing.
-    fn held(&self, row: &OwnedRecord) -> usize {
-        self.item(row).map_or(0, |item| self.size(&item, None))
+    /// What `row` holds while its request is in flight: its item, as allocated, and what it adds to each copy of the
+    /// body. A row the service could never take holds nothing.
+    ///
+    /// A protocol whose item is costly to build may work out what its items hold without building them, to the same
+    /// sum as `held_by_item`.
+    fn held(&self, row: Sent<'_>) -> usize {
+        held_by_item(self, row)
     }
+
+    /// What `item` allocates beside itself, as the allocator takes it.
+    fn item_heap(&self, item: &Self::Item) -> usize;
 
     /// Names the service in errors and refusals.
     fn name(&self) -> &'static str;
@@ -196,7 +210,7 @@ pub trait Protocol: Clone + Send + Sync + 'static {
     }
 
     /// The item for `row`, or why the service could never take it.
-    fn item(&self, row: &OwnedRecord) -> Result<Self::Item, String>;
+    fn item(&self, row: Sent<'_>) -> Result<Self::Item, String>;
 
     /// What `item` adds to a request body after `previous`, the item before it in the same request, or as the
     /// request's first item where `previous` is `None`. Counted against the request size limit, so never less than
@@ -223,6 +237,41 @@ pub trait Protocol: Clone + Send + Sync + 'static {
     }
 }
 
+/// What a protocol is sent of one row: its payload as transform finished it, and the placement and identity it is
+/// delivered under. A protocol frames the payload and reads nothing inside it.
+#[derive(Clone, Copy, Debug)]
+pub struct Sent<'a> {
+    pub payload: &'a [u8],
+    pub placement: Option<&'a str>,
+    pub doc_id: Option<&'a str>,
+}
+
+impl<'a> Sent<'a> {
+    pub fn of(row: &'a OwnedRecord) -> Sent<'a> {
+        Sent {
+            payload: &row.value,
+            placement: row.placement.as_deref(),
+            doc_id: row.doc_id.as_deref(),
+        }
+    }
+}
+
+/// What `row` holds while its request is in flight, worked out from its item as `protocol` builds it.
+pub(crate) fn held_by_item<P: Protocol>(protocol: &P, row: Sent<'_>) -> usize {
+    protocol.item(row).map_or(0, |item| {
+        // Its slot in its request's list of items, which grows by doubling, so that list holds up to twice its items.
+        2 * std::mem::size_of::<P::Item>() + protocol.item_heap(&item) + P::COPIES * protocol.size(&item, None)
+    })
+}
+
+/// What a row whose item is `item_bytes` long holds while its request is in flight: its slot in its request's list of
+/// items, which grows by doubling, the item as allocated, and each of `copies` of the body.
+///
+/// This is the sum for a protocol whose item is a `Vec` of those bytes, with `separator` after each in a body.
+pub(crate) fn held_bytes<I>(item_bytes: usize, separator: usize, copies: usize) -> usize {
+    2 * std::mem::size_of::<I>() + crate::core::buffer::allocated(item_bytes) + copies * (item_bytes + separator)
+}
+
 /// The HTTP round trip, behind a trait so the retry and accounting loop can be tested without a socket. `'static`
 /// because each pool sender owns one on its own thread.
 pub trait Transport: Send + 'static {
@@ -236,6 +285,8 @@ pub struct HttpDestination<P: Protocol, T: Transport> {
     protocol: P,
     max_request_bytes: usize,
     pool: Pool<HttpSender<P, T>>,
+    /// Batches with nothing to send, answered at the next poll.
+    ready: crate::sync::Mutex<Vec<BatchCompletion>>,
 }
 
 /// What an [`HttpDestination`]'s senders are built with, until [`HttpDestinationBuilder::with_senders`] builds it.
@@ -321,13 +372,17 @@ impl<P: Protocol> HttpDestinationBuilder<P> {
     }
 
     /// The destination, delivering through up to `io::settings::MAX_SENDERS` senders, each over a transport `make`
-    /// makes when the sender is first spawned. `start` is where the loop begins.
+    /// makes when the sender is first spawned. It starts with `start` senders; each spawned past those takes what it
+    /// holds from `account` first.
     pub fn with_senders_from<T: Transport + 'static>(
         self,
         make: impl FnMut() -> T + Send + 'static,
         start: usize,
+        account: &Arc<crate::memory_bank::MemoryAccount>,
     ) -> HttpDestination<P, T> {
-        self.with_senders_made(crate::io::settings::MAX_SENDERS, make, start)
+        let mut d = self.with_senders_made(crate::io::settings::MAX_SENDERS, make, start);
+        d.pool = d.pool.charging(account.clone(), crate::worker::SENDER_BYTES);
+        d
     }
 
     /// The destination, delivering through `senders`, at least one. One connection per sender, so `senders.len()`
@@ -371,6 +426,7 @@ impl<P: Protocol> HttpDestinationBuilder<P> {
             protocol: self.protocol,
             max_request_bytes: self.max_request_bytes,
             pool,
+            ready: Default::default(),
         }
     }
 }
@@ -406,6 +462,23 @@ struct Round {
 }
 
 impl Round {
+    /// Ends a request that failed with `e`, naming `service` here, so no transport has to know the service's name and no
+    /// error carries a URL's credentials. A rejection refuses every item `group` holds, since the service answers alike
+    /// however often they are sent, and leaves it empty; any other error fails the request, with `group` holding what is
+    /// sent again.
+    fn failed<I>(&mut self, service: &str, group: &mut Group<I>, mut e: IoError) -> Result<(), IoError> {
+        e.message = format!("{service}: {}", e.message);
+        if !e.is_rejection() {
+            return Err(e);
+        }
+        // `group` holds items, not rows: egress holds the rows, so refusing the items is all that is done here.
+        for doc in group.sent_index.drain(..) {
+            self.rejections.push(Rejection::of(&[], doc, e.message.clone()));
+        }
+        group.pending.clear();
+        Ok(())
+    }
+
     fn new(stall_after: Duration, subject: Arc<str>, said: Arc<Said>) -> Round {
         Round {
             stall_after,
@@ -470,36 +543,22 @@ fn deliver<P: Protocol, T: Transport>(
             )));
         }
 
-        // Named for the service here, so no transport has to know it, and no error carries a URL's credentials.
-        let named = |mut e: IoError| {
-            e.message = format!("{}: {}", protocol.name(), e.message);
-            e
-        };
-        let response = match transport.post(&group.route, &protocol.body(&group.pending), budget) {
-            Ok(response) => response,
+        let answered = (transport.post(&group.route, &protocol.body(&group.pending), budget))
+            .and_then(|response| Ok((protocol.read(&response, &group.pending)?, response)));
+        let (mut outcome, response) = match answered {
+            Ok(answered) => answered,
             Err(e) if e.is_oversized() => {
                 if let Some(halves) = in_halves(protocol, transport, group, round) {
                     return halves;
                 }
                 // One document whose answer alone is past the bound: refused, since asking again reads the same answer.
                 tracing::debug!(name: "answer_too_large", target: "destinations", subject = %round.subject, service = protocol.name(), limit_mib = MAX_ANSWER_BYTES >> 20, "the answer to one document was larger than the worker holds, so the worker rejects the document and the destination's Refused answer decides what happens to it");
-                round.rejections.push(Rejection {
-                    doc: group.sent_index[0],
-                    reason: format!(
-                        "{}: the answer to one document was larger than {} MiB",
-                        protocol.name(),
-                        MAX_ANSWER_BYTES >> 20
-                    ),
-                    kind: crate::io::RejectionKind::Refused,
-                    record: None,
-                });
-                group.pending.clear();
-                group.sent_index.clear();
-                return Ok(());
+                let mib = MAX_ANSWER_BYTES >> 20;
+                let why = format!("the answer to one document was larger than {mib} MiB");
+                return round.failed(protocol.name(), group, IoError::rejected(why));
             }
-            Err(e) => return Err(named(e)),
+            Err(e) => return round.failed(protocol.name(), group, e),
         };
-        let mut outcome = protocol.read(&response, &group.pending)?;
         if let Some(why) = outcome.split.take() {
             if let Some(halves) = in_halves(protocol, transport, group, round) {
                 return halves;
@@ -507,21 +566,18 @@ fn deliver<P: Protocol, T: Transport>(
             outcome.permanent.push((0, why));
         }
         if outcome.permanent.len() + outcome.retryable.len() < group.pending.len() {
-            round.throttled |= protocol
-                .confirm(&response, transport, deadline, &mut round.waited)
-                .map_err(named)?;
+            match protocol.confirm(&response, transport, deadline, &mut round.waited) {
+                Ok(throttled) => round.throttled |= throttled,
+                Err(e) => return round.failed(protocol.name(), group, e),
+            }
         }
 
         // A row the service refused is not a failed request: it would fail identically forever, and failing the
         // request would leave the whole batch uncommitted behind it. It comes back as a rejection, for the
         // destination's answer to `Refused` to decide.
         for (i, why) in &outcome.permanent {
-            round.rejections.push(Rejection {
-                doc: group.sent_index[*i],
-                reason: format!("{} refused it: {why}", protocol.name()),
-                kind: crate::io::RejectionKind::Refused,
-                record: None,
-            });
+            let reason = format!("{} refused it: {why}", protocol.name());
+            round.rejections.push(Rejection::of(&[], group.sent_index[*i], reason));
         }
         if outcome.retryable.is_empty() {
             group.pending.clear();
@@ -617,7 +673,7 @@ impl<P: Protocol, T: Transport> pipelined::Sender for HttpSender<P, T> {
 impl<P: Protocol, T: Transport> Destination for HttpDestination<P, T> {
     /// Rows are grouped by route and cut into requests within `max_request_bytes`. Every request goes to the pool, each
     /// to a sender of its own, and the batch completes when the last is answered.
-    fn send(&mut self, batch: BatchId, rows: Cow<'_, [OwnedRecord]>) -> Result<(Dispatched, Vec<Rejection>), IoError> {
+    fn send(&self, batch: BatchId, rows: &[OwnedRecord]) -> Result<Vec<Rejection>, Unsent> {
         let mut refused = Vec::new();
         let mut groups: Vec<Group<P::Item>> = Vec::new();
         let mut full: Vec<Group<P::Item>> = Vec::new();
@@ -626,13 +682,13 @@ impl<P: Protocol, T: Transport> Destination for HttpDestination<P, T> {
         let mut by_route: HashMap<String, HashMap<usize, usize>> = HashMap::new();
         for (i, row) in rows.iter().enumerate() {
             if let Some(why) = &row.unfit {
-                refused.push(Rejection::of(&rows, i, why.clone()));
+                refused.push(Rejection::of(rows, i, why.clone()));
                 continue;
             }
-            let item = match self.protocol.item(row) {
+            let item = match self.protocol.item(Sent::of(row)) {
                 Ok(item) => item,
                 Err(why) => {
-                    refused.push(Rejection::of(&rows, i, why));
+                    refused.push(Rejection::of(rows, i, why));
                     continue;
                 }
             };
@@ -670,33 +726,36 @@ impl<P: Protocol, T: Transport> Destination for HttpDestination<P, T> {
             group.pending.push(item);
         }
         full.extend(groups.into_iter().filter(|g| !g.pending.is_empty()));
-        // A batch with nothing to send is done: no answer will come for it.
+        // A batch with nothing to send is answered at the next poll.
         if full.is_empty() {
-            return Ok((Dispatched::Complete, refused));
+            self.ready.lock().push(BatchCompletion::answered(batch, Vec::new()));
+            return Ok(refused);
         }
-        self.pool.submit(batch, full)?;
-        Ok((Dispatched::InFlight, refused))
+        self.pool.submit(batch, full);
+        Ok(refused)
     }
 
     /// Requests the pool has open.
-    fn concurrency(&mut self) -> Option<usize> {
+    fn concurrency(&self) -> Option<usize> {
         Some(self.pool.outstanding())
     }
 
-    fn lend(&mut self, lender: std::sync::Arc<dyn crate::io::Lender>) {
-        self.pool.lend_senders(lender);
+    fn senders_held(&self) -> usize {
+        self.pool.senders_held()
     }
 
     /// The copies a request makes of its rows.
     fn sending_cost(&self) -> Option<crate::io::SendingCost> {
         let protocol = self.protocol.clone();
         Some(Arc::new(move |rows: &[OwnedRecord]| {
-            P::COPIES * rows.iter().map(|row| protocol.held(row)).sum::<usize>()
+            rows.iter().map(|row| protocol.held(Sent::of(row))).sum::<usize>()
         }))
     }
 
-    fn poll_completions(&mut self) -> Result<Vec<BatchCompletion>, IoError> {
-        self.pool.poll()
+    fn poll_completions(&self) -> Result<Vec<BatchCompletion>, IoError> {
+        let mut done = std::mem::take(&mut *self.ready.lock());
+        done.extend(self.pool.poll()?);
+        Ok(done)
     }
 }
 

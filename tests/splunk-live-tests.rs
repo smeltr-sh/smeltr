@@ -8,19 +8,18 @@
 //! Point it at `SPLUNK_TEST_HEC` and the rest of `tests/live/mod.rs`'s `Splunk`. Under `SMELTR_LIVE_TESTS=required`
 //! a missing one fails rather than skips.
 
+use crate::harness::destination::deliver;
 use crate::harness::wait_for;
 use crate::live;
 
 use std::time::Duration;
-
-use std::borrow::Cow;
 
 use smeltr::format::bytes_text::BytesForm;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
     Acknowledgement, Address, DestinationKind, Endpoint, SecretRef, SplunkHecDestinationConfig,
 };
-use smeltr::io::{Destination, Dispatched, IoError, OwnedRecord, Rejection};
+use smeltr::io::{Destination, OwnedRecord};
 
 /// A marker no earlier run wrote, so a search sees this test's events alone.
 fn unique(prefix: &str) -> String {
@@ -64,34 +63,14 @@ fn open(config: SplunkHecDestinationConfig, token: &str) -> Box<dyn Destination>
     smeltr::io::build_destination(
         &smeltr::io::settings::DestinationConfig {
             stall_after: Duration::from_secs(60),
-            buffer_bytes: 4 * 1024 * 1024,
             ..crate::harness::destination(DestinationKind::SplunkHec(config))
         },
+        &crate::harness::queue_account(),
         metrics,
         &secrets,
         None,
     )
     .expect("built")
-}
-
-/// Hands `rows` over as one batch and waits for its outcome.
-fn deliver(d: &mut dyn Destination, rows: Vec<OwnedRecord>) -> Result<Vec<Rejection>, IoError> {
-    let (dispatched, mut refused) = d.send(1, Cow::Owned(rows))?;
-    if dispatched == Dispatched::Complete {
-        return Ok(refused);
-    }
-    let done = wait_for("the batch to finish", Duration::from_secs(90), || {
-        match d.poll_completions() {
-            Ok(done) => done.into_iter().find(|c| c.batch == 1).map(Ok),
-            Err(e) => Some(Err(e)),
-        }
-    })
-    .unwrap_or_else(|late| panic!("{late}"))?;
-    if let Some(undelivered) = done.undelivered {
-        return Err(undelivered.error);
-    }
-    refused.extend(done.rejections);
-    Ok(refused)
 }
 
 fn row(value: &str) -> OwnedRecord {
