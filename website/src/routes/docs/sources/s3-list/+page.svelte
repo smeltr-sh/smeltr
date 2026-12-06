@@ -94,10 +94,11 @@
   </p>
   <ul>
     <li>
-      <strong><code>keep</code></strong> leaves it in the bucket and records its key and version in
-      a <strong>ledger</strong>. The holder reports the ledger to the leader, and the next holder
-      reads only what it does not hold. A key gone from the bucket leaves the ledger. Every listing
-      lists everything under the prefix, and the ledger holds one entry per object there.
+      <strong><code>keep</code></strong> leaves it in the bucket and records its key and ETag in a
+      <strong>ledger</strong>. When an object's ETag changes, the source reads the object again,
+      whole. The holder reports the ledger to the leader, and the next holder reads only what it
+      does not hold. A key gone from the bucket leaves the ledger. Every listing lists everything
+      under the prefix.
     </li>
     <li>
       <strong><code>delete</code></strong> deletes it, and <strong><code>move</code></strong> copies
@@ -109,9 +110,11 @@
   </ul>
   <p>
     <code>start</code> says what the source reads first. <code>everything</code> reads every object
-    its first listing finds. <code>new</code> records what its first listing finds in the ledger as
-    read, and reads only objects that arrive or change after it; it needs
-    <code>afterCommit</code> <code>keep</code>, the only setting that keeps a ledger.
+    its first listing finds. <code>new</code> reads only objects that arrive or change after the source
+    first starts. After a restart, it also reads those that arrived while it was stopped. It goes by each
+    object's last-modified time in the bucket. It skips an object whose time is before the source start
+    time, even an object that arrives later. Such an object is, for example, one copied in with its original
+    time kept.
   </p>
   <p>
     The source's progress belongs to its name and to its bucket and prefix. Renamed, or pointed at
@@ -147,7 +150,7 @@
       Check that the object's key starts with <code>prefix</code>, which does not start with
       <code>/</code>. Check the worker log for a listing that fails, and that the credentials allow
       <code>s3:ListBucket</code>. With <code>start</code> <code>new</code>, the source does not read
-      an object already there at the first listing until it changes.
+      an object already there when it first started until it changes.
     </dd>
     <dt><strong>The worker column is empty</strong></dt>
     <dd>

@@ -221,8 +221,12 @@
             "prs": [1300]
           },
           {
-            "text": "An Amazon S3, Google Cloud Storage, Azure Blob Storage or SFTP source that reads by listing starts reading as soon as its listing finds something new. It holds at most one page of its listing in memory, and on SFTP one directory. Before, it listed everything first and held every new object it found. With `start` set to `new`, its first listing still lists everything.",
+            "text": "An Amazon S3, Google Cloud Storage, Azure Blob Storage or SFTP source that reads by listing starts reading as soon as its listing finds something new. It holds at most one page of its listing in memory, and on SFTP one directory. Before, it listed everything first and held every new object it found.",
             "prs": [1312]
+          },
+          {
+            "text": "Amazon S3, Google Cloud Storage, Azure Blob Storage and SFTP sources that read by listing can set `start` to `new` whatever `afterCommit` is. `new` reads only what arrives or changes after the source first starts. A source that already started from `new` keeps reading from where it is.",
+            "prs": [1326]
           }
         ]
       },

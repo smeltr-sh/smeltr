@@ -117,11 +117,12 @@
     One worker of the group reads it at a time, the one the leader holds it for; the others read
     nothing. The leader gives the hold to another worker after three heartbeat intervals without
     hearing from the holder. With <code>keep</code>, its progress is a <strong>ledger</strong>: the
-    blobs it has read, each with the version it read. The holder reports it on its heartbeat and the
-    leader keeps it; the next holder fetches the ledger and reads only what is not in it. The next
-    holder delivers again what the previous holder delivered after the last progress the leader
-    kept. With <code>delete</code> or
-    <code>move</code> the source keeps no progress: the next holder reads what the container still holds,
+    blobs it has read, each with the ETag it read. When a blob's ETag changes, the source reads the
+    blob again, whole. The holder reports it on its heartbeat and the leader keeps it; the next
+    holder fetches the ledger and reads only what is not in it. The next holder delivers again what
+    the previous holder delivered after the last progress the leader kept. With <code>delete</code>
+    or
+    <code>move</code> the source keeps no ledger: the next holder reads what the container still holds,
     so it delivers again a blob delivered but not yet deleted or moved.
   </p>
   <p>
@@ -149,10 +150,12 @@
     or <code>move</code> only the holder remembers it, so a restart or a new holder hands it out again.
   </p>
   <p>
-    <code>start</code> says what the first listing reads. <code>everything</code> reads every blob
-    it finds. <code>new</code> records every blob it finds as read and reads only what arrives or
-    changes after it; it needs <code>afterCommit</code> <code>keep</code>, since only the ledger
-    remembers what was skipped.
+    <code>start</code> says what the source reads first. <code>everything</code> reads every blob
+    its first listing finds. <code>new</code> reads only blobs that arrive or change after the source
+    first starts. After a restart, it also reads those that arrived while it was stopped. It goes by each
+    blob's last-modified time in the container. It skips a blob whose time is before the source start
+    time, even a blob that arrives later. Such a blob is, for example, one copied in with its original
+    time kept.
   </p>
   <p>
     The source's progress belongs to its name and to its storage account, container and prefix.
