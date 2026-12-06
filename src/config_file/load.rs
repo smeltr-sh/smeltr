@@ -493,13 +493,13 @@ fn check_unique_ids<'a>(ids: impl Iterator<Item = &'a String>, kind: &str, error
     }
 }
 
-/// A single ASCII byte, written as a 1-character JSON string.
-pub fn to_byte(s: &str, field: &str) -> Result<u8, String> {
+/// A single ASCII byte, written as a 1-character JSON string. `label` names the setting as its form does.
+pub fn to_byte(s: &str, label: &str) -> Result<u8, String> {
     let bytes = s.as_bytes();
     if bytes.len() == 1 {
         Ok(bytes[0])
     } else {
-        Err(format!("{field} must be exactly one ASCII character, got {s:?}"))
+        Err(format!("`{label}` must be exactly one ASCII character, got {s:?}"))
     }
 }
 
@@ -851,7 +851,7 @@ fn to_parser_kind(dto: &ParserKindDto, declared: &[FieldDto]) -> Result<(ParserK
             let (headers, kept) = to_csv_columns(declared)?;
             let config = CsvConfig {
                 split_dots: split_dots.unwrap_or(split_dots_default("csv")),
-                delimiter: to_byte(delimiter, "csv delimiter")?,
+                delimiter: to_byte(delimiter, "delimiter")?,
                 headers,
                 rebuild: *rebuild,
                 ..CsvConfig::default()
@@ -870,9 +870,9 @@ fn to_parser_kind(dto: &ParserKindDto, declared: &[FieldDto]) -> Result<(ParserK
             let config = KvConfig {
                 split_dots: split_dots.unwrap_or(split_dots_default("kv")),
                 next_key: next_key.unwrap_or(KvConfig::default().next_key),
-                pair_sep: to_byte(pair_sep, "keyValue pairSep")?,
-                kv_sep: to_byte(kv_sep, "keyValue kvSep")?,
-                quote: quote.as_deref().map(|q| to_byte(q, "keyValue quote")).transpose()?,
+                pair_sep: to_byte(pair_sep, "pair separator")?,
+                kv_sep: to_byte(kv_sep, "key/value separator")?,
+                quote: quote.as_deref().map(|q| to_byte(q, "quote char")).transpose()?,
                 skip: skip.into_iter().map(|f| f.name.clone()).collect(),
                 rebuild: *rebuild,
                 ..KvConfig::default()
@@ -915,7 +915,7 @@ fn to_lookup_source(dto: &LookupSourceDto, at: Option<&BundleAt>) -> Result<Look
     Ok(match dto {
         LookupSourceDto::Csv { path, delimiter } => LookupSource::Csv {
             file: resolve_lookup_file(path, at, "lookup csv source")?,
-            delimiter: to_byte(delimiter, "lookup csv delimiter")?,
+            delimiter: to_byte(delimiter, "delimiter")?,
         },
         LookupSourceDto::Inline { headers, rows } => LookupSource::Inline {
             headers: headers.clone(),
@@ -3609,17 +3609,27 @@ mod tests {
     /// Unity Catalog vends the storage credentials, so an access key or role beside it would go unused. Where the
     /// bucket is stays the operator's to say.
     #[test]
+    fn a_separator_longer_than_one_character_is_refused_by_its_label() {
+        assert_eq!(
+            to_byte("ab", "pair separator").unwrap_err(),
+            r#"`pair separator` must be exactly one ASCII character, got "ab""#
+        );
+    }
+
+    #[test]
     fn storage_credentials_beside_a_unity_catalog_table_are_refused() {
         let uc = unity_catalog(serde_json::json!({}));
-        for (field, value) in [
-            ("accessKeyId", "AWS_ACCESS_KEY_ID"),
-            ("secretAccessKey", "AWS_SECRET_ACCESS_KEY"),
-            ("roleArn", "arn:aws:iam::111122223333:role/smeltr"),
-            ("authEndpoint", "https://sts.us-west-2.amazonaws.com"),
+        for (field, value, label) in [
+            ("accessKeyId", "AWS_ACCESS_KEY_ID", "access key ID"),
+            ("secretAccessKey", "AWS_SECRET_ACCESS_KEY", "secret access key"),
+            ("roleArn", "arn:aws:iam::111122223333:role/smeltr", "role ARN"),
+            ("authEndpoint", "https://sts.us-west-2.amazonaws.com", "auth endpoint"),
         ] {
             let refused = delta_refusals(serde_json::json!({ "unityCatalog": uc, field: value }), field);
             assert!(
-                refused.iter().any(|m| m.contains("beside a unityCatalog table")),
+                refused
+                    .iter()
+                    .any(|m| m.contains(&format!("sets `{label}` beside a Unity Catalog table"))),
                 "{field}: {refused:?}"
             );
         }

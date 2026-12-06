@@ -6035,7 +6035,7 @@ fn a_socket_receiver_takes_a_framing_over_tcp() {
     assert!(refused_at(
         &socket(r#","lengthPrefix":{"bytes":2}"#),
         "lengthPrefix",
-        "which only lengthPrefix framing reads"
+        "which only `lengthPrefix` framing reads"
     ));
     assert!(refused_at(
         &socket(r#","framing":"fixed","fixedBytes":0"#),

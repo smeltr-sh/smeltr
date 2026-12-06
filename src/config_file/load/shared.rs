@@ -1271,7 +1271,7 @@ pub(super) fn check_framing(check: FramingCheck<'_>, errors: &mut ItemErrors<'_>
             }
         }
         (_, Some(_)) => errors.at("lengthPrefix").push(format!(
-            "{what} sets `length size`, which only lengthPrefix framing reads"
+            "{what} sets `length size`, which only `lengthPrefix` framing reads"
         )),
         (_, None) => {}
     }
@@ -1875,15 +1875,19 @@ pub(super) fn check_unity_catalog(uc: &UnityCatalogDto, access: &S3AccessDto, wh
     }
     // Unity Catalog vends the credentials for the table's storage, so storage credentials of its own go unused.
     let own = [
-        ("accessKeyId", access.access_key_id.is_some()),
-        ("secretAccessKey", access.secret_access_key.is_some()),
-        ("roleArn", access.role_arn.is_some()),
-        ("authEndpoint", access.auth_endpoint.is_some()),
+        ("accessKeyId", "access key ID", access.access_key_id.is_some()),
+        (
+            "secretAccessKey",
+            "secret access key",
+            access.secret_access_key.is_some(),
+        ),
+        ("roleArn", "role ARN", access.role_arn.is_some()),
+        ("authEndpoint", "auth endpoint", access.auth_endpoint.is_some()),
     ];
-    for (field, _) in own.into_iter().filter(|(_, set)| *set) {
+    for (field, label, _) in own.into_iter().filter(|(_, _, set)| *set) {
         errors.at(field).push(format!(
-            "{what} names {field} beside a unityCatalog table. Unity Catalog gives the credentials for the table's \
-             storage; take {field} out"
+            "{what} sets `{label}` beside a Unity Catalog table. Unity Catalog gives the credentials for the \
+             table's storage; take the `{label}` out"
         ));
     }
 }
