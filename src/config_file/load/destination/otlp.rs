@@ -72,8 +72,8 @@ impl DestinationSpec for OtlpDestinationDto {
                 .find(|path| url.trim().trim_end_matches('/').ends_with(*path))
             {
                 let named = match field {
-                    "url" => "a url".to_string(),
-                    _ => format!("{field} {url:?}"),
+                    "url" => "a `url`".to_string(),
+                    _ => format!("the `zone URL` {url:?}"),
                 };
                 errors.at(field).push(format!(
                     "destination {:?} has {named} ending in {path}; remove {path}, which the destination adds \

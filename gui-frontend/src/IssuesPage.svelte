@@ -8,6 +8,7 @@
   appearing on the next poll, the same as a single warning does today.
 -->
 <script lang="ts">
+  import Ticked from './Ticked.svelte';
   import { Busy } from './busy.svelte';
   import SectionShell from './SectionShell.svelte';
   import PageHeader from './PageHeader.svelte';
@@ -223,7 +224,7 @@
                 {/if}
                 {#if warning.group}<span class="group-name">{warning.group}</span>{/if}
               </span>
-              <span class="issue-message">{warning.message}</span>
+              <span class="issue-message"><Ticked text={warning.message} /></span>
               <span class="issue-since"
                 >{warning.sinceMillis === null
                   ? 'since unknown'

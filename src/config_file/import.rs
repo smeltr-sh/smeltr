@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use super::dto::{AnswerDto, FileConfig, OnExceptionDto, SecretRefDto, StepDto};
-use super::links::{pattern_name_spans, walk};
+use super::links::{lookup_table_spans, pattern_name_spans, walk};
 use super::sample::SampleDto;
 use super::test::TestDto;
 
@@ -300,10 +300,10 @@ impl Objects {
             Part::LookupTable => {
                 f.lookup_tables.iter_mut().for_each(|t| swap(&mut t.id));
                 for p in &mut f.pipelines {
-                    walk_mut(&mut p.steps, &mut |step| {
-                        if let StepDto::Lookup { table, .. } = step {
-                            swap(table);
-                        }
+                    walk_mut(&mut p.steps, &mut |step| match step {
+                        StepDto::Lookup { table, .. } => swap(table),
+                        StepDto::Code { body, .. } => *body = renamed(body, lookup_table_spans(body), from, to),
+                        _ => {}
                     });
                 }
             }
@@ -460,8 +460,13 @@ pub fn describe(part: Part) -> &'static str {
 
 /// `text` with every `%{from}` and `%{from:` naming `to` instead.
 fn renamed_pattern(text: &str, from: &str, to: &str) -> String {
+    renamed(text, pattern_name_spans(text), from, to)
+}
+
+/// `text` with `to` in place of `from` in each of `spans` whose text is `from`.
+fn renamed(text: &str, spans: impl Iterator<Item = std::ops::Range<usize>>, from: &str, to: &str) -> String {
     let (mut renamed, mut copied) = (String::new(), 0);
-    for span in pattern_name_spans(text).filter(|span| &text[span.clone()] == from) {
+    for span in spans.filter(|span| &text[span.clone()] == from) {
         renamed.push_str(&text[copied..span.start]);
         renamed.push_str(to);
         copied = span.end;
@@ -516,7 +521,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// An export of `fw-normalize` with its route: it calls `common`, which reads `sites` and names `%{FW_LINE}`.
+    /// An export of `fw-normalize` and its route. `fw-normalize` calls `common`, which names `%{FW_LINE}` and reads
+    /// `sites` in a lookup step and in code.
     fn imported() -> Objects {
         let file = serde_json::from_value(json!({
             "version": 1,
@@ -534,9 +540,11 @@ mod tests {
                                {"target": "hit", "expr": "grok(_raw, [\"%{FW_IP:ip}\"])"}]}]},
                 {"id": "common", "name": "common", "steps": [
                     {"type": "lookup", "id": "site", "input": "_raw", "table": "sites", "matchKind": "exact",
-                     "multiplicity": "first", "keyColumn": "ip", "outputs": [{"source": "site", "field": "site"}]},
+                     "multiplicity": "first", "keyColumn": "ip", "outputs": ["site"]},
                     {"id": "line", "type": "parser", "input": "_raw",
-                     "kind": {"type": "grok", "patterns": ["%{FW_LINE} %{WORD}"]}}]}],
+                     "kind": {"type": "grok", "patterns": ["%{FW_LINE} %{WORD}"]}},
+                    {"type": "code", "id": "region",
+                     "body": "Object.assign($, lookup(\"sites\", _raw, {fields: {region: [\"region\", null]}}));"}]}],
             "routes": [{"id": "r-fw", "source": "fw", "pipeline": "fw-normalize", "deliver": [{"to": ["es-net"]}]}],
             "lookupTables": [{"id": "sites", "type": "csv", "path": "lookups/sites.csv", "delimiter": ","}],
             "grokPatterns": [{"id": "FW_LINE", "pattern": "%{FW_IP:src} %{WORD:action}"},
@@ -651,6 +659,7 @@ mod tests {
             assert!(!file.contains(gone), "{gone} in {file}");
         }
         assert!(file.contains("%{FW_ADDR:src}") && file.contains("%{FW_ADDR:ip}"));
+        assert!(file.contains(r#"lookup(\"sites-2\""#), "{file}");
         assert_eq!(objects.file.routes[0].source, "fw-in");
         let sent = objects.tests[1].shown[0].sent.as_ref().unwrap();
         assert_eq!((sent.route.as_str(), sent.pipeline.as_str()), ("r-fw", "fw-2"));

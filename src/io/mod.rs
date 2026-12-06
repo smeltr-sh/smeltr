@@ -810,8 +810,8 @@ pub(crate) fn entra_authority(address: &str) -> &'static str {
         .map_or("https://login.microsoftonline.com", |(_, authority)| authority)
 }
 
-/// The value of the credential `what` takes its `name` from. One this worker cannot obtain is an error, in the one
-/// sentence every connector gives for it, never a connection that silently goes without.
+/// The value of the credential `what` takes from the setting labelled `name` on its form. One this worker cannot
+/// obtain is an error, in the one sentence every connector gives for it, never a connection that silently goes without.
 fn held(
     secrets: &crate::io::secrets::HeldSecrets,
     reference: &crate::io::settings::SecretRef,
@@ -820,7 +820,7 @@ fn held(
 ) -> Result<String, IoError> {
     secrets.value(reference).ok_or_else(|| {
         IoError::transient(format!(
-            "{what} takes its {name} from {}, which this worker does not have",
+            "{what} takes its `{name}` from {}, which this worker does not have",
             reference.describe()
         ))
     })

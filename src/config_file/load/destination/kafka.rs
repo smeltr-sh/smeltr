@@ -83,7 +83,7 @@ impl DestinationSpec for KafkaDestinationDto {
         if blank(&self.brokers) {
             errors
                 .at("brokers")
-                .push(format!("destination {:?} has no brokers", d.id));
+                .push(format!("destination {:?} has no `brokers`", d.id));
         }
         if blank(&self.default_topic) {
             errors

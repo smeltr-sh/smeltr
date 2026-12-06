@@ -528,13 +528,13 @@ impl std::fmt::Display for Refusal {
         match why {
             connections::Refused::Full => write!(
                 f,
-                "refused: the receiver holds its maxConnections, {}, and none has been idle a minute to close for it",
+                "refused: the receiver holds its `max connections`, {}, and none has been idle a minute to close for it",
                 limits.max.unwrap_or(budget)
             ),
             connections::Refused::FullFromSender => write!(
                 f,
-                "refused: the receiver holds its maxConnectionsPerSender, {}, from this sender, and none has been \
-                 idle a minute to close for it",
+                "refused: the receiver holds its `max connections per sender`, {}, from this sender, and none has \
+                 been idle a minute to close for it",
                 limits.per_sender.unwrap_or_default()
             ),
             connections::Refused::WorkerFull => write!(
