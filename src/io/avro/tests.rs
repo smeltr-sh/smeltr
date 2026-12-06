@@ -1077,6 +1077,7 @@ fn decimal_fuzz() {
         "scale0",
         "scalePast",
         "schemaPast",
+        "union",
     ]);
     crate::fuzz::run(1..401, |seed| {
         let mut rng = crate::fuzz::Rng::seeded(seed);
@@ -1132,6 +1133,16 @@ fn decimal_fuzz() {
             cov.reach("bytes");
             format!(r#"{{"type":"bytes","logicalType":"decimal","precision":{precision},"scale":{scale}}}"#)
         };
+        // An optional decimal, the usual shape, is the union's second branch.
+        let optional = rng.chance(2);
+        if optional {
+            cov.reach("union");
+        }
+        let inner = if optional {
+            format!(r#"["null",{inner}]"#)
+        } else {
+            inner
+        };
         let nested = rng.chance(2);
         cov.reach(if nested { "nested" } else { "own" });
         let price = match nested {
@@ -1149,6 +1160,9 @@ fn decimal_fuzz() {
         };
         // The record's id, 7, then the decimal: bytes after their length, fixed as they are.
         let mut payload = vec![0x0e];
+        if optional {
+            payload.push(0x02);
+        }
         if !fixed {
             super::container::put_long(&mut payload, i64::try_from(bytes.len()).unwrap());
         }
