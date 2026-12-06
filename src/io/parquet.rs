@@ -9,8 +9,8 @@
 //! - `datetime` is `Timestamp(µs, UTC)`; `duration` is `Int64` microseconds.
 //! - `bytes` is `Binary`, the bytes as they are.
 //! - A variant is `Utf8` holding the value as a string (`RowValue::write_string`): a string as itself, with no
-//!   quotes, any other value as its JSON. A chunk keeps each variant's own bytes beside it too, for a table that holds a variant as Parquet's
-//!   variant (`parquet_variant`).
+//!   quotes, any other value as its JSON. A chunk keeps each variant's own bytes beside it too, for a table that
+//!   holds a variant as Parquet's variant (`parquet_variant`).
 //! - An open struct has one more `Utf8` child, `__other_keys`: a JSON object of the keys its fields do not name,
 //!   null when there are none. A destination writes it as its other keys setting says (`OtherKeys`, `written_type`):
 //!   under the name the setting gives, or not at all.
@@ -720,7 +720,7 @@ fn expanded_fields(
                     _ => None,
                 };
                 out.push(json_text(values.iter(), |v, doc| {
-                    v.is_some_and(|v| RowValue::Variant(v).write_string(doc))
+                    v.is_some_and(|v| variant_string(v, doc))
                         || lacked.inspect(|d| doc.extend_from_slice(d.as_bytes())).is_some()
                 }));
                 let below: BinaryArray = values.iter().map(|v| v.map(|v| v.bytes())).collect();
@@ -804,9 +804,11 @@ impl RowKeys {
 /// column holds (`expanded`). None when `text` holds no object, or the object holds no member `key`.
 pub(crate) fn other_key(text: &str, key: &str) -> Option<ArrayRef> {
     let keys = RowKeys::parse(text)?;
-    Some(json_text([variant::member(keys.get(), key)?], |v, doc| {
-        RowValue::Variant(v).write_string(doc)
-    }))
+    Some(json_text([variant::member(keys.get(), key)?], variant_string))
+}
+
+fn variant_string(v: Encoded, doc: &mut Vec<u8>) -> bool {
+    RowValue::Variant(v).write_string(doc)
 }
 
 /// Each other key of `columns`' row, by the path of the open struct that holds it (`other_keys::Seen`): the members of
@@ -1853,9 +1855,7 @@ fn direct(col: &Column, node: &Node, rows: &[u32]) -> ArrayRef {
         }
         Kind::Variant => {
             let v = col.variant().expect("a variant column");
-            json_text(rows, |r, doc| {
-                valid(r) && RowValue::Variant(v.get(*r as usize)).write_string(doc)
-            })
+            json_text(rows, |r, doc| valid(r) && variant_string(v.get(*r as usize), doc))
         }
         Kind::VariantBytes => {
             let v = col.variant().expect("a variant column");
@@ -2001,7 +2001,7 @@ fn repeated(value: &Scalar, n: usize) -> ArrayRef {
         Scalar::F64(v) => Arc::new(Float64Array::from(vec![Some(*v).filter(|v| v.is_finite()); n])),
         Scalar::Str(v) => Arc::new(StringArray::from(vec![v.as_str(); n])),
         Scalar::Bytes(v) => Arc::new(BinaryArray::from(vec![v.as_slice(); n])),
-        Scalar::Variant(v) => json_text(0..n, |_, doc| RowValue::Variant(v.get()).write_string(doc)),
+        Scalar::Variant(v) => json_text(0..n, |_, doc| variant_string(v.get(), doc)),
     }
 }
 
