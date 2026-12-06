@@ -11,11 +11,13 @@ if (typeof document !== 'undefined')
 export type Polling<T> = {
   /** Milliseconds from an answer or a failure to the next read; a function is called when that read is scheduled. */
   every: number | (() => number);
-  /** Whether to read again, asked after each answer or failure; false reads once. */
+  /** Whether to read again once an answer is `every` old; false reads once for each ask. */
   repeat?: () => boolean;
-  /** The page already holds a fresh answer whenever `repeat` turns true, so the next read waits `every`. */
+  /** The page holds a fresh answer when the poll starts and whenever `repeat` turns true, so the next read then
+   * waits `every`. */
   wait?: boolean;
-  /** What the read asks for. A change to what `follow` reads drops the read in flight and reads at once. */
+  /** What the read asks for. When its result changes, the read in flight is dropped and the poll reads at once, once
+   * the tab is shown. The result is compared with `Object.is`, so it is a primitive or a stable object. */
   follow?: () => unknown;
   /** Takes each answer as well as `value`, for a page that keeps it in state of its own. */
   apply?: (answer: T) => void;
@@ -29,24 +31,26 @@ export type PollState = {
   out: boolean;
   /** What `repeat` says now. */
   live: boolean;
-  /** When the last read answered or failed, or `null` when the poll has nothing current: it has not read yet, or
-   * what it asks for has changed. */
+  /** When the poll last held a current answer: a read's answer or failure, or with `wait` the moment the page held
+   * one. `null` when it has nothing current: it has not read yet, what it asks for changed, or `now()` was called. */
   at: number | null;
+  /** Milliseconds an answer stays current. */
   every: number;
+  /** The time, from `Date.now()`. */
   now: number;
 };
 
-/** Milliseconds until the next read, or `null` for none until the state changes. One read at a time, only while
- * the tab is shown. A poll with nothing current reads at once, live or not; a live one reads once its answer is
- * `every` old. */
+/** Milliseconds until the next read, `0` for now, or `null` for none until the state changes. Never while a read
+ * is out or the tab is hidden. A poll with nothing current reads at once, whether `repeat` holds or not; otherwise,
+ * while `repeat` holds, it reads once its answer is `every` old. */
 export function nextRead(s: PollState): number | null {
   if (!s.shown || s.out) return null;
   if (s.at === null) return 0;
   return s.live ? Math.max(0, s.at + s.every - s.now) : null;
 }
 
-/** Reads as `nextRead` says, again whenever what decides it changes. Made while a component starts, it stops with
- * the component. An answer is dropped once a newer read has begun. */
+/** Reads as `nextRead` says, asked again whenever what decides it changes. Made while a component starts, it stops
+ * with the component. An answer is dropped once a newer read has begun. */
 export class Polled<T> {
   /** The latest answer: `undefined` until the first, and kept through a failure. */
   value: T | undefined = $state.raw();
@@ -54,7 +58,8 @@ export class Polled<T> {
   error: unknown = $state.raw();
   #at: number | null = null;
   #out = false;
-  /** Counts the reads begun, so an answer can tell whether a newer read has begun since. */
+  /** Changes when a read begins or is dropped, so an answer can tell whether a newer read has begun or this one was
+   * dropped. */
   #round = 0;
   #timer: ReturnType<typeof setTimeout> | undefined;
   #schedule = () => {};
@@ -122,7 +127,7 @@ export class Polled<T> {
         this.#schedule();
       });
     });
-    // Its own effect, which tracks nothing, so that only the component going runs it.
+    // Its own effect, which tracks nothing, so that only the component going runs its teardown.
     $effect(() => () => {
       this.#round++;
       clearTimeout(this.#timer);
