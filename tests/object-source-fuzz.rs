@@ -379,7 +379,7 @@ fn draw_listing(rng: &mut Rng, cov: &mut Reached, d: &mut Map<String, Value>) {
         let to = if prefix.ends_with('/') { "done/" } else { "done" };
         d.insert("movePrefix".into(), json!(to));
     }
-    if after == "keep" && rng.chance(3) {
+    if rng.chance(3) {
         cov.reach("start.new");
         d.insert("start".into(), json!("new"));
     } else if rng.chance(4) {
@@ -465,8 +465,8 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Option<&'stat
         Kind::S3Sqs => breaks.extend(["queueUrl", "visibilitySecs"]),
         Kind::AzureBlobQueue => breaks.extend(["queueUrl", "visibilitySecs", "maxDeliveries", "queueName"]),
         Kind::GcsPubSub => breaks.extend(["subscription", "pubsubEndpoint", "visibilitySecs"]),
-        Kind::Sftp => breaks.extend(["prefix", "pollIntervalSecs", "start", "movePrefix"]),
-        _ => breaks.extend(["bucket", "prefix", "pollIntervalSecs", "start", "movePrefix"]),
+        Kind::Sftp => breaks.extend(["prefix", "pollIntervalSecs", "movePrefix"]),
+        _ => breaks.extend(["bucket", "prefix", "pollIntervalSecs", "movePrefix"]),
     }
     breaks.extend(access_breaks(kind.store()));
     let what = *rng.pick(&breaks);
@@ -639,18 +639,6 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Option<&'stat
         "pollIntervalSecs" => {
             set("pollIntervalSecs", json!(0));
             Some("pollIntervalSecs")
-        }
-        "start" => {
-            set("start", json!("new"));
-            if rng.chance(2) {
-                d.insert("afterCommit".into(), json!("delete"));
-                d.remove("movePrefix");
-            } else {
-                d.insert("afterCommit".into(), json!("move"));
-                d.insert("prefix".into(), json!("in/"));
-                d.insert("movePrefix".into(), json!("done/"));
-            }
-            Some("start")
         }
         "movePrefix" => {
             let prefix = text(d, "prefix").unwrap_or_default();
@@ -1873,10 +1861,9 @@ fn read_listing(
         .map_err(|e| format!("resume: {e:?}"))?;
     let reading = Reading::draw(rng, cov, pace);
     if *start == ListStart::New {
-        // The first listing records what is there as read, and says so with its cursor. A start at new objects keeps
-        // what it reads, so its listing hands out progress.
+        // The first listing fixes the start, and says so with its cursor.
         let until = Instant::now() + pace.patience;
-        while (source.take_progress()).is_none_or(|p| p.cursor.as_deref() != Some("listed")) {
+        while (source.take_progress()).is_none_or(|p| p.cursor.is_none()) {
             if Instant::now() > until {
                 return Err("the first listing never finished".into());
             }
@@ -1894,9 +1881,10 @@ fn read_listing(
     let records = reading.read(source.as_mut(), want)?;
     check_records(c, &records, &new)?;
 
-    // What the bucket must hold once each object read is committed.
+    // What the bucket must hold once each object read is committed. A start from new never reads the old ones.
     let mut after: BTreeMap<String, Vec<u8>> = decoys.clone();
-    for o in old.iter().chain(&new) {
+    after.extend(old.iter().map(|o| (o.key.clone(), o.body.clone())));
+    for o in &new {
         match after_commit {
             AfterCommit::Keep => {
                 after.insert(o.key.clone(), o.body.clone());
