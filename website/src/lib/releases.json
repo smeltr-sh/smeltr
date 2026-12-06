@@ -7,6 +7,10 @@
         "title": "Before you upgrade",
         "items": [
           {
+            "text": "Avro decimals of precision over 1,000: 1.4.0 refuses a schema that has one. A Kafka source's record framed with that schema gets an `Unparsable` exception, and an object source does not read a file whose header holds it. Give the decimal a precision of 1,000 or less.",
+            "prs": [1278]
+          },
+          {
             "text": "Lookup tables whose path was written by hand: if the path names a file outside the configuration's `lookups/` folder, or contains `./`, `//`, a trailing `/` or a `\\`, the table loses its file when the configuration loads, and each pipeline that uses the table reports that no file is uploaded for it. Before you upgrade, upload the table's file again.",
             "prs": [1272]
           },
@@ -181,6 +185,10 @@
             "prs": [1096]
           },
           {
+            "text": "Sources reading Avro, and PostgreSQL and MySQL sources, convert a value into its declared field's type the way a parser does: `5.0` or `\"5\"` declared `i64` is `5`, `5.5` is `6`, and `\"true\"` declared `bool` is `true`. Any value declared `str` becomes text: a time in ISO 8601, bytes in base64, a duration as its microseconds, and an array or object as JSON. Only a value that does not convert is null, with an `UnparsableField` exception. Before, any value of another type was.",
+            "prs": [1327]
+          },
+          {
             "text": "The HTTP receiver and HTTP API source take `framing`, like the other sources that read bytes, such as `lines` for one record per line. Without it, a request's body or an answer is one record, which a pipeline reads with `json` and splits with `unroll`.",
             "prs": [1062]
           },
@@ -215,6 +223,10 @@
           {
             "text": "A slow delete no longer holds up an object source's reading. The source deletes the queue messages it finished, and deletes or moves the objects it read when `afterCommit` is `delete` or `move`, while it goes on reading.",
             "prs": [1297]
+          },
+          {
+            "text": "An object source with `afterCommit` set to `delete` or `move` deletes or moves up to 16 objects at once. Before, it did one at a time.",
+            "prs": [1300]
           }
         ]
       },
@@ -282,6 +294,14 @@
         "title": "Run a fleet",
         "items": [
           {
+            "text": "When an Anthropic model's endpoint streams an answer that the agent cannot read, the agent's turn ends with an error that says what was wrong. Before, the conversation could show its turn as running for good and refuse every new message.",
+            "prs": [1319]
+          },
+          {
+            "text": "A \"Source blocked\" or \"Source unreachable\" warning clears within three heartbeats, 4.5 seconds by default, after no worker runs that source, such as after a deploy removes it or its worker moves to another group. Before, the warning stayed until the worker stopped or the leader forgot the worker.",
+            "prs": [1318]
+          },
+          {
             "text": "One client signing in under many invented usernames no longer stops everyone else from signing in, `admin` included. Before, once 4,096 different usernames had been tried within a minute, every username not among them was refused. A username that has used its 5 attempts now gets one back every 12 seconds. Before, it waited for its oldest attempt to be a minute old. Sign-in attempts from IPv6 addresses are now limited to 30 a minute per /64 network. Before, the limit was per address, so a client could get a new allowance by switching addresses within its network. Clients that share a /64 network now share its 30 attempts.",
             "prs": [1223]
           },
@@ -318,6 +338,14 @@
       {
         "title": "Sources and destinations",
         "items": [
+          {
+            "text": "A Kafka source or object source reading Avro holds each decimal field to its schema's [precision](https://avro.apache.org/docs/1.12.0/specification/#decimal). A decimal with more digits gets an `UnparsableField` exception, and Routes → Exceptions → `UnparsableField` decides what happens to it. Before, it was read, and a decimal of 100 KB took 80 s.",
+            "prs": [1278]
+          },
+          {
+            "text": "A Kafka source or object source reading Avro no longer crashes its worker on a value nested deeper than its decoder's 1 MiB of stack holds. A Kafka source's record gets an `Unparsable` exception, and an object source does not read the file. A schema with a record that holds itself, with no union, array or map between, is refused, since no value of it ends. Decoding a record now counts its memory against the worker's limit as it reads. Before, Avro decoding was not counted.",
+            "prs": [1323]
+          },
           {
             "text": "The source and destination forms mark a value that saving would refuse, beside the field that holds it. Before, only the save refused it, often naming a field that was no longer on screen. The forms also drop a setting that another choice leaves unused.",
             "prs": [1275]

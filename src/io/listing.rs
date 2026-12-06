@@ -20,11 +20,12 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures_util::StreamExt;
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 
 use crate::heartbeat::LedgerEntry;
-use crate::io::object_source::{Message, ObjectRef, Queue};
+use crate::io::object_source::{Message, ObjectRef, Queue, within};
 use crate::io::settings::{AfterCommit, ListStart};
 use crate::io::{IoError, Progress};
 
@@ -36,6 +37,9 @@ const CHANGE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How long the rename of a move may take before it fails, to be tried again. A bucket copies a large object whole.
 const COPY_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// How many deletes or moves after commit run at once.
+const CHANGES_AT_ONCE: usize = 16;
 
 /// How many times one version of an object may lapse before it counts as unreadable.
 const MAX_LAPSES: u32 = 5;
@@ -335,10 +339,11 @@ impl Listing {
         }
         self.completed(generation);
         let empty = std::mem::take(&mut self.state().empty);
-        for (key, e_tag) in empty {
+        let changed = self.change(&empty);
+        for ((key, _), changed) in empty.into_iter().zip(changed) {
             // A folder marker is gone by its listed key, so it counts as done and is left; any other failure is
             // tried again on the next listing.
-            if let Err(why) = self.after_commit(&key, e_tag.as_deref()) {
+            if let Err(why) = changed {
                 tracing::warn!(name: "empty", target: "sources", bucket = %self.bucket, key, error = %why,
                     "an empty object was not removed; trying again on the next listing");
             }
@@ -457,7 +462,7 @@ impl Listing {
     /// Deletes `key`, or moves it under the move prefix in place of the source's own, if it still holds `e_tag`, the
     /// version read. One gone was deleted by an earlier try, and is done, but for a move that did not reach its
     /// destination.
-    fn after_commit(&self, key: &str, e_tag: Option<&str>) -> Result<Change, String> {
+    async fn after_commit(&self, key: &str, e_tag: Option<&str>) -> Result<Change, String> {
         let path = Path::parse(key).map_err(|e| e.to_string())?;
         let to = match &self.after_commit {
             AfterCommit::Move { prefix } => {
@@ -466,7 +471,7 @@ impl Listing {
             }
             _ => None,
         };
-        match self.within(CHANGE_TIMEOUT, self.store.head(&path))? {
+        match within(CHANGE_TIMEOUT, self.store.head(&path)).await? {
             Ok(meta) => {
                 // Azure lists an ETag bare and answers a HEAD with it quoted.
                 let bare = |t: &str| t.trim_matches('"').to_string();
@@ -476,7 +481,7 @@ impl Listing {
             }
             Err(object_store::Error::NotFound { .. }) => {
                 let Some(to) = to else { return Ok(Change::Done) };
-                return match self.within(CHANGE_TIMEOUT, self.store.head(&to))? {
+                return match within(CHANGE_TIMEOUT, self.store.head(&to)).await? {
                     Ok(_) => Ok(Change::Done),
                     // Something else removed it, and no retry can move what is not there.
                     Err(e) => {
@@ -495,20 +500,21 @@ impl Listing {
         }
         // A rename: a copy and a delete in a bucket, one call on a file server.
         let changed = match &to {
-            Some(to) => self.within(COPY_TIMEOUT, self.store.rename(&path, to))?,
-            None => self.within(CHANGE_TIMEOUT, self.store.delete(&path))?,
+            Some(to) => within(COPY_TIMEOUT, self.store.rename(&path, to)).await?,
+            None => within(CHANGE_TIMEOUT, self.store.delete(&path)).await?,
         };
         changed.map_err(|e| e.to_string())?;
         Ok(Change::Done)
     }
 
-    /// What `call` answers, or why it gave no answer within `limit`.
-    fn within<T>(
-        &self,
-        limit: Duration,
-        call: impl Future<Output = object_store::Result<T>>,
-    ) -> Result<object_store::Result<T>, String> {
-        crate::io::object_source::within(&self.runtime, limit, call)
+    /// Deletes or moves each of `objects`, each a key and the ETag read, as [`Listing::after_commit`] does,
+    /// [`CHANGES_AT_ONCE`] at a time. Answers what each did, in the order given.
+    fn change(&self, objects: &[(String, Option<String>)]) -> Vec<Result<Change, String>> {
+        let changes = objects
+            .iter()
+            .map(|(key, e_tag)| self.after_commit(key, e_tag.as_deref()));
+        let changes = futures_util::stream::iter(changes).buffered(CHANGES_AT_ONCE);
+        self.runtime.block_on(changes.collect())
     }
 }
 
@@ -587,31 +593,32 @@ impl Queue for Listing {
 
     /// Deletes or moves each.
     fn delete(&self, handles: &[String]) -> Vec<(String, String)> {
-        let mut failed = Vec::new();
-        for handle in handles {
-            let e_tag = {
-                let state = self.state();
-                match (state.in_flight.get(handle), state.committed.get(handle)) {
-                    (Some(f), _) => f.e_tag.clone(),
-                    (None, Some(c)) => c.e_tag.clone(),
-                    (None, None) => None,
-                }
+        let objects: Vec<(String, Option<String>)> = {
+            let state = self.state();
+            let e_tag = |h| match (state.in_flight.get(h), state.committed.get(h)) {
+                (Some(f), _) => f.e_tag.clone(),
+                (None, Some(c)) => c.e_tag.clone(),
+                (None, None) => None,
             };
-            let done = self.after_commit(handle, e_tag.as_deref());
-            let mut state = self.state();
-            state.in_flight.remove(handle);
+            handles.iter().map(|h| (h.clone(), e_tag(h))).collect()
+        };
+        let changed = self.change(&objects);
+        let mut failed = Vec::new();
+        let mut state = self.state();
+        for ((handle, e_tag), done) in objects.into_iter().zip(changed) {
+            state.in_flight.remove(&handle);
             let generation = match &done {
                 Ok(Change::Done) => state.generation,
                 Ok(Change::Replaced) => {
                     // The next listing finds the version that replaced it.
-                    state.committed.remove(handle);
+                    state.committed.remove(&handle);
                     continue;
                 }
                 Err(_) => u64::MAX,
             };
             state.committed.insert(handle.clone(), Committed { generation, e_tag });
             if let Err(why) = done {
-                failed.push((handle.clone(), why));
+                failed.push((handle, why));
             }
         }
         failed
@@ -943,6 +950,42 @@ mod tests {
         assert_eq!((s.exists("in/a"), s.exists("other")), (false, true));
         assert!(receive(&listing).is_empty());
         assert_eq!(listing.take_progress(), None);
+    }
+
+    /// How long each delete takes in [`a_commit_deletes_its_objects_side_by_side`].
+    const SLOW_DELETE: Duration = Duration::from_millis(500);
+
+    /// A commit of [`CHANGES_AT_ONCE`] objects deletes them side by side: one after another, they would take
+    /// [`CHANGES_AT_ONCE`] times [`SLOW_DELETE`].
+    #[test]
+    fn a_commit_deletes_its_objects_side_by_side() {
+        let s = Setup::new();
+        let keys: Vec<String> = (0..CHANGES_AT_ONCE).map(|i| format!("k{i:02}")).collect();
+        for key in &keys {
+            s.put(key, "1");
+        }
+        let throttle = object_store::throttle::ThrottleConfig {
+            wait_delete_per_call: SLOW_DELETE,
+            ..Default::default()
+        };
+        let slow = object_store::throttle::ThrottledStore::new(s.store.clone(), throttle);
+        let listing = Listing::new(
+            Arc::new(slow),
+            "logs",
+            "",
+            Duration::ZERO,
+            ListStart::Everything,
+            AfterCommit::Delete,
+            s.runtime.clone(),
+        )
+        .unwrap();
+        assert_eq!(receive(&listing), keys);
+        let started = Instant::now();
+        assert!(listing.delete(&keys).is_empty());
+        let took = started.elapsed();
+        assert!(keys.iter().all(|k| !s.exists(k)));
+        // Under four times one delete's time: one after another would take `CHANGES_AT_ONCE` times it.
+        assert!(took < SLOW_DELETE * 4, "{took:?} for {} deletes", keys.len());
     }
 
     #[test]
