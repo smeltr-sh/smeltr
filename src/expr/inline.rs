@@ -73,8 +73,8 @@ struct Inliner {
 /// field.
 pub(crate) const RESERVED_PREFIXES: [&str; 2] = ["__inl", LOCAL_PREFIX];
 
-/// The prefix of a user's local, renamed so that no call site captures it and no field shares its name (`lexical`). It
-/// carries the user's name, and every message gives that name.
+/// The prefix of a user's local, renamed so that no call site captures it and no field shares its name (`lexical`).
+/// The new name carries the user's name, which every message gives.
 const LOCAL_PREFIX: &str = "__loc";
 
 /// `text` with every local `lexical` renamed under the name the user wrote.
@@ -284,8 +284,8 @@ pub(crate) fn expand(stmts: &[Stmt]) -> Result<Vec<Stmt>, InlineError> {
     inliner.block(stmts)
 }
 
-/// `stmts` with each local given a name of its own. A function reads the names where it was written, though a call's
-/// body lands among the caller's locals, and no local hides a field of the record.
+/// `stmts` with each local given a name of its own, so that a function reads the names where it was written though a
+/// call's body sits among the caller's locals, and no local hides a field of the record.
 fn lexical(stmts: &[Stmt]) -> Vec<Stmt> {
     let mut stmts = stmts.to_vec();
     let declared: HashSet<String> = (stmts.iter())
@@ -307,7 +307,7 @@ fn lexical(stmts: &[Stmt]) -> Vec<Stmt> {
             return None;
         }
         functions.remove(name);
-        // A desugaring's temporary is spelled with a `#`, which no field's name holds.
+        // A desugaring's temporary is spelled with a `#`, which no field's name holds, so it keeps its name.
         if name.starts_with('#') {
             return None;
         }
@@ -1518,9 +1518,10 @@ fn contains_return(stmt: &Stmt) -> bool {
     )
 }
 
-/// Rename, in `stmts`, each local `map` names, and each name whose head is one. A function is left as it is. Each
-/// `let` and loop variable takes the name `fresh` gives it, from where it is bound to the end of its block, as the
-/// compiler scopes it; one `fresh` leaves as it is hides a same-named local of `map` there.
+/// Rename, in `stmts`, each local `map` names, and each name whose head is a local `map` names. A function's own
+/// locals keep their names here: they are renamed where it is called. Each `let` and loop variable takes the name
+/// `fresh` gives it, from where it is bound to the end of its block, as the compiler scopes it; one `fresh` leaves as
+/// it is hides a same-named local of `map` there.
 fn rename(
     stmts: &mut [Stmt],
     map: &HashMap<String, String>,

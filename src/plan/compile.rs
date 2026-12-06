@@ -3784,7 +3784,7 @@ impl Compiler<'_> {
             .syms
             .alloc(field.to_string(), element_ty.clone(), Origin::Function(id));
 
-        // `__`-prefixed names are control state or a local, the step's own: neither is a parent field.
+        // A `__`-prefixed name is control state, or a local of the step: neither is a parent field.
         let kept = |p: &Place| keep_parent_fields || tree::is_internal(p.name());
         let places = self.syms.root().places();
         let parent: Vec<SlotId> = match keep_parent_fields {

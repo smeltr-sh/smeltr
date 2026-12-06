@@ -6775,7 +6775,8 @@ fn a_copy_of_an_unrolled_array_stays_whole() {
     assert_eq!(cols(&rows, &["items", "copy"]), rows![[1, [1, 2]], [2, [1, 2]]]);
 }
 
-/// A field a `let` hides is a parent field like any other: an unroll that keeps parent fields keeps it on every row.
+/// A field named like a `let` is a parent field like any other: an unroll that keeps parent fields keeps it on every
+/// row.
 #[test]
 fn a_field_a_let_hides_survives_an_unroll() {
     let plan = ok(vec![
@@ -6786,7 +6787,7 @@ fn a_field_a_let_hides_survives_an_unroll() {
     assert_eq!(cols(&rows, &["a", "y"]), rows![[1, 7], [2, 7]]);
 }
 
-/// An unroll that keeps no parent field takes a field a `let` hides out of the record, as it takes the rest.
+/// An unroll that keeps no parent field takes a field named like a `let` out of the record, as it takes the rest.
 #[test]
 fn an_unroll_releases_a_field_a_let_hides() {
     let plan = ok(vec![
@@ -6797,7 +6798,7 @@ fn an_unroll_releases_a_field_a_let_hides() {
     assert_eq!(cols(&rows, &["a", "y", "z"]), rows![[1, null, null], [2, null, null]]);
 }
 
-/// `$ = …` replaces the record and the fields a `let` hides, on the rows it runs on.
+/// `$ = …` replaces the record, a field named like a `let` included, on the rows it runs on.
 #[test]
 fn replacing_the_record_drops_a_field_a_let_hides() {
     for (step, want) in [

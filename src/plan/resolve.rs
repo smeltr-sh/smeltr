@@ -203,7 +203,8 @@ impl SymbolTable {
         &self.root
     }
 
-    /// The record as `$` names it: the root, less the engine's own fields and the open locals (`tree::is_internal`).
+    /// The record as `$` names it: the root, less the fields whose names start with `__`: the engine's own and the open
+    /// locals (`tree::is_internal`).
     pub(crate) fn record(&self) -> Object {
         let mut o = self.root.clone();
         o.fields.retain(|k, _| !tree::is_internal(k));
@@ -259,7 +260,7 @@ impl SymbolTable {
         scope
     }
 
-    /// Close `scope`: its name is bound no more.
+    /// Close `scope`: its name is no longer bound.
     pub(crate) fn close_scope(&mut self, scope: &Scope) {
         if let Some(i) = self.open.iter().rposition(|s| s.name == scope.name) {
             self.open.remove(i);
@@ -272,7 +273,7 @@ impl SymbolTable {
         self.local_index(name).is_some()
     }
 
-    /// Whether `name`, or the name above it, is what the user wrote for an open local.
+    /// Whether the head of `name` (`x` of `x.y`) is what the user wrote for an open local.
     pub(crate) fn names_a_local(&self, name: &str) -> bool {
         (self.open.iter()).any(|s| crate::expr::inline::user_names(&s.name) == tree::head(name))
     }
