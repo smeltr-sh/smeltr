@@ -1611,8 +1611,8 @@ fn source_blocked(snapshot: &[ThreadHealth], starts: &HashMap<FactKey, i64>, sta
 
 /// A source that cannot read (E4), with its own reason quoted: distinct from `SourceBlocked`, which is a downstream
 /// destination refusing. `Failed`, not `Warning`: a source that cannot be read is not delivering data at all, the same
-/// standing `SourceBlocked` gets. The reason alone says what failed, as only the source knows whether it could not
-/// reach what it reads from or failed after reaching it.
+/// standing `SourceBlocked` gets. The warning quotes the reason as the source worded it, because only the source knows
+/// whether it could not reach what it reads from or failed after reaching it.
 fn source_errors(snapshot: &[ThreadHealth], starts: &HashMap<FactKey, i64>, stale_after: i64) -> Vec<Warning> {
     let mut out: Vec<Warning> = failing_sources(snapshot, stale_after)
         .into_iter()

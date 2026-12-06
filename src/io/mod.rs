@@ -993,9 +993,10 @@ pub trait Source: Send {
     }
 
     /// Why this source cannot read, if it has not read since the failure (E4): what it reads from could not be
-    /// reached, or was reached and failed. A source with nothing to read looks the same without it. The reason is shown
-    /// as it is. `None` for a source kind that cannot observe this, or one that is healthy; the common case, so this
-    /// costs nothing for most polls and for every source kind that has not overridden it.
+    /// reached, or was reached and failed. Without this reason, a source that cannot read looks the same as one with
+    /// nothing to read. The warning quotes the reason as the source worded it. `None` for a source kind that cannot
+    /// observe this, or one that is healthy; the common case, so this costs nothing for most polls and for every source
+    /// kind that has not overridden it.
     fn connection_error(&self) -> Option<String> {
         None
     }
