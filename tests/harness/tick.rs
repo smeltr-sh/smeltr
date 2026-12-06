@@ -150,13 +150,6 @@ pub struct Built {
     pub egress: Vec<Egress>,
 }
 
-impl Built {
-    /// The one lane both halves share.
-    pub fn lane(&self) -> &Arc<Lane> {
-        &self.transform.lanes[0]
-    }
-}
-
 pub struct TickDriver {
     plan: Option<Plan>,
     built: Option<Built>,
