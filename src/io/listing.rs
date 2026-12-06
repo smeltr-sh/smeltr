@@ -48,7 +48,7 @@ const CHANGES_AT_ONCE: usize = 16;
 const MAX_LAPSES: u32 = 5;
 
 /// The most keys [`ReadWhen::Unchanged`] waits on for a second listing, so a listing of many new objects costs a
-/// bounded amount of memory. A key over it is recorded by a later listing, once those waiting are read; while this
+/// bounded amount of memory. A key over it is recorded by a later listing, once those waiting are read. While that
 /// many keys keep changing, a key listed after them is not read.
 const UNCHANGED_WAITING: usize = 10_000;
 
@@ -406,7 +406,8 @@ impl Listing {
         if let Some(f) = state.in_flight.get_mut(key) {
             f.generation = generation;
             if f.until > now {
-                // Each listing that finds it the same while it is read keeps it ready, should the read lapse.
+                // A listing that finds the object still in flight keeps it waiting with its current entry, so a read
+                // that lapses is offered again on the next listing.
                 if self.read_when == ReadWhen::Unchanged && state.waiting.len() < UNCHANGED_WAITING {
                     state.waiting.insert(key.to_string(), (entry, generation));
                 }
