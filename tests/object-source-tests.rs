@@ -788,12 +788,7 @@ fn a_listed_object_is_read_and_its_progress_taken_once_committed() {
         "nothing committed yet"
     );
     commit(&mut source, &records);
-    // Kept by the delete, which runs on a thread of the source's own.
-    let progress = crate::harness::wait_for("progress once committed", WAIT, || {
-        source.keep_membership(Duration::ZERO).unwrap();
-        source.take_progress()
-    })
-    .unwrap();
+    let progress = source.take_progress().unwrap();
     let mut items: Vec<&str> = progress.added.iter().map(|e| e.item.as_str()).collect();
     items.sort();
     assert_eq!(items, ["in/a.log", "in/b.log"]);
