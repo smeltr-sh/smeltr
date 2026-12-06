@@ -285,196 +285,39 @@ fn build(
     ty: &DataType,
     values: &[Value],
 ) -> (crate::core::column::Column, Vec<usize>) {
-    use crate::core::column::{Column, StrBuilder, VarType};
-    use crate::format::bytes_text::BytesForm;
-    let n = values.len();
-    let mut refused = Vec::new();
-    let column = match ty {
-        DataType::Str | DataType::Bytes | DataType::Variant => {
-            let var = match ty {
-                DataType::Str => VarType::Str,
-                DataType::Bytes => VarType::Bytes,
-                _ => VarType::Variant,
-            };
-            let mut b = StrBuilder::new(pool, var, n);
-            let mut bytes = Vec::new();
-            for (row, v) in values.iter().enumerate() {
-                match (ty, v) {
-                    (_, Value::Null) => b.push_null(),
-                    (DataType::Bytes, Value::Bytes(x)) => b.push_grow(pool, x),
-                    // JSON has no bytes type, so bytes inside it are text in their one spelling, base64.
-                    (DataType::Bytes, Value::Str(t)) => {
-                        bytes.clear();
-                        match BytesForm::Base64.read(t.as_bytes(), &mut bytes) {
-                            true => b.push_grow(pool, &bytes),
-                            false => {
-                                refused.push(row);
-                                b.push_null();
-                            }
-                        }
-                    }
-                    (DataType::Bytes, _) => {
-                        refused.push(row);
-                        b.push_null();
-                    }
-                    (DataType::Str, v) => match text(v) {
-                        Some(t) => b.push_grow(pool, t.as_bytes()),
-                        None => {
-                            refused.push(row);
-                            b.push_null();
-                        }
-                    },
-                    (_, v) => {
-                        bytes.clear();
-                        put_variant(&mut bytes, v);
-                        b.push_grow(pool, &bytes);
-                    }
-                }
+    use crate::format::tag::Tag;
+    use crate::format::typed::{self, Cell};
+    use std::borrow::Cow;
+    // A scalar goes in as its tag. A container is encoded, every one into one buffer at its own range, and walked.
+    enum Held<'v> {
+        Tag(Option<Tag<'v>>),
+        Encoded(std::ops::Range<usize>),
+    }
+    let mut bytes = Vec::new();
+    let held: Vec<Held> = (values.iter())
+        .map(|v| match v {
+            Value::Null => Held::Tag(None),
+            Value::Bool(x) => Held::Tag(Some(Tag::Bool(*x))),
+            Value::Int(x) => Held::Tag(Some(Tag::I64(*x))),
+            Value::Float(x) => Held::Tag(Some(Tag::F64(*x))),
+            Value::Str(x) => Held::Tag(Some(Tag::Str(Cow::Borrowed(x)))),
+            Value::Bytes(x) => Held::Tag(Some(Tag::Bytes(Cow::Borrowed(x)))),
+            Value::Time(x) => Held::Tag(Some(Tag::DateTime(*x))),
+            Value::Duration(x) => Held::Tag(Some(Tag::Duration(*x))),
+            Value::Array(_) | Value::Json(_) => {
+                let start = bytes.len();
+                put_variant(&mut bytes, v);
+                Held::Encoded(start..bytes.len())
             }
-            b.finish()
-        }
-        DataType::Bool => {
-            let mut c = Column::alloc(pool, ty, n);
-            let b = c.bool_mut().expect("a bool column");
-            for (row, v) in values.iter().enumerate() {
-                match v {
-                    Value::Bool(x) => {
-                        crate::core::bits::set_row(b.values, row, *x);
-                    }
-                    Value::Null => b.validity.set_valid(row, false),
-                    _ => {
-                        refused.push(row);
-                        b.validity.set_valid(row, false);
-                    }
-                }
-            }
-            c
-        }
-        DataType::I64 | DataType::F64 | DataType::DateTime | DataType::Duration => {
-            let mut c = Column::alloc(pool, ty, n);
-            for (row, v) in values.iter().enumerate() {
-                let ok = match (ty, v) {
-                    (_, Value::Null) => false,
-                    (DataType::I64, Value::Int(x)) => {
-                        c.i64_mut().expect("an i64 column").values[row] = *x;
-                        true
-                    }
-                    (DataType::F64, Value::Float(x)) => {
-                        c.f64_mut().expect("an f64 column").values[row] = *x;
-                        true
-                    }
-                    (DataType::F64, Value::Int(x)) => {
-                        c.f64_mut().expect("an f64 column").values[row] = *x as f64;
-                        true
-                    }
-                    (DataType::DateTime, Value::Time(x)) => {
-                        c.datetime_mut().expect("a datetime column").values[row] = *x;
-                        true
-                    }
-                    // JSON has no time type, so a time inside it is text.
-                    (DataType::DateTime, Value::Str(t)) => match crate::ops::timeparse::parse_auto(t) {
-                        Some(x) => {
-                            c.datetime_mut().expect("a datetime column").values[row] = x;
-                            true
-                        }
-                        None => {
-                            refused.push(row);
-                            false
-                        }
-                    },
-                    // JSON has no duration type, so a duration inside it is its microseconds, as smeltr writes one.
-                    (DataType::Duration, Value::Duration(x) | Value::Int(x)) => {
-                        c.duration_mut().expect("a duration column").values[row] = *x;
-                        true
-                    }
-                    _ => {
-                        refused.push(row);
-                        false
-                    }
-                };
-                if !ok {
-                    c.validity_mut()
-                        .expect("a fixed column has validity")
-                        .set_valid(row, false);
-                }
-            }
-            c
-        }
-        DataType::Array(element) => {
-            let mut offsets = pool.take((n + 1) * 4);
-            let mut validity = crate::core::column::Validity::alloc(pool, n);
-            let mut items = Vec::new();
-            let mut owner = Vec::new();
-            {
-                let offsets = offsets.as_mut_slice::<u32>();
-                offsets[0] = 0;
-                for (row, v) in values.iter().enumerate() {
-                    match as_items(v) {
-                        Some(list) => {
-                            owner.extend(std::iter::repeat_n(row, list.len()));
-                            items.extend(list);
-                        }
-                        None => {
-                            if !matches!(v, Value::Null) {
-                                refused.push(row);
-                            }
-                            validity.set_valid(row, false);
-                        }
-                    }
-                    offsets[row + 1] = items.len() as u32;
-                }
-            }
-            let (child, bad) = build(pool, element, &items);
-            for item in bad {
-                let row = owner[item];
-                if validity.is_valid(row) {
-                    validity.set_valid(row, false);
-                    refused.push(row);
-                }
-            }
-            Column::list_from_parts(offsets, child, validity, n)
-        }
-        DataType::Struct(members, open) => {
-            let objects: Vec<Option<Encoded>> = values
-                .iter()
-                .enumerate()
-                .map(|(row, v)| match v {
-                    Value::Json(o) if variant::is_object(o.get()) => Some(o.get()),
-                    Value::Null => None,
-                    _ => {
-                        refused.push(row);
-                        None
-                    }
-                })
-                .collect();
-            let mut columns = Vec::with_capacity(members.len());
-            for (name, member) in members {
-                let field: Vec<Value> = objects
-                    .iter()
-                    .map(|o| {
-                        o.and_then(|o| variant::member(o, name))
-                            .map_or(Value::Null, from_variant)
-                    })
-                    .collect();
-                let (c, bad) = build(pool, member, &field);
-                refused.extend(bad);
-                columns.push((name.clone(), c));
-            }
-            // An open object keeps the members it does not declare, as the language's does.
-            let unclaimed = open.then(|| {
-                let declared = |key: &str| members.iter().any(|(m, _)| m == key);
-                let rest: Vec<Value> = (objects.iter())
-                    .map(|o| o.map_or(Value::Null, |o| rest_of(o, declared)))
-                    .collect();
-                build(pool, &DataType::Variant, &rest).0
-            });
-            refused.sort_unstable();
-            refused.dedup();
-            Column::struct_with_unclaimed_fields(columns, unclaimed, n)
-        }
-        other => unreachable!("`column` refuses a {} before building", other.spell()),
-    };
-    (column, refused)
+        })
+        .collect();
+    let cells = held.iter().map(|h| match h {
+        Held::Tag(tag) => tag.as_ref().map(Cell::Tag),
+        Held::Encoded(at) => Some(Cell::Variant(Encoded::check(&bytes[at.clone()]))),
+    });
+    let now = crate::core::time::DateTime::now().as_micros();
+    let (column, failed) = typed::build(cells, values.len(), ty, now, pool);
+    (column, failed.into_iter().map(|(row, _)| row).collect())
 }
 
 /// The members of `object`, an object in `core::variant`'s encoding, whose key `claimed` does not take, as an object
@@ -529,18 +372,6 @@ pub(crate) fn rest(value: &Value, claimed: impl Fn(&str) -> bool) -> Result<Valu
         Value::Null => Ok(Value::Null),
         Value::Json(o) if variant::is_object(o.get()) => Ok(rest_of(o.get(), claimed)),
         _ => Err(value),
-    }
-}
-
-/// The elements of an array value: a database array's, or a JSON array's.
-fn as_items(v: &Value) -> Option<Vec<Value>> {
-    match v {
-        Value::Array(items) => Some(items.clone()),
-        Value::Json(json) => match variant::read(json.get()) {
-            variant::Value::Array(items) => Some(items.map(from_variant).collect()),
-            _ => None,
-        },
-        _ => None,
     }
 }
 
@@ -706,23 +537,6 @@ fn stored_json(json: Encoded, out: &mut Vec<u8>) {
     }
 }
 
-/// `v` as text, for a `str` field: text, or a number or truth spelled out.
-fn text(v: &Value) -> Option<String> {
-    match v {
-        Value::Str(s) => Some(s.clone()),
-        Value::Int(x) => Some(x.to_string()),
-        Value::Float(x) => Some(x.to_string()),
-        Value::Bool(x) => Some(x.to_string()),
-        Value::Json(json) => match variant::read(json.get()) {
-            variant::Value::Str(s) => Some(s.to_string()),
-            variant::Value::I64(x) => Some(x.to_string()),
-            variant::Value::F64(x) => Some(x.to_string()),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
 /// `v` as the source spelled it, for a failed value's note.
 pub(crate) fn spell(v: &Value) -> String {
     match v {
@@ -843,6 +657,42 @@ mod tests {
         let text = serde_json::to_string(&values[0]).unwrap();
         assert_eq!(text, r#"{"bytes":"3q0="}"#);
         assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), values[0]);
+    }
+
+    /// A source's values convert into a declared type as a parser's do: a float rounds to an integer, text that reads
+    /// as a number is a number, text that reads as true or false is a bool, and a value that reads as none of these is
+    /// refused.
+    #[test]
+    fn a_value_converts_to_its_declared_type_as_a_parser_s_does() {
+        let mut pool = crate::core::buffer::BufferPool::new();
+        let ints = [
+            Value::Float(5.0),
+            Value::Str("6".into()),
+            Value::Int(7),
+            Value::Str("x".into()),
+            Value::Float(1.9),
+        ];
+        let (c, refused) = column(&mut pool, &DataType::I64, &ints).unwrap();
+        let i = c.i64().unwrap();
+        assert_eq!([i.values[0], i.values[1], i.values[2], i.values[4]], [5, 6, 7, 2]);
+        assert_eq!(refused, [3]);
+        c.reclaim(&mut pool);
+        let bools = [
+            Value::Str("true".into()),
+            Value::Bool(false),
+            Value::Str("maybe".into()),
+        ];
+        let (c, refused) = column(&mut pool, &DataType::Bool, &bools).unwrap();
+        let b = c.bool().unwrap();
+        assert_eq!(
+            (
+                crate::core::bits::get_row(b.values, 0),
+                crate::core::bits::get_row(b.values, 1)
+            ),
+            (true, false)
+        );
+        assert_eq!(refused, [2]);
+        c.reclaim(&mut pool);
     }
 
     /// `text` in `core::variant`'s encoding.

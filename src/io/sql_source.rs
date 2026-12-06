@@ -1705,6 +1705,10 @@ mod tests {
         let driver = Scripted::default();
         driver.answer(COLUMNS, vec![vec![Value::Int(1), json(serde_json::json!({"a": 1}))]]);
         let mut s = source(&driver, by_id(), 100);
+        s.config.fields = Arc::from(vec![
+            ("id".to_string(), DataType::I64),
+            ("name".to_string(), DataType::I64),
+        ]);
         let records = poll(&mut s, 10);
         let chunk = &records[0].chunk;
         assert!(!chunk.column(1).is_valid(0));

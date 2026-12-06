@@ -399,7 +399,7 @@ pub(crate) fn defaulted(arrow: &ArrowSchema, schema: &StructType) -> Vec<Default
 }
 
 /// `field`'s default, where it is a literal of its primitive type (`default::value`).
-fn default_of(field: &StructField) -> Option<(Kind, ArrayRef)> {
+pub(crate) fn default_of(field: &StructField) -> Option<(Kind, ArrayRef)> {
     let sql = field.metadata.get(CURRENT_DEFAULT)?.as_str()?;
     let Type::Primitive(p) = &field.data_type else {
         return None;

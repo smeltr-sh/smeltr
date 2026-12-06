@@ -809,11 +809,7 @@ fn a_listed_object_is_read_and_its_progress_taken_once_committed() {
     let mut lines = raw(&records);
     lines.sort();
     assert_eq!(lines, ["one", "three", "two"]);
-    assert_eq!(
-        source.take_progress().map(|p| p.added),
-        Some(Vec::new()),
-        "nothing committed yet"
-    );
+    assert_eq!(source.take_progress(), None, "nothing committed yet");
     commit(&mut source, &records);
     let progress = source.take_progress().unwrap();
     let mut items: Vec<&str> = progress.added.iter().map(|e| e.item.as_str()).collect();
