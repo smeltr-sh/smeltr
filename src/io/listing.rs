@@ -67,8 +67,6 @@ pub struct Listing {
     /// under way.
     steady: bool,
     state: Mutex<State>,
-    /// The pages of the listing under way, or `None` when none is.
-    pages: Mutex<Option<BoxStream<'static, object_store::Result<ObjectMeta>>>>,
     /// Wakes a receive waiting for the next listing when the source closes.
     stopped: Condvar,
 }
@@ -92,6 +90,8 @@ struct State {
     /// For a listing read [`Listing::when_steady`], what each key held at the last listing that found it new or
     /// changed, and that listing's number.
     unsteady: HashMap<String, (String, u64)>,
+    /// The pages of the listing under way, or `None` when none is.
+    pages: Option<BoxStream<'static, object_store::Result<ObjectMeta>>>,
     /// The number of the last listing started.
     generation: u64,
     last_listing: Option<Instant>,
@@ -220,7 +220,6 @@ impl Listing {
             page_timeout: PAGE_TIMEOUT,
             steady: false,
             state: Mutex::default(),
-            pages: Mutex::default(),
             stopped: Condvar::new(),
         })
     }
@@ -314,26 +313,27 @@ impl Listing {
     /// listing that starts from [`ListStart::New`] walks to the end. Answers whether the listing goes on; only one that
     /// completes says what is gone. One the source's closing stops fails.
     fn pull(&self, max: usize) -> Result<bool, IoError> {
-        let mut walk = self.pages.lock();
-        let pages = walk.get_or_insert_with(|| {
+        let (mut pages, generation) = {
             let mut state = self.state();
-            state.generation += 1;
-            state.last_listing = Some(Instant::now());
-            state.found.clear();
-            state.empty.clear();
-            self.store.list(self.listed_under.as_ref())
-        });
-        let generation = self.state().generation;
+            let pages = state.pages.take().unwrap_or_else(|| {
+                state.generation += 1;
+                state.last_listing = Some(Instant::now());
+                state.found.clear();
+                state.empty.clear();
+                self.store.list(self.listed_under.as_ref())
+            });
+            (pages, state.generation)
+        };
+        let enough = || {
+            let state = self.state();
+            state.found.len() >= max && (state.started || self.start == ListStart::Everything)
+        };
         let walked = self.runtime.block_on(async {
             loop {
-                let (stopping, found, started) = {
-                    let state = self.state();
-                    (state.stopping, state.found.len(), state.started)
-                };
-                if stopping {
+                if self.state().stopping {
                     return Err("the source is closing".to_string());
                 }
-                if found >= max && (started || self.start == ListStart::Everything) {
+                if enough() {
                     return Ok(true);
                 }
                 match tokio::time::timeout(self.page_timeout, pages.next()).await {
@@ -344,17 +344,15 @@ impl Listing {
                 }
             }
         });
-        if walked != Ok(true) {
-            *walk = None;
-        }
-        drop(walk);
         let more = walked.map_err(|why| {
             // Only part of the bucket. Left to read, a start from new would read what its first listing that
             // completes takes as already there.
             self.state().found.clear();
             IoError::transient(format!("bucket {}: listing: {why}", self.bucket))
         })?;
-        if !more {
+        if more {
+            self.state().pages = Some(pages);
+        } else {
             self.completed(generation);
         }
         let empty = std::mem::take(&mut self.state().empty);
@@ -560,17 +558,18 @@ impl Queue for Listing {
         if !offered.is_empty() {
             return Ok(offered);
         }
-        if self.pages.lock().is_none() {
-            let state = self.state();
-            let due = state.last_listing.map(|at| at + self.poll_interval);
-            let now = Instant::now();
-            if let Some(due) = due.filter(|due| *due > now) {
-                let _ = self
-                    .stopped
-                    .wait_timeout_while(state, wait.min(due - now), |s| !s.stopping);
-                return Ok(Vec::new());
-            }
+        let state = self.state();
+        let due = state.last_listing.map(|at| at + self.poll_interval);
+        let now = Instant::now();
+        if state.pages.is_none()
+            && let Some(due) = due.filter(|due| *due > now)
+        {
+            let _ = self
+                .stopped
+                .wait_timeout_while(state, wait.min(due - now), |s| !s.stopping);
+            return Ok(Vec::new());
         }
+        drop(state);
         loop {
             let more = self.pull(max)?;
             let offered = self.offer(max, visibility);
@@ -992,7 +991,7 @@ mod tests {
             assert!(listing.state().found.is_empty(), "nothing found beyond what was read");
             let ended = read.len() + handles.len() == keys.len();
             assert_eq!(
-                listing.pages.lock().is_none(),
+                listing.state().pages.is_none(),
                 ended,
                 "only the last receive walks to the end"
             );
