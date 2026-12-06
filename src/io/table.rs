@@ -153,7 +153,7 @@ pub(crate) fn column_at(
         }
         if names[k - 1] == OTHER_KEYS {
             let key = crate::io::parquet::other_key(column.as_string::<i32>().value(at), name);
-            return Ok(key.map(|key| (key, 0)));
+            return Ok(key.filter(|_| k + 1 == names.len()).map(|key| (key, 0)));
         }
         let Some(parent) = column.as_struct_opt() else {
             return Err(format!(

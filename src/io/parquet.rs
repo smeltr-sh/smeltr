@@ -2470,6 +2470,7 @@ mod tests {
         let j = file.column(1).as_struct().column(1).as_string::<i32>().value(0);
         assert_eq!(read(&["o", "j"]).as_deref(), Some(j));
         assert_eq!(read(&["o", "q"]), None, "a key the row does not hold");
+        assert_eq!(read(&["o", "j", "sub"]), None, "a path below a key");
     }
 
     /// Under `each`, an open struct no key has reached writes nothing; a record of nothing else refuses its rows.
