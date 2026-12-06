@@ -4732,6 +4732,9 @@ test('A10: an S3 destination writes unmodified source bytes, which an S3 source 
   await dialog.getByRole('button', { name: 'S3 listing', exact: true }).click();
   await dialog.getByRole('textbox', { name: /^id/ }).fill('replay');
   await dialog.getByRole('textbox', { name: /^bucket/ }).fill('archive-zone');
+  // An object's framing has a default that is nearly always right, so it waits under Advanced.
+  await expect(dialog.getByRole('combobox', { name: /^framing/ })).toHaveCount(0);
+  await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
   await dialog.getByRole('combobox', { name: /^framing/ }).selectOption('escapedLines');
   await dialog.screenshot({ path: test.info().outputPath('source-escaped-lines.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
@@ -4746,6 +4749,10 @@ test('A10: an S3 destination writes unmodified source bytes, which an S3 source 
   expect(saved.config.sources).toMatchObject([
     { id: 'replay', type: 's3List', framing: 'escapedLines' },
   ]);
+  // A framing set off its default opens the fold that holds it.
+  await admin.reload();
+  await admin.getByRole('button', { name: /^replay\b/ }).click();
+  await expect(admin.getByRole('combobox', { name: /^framing/ })).toHaveValue('escapedLines');
 });
 
 // A10, sources and destinations from a form.
