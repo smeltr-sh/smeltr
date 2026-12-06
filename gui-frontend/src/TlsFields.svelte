@@ -21,6 +21,7 @@
     type TlsDto,
     shownFingerprint,
   } from './api';
+  import { tlsSet } from './http';
   import { expiry } from './time';
 
   let {
@@ -67,61 +68,64 @@
   }
 </script>
 
-<CertificatePicker
-  bind:value={value.certificate}
-  label={serves ? 'server certificate' : 'client certificate'}
-  usableAs={serves ? 'server' : 'client'}
-  field="certificate"
-  optional
-  warning={serves && value.certificate === undefined
-    ? 'With none, traffic is received unencrypted. Strongly recommended to choose a certificate.'
-    : null}
->
-  {#snippet help()}
-    {#if serves}
-      The certificate this receiver serves TLS with, chosen from the list on
-      <a href="#/admin/certificates">Admin &rarr; Certificates</a>. Workers serve its newest
-      version.
-    {:else}
-      The certificate this worker presents to the {farEnd}, chosen from the list on
-      <a href="#/admin/certificates">Admin &rarr; Certificates</a>. Needed only when the {farEnd} requires
-      a client certificate. Workers use its newest version.
-    {/if}
-  {/snippet}
-</CertificatePicker>
+{#snippet certificates()}
+  <CertificatePicker
+    bind:value={value.certificate}
+    label={serves ? 'server certificate' : 'client certificate'}
+    usableAs={serves ? 'server' : 'client'}
+    field="certificate"
+    optional
+    warning={serves && value.certificate === undefined
+      ? 'With none, traffic is received unencrypted. Strongly recommended to choose a certificate.'
+      : null}
+  >
+    {#snippet help()}
+      {#if serves}
+        The certificate this receiver serves TLS with, chosen from the list on
+        <a href="#/admin/certificates">Admin &rarr; Certificates</a>. Workers serve its newest
+        version.
+      {:else}
+        The certificate this worker presents to the {farEnd}, chosen from the list on
+        <a href="#/admin/certificates">Admin &rarr; Certificates</a>. Needed only when the {farEnd} requires
+        a client certificate. Workers use its newest version.
+      {/if}
+    {/snippet}
+  </CertificatePicker>
 
-<Field optional field="trustedAuthorities" label="trusted authorities">
-  {#snippet help()}
-    {#if serves}
-      Trusted authorities a sender's certificate must chain to. With any, every sender must present
-      a certificate. PEM, one or more certificates.
-    {:else}
-      Trusted authorities the {farEnd}'s certificate may chain to, beside the public roots unless
-      trust public roots is off. Needed only when the
-      {farEnd}'s certificate comes from your organization's authority rather than a public one. PEM,
-      one or more certificates.
-    {/if}
-  {/snippet}
-  <textarea
-    rows="4"
-    spellcheck="false"
-    value={value.trustedAuthorities ?? ''}
-    oninput={(e) => (value.trustedAuthorities = optional(e.currentTarget.value))}></textarea>
-</Field>
-{#if readBack && 'error' in readBack}
-  <div class="read-back bad"><InlineError message={readBack.error} /></div>
-{:else if readBack}
-  {#each readBack.certificates as cert, i (cert.fingerprint + i)}
-    <p class="read-back">
-      <span class="subject">{cert.subject}</span>
-      <span class="sep">&middot;</span>
-      <span>{expiry(cert.notAfterMillis)}</span>
-      <span class="sep">&middot;</span>
-      <span class="mono">{shownFingerprint(cert.fingerprint).slice(0, 19)}&hellip;</span>
-    </p>
-  {/each}
-{/if}
+  <Field optional field="trustedAuthorities" label="trusted authorities">
+    {#snippet help()}
+      {#if serves}
+        Trusted authorities a sender's certificate must chain to. With any, every sender must
+        present a certificate. PEM, one or more certificates.
+      {:else}
+        Trusted authorities the {farEnd}'s certificate may chain to, beside the public roots unless
+        trust public roots is off. Needed only when the
+        {farEnd}'s certificate comes from your organization's authority rather than a public one.
+        PEM, one or more certificates.
+      {/if}
+    {/snippet}
+    <textarea
+      rows="4"
+      spellcheck="false"
+      value={value.trustedAuthorities ?? ''}
+      oninput={(e) => (value.trustedAuthorities = optional(e.currentTarget.value))}></textarea>
+  </Field>
+  {#if readBack && 'error' in readBack}
+    <div class="read-back bad"><InlineError message={readBack.error} /></div>
+  {:else if readBack}
+    {#each readBack.certificates as cert, i (cert.fingerprint + i)}
+      <p class="read-back">
+        <span class="subject">{cert.subject}</span>
+        <span class="sep">&middot;</span>
+        <span>{expiry(cert.notAfterMillis)}</span>
+        <span class="sep">&middot;</span>
+        <span class="mono">{shownFingerprint(cert.fingerprint).slice(0, 19)}&hellip;</span>
+      </p>
+    {/each}
+  {/if}
+{/snippet}
 {#if serves}
+  {@render certificates()}
   <Field optional field="senderFingerprints" label="sender fingerprints">
     {#snippet help()}
       Senders admitted by their own certificate's fingerprint, whoever issued it, as
@@ -147,7 +151,8 @@
     />
   </Field>
 {:else}
-  <Advanced label="Advanced TLS" modified={value.trustPublic === false}>
+  <Advanced label="Advanced TLS" modified={tlsSet(value)}>
+    {@render certificates()}
     <Field field="trustPublic" label="trust public roots">
       {#snippet help()}
         Whether this worker also trusts the public roots: Mozilla's and its host's own. Off, only
