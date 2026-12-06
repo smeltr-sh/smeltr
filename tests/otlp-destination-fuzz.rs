@@ -1228,7 +1228,7 @@ fn live_a_collector_passes_on_what_the_fuzzed_destination_sends() {
         let (from, to) = (free_loopback(), free_loopback());
         let (mut first, mut second) = (receiver(from, signal), receiver(to, signal));
         let (mut given, mut given_documents) = (Vec::new(), Vec::new());
-        for _ in 0..1 + g.rng.below(4) {
+        for _ in 0..1 + g.rng.below(16) {
             let export = random_export(&mut g, signal);
             let body = pb_export(&mut g, &export);
             let (status, records) = exchange(&mut first, from, signal, body);
@@ -1296,9 +1296,9 @@ fn live_a_collector_passes_on_what_the_fuzzed_destination_sends() {
         let mut poll = |arrived: &mut Vec<Vec<u8>>| {
             let batch = fake::poll(second.as_mut(), 10_000, 1 << 26, Duration::from_millis(20)).unwrap();
             commit(&mut second, &batch);
-            if !batch.is_empty() {
-                requests += 1;
-            }
+            // Each record a receiver hands is one request's payload.
+            requests += batch.len();
+            let batch = crate::harness::receiver::decoded(&SourceMeta::otlp(signal), &batch);
             arrived.extend(documents(signal, &batch));
         };
         while !delivered.is_finished() {
