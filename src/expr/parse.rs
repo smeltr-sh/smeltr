@@ -254,7 +254,7 @@ fn shift_expr_spans(e: &mut Expr, offset: usize) {
 
 /// Parse one expression; the whole input must be consumed.
 pub(crate) fn parse_expr(src: &str) -> Result<Expr, ParseError> {
-    parse_expr_within(src, Depth::default())
+    parse_expr_within(src, Depth::default()).map(|(e, _)| e)
 }
 
 /// `parse_expr`, with the text's [`Shape`].
@@ -265,20 +265,21 @@ pub(crate) fn parse_expr_shaped(src: &str) -> Result<(Expr, Shape), ParseError> 
     Ok((e, p.shape))
 }
 
-/// What a template hole costs of the `MAX_DEPTH` budget. A hole is parsed by a lexer and parser of its own, whose
+/// What a template hole costs of `MAX_DEPTH`. A hole is parsed by a lexer and parser of its own, whose
 /// frames are many times an expression's: a hole per level overflows the stack at the depth a parenthesis per level
 /// fits in. Sixteen holds a hole to the stack a parenthesis would take, and leaves templates eight deep.
 const HOLE_DEPTH: u32 = 16;
 
 /// `parse_expr` for a fragment already `depth` levels into another expression: a template hole. The hole's tree
 /// hangs off the template's, so its nesting counts against the same `MAX_DEPTH`; a parser starting at 0 would let
-/// templates nested in templates grow the tree, and the stack under it, without bound.
-fn parse_expr_within(src: &str, depth: Depth) -> Result<Expr, ParseError> {
+/// templates nested in templates grow the tree, and the stack that walks it, without bound. Also returns how deep the
+/// fragment's deepest node stands, so a fold after the template counts it.
+fn parse_expr_within(src: &str, depth: Depth) -> Result<(Expr, Depth), ParseError> {
     let mut p = Parser::new(src)?;
     p.depth = depth;
     let e = p.expr_bp(0)?;
     p.expect_eof()?;
-    Ok(e)
+    Ok((e, p.reached))
 }
 
 /// Parse one type as a declaration spells it (`DataType::spell`); the whole input must be consumed.
@@ -498,7 +499,7 @@ impl<'s> Parser<'s> {
         // The pieces fold into a left-nested `+` chain, one level per piece.
         // The first piece stands under every `+` of the chain, and each piece after it under one fewer.
         let mut chain = u32::try_from(parts.len()).unwrap_or(u32::MAX);
-        self.fits(chain)?;
+        self.reached = self.reached.max(self.fits(chain)?);
 
         let mut acc: Option<Expr> = None;
         for part in parts {
@@ -506,10 +507,12 @@ impl<'s> Parser<'s> {
             let piece = match part {
                 TemplatePart::Lit(text) => Expr::new(sp, ExprKind::Literal(Value::Str(text))),
                 TemplatePart::Hole { src, offset } => {
-                    let mut e = parse_expr_within(&src, self.fits(chain + HOLE_DEPTH)?).map_err(|mut e| {
-                        e.span = shift_span(e.span, offset);
-                        e
-                    })?;
+                    let (mut e, reached) =
+                        parse_expr_within(&src, self.fits(chain + HOLE_DEPTH)?).map_err(|mut e| {
+                            e.span = shift_span(e.span, offset);
+                            e
+                        })?;
+                    self.reached = self.reached.max(reached);
                     shift_expr_spans(&mut e, offset);
                     Expr::new(
                         e.span,
@@ -3000,6 +3003,7 @@ mod tests {
         let wraps = |n: usize, wraps: usize| format!("{}x{}{}", "(".repeat(n), ")".repeat(n), "[0]".repeat(wraps));
         let nested =
             |n: usize, folds: usize| (0..n).fold("1".to_string(), |e, _| format!("1{} + ({e})", " + 1".repeat(folds)));
+        let hole = |n: usize, folds: usize| format!("`${{{}1}}`{}", "- ".repeat(n), " + 1".repeat(folds));
         for (src, fits) in [
             (unary(60, 60), true),
             (unary(70, 70), false),
@@ -3011,6 +3015,9 @@ mod tests {
             // The last operand of a chain stands directly under the chain's top node, so its depth adds nothing to the
             // folds' count.
             (nested(30, 60), true),
+            // A hole counts for its nodes and `HOLE_DEPTH` more.
+            (hole(40, 60), true),
+            (hole(60, 60), false),
         ] {
             assert_eq!(parse_expr(&src).is_ok(), fits, "{src}");
         }
