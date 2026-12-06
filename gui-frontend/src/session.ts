@@ -228,12 +228,19 @@ export async function changePassword(
   return true;
 }
 
+/** The shortest time between two reports of activity to the leader. It is
+ * below the leader's shortest idle timeout (`MIN_LIFETIME`), so a person
+ * working always holds a session open. */
+const REPORT_EVERY_MS = 60_000;
+let reportedAt = -Infinity;
+
 /** The idle clock restarts when somebody does something, so the leader is
  * told -- after an interaction, never on a timer. A tab left open is not a
  * person working, and a heartbeat would make it look like one. */
 export async function reportActivity(): Promise<void> {
   const token = csrf();
-  if (token === null) return;
+  if (token === null || Date.now() - reportedAt < REPORT_EVERY_MS) return;
+  reportedAt = Date.now();
   try {
     const res = await fetch('/api/auth/session/activity', {
       method: 'POST',

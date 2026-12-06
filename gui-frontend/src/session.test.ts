@@ -7,6 +7,7 @@ import {
   leaderAnswered,
   load,
   oidcOffered,
+  reportActivity,
   retryAfter,
   session,
   signIn,
@@ -196,6 +197,30 @@ describe('what every API call carries', () => {
     const reads = fetched.mock.calls.filter(([input]) => String(input) === '/api/auth/session');
     expect(reads).toHaveLength(1);
     expect(session().authenticated).toBe(true);
+  });
+});
+
+describe('telling the leader somebody is working', () => {
+  /// Typing a long expression is many keypresses, and one report a minute is
+  /// as often as the leader needs one.
+  it('sends at most one report a minute', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async () => answer(SIGNED_IN));
+      await signIn('morgan', 'a password');
+      const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => answer({}));
+      const reports = () => fetch.mock.calls.filter(([url]) => url === '/api/auth/session/activity').length;
+      for (let key = 0; key < 200; key++) await reportActivity();
+      expect(reports()).toBe(1);
+      vi.advanceTimersByTime(59_999);
+      await reportActivity();
+      expect(reports()).toBe(1);
+      vi.advanceTimersByTime(1);
+      await reportActivity();
+      expect(reports()).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

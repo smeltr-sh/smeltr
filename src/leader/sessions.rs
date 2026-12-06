@@ -31,10 +31,10 @@ const DEFAULT_ABSOLUTE: Duration = Duration::from_secs(12 * 60 * 60);
 
 /// The shortest either deadline may be set to.
 ///
-/// Above [`ACTIVITY_GRANULARITY`] rather than equal to it: an idle deadline of exactly one granularity can never
-/// be pushed back, because the first report that would move it arrives at the instant expiry is checked, and
-/// expiry is checked first. A setting that cannot be extended by working is not an idle timeout, it is a session
-/// length -- so the floor is the smallest value activity can actually hold open.
+/// It is above the GUI's report interval, once a minute (`gui-frontend/src/session.ts`), not equal to it: an idle
+/// deadline of exactly one interval can never be pushed back, because the first report that would move it arrives at
+/// the instant expiry is checked, and expiry is checked first. A setting that cannot be extended by working is not an
+/// idle timeout, it is a session length -- so the floor is the smallest value activity can actually hold open.
 pub const MIN_LIFETIME: Duration = Duration::from_secs(120);
 
 /// The longest a session may live. "Never expires" is not a session, so there is a ceiling rather than an option
@@ -137,14 +137,6 @@ impl Lifetimes {
             .map_err(|e| e.to_string())
     }
 }
-
-/// The most often an activity report moves the idle deadline. The GUI sends one per interaction; this is what
-/// stops a person holding a key down from spending a request per keystroke.
-const ACTIVITY_GRANULARITY: Duration = Duration::from_secs(60);
-
-// The floor has to stay above the granularity, and the two are declared apart, so the relationship is asserted
-// where changing either one would break it rather than left to be noticed.
-const _: () = assert!(MIN_LIFETIME.as_secs() > ACTIVITY_GRANULARITY.as_secs());
 
 /// Sessions one account may hold at once. A person has a laptop, a phone and a spare tab; the sixth sign-in ends
 /// the oldest, which is theirs to notice rather than an attacker's to exploit.
@@ -317,8 +309,7 @@ impl Sessions {
         }
     }
 
-    /// Move the idle deadline, at most once per [`ACTIVITY_GRANULARITY`]. Absolute expiry is untouched, so this
-    /// can never extend a session past it.
+    /// Move the idle deadline. Absolute expiry is untouched, so this can never extend a session past it.
     ///
     /// Answers whether the session is still live, so a caller need not resolve it first.
     pub fn touch(&self, token: &str, now: Instant) -> bool {
@@ -332,9 +323,7 @@ impl Sessions {
             held.entries.remove(&digest);
             return false;
         }
-        if now.duration_since(entry.last_activity) >= ACTIVITY_GRANULARITY {
-            entry.last_activity = now;
-        }
+        entry.last_activity = now;
         true
     }
 
@@ -562,6 +551,17 @@ mod tests {
         let later = now + Duration::from_secs(20 * 60);
         assert!(s.touch(&token, later));
         assert!(s.resolve(&token, later + DEFAULT_IDLE - Duration::from_secs(1)).is_ok());
+    }
+
+    /// Every report counts, however soon after the last: the GUI decides how often to send one.
+    #[test]
+    fn every_report_moves_the_idle_deadline() {
+        let s = Sessions::default();
+        let now = Instant::now();
+        let token = issued(&s, "u_1", now);
+        let soon = now + Duration::from_secs(1);
+        assert!(s.touch(&token, soon));
+        assert!(s.resolve(&token, soon + DEFAULT_IDLE - Duration::from_millis(1)).is_ok());
     }
 
     /// The one that always wins. A session somebody is using all day still ends.
@@ -816,9 +816,8 @@ mod lifetime_tests {
 mod floor_tests {
     use super::*;
 
-    /// The shortest idle timeout an operator may choose has to be one that working can hold open. At exactly one
-    /// granularity it cannot be: the report that would move the deadline arrives at the instant expiry is
-    /// checked, and expiry is checked first, so a session doing something every second still dies at the minute.
+    /// The shortest idle timeout an operator may choose has to be one that working can hold open, with the GUI
+    /// reporting once a minute.
     #[test]
     fn a_session_at_the_shortest_idle_timeout_can_be_held_open() {
         let s = Sessions::default();
@@ -827,10 +826,10 @@ mod floor_tests {
         let start = Instant::now();
         let token = s.issue("u_1", 1, false, start).unwrap().token;
 
-        // Somebody working: a report every granularity, which is as often as one is counted.
+        // Somebody working: a report a minute, which is as often as the GUI sends one.
         let mut now = start;
         for _ in 0..5 {
-            now += ACTIVITY_GRANULARITY;
+            now += Duration::from_secs(60);
             assert!(s.touch(&token, now), "the session died while it was being used");
         }
         assert!(s.resolve(&token, now).is_ok(), "activity did not hold it open");
