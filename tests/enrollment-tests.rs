@@ -962,7 +962,7 @@ fn an_enrollment_code_naming_the_platforms_roots_puts_aside_a_kept_private_autho
     std::fs::remove_file(state_dir.join("credential.token")).unwrap();
     let system_code = smeltr::enrollment_code::EnrollmentCode {
         authority: smeltr::enrollment_code::Authority::System,
-        secret: "b".repeat(64),
+        secret: smeltr::leader::secrets::Secret::from("b".repeat(64)),
     }
     .to_string();
     let worker = spawn_worker(&base, &system_code, &state_dir);
