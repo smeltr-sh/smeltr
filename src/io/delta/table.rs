@@ -295,8 +295,8 @@ struct DeltaCommitter {
     txn_version: i64,
     /// Lost commits, by their transactions' versions.
     lost: Lost<i64>,
-    /// Why the files this destination writes do not fit the table as last read. Each commit reads the log again
-    /// until they do.
+    /// Why the files this destination writes do not fit the table as last read: every commit is refused as `Unfit`
+    /// until the table is reopened.
     unfit: Option<String>,
 }
 
