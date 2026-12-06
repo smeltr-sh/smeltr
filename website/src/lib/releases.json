@@ -266,6 +266,10 @@
             "prs": [1351]
           },
           {
+            "text": "Errors and warnings name a setting by its label on the form, shown as code, such as `move prefix` rather than `movePrefix`.",
+            "prs": [1355]
+          },
+          {
             "text": "The release extras include the Windows binary's SBOM and CVE report.",
             "prs": [983]
           },

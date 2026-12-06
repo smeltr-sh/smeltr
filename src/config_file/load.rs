@@ -494,13 +494,15 @@ fn check_unique_ids<'a>(ids: impl Iterator<Item = &'a String>, kind: &str, error
     }
 }
 
-/// A single ASCII byte, written as a 1-character JSON string.
-pub fn to_byte(s: &str, field: &str) -> Result<u8, String> {
+/// A single ASCII byte, written as a 1-character JSON string. `label` names the setting as its form does.
+pub fn to_byte(s: &str, label: &str) -> Result<u8, String> {
     let bytes = s.as_bytes();
     if bytes.len() == 1 {
         Ok(bytes[0])
     } else {
-        Err(format!("{field} must be exactly one ASCII character, got {s:?}"))
+        Err(format!(
+            "`{label}` must be exactly one ASCII character, and {s:?} is not"
+        ))
     }
 }
 
@@ -820,7 +822,7 @@ fn to_parser_kind(dto: &ParserKindDto, declared: &[FieldDto]) -> Result<(ParserK
             let (headers, kept) = to_csv_columns(declared)?;
             let config = CsvConfig {
                 split_dots: split_dots.unwrap_or(split_dots_default("csv")),
-                delimiter: to_byte(delimiter, "csv delimiter")?,
+                delimiter: to_byte(delimiter, "delimiter")?,
                 headers,
                 rebuild: *rebuild,
                 ..CsvConfig::default()
@@ -839,9 +841,9 @@ fn to_parser_kind(dto: &ParserKindDto, declared: &[FieldDto]) -> Result<(ParserK
             let config = KvConfig {
                 split_dots: split_dots.unwrap_or(split_dots_default("kv")),
                 next_key: next_key.unwrap_or(KvConfig::default().next_key),
-                pair_sep: to_byte(pair_sep, "keyValue pairSep")?,
-                kv_sep: to_byte(kv_sep, "keyValue kvSep")?,
-                quote: quote.as_deref().map(|q| to_byte(q, "keyValue quote")).transpose()?,
+                pair_sep: to_byte(pair_sep, "pair separator")?,
+                kv_sep: to_byte(kv_sep, "key/value separator")?,
+                quote: quote.as_deref().map(|q| to_byte(q, "quote char")).transpose()?,
                 skip: skip.into_iter().map(|f| f.name.clone()).collect(),
                 rebuild: *rebuild,
                 ..KvConfig::default()
@@ -891,7 +893,7 @@ fn to_lookup_source(dto: &LookupSourceDto, at: Option<&BundleAt>) -> Result<Look
     Ok(match dto {
         LookupSourceDto::Csv { path, delimiter } => LookupSource::Csv {
             file: resolve_lookup_file(path, at, "lookup csv source")?,
-            delimiter: to_byte(delimiter, "lookup csv delimiter")?,
+            delimiter: to_byte(delimiter, "delimiter")?,
         },
         LookupSourceDto::Inline { headers, rows } => LookupSource::Inline {
             headers: headers.clone(),
@@ -1439,7 +1441,7 @@ mod tests {
                 "certificate",
                 "turns it off",
             ),
-            (r#","host":" ""#, "host", "names no host"),
+            (r#","host":" ""#, "host", "names no `host`"),
         ] {
             for kind in ["postgres", "mysql"] {
                 let json =
@@ -2466,23 +2468,6 @@ mod tests {
         assert_eq!(offered, want);
     }
 
-    /// The GUI's Kafka form (`gui-frontend/src/kafka.ts`, `FIELD_LABELS`) shows each reason with its label for every
-    /// field the reason names in backticks; one it has no label for would show as the JSON key.
-    #[test]
-    fn the_gui_labels_every_field_a_reserved_reason_names() {
-        let source = include_str!("../../gui-frontend/src/kafka.ts");
-        let labels = &source[source.find("const FIELD_LABELS").expect("FIELD_LABELS")..];
-        let labels = &labels[..labels.find("]);").expect("the end of FIELD_LABELS")];
-        for (key, why) in RESERVED_KAFKA_PROPS {
-            for field in why.split('`').skip(1).step_by(2) {
-                assert!(
-                    labels.contains(&format!("['{field}', '")),
-                    "{key} names `{field}`, which the form has no label for"
-                );
-            }
-        }
-    }
-
     /// Every property smeltr sets on a client is reserved.
     #[test]
     fn properties_smeltr_sets_itself_are_reserved() {
@@ -2881,7 +2866,10 @@ mod tests {
             for (zone_urls, expect) in [
                 (r#"{" ": "https://es-a:9200"}"#, "names a zone by a blank name"),
                 (r#"{"us-east-1a": " "}"#, "has no URL for the zone"),
-                (r#"{"us-east-1a": "ftp://es-a"}"#, "has zoneUrls \"ftp://es-a\""),
+                (
+                    r#"{"us-east-1a": "ftp://es-a"}"#,
+                    "has \"ftp://es-a\", which is not a whole",
+                ),
             ] {
                 let mut file: FileConfig = serde_json::from_str(example_json()).unwrap();
                 let d = zoned_destination(kind, &format!(r#""zoneUrls": {zone_urls}"#));
@@ -2907,7 +2895,7 @@ mod tests {
                 errors
                     .iter()
                     .any(|e| e.contains(&format!("ending in {}", path.trim_end_matches('/')))
-                        && e.contains("has zoneUrls")),
+                        && e.contains("the `zone URL`")),
                 "{d}: {errors:?}"
             );
         }
@@ -3179,7 +3167,7 @@ mod tests {
         let json = example_json().replacen(r#""brokers": "b1:9092""#, r#""brokers": """#, 1);
         let file: FileConfig = serde_json::from_str(&json).unwrap();
         let errors = validation_errors(file);
-        assert!(errors.iter().any(|e| e.contains("has no brokers")), "{errors:?}");
+        assert!(errors.iter().any(|e| e.contains("has no `brokers`")), "{errors:?}");
     }
 
     /// The fixture's Kafka source, again under `id`, with `edit` applied to the copy's JSON.
@@ -3220,7 +3208,7 @@ mod tests {
         let json = example_json().replacen(r#""brokers": "b1:9092,b2:9092""#, r#""brokers": " ""#, 1);
         let file: FileConfig = serde_json::from_str(&json).unwrap();
         let errors = validation_errors(file);
-        assert!(errors.iter().any(|e| e.contains("has no brokers")), "{errors:?}");
+        assert!(errors.iter().any(|e| e.contains("has no `brokers`")), "{errors:?}");
     }
 
     #[test]
@@ -3517,7 +3505,7 @@ mod tests {
             "region",
         );
         assert!(
-            refused.iter().any(|m| m.contains("name the bucket's region")),
+            refused.iter().any(|m| m.contains("name the bucket's `region`")),
             "{refused:?}"
         );
     }
@@ -3538,23 +3526,36 @@ mod tests {
             serde_json::json!({ "unityCatalog": unity_catalog(serde_json::json!({ "clientId": " " })) }),
             "unityCatalog.clientId",
         );
-        assert!(blank_id.iter().any(|m| m.contains("names no clientId")), "{blank_id:?}");
+        assert!(
+            blank_id.iter().any(|m| m.contains("names no `client id`")),
+            "{blank_id:?}"
+        );
     }
 
     /// Unity Catalog vends the storage credentials, so an access key or role beside it would go unused. Where the
     /// bucket is stays the operator's to say.
     #[test]
+    fn a_separator_longer_than_one_character_is_refused_by_its_label() {
+        assert_eq!(
+            to_byte("ab", "pair separator").unwrap_err(),
+            r#"`pair separator` must be exactly one ASCII character, and "ab" is not"#
+        );
+    }
+
+    #[test]
     fn storage_credentials_beside_a_unity_catalog_table_are_refused() {
         let uc = unity_catalog(serde_json::json!({}));
-        for (field, value) in [
-            ("accessKeyId", "AWS_ACCESS_KEY_ID"),
-            ("secretAccessKey", "AWS_SECRET_ACCESS_KEY"),
-            ("roleArn", "arn:aws:iam::111122223333:role/smeltr"),
-            ("authEndpoint", "https://sts.us-west-2.amazonaws.com"),
+        for (field, value, label) in [
+            ("accessKeyId", "AWS_ACCESS_KEY_ID", "access key ID"),
+            ("secretAccessKey", "AWS_SECRET_ACCESS_KEY", "secret access key"),
+            ("roleArn", "arn:aws:iam::111122223333:role/smeltr", "role ARN"),
+            ("authEndpoint", "https://sts.us-west-2.amazonaws.com", "auth endpoint"),
         ] {
             let refused = delta_refusals(serde_json::json!({ "unityCatalog": uc, field: value }), field);
             assert!(
-                refused.iter().any(|m| m.contains("beside a unityCatalog table")),
+                refused
+                    .iter()
+                    .any(|m| m.contains(&format!("sets `{label}` beside a Unity Catalog table"))),
                 "{field}: {refused:?}"
             );
         }

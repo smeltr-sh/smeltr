@@ -13,7 +13,7 @@ impl SourceSpec for MetricsSourceDto {
         let Self { bucket_seconds } = self;
         if *bucket_seconds == 0 {
             errors.at("bucketSeconds").push(format!(
-                "source {:?} drains its bucket every 0 seconds; bucketSeconds is at least 1, since \
+                "source {:?} drains its bucket every 0 seconds; `bucket seconds` is at least 1, since \
                      waiting out the bucket is what paces its reader",
                 s.id
             ));
