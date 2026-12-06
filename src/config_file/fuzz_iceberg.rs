@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use super::dto::{ObjectBytes, StallAfter};
 use super::fuzz_loader::{
-    self, Fuzzed, Pool, ROLES_ANYWHERE, Verdict, garbage_value, parse, random_text, random_value, refuse_roles_anywhere,
+    self, Fuzzed, Pool, ROLES_ANYWHERE, Verdict, garbage_value, parse, random_text, random_value,
 };
 use super::test_fixtures::example_json;
 use crate::fuzz::Rng;
@@ -390,25 +390,14 @@ fn known(rng: &mut Rng) -> Case {
     {
         refused.insert("authEndpoint");
     }
-    // A Roles Anywhere sign-in. A clean case, which keeps every value within its field's rules, names all its fields;
-    // any other leaves each out one time in four.
-    let mut roles_anywhere = Vec::new();
-    if rng.chance(3) {
-        for (field, pool) in ROLES_ANYWHERE {
-            if clean || !rng.chance(4) {
-                roles_anywhere.push((field, take(rng, pool)));
-            }
-        }
-    }
-    let drawn: Vec<_> = (roles_anywhere.iter())
-        .map(|(field, (_, bad))| (*field, *bad))
-        .collect();
+    let drawn = rng.chance(3);
     let beside = [
         ("accessKeyId", key_id.is_some()),
         ("secretAccessKey", secret_key.is_some()),
         ("externalId", external_id.is_some()),
     ];
-    refuse_roles_anywhere(&drawn, role.is_some(), &beside, &mut refused);
+    let roles_anywhere =
+        fuzz_loader::draw_roles_anywhere(rng, drawn, clean, false, role.is_some(), &beside, &mut refused);
 
     let (warehouse, namespace, table) = (
         rng.chance(2).then(|| take(rng, WAREHOUSES)),
@@ -450,7 +439,7 @@ fn known(rng: &mut Rng) -> Case {
             fields.insert(key.into(), v);
         }
     }
-    for (key, (value, _)) in roles_anywhere {
+    for (key, value) in roles_anywhere {
         fields.insert(key.into(), value);
     }
 
@@ -563,7 +552,7 @@ fn garbage(rng: &mut Rng) -> Case {
     let declared: Pool = &[(r#""lake-client""#, false), (r#"" ""#, true)];
     let terms: Vec<String> = TERMS.iter().map(|(t, ..)| Value::from(*t).to_string()).collect();
     let density = 1 + rng.below(6);
-    for (key, pool) in [
+    let rows = [
         ("catalog", address),
         ("warehouse", WAREHOUSES),
         ("namespace", NAMESPACES),
@@ -582,15 +571,17 @@ fn garbage(rng: &mut Rng) -> Case {
         ("secretAccessKey", SECRETS),
         ("roleArn", ROLES),
         ("externalId", EXTERNAL_IDS),
-        ("rolesAnywhereCertificate", ROLES_ANYWHERE[0].1),
-        ("trustAnchorArn", ROLES_ANYWHERE[1].1),
-        ("profileArn", ROLES_ANYWHERE[2].1),
+    ]
+    .into_iter()
+    .chain(ROLES_ANYWHERE)
+    .chain([
         ("compression", COMPRESSIONS),
         ("inFlight", IN_FLIGHTS),
         ("maxObjectBytes", OBJECT_BYTES),
         ("stallAfterSecs", STALL_AFTERS),
         ("fileIntervalSecs", FILE_INTERVALS),
-    ] {
+    ]);
+    for (key, pool) in rows {
         // The fields every table names are there most of the time, so the rules past their absence are reached.
         let required = matches!(key, "catalog" | "namespace" | "table");
         if (required && !rng.chance(8)) || rng.chance(3) {

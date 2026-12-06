@@ -52,7 +52,7 @@ pub(crate) const ROLES_ANYWHERE: [(&str, Pool); 3] = [
 /// Adds to `refused` each field a Roles Anywhere sign-in refuses. Its own: each one `drawn` bad, and each one left
 /// out when any is drawn. Beside it: a missing `roleArn`, and each of `beside` it names, which the sign-in replaces.
 /// `drawn` pairs each field drawn with whether its value is bad.
-pub(crate) fn refuse_roles_anywhere(
+fn refuse_roles_anywhere(
     drawn: &[(&'static str, bool)],
     role: bool,
     beside: &[(&'static str, bool)],
@@ -71,6 +71,34 @@ pub(crate) fn refuse_roles_anywhere(
         refused.insert("roleArn");
     }
     refused.extend(beside.iter().filter(|(_, named)| *named).map(|(field, _)| *field));
+}
+
+/// A Roles Anywhere sign-in, when `drawn`, as the fields to set, adding to `refused` each field the loader must
+/// refuse. A `clean` case names all three fields, each from its good values; any other leaves each out one time in
+/// four. `unwanted` refuses every field drawn, where no Roles Anywhere sign-in is taken. `role` and `beside` are as
+/// `refuse_roles_anywhere` reads them.
+pub(crate) fn draw_roles_anywhere(
+    rng: &mut Rng,
+    drawn: bool,
+    clean: bool,
+    unwanted: bool,
+    role: bool,
+    beside: &[(&'static str, bool)],
+    refused: &mut BTreeSet<&'static str>,
+) -> Vec<(&'static str, Value)> {
+    let mut fields = Vec::new();
+    if drawn {
+        for (field, pool) in ROLES_ANYWHERE {
+            if clean || !rng.chance(4) {
+                let good: Vec<_> = pool.iter().filter(|(_, bad)| !clean || !bad).collect();
+                let (json, bad) = rng.pick(&good);
+                fields.push((field, parse(json), *bad || unwanted));
+            }
+        }
+    }
+    let bad: Vec<_> = fields.iter().map(|(field, _, bad)| (*field, *bad)).collect();
+    refuse_roles_anywhere(&bad, role, beside, refused);
+    fields.into_iter().map(|(field, value, _)| (field, value)).collect()
 }
 
 /// Text pasted from up to seven of `pieces`, the fuzzer's own cuts of what breaks its fields' parsers.
