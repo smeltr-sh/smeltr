@@ -84,7 +84,14 @@ fn field(node: &Node, value: Option<RowValue>, path: &str, now: i64, out: &mut V
     if matches!(node, Node::Null) {
         return Ok(());
     }
-    match value.filter(|v| !v.is_null()) {
+    // A JSON field of a value JSON cannot show, such as NaN, takes the null branch.
+    match value.filter(|v| {
+        if matches!(node, Node::Json) {
+            v.shows_in_json()
+        } else {
+            !v.is_null()
+        }
+    }) {
         None => put_long(out, 0),
         Some(v) => {
             put_long(out, 1);
@@ -189,6 +196,31 @@ mod tests {
 
     fn of(fields: Vec<(&str, DataType)>, open: bool) -> DataType {
         DataType::Struct(fields.into_iter().map(|(k, t)| (k.to_string(), t)).collect(), open)
+    }
+
+    /// A NaN is written as a double, and a JSON field of it is null, because JSON cannot hold it.
+    #[test]
+    fn a_nan_is_a_double_and_null_in_json() {
+        use crate::core::variant::{Encoded, begin_object, end, put_f64, put_key};
+        let ty = of(vec![("f", DataType::F64), ("v", DataType::Variant)], false);
+        let mut row = Vec::new();
+        let open = begin_object(&mut row);
+        for key in ["f", "v"] {
+            put_key(&mut row, key);
+            put_f64(&mut row, f64::NAN);
+        }
+        end(&mut row, open, 2);
+        let schema = RowSchema::of(&ty, &OtherKeys::default()).unwrap();
+        let bytes = schema.write(RowValue::Variant(Encoded::check(&row)), 0).unwrap();
+        let parsed = apache_avro::Schema::parse_str(schema.text()).unwrap();
+        let reader = apache_avro::reader::datum::GenericDatumReader::builder(&parsed)
+            .build()
+            .unwrap();
+        let Avro::Record(fields) = reader.read_value(&mut bytes.as_slice()).unwrap() else {
+            panic!("a record")
+        };
+        assert!(matches!(&fields[0].1, Avro::Union(1, f) if matches!(**f, Avro::Double(d) if d.is_nan())));
+        assert_eq!(fields[1].1, none());
     }
 
     #[test]

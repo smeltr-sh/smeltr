@@ -177,12 +177,6 @@ struct Queue {
     holds_refusals: AtomicBool,
     /// Where its bytes are held: its account on the egress bank.
     account: Arc<MemoryAccount>,
-    /// What one sender the destination spawns holds, when its account pays for them. See
-    /// [`Egress::charging_senders`].
-    sender_bytes: OnceLock<usize>,
-    /// What the senders that the destination spawned beyond those it started with hold of the queue's account. Each
-    /// holds its part for as long as it lives.
-    senders: Mutex<Option<MemoryGrant>>,
     /// What sending each row holds beside it ([`crate::io::Destination::sending_cost`]), taken with the row.
     sending: Option<crate::io::SendingCost>,
     /// The captures told this destination is sent to here. See [`Egress::with_captures`].
@@ -207,8 +201,6 @@ impl Queue {
             pool: Mutex::new(None),
             holds_refusals: AtomicBool::new(false),
             account,
-            sender_bytes: OnceLock::new(),
-            senders: Mutex::new(None),
             finishing: AtomicBool::new(false),
             captures: OnceLock::new(),
             refusals: OnceLock::new(),
@@ -233,7 +225,7 @@ impl Queue {
         // charge at least their bytes.
         let in_rows = |of: usize| (of as u128 * bytes as u128 / charged.max(1) as u128) as usize;
         // The senders hold theirs for as long as the queue runs, so that room is never there for a delivery unit.
-        let largest = account.largest().saturating_sub(held(&self.senders));
+        let largest = account.largest().saturating_sub(self.destination.senders_held());
         if charged > largest {
             return Err(TooLarge {
                 bytes,
@@ -263,13 +255,13 @@ impl Queue {
 
     /// What the delivery units hold of the queue's account: all its grants hold, less what the senders hold of it.
     fn units_held(&self) -> usize {
-        self.account.held().saturating_sub(held(&self.senders))
+        self.account.held().saturating_sub(self.destination.senders_held())
     }
 
     /// The most a paced budget may be: what its account may hold now, less what its senders hold. A hint: only a take
     /// decides.
     fn share(&self) -> usize {
-        self.account.most().saturating_sub(held(&self.senders))
+        self.account.most().saturating_sub(self.destination.senders_held())
     }
 
     /// Bytes this queue may hold now.
@@ -312,42 +304,10 @@ impl Queue {
         let mut st = self.closed.lock();
         *st = true;
         drop(st);
-        // The senders end with the queue.
-        drop(self.senders.lock().take());
         self.work.notify_all();
         if let Some(pool) = self.pool.lock().as_ref() {
             pool.wake_all();
         }
-    }
-}
-
-/// The senders a destination spawns past those it started with take their room of this queue's account, beside the
-/// rows. One that finds no room is not spawned.
-impl crate::io::Lender for Queue {
-    /// Take what one more sender holds: the destination asks before it spawns one past those it started with.
-    fn take_sender(&self) -> bool {
-        let Some(&bytes) = self.sender_bytes.get() else {
-            return true;
-        };
-        let Ok(Some(grant)) = self.account.try_take(bytes) else {
-            return false;
-        };
-        join(&self.senders, grant);
-        true
-    }
-}
-
-/// What `grant` holds, if anything.
-fn held(grant: &Mutex<Option<MemoryGrant>>) -> usize {
-    grant.lock().as_ref().map_or(0, MemoryGrant::bytes)
-}
-
-/// Adds `grant` to what `into` holds.
-fn join(into: &Mutex<Option<MemoryGrant>>, grant: MemoryGrant) {
-    let mut into = into.lock();
-    match into.as_mut() {
-        Some(held) => held.join(grant),
-        None => *into = Some(grant),
     }
 }
 
@@ -431,14 +391,6 @@ impl Egress {
     pub fn paced(self, floor: usize) -> Egress {
         self.queue.set_budget(floor.max(1));
         let _ = self.queue.paced.set(floor.max(1));
-        self
-    }
-
-    /// Have each sender the destination spawns past those it started with take `bytes` from this queue's account,
-    /// held for as long as the destination lives. The pacing window is then held to what the account may hold
-    /// besides, so the senders and the rows they carry together stay within the account's share.
-    pub(crate) fn charging_senders(self, bytes: usize) -> Egress {
-        let _ = self.queue.sender_bytes.set(bytes);
         self
     }
 
@@ -529,7 +481,6 @@ fn run(queue: &Arc<Queue>, metrics: &MetricsHandle, id: DestId, name: &str) {
             if ledger.pacer.is_none()
                 && let Some(&floor) = queue.paced.get()
             {
-                destination.lend(queue.clone());
                 ledger.pacer = Some(Pacer::new(floor, queue, metrics, id));
             }
             (std::mem::take(&mut ledger.failed), std::mem::take(&mut ledger.waits))
@@ -1165,7 +1116,6 @@ impl EgressHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::io::Lender;
     use crate::memory_bank::MemoryBank;
 
     /// One row holding `bytes`.
@@ -1262,12 +1212,12 @@ mod tests {
         let bank = MemoryBank::new(4 + 10);
         let queue = queue(100, &bank, 4);
         queued(&queue, 6);
-        assert_eq!(bank.lent(), 2, "the reserve first, then the bank");
+        assert_eq!(bank.borrowed(), 2, "the reserve first, then the bank");
         queued(&queue, 8);
-        assert_eq!(bank.lent(), 10);
+        assert_eq!(bank.borrowed(), 10);
         assert!(!room(&queue, 1), "the account holds all it may");
         acknowledge(&queue);
-        assert_eq!(bank.lent(), 8, "the first unit's reserve and 2 borrowed went back");
+        assert_eq!(bank.borrowed(), 8, "the first unit's reserve and 2 borrowed went back");
         assert!(room(&queue, 6));
     }
 
@@ -1279,15 +1229,15 @@ mod tests {
         queued(&stalled, 6);
         queued(&stalled, 6);
         assert!(!room(&stalled, 1), "at its budget");
-        assert_eq!(bank.lent(), 10);
+        assert_eq!(bank.borrowed(), 10);
         queued(&other, 2 + 10);
-        assert_eq!(bank.lent(), 20, "the rest of the bank is the other's");
+        assert_eq!(bank.borrowed(), 20, "the rest of the bank is the other's");
     }
 
-    /// A queue's share is its reserve and an equal part of what the bank lends among the queues that borrow. It paces
+    /// A queue's share is its reserve and an equal part of what may be borrowed among the queues that borrow. It paces
     /// the budget; a take is decided by room alone.
     #[test]
-    fn a_queues_share_is_an_equal_part_of_what_the_bank_lends_among_those_that_borrow() {
+    fn a_queues_share_is_an_equal_part_of_what_may_be_borrowed_among_those_that_borrow() {
         let bank = MemoryBank::new(20);
         let greedy = queue(100, &bank, 0);
         let other = queue(100, &bank, 0);
@@ -1341,27 +1291,41 @@ mod tests {
         );
     }
 
+    /// A destination whose senders hold the given bytes of its queue's account.
+    struct Senders(usize);
+
+    impl Destination for Senders {
+        fn send(&self, _: BatchId, _: &[OwnedRecord]) -> Result<Vec<crate::io::Rejection>, crate::io::Unsent> {
+            Ok(Vec::new())
+        }
+
+        fn poll_completions(&self) -> Result<Vec<crate::io::BatchCompletion>, crate::io::IoError> {
+            Ok(Vec::new())
+        }
+
+        fn senders_held(&self) -> usize {
+            self.0
+        }
+    }
+
     #[test]
-    fn a_spawned_sender_takes_from_the_account_and_narrows_the_share() {
+    fn what_the_senders_hold_narrows_the_share() {
         let bank = MemoryBank::new(4 + 16);
-        let queue = queue(100, &bank, 4);
-        let _ = queue.sender_bytes.set(6);
-        assert_eq!(queue.share(), 20);
-        assert!(queue.take_sender());
-        assert!(queue.take_sender());
-        assert_eq!(bank.lent(), 12 - 4, "the reserve first");
+        let account = bank.open(4);
+        let senders = account.try_take(12).unwrap().expect("room for two senders");
+        assert_eq!(bank.borrowed(), 12 - 4, "the reserve first");
+        let queue = Queue::new(100, account, Arc::new(Senders(12)));
         assert_eq!(
             queue.share(),
             20 - 12,
             "what the senders hold is not the queue's to hold"
         );
         queued(&queue, 8);
-        assert!(!queue.take_sender(), "the account has no room for a third");
-        queue.close();
+        drop(senders);
         assert_eq!(
-            bank.lent(),
+            bank.borrowed(),
             8,
-            "the senders end with the queue; the unit still borrows its 8"
+            "the senders end with the destination; the unit still borrows its 8"
         );
     }
 
@@ -1379,7 +1343,7 @@ mod tests {
             "its 3 bytes and the 3 that sending them holds are more than the account's 5"
         );
         queued(&queue, 2);
-        assert_eq!(bank.lent(), 0, "its 2 and their sending's 2, of the reserve");
+        assert_eq!(bank.borrowed(), 0, "its 2 and their sending's 2, of the reserve");
         assert!(!room(&queue, 1), "a second needs 2, and 1 is left");
         acknowledge(&queue);
         assert!(
@@ -1417,7 +1381,7 @@ mod tests {
         assert_eq!(
             queue.try_take(&rows(11)).map(|g| g.is_some()),
             Err(TooLarge { bytes: 11, most: 10 }),
-            "more than its reserve and all the bank lends"
+            "more than its reserve and all it may borrow"
         );
         queued(&queue, 5);
         assert_eq!(
@@ -1432,15 +1396,15 @@ mod tests {
     #[test]
     fn a_unit_larger_than_its_account_holds_beside_its_senders_is_too_large() {
         let bank = MemoryBank::new(4 + 16);
-        let queue = queue(100, &bank, 4);
-        let _ = queue.sender_bytes.set(6);
-        assert!(queue.take_sender());
+        let account = bank.open(4);
+        let _sender = account.try_take(6).unwrap().expect("room for a sender");
+        let queue = Queue::new(100, account, Arc::new(Senders(6)));
         assert_eq!(
             queue.try_take(&rows(15)).map(|g| g.is_some()),
             Err(TooLarge { bytes: 15, most: 14 }),
             "the sender's 6 is never there for a unit"
         );
         queued(&queue, 14);
-        assert_eq!(bank.lent(), 16, "the unit took what the sender left");
+        assert_eq!(bank.borrowed(), 16, "the unit took what the sender left");
     }
 }

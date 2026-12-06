@@ -2511,8 +2511,8 @@ fn form_covers(form: &Form, out: &mut BTreeSet<String>) {
     out.insert(name.to_string());
 }
 
-/// Every name `covers` gives over the seed range: each row of `ROWS`, each operator, each construct, each step and
-/// each parse call.
+/// Every name `check` gives over the seed range: each row of `ROWS`, each operator, each construct, each step, each
+/// parse call and each of `BREAKS`.
 fn expected() -> BTreeSet<String> {
     let mut out: BTreeSet<String> = CONSTRUCTS.iter().chain(STEPS).map(|c| c.to_string()).collect();
     out.extend(Parser::ALL.iter().map(|k| format!("{} call", k.name())));
@@ -2525,6 +2525,7 @@ fn expected() -> BTreeSet<String> {
             .map(|op| format!("op {}", op.symbol())),
     );
     out.extend(UnOp::ALL.iter().map(|op| format!("unary {}", op.symbol())));
+    out.extend(BREAKS.iter().map(|what| format!("break {what}")));
     out
 }
 
@@ -2750,7 +2751,7 @@ const DRAWS: u64 = 200;
 fn program(seed: u64) -> Program {
     let wanted: Vec<String> = expected()
         .into_iter()
-        .filter(|n| !["row ", "op ", "unary "].iter().any(|p| n.starts_with(p)))
+        .filter(|n| !["row ", "op ", "unary ", "break "].iter().any(|p| n.starts_with(p)))
         .collect();
     let want = &wanted[(seed % wanted.len() as u64) as usize];
     let compiles = |p: &Program| {
@@ -2867,6 +2868,7 @@ fn check(seed: u64) -> Result<Option<BTreeSet<String>>, String> {
             ));
         }
     }
+    let mut covered = covers(&program);
     let mut rng = Rng(seed.wrapping_mul(0xD1B54A32D192ED03) | 1);
     for (kind, what) in BREAKS.iter().enumerate() {
         let Some(broken) = break_at(&program, kind, &mut rng) else {
@@ -2883,7 +2885,9 @@ fn check(seed: u64) -> Result<Option<BTreeSet<String>>, String> {
             compile(&with_table(broken.clone()), &SourceMeta::KAFKA).is_err()
         }));
         match refused {
-            Ok(true) => {}
+            Ok(true) => {
+                covered.insert(format!("break {what}"));
+            }
             Ok(false) => {
                 return Err(format!(
                     "with {what} it compiles\n  {}\nwas\n  {}",
@@ -2894,7 +2898,7 @@ fn check(seed: u64) -> Result<Option<BTreeSet<String>>, String> {
             Err(_) => return Err(format!("with {what} it panics\n  {}", show(&broken))),
         }
     }
-    Ok(Some(covers(&program)))
+    Ok(Some(covered))
 }
 
 #[test]

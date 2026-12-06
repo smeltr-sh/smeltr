@@ -319,11 +319,29 @@ pub(crate) mod tests {
         }
     }
 
+    /// What a test server answers one request with.
+    pub(crate) struct Answer {
+        pub(crate) status: u16,
+        /// Headers beside the content type, content length and close that the server always sends.
+        pub(crate) headers: Vec<(&'static str, String)>,
+        pub(crate) body: String,
+    }
+
+    impl From<(u16, String)> for Answer {
+        fn from((status, body): (u16, String)) -> Answer {
+            Answer {
+                status,
+                headers: Vec::new(),
+                body,
+            }
+        }
+    }
+
     /// A server on 127.0.0.1 at `path` that answers each connection with the next of `answers`, in order, as JSON,
     /// and keeps what `keep` takes of each request.
-    pub(crate) fn serve_keeping<T: Send + 'static>(
+    pub(crate) fn serve_keeping<T: Send + 'static, A: Into<Answer> + Send + 'static>(
         path: &str,
-        answers: Vec<(u16, String)>,
+        answers: Vec<A>,
         keep: fn(Asked) -> T,
     ) -> (String, Arc<Mutex<Vec<T>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -331,7 +349,12 @@ pub(crate) mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = seen.clone();
         std::thread::spawn(move || {
-            for (status, body) in answers {
+            for answer in answers {
+                let Answer {
+                    status,
+                    headers: extra,
+                    body,
+                } = answer.into();
                 let (conn, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(conn);
                 let mut request = String::new();
@@ -356,10 +379,14 @@ pub(crate) mod tests {
                 };
                 log.lock().push(keep(asked));
                 let mut conn = reader.into_inner();
+                let extra: String = extra
+                    .iter()
+                    .map(|(name, value)| format!("{name}: {value}\r\n"))
+                    .collect();
                 write!(
                     conn,
                     "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
-                     Connection: close\r\n\r\n{body}",
+                     {extra}Connection: close\r\n\r\n{body}",
                     body.len()
                 )
                 .unwrap();

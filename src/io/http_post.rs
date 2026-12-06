@@ -65,6 +65,7 @@ impl Post {
 pub(crate) fn open(
     c: &HttpDestinationConfig,
     d: &DestinationConfig,
+    account: &std::sync::Arc<crate::memory_bank::MemoryAccount>,
     metrics: crate::metrics::MetricsHandle,
     secrets: &HeldSecrets,
 ) -> Result<Box<dyn super::Destination>, IoError> {
@@ -72,13 +73,14 @@ pub(crate) fn open(
     let config = super::http::agent_config(d.tls.as_ref(), secrets)?;
     let made = c.clone();
     let make = move || transport(&made, &credentials, &config);
-    Ok(Box::new(destination(c, d, make, "http", metrics)))
+    Ok(Box::new(destination(c, d, make, "http", account, metrics)))
 }
 
 /// [`open`] for Log Analytics: the same posts, each with an Entra access token.
 pub(crate) fn open_log_analytics(
     c: &LogAnalyticsDestinationConfig,
     d: &DestinationConfig,
+    account: &std::sync::Arc<crate::memory_bank::MemoryAccount>,
     metrics: crate::metrics::MetricsHandle,
     secrets: &HeldSecrets,
 ) -> Result<Box<dyn super::Destination>, IoError> {
@@ -90,7 +92,8 @@ pub(crate) fn open_log_analytics(
     let config = super::http::agent_config(d.tls.as_ref(), secrets)?;
     let made = c.http.clone();
     let make = move || transport(&made, &[], &config).signed_in(sign_in.clone());
-    Ok(Box::new(destination(&c.http, d, make, "logAnalytics", metrics)))
+    let posts = destination(&c.http, d, make, "logAnalytics", account, metrics);
+    Ok(Box::new(posts))
 }
 
 /// Destination `d` posting to `config`'s URL: as `name` in what it says of itself and as `d` in its log lines, over
@@ -100,9 +103,10 @@ fn destination(
     d: &DestinationConfig,
     make: impl FnMut() -> HttpTransport + Send + 'static,
     name: &'static str,
+    account: &Arc<crate::memory_bank::MemoryAccount>,
     metrics: crate::metrics::MetricsHandle,
 ) -> HttpDestination<Post, HttpTransport> {
-    destination_of(Post::new(config).named(name), config, d, make, metrics)
+    destination_of(Post::new(config).named(name), config, d, make, account, metrics)
 }
 
 /// Destination `d` speaking `protocol` to `config`'s URL, as [`destination`] makes one.
@@ -111,6 +115,7 @@ pub(crate) fn destination_of<P: Protocol>(
     config: &HttpDestinationConfig,
     d: &DestinationConfig,
     make: impl FnMut() -> HttpTransport + Send + 'static,
+    account: &Arc<crate::memory_bank::MemoryAccount>,
     metrics: crate::metrics::MetricsHandle,
 ) -> HttpDestination<P, HttpTransport> {
     HttpDestinationBuilder::new(protocol)
@@ -118,7 +123,7 @@ pub(crate) fn destination_of<P: Protocol>(
         .with_metrics(metrics, d.id)
         .with_max_request_bytes(config.max_request_bytes)
         .with_stall_after(d.stall_after)
-        .with_senders_from(make, config.in_flight)
+        .with_senders_from(make, config.in_flight, account)
 }
 
 /// A transport to `config.url`, carrying its committed headers and `credentials`, each a header's name and its

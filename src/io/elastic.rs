@@ -382,6 +382,7 @@ pub fn transport(url: &str, auth: Option<String>, config: &ureq::config::Config)
 pub(crate) fn open(
     c: &ElasticDestinationConfig,
     d: &DestinationConfig,
+    account: &std::sync::Arc<crate::memory_bank::MemoryAccount>,
     metrics: MetricsHandle,
     secrets: &HeldSecrets,
 ) -> Result<Box<dyn Destination>, IoError> {
@@ -414,9 +415,10 @@ pub(crate) fn open(
     Ok(match &c.sniff {
         Some(sniff) => {
             let nodes = Nodes::new(&c.address.url, sniff, auth.clone(), &config, name.to_string());
-            sending(move || Sniffing::new(nodes.clone(), make()), protocol, c, d, metrics)
+            let sniffing = move || Sniffing::new(nodes.clone(), make());
+            sending(sniffing, protocol, c, d, account, metrics)
         }
-        None => sending(make, protocol, c, d, metrics),
+        None => sending(make, protocol, c, d, account, metrics),
     })
 }
 
@@ -428,6 +430,7 @@ fn sending<T: Transport + 'static>(
     protocol: Elastic,
     c: &ElasticDestinationConfig,
     d: &DestinationConfig,
+    account: &std::sync::Arc<crate::memory_bank::MemoryAccount>,
     metrics: MetricsHandle,
 ) -> Box<dyn Destination> {
     Box::new(
@@ -436,7 +439,7 @@ fn sending<T: Transport + 'static>(
             .with_metrics(metrics, d.id)
             .with_max_request_bytes(c.max_bulk_bytes)
             .with_stall_after(d.stall_after)
-            .with_senders_from(make, c.in_flight),
+            .with_senders_from(make, c.in_flight, account),
     )
 }
 

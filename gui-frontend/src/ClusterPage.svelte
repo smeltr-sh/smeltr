@@ -1,14 +1,14 @@
 <!--
   Cluster status (`gui-design.md`, "Worker health status"), polled from the
-  heartbeats (`/api/health`), the roster (`/api/workers`) and the groups the
-  fleet runs (`/api/worker-groups`). Nothing here is edited.
+  roster (`/api/workers`), each worker with its status and threads, and the
+  groups the fleet runs (`/api/worker-groups`). Nothing here is edited.
 
   The Workers table is one row per worker with its threads folded away:
   a worker runs a reader per source, a transform pool sized by cores and
   an egress thread per destination, so a flat thread table stops reading
-  at a handful of workers. The rollup (`workers.ts`) is the union of the
-  credential roster and the live threads, so a worker that never
-  heartbeated, or was revoked, still gets a row.
+  at a handful of workers. The roster lists a worker that never
+  heartbeated, or was revoked, so it still gets a row (an administrator
+  sees every worker).
 
   Groups lead with transform threads: that is the count `thread_limit`
   sizes, and the only one an operator sets.
@@ -31,9 +31,10 @@
   import Button, { BUSY } from './Button.svelte';
   import WorkerGroupIcon from './WorkerGroupIcon.svelte';
   import ChevronIcon from './ChevronIcon.svelte';
-  import { reported, unreported } from './errors.svelte';
+  import { unreported } from './errors.svelte';
   import InlineError from './InlineError.svelte';
   import { store, storedJson } from './stored';
+  import { Polled } from './poll.svelte';
   import Locked from './Locked.svelte';
   import SectionShell from './SectionShell.svelte';
   import { ask } from './Confirm.svelte';
@@ -56,7 +57,6 @@
   import { TableSort } from './sort.svelte';
   import {
     errorText,
-    getHealth,
     listWorkers,
     liveGroups,
     getFlow,
@@ -66,11 +66,10 @@
     restartWorker,
     conditionLabel,
     MAIN_BRANCH,
-    type Health,
-    type WorkerCredentialDto,
+    type Workers,
+    type WorkerStatus,
     type WorkerGroupDto,
     type FlowKind,
-    type FlowResponseDto,
     type SeriesAnswerDto,
     type WarningDto,
   } from './api';
@@ -79,12 +78,10 @@
     countWorkers,
     listensAt,
     filterWorkers,
-    rollupWorkers,
+    rowsOf,
     runningThreads,
-    workerHealth,
-    type WorkerHealth,
+    workerHealths,
     type WorkerRow,
-    type WorkerStatus,
     onCommit,
     rollout,
   } from './workers';
@@ -100,22 +97,28 @@
   // A panel is a region named by its heading.
   const uid = $props.id();
 
-  /** The fleet as the last poll read it. A roster or group list that could not be read is `null`, not empty: the
-   * error bar says why, and an unread roster must not render as no workers. */
+  /** The fleet as the last poll read it. A group list that could not be read is `null`, not empty: the error bar
+   * says why. */
   type Fleet = {
-    health: Health;
-    workers: WorkerCredentialDto[] | null;
+    workers: Workers;
     workerGroups: WorkerGroupDto[] | null;
   };
-  let status: Fleet | null = $state(null);
-  let loading = $state(true);
-  // The status page begins live. Pausing stops every existing poll without changing their cadence.
+  // The status page begins live. Pausing stops every poll below, but a change to what a poll reads still makes it read once.
   let autoRefresh = $state(true);
+  const POLL_MS = 2000;
+  const live = { every: POLL_MS, repeat: () => autoRefresh, apply: () => (now = Date.now()) };
+  const fleet = new Polled(async (): Promise<Fleet> => {
+    const [workers, workerGroups] = await Promise.all([
+      listWorkers(),
+      liveGroups().catch(() => null),
+    ]);
+    return { workers, workerGroups };
+  }, live);
+  let status = $derived(fleet.value ?? null);
+  let loading = $derived(fleet.value === undefined && fleet.error === undefined);
 
   // Keyed by worker id, not row index: the list changes between polls.
   let expanded: Record<string, boolean> = $state({});
-
-  const POLL_MS = 2000;
 
   let selectedGroupId = $state<string | null>(null);
   let selectedWorkerId = $state<string | null>(null);
@@ -141,28 +144,26 @@
 
   let exceptionsMinutes = $state(lastChartRange().minutes);
   type ExceptionsRead = { at: number; total: SeriesAnswerDto; split: SeriesAnswerDto };
-  let exceptions = $state<ExceptionsRead | null>(null);
-  /** The request the newest exceptions fetch made, so an older answer does not land over it. */
-  let exceptionsAsked: string | null = null;
 
-  function fetchExceptions() {
-    const ask = seriesQuery(
+  async function readExceptions(ask: string): Promise<ExceptionsRead> {
+    const by = new URLSearchParams(ask);
+    by.set('by', 'group,pipeline,function,kind');
+    const [total, split] = await Promise.all([getSeries(ask), getSeries(by.toString())]);
+    return { at: Date.now(), total, split };
+  }
+
+  let exceptionsAsk = $derived(
+    seriesQuery(
       { ...DEFAULT_VIEW, filter: selectionFilter(), windowMinutes: exceptionsMinutes },
       EXCEPTIONS_METRIC,
       0,
-    );
-    exceptionsAsked = ask;
-    const by = (labels: string) => {
-      const q = new URLSearchParams(ask);
-      q.set('by', labels);
-      return q.toString();
-    };
-    Promise.all([getSeries(ask), getSeries(by('group,pipeline,function,kind'))])
-      .then(([total, split]) => {
-        if (exceptionsAsked === ask) exceptions = { at: Date.now(), total, split };
-      })
-      .catch(() => {});
-  }
+    ),
+  );
+  const exceptionsRead = new Polled(() => readExceptions(exceptionsAsk), {
+    ...live,
+    follow: () => exceptionsAsk,
+  });
+  let exceptions = $derived(exceptionsRead.value ?? null);
 
   /** The exceptions' line, per second, up to the last complete point. */
   let exceptionsTo = $derived(
@@ -215,7 +216,9 @@
 
   let windowMinutes = $state(lastChartRange().minutes);
   /** The sources' normals. */
-  let flow: FlowResponseDto | null = $state(null);
+  // A failed read keeps the last normals rather than blanking a working panel over one bad poll.
+  const normalsRead = new Polled(getFlow, live);
+  let flow = $derived(normalsRead.value ?? null);
 
   /** What the chart and the table count. */
   let unit: 'rows' | 'bytes' = $state('rows');
@@ -223,14 +226,6 @@
   let kind: FlowKind = $state('source');
   /** The table row the chart is narrowed to, or `null` for everything the selection holds. */
   let picked: { group: string; subjectId: string } | null = $state(null);
-
-  function fetchFlow() {
-    getFlow()
-      .then((f) => (flow = f))
-      .catch(() => {
-        // Keep showing the last normals rather than blanking a working panel over one bad poll.
-      });
-  }
 
   /** The labels a kind's table rows are told apart by: a route's also name its source and pipeline. */
   const ROW_LABELS: Record<FlowKind, string> = {
@@ -252,12 +247,7 @@
     kind: SeriesAnswerDto[];
     of: FlowKind;
   };
-  let reads = $state<FlowReads | null>(null);
-  /** The request the newest fetch made: an answer to an older one is for a view no longer shown. */
-  let asked: typeof flowAsk | null = null;
-
-  function fetchReads(ask: typeof flowAsk) {
-    asked = ask;
+  async function readFlow(ask: typeof flowAsk): Promise<FlowReads> {
     const read = (metric: string, by: string) =>
       getSeries(
         seriesQuery(
@@ -266,20 +256,16 @@
           0,
         ),
       );
-    Promise.all([
+    const [fleet, kind] = await Promise.all([
       Promise.all(FLOW_METRICS.fleet.map((m, i) => read(m, i === 0 ? ROW_LABELS.source : ''))),
       Promise.all(FLOW_METRICS[ask.kind].map((m) => read(m, ROW_LABELS[ask.kind]))),
-    ])
-      .then(([fleet, kind]) => {
-        if (asked === ask) reads = { at: Date.now(), fleet, kind, of: ask.kind };
-      })
-      .catch(() => {});
+    ]);
+    return { at: Date.now(), fleet, kind, of: ask.kind };
   }
 
   // A new range, selection or kind reads at once, paused or not.
-  $effect(() => fetchReads(flowAsk));
-  // Likewise the exceptions panel's own range and the selection.
-  $effect(fetchExceptions);
+  const flowRead = new Polled(() => readFlow(flowAsk), { ...live, follow: () => flowAsk });
+  let reads = $derived(flowRead.value ?? null);
 
   function pick(row: { group: string; subjectId: string } | null) {
     picked = row;
@@ -450,7 +436,18 @@
 
   // Derived fresh by the leader on every request and cleared when its fact stops, so these
   // are replaced wholesale each poll and never merged with what was showing.
-  let warnings: WarningDto[] = $state([]);
+  const issues = new Polled(listWarnings, live);
+  // A warning read depends on the durable store, while cluster status can still answer from memory: a failed one
+  // shows no conditions the latest answer did not confirm, and fails nothing else. Failed first: the ribbon names
+  // only the first few, and a broken thing must never sit behind an advisory one just because the catalog derived
+  // it later.
+  let warnings: WarningDto[] = $derived(
+    issues.error === undefined
+      ? (issues.value ?? []).toSorted(
+          (a, b) => Number(b.severity === 'failed') - Number(a.severity === 'failed'),
+        )
+      : [],
+  );
   // Stamped with the answer, so an age reads as of the poll that produced it rather than
   // creeping upward between polls -- the same discipline as `lastSeenMillisAgo`.
   let now = $state(Date.now());
@@ -461,52 +458,6 @@
     if (w.sinceMillis === null) return 'unknown';
     return formatAgo(Math.max(0, now - w.sinceMillis)).replace(' ago', '');
   }
-
-  function refresh() {
-    const read = <T,>(p: Promise<T>) => p.catch(() => null);
-    Promise.all([getHealth(), read(listWorkers()), read(liveGroups())])
-      .then(([health, workers, workerGroups]) => {
-        status = { health, workers, workerGroups };
-        now = Date.now();
-      })
-      .catch(reported)
-      .finally(() => {
-        loading = false;
-      });
-    listWarnings()
-      .then((w) => {
-        // Failed first: the ribbon names only the first few, and a broken thing must never sit
-        // behind an advisory one just because the catalog derived it later.
-        warnings = w.toSorted(
-          (a, b) => Number(b.severity === 'failed') - Number(a.severity === 'failed'),
-        );
-        now = Date.now();
-      })
-      .catch(() => {
-        // A warning read depends on the durable store, while cluster status can still
-        // answer from memory. Do not turn this failure into a failed cluster poll or
-        // leave conditions on screen that the latest response did not confirm.
-        warnings = [];
-      });
-  }
-
-  $effect(() => {
-    if (!autoRefresh) return;
-    refresh();
-    const id = setInterval(refresh, POLL_MS);
-    return () => clearInterval(id);
-  });
-
-  $effect(() => {
-    if (!autoRefresh) return;
-    fetchFlow();
-    const id = setInterval(() => {
-      fetchFlow();
-      fetchReads(flowAsk);
-      fetchExceptions();
-    }, POLL_MS);
-    return () => clearInterval(id);
-  });
 
   function formatAgo(ms: number): string {
     if (ms < 1000) return `${ms}ms ago`;
@@ -609,7 +560,7 @@
     worker: 'the worker itself',
   };
 
-  let silentSeconds = $derived.by(() => (status?.health.silentAfterMs ?? 0) / 1000);
+  let silentSeconds = $derived.by(() => (status?.workers.silentAfterMs ?? 0) / 1000);
 
   const STATUS_LABEL: Record<WorkerStatus, string> = {
     revoked: 'Revoked',
@@ -621,13 +572,7 @@
 
   // `$derived.by`: in the expression form TypeScript narrows `status` to
   // its `null` initializer.
-  let workerRows = $derived.by(() =>
-    rollupWorkers(
-      status?.workers ?? null,
-      status?.health.threads ?? [],
-      status?.health.silentAfterMs ?? 0,
-    ),
-  );
+  let workerRows = $derived.by(() => rowsOf(status?.workers.workers ?? []));
   const EXPANDED_GROUPS_KEY = 'smeltr-status-expanded-groups';
   function loadExpandedGroups(): Record<string, boolean> {
     const saved = storedJson<unknown>(EXPANDED_GROUPS_KEY, {});
@@ -657,10 +602,7 @@
   // Null is All.
   let workerStatusFilter = $state<'attention' | 'online' | null>(null);
   let workerCounts = $derived.by(() => countWorkers(workerRows));
-  let healthOf = $derived.by(
-    () =>
-      new Map<string, WorkerHealth>(workerRows.map((w) => [w.workerId, workerHealth(w, warnings)])),
-  );
+  let healthOf = $derived(workerHealths(workerRows, warnings));
   /** A worker's sign: a failed or warning health, else online is ok and stopped is info. */
   function workerState(w: WorkerRow): State {
     const health = healthOf.get(w.workerId) ?? 'healthy';
@@ -760,7 +702,8 @@
     try {
       const res = await restartWorker(workerId);
       if (!res.ok) restartError = errorText(res.errors) || 'could not restart the worker';
-      refresh();
+      fleet.now();
+      issues.now();
     } catch (e) {
       restartError = unreported(e);
     } finally {
@@ -769,10 +712,7 @@
   }
 
   function refreshNow() {
-    refresh();
-    fetchFlow();
-    fetchReads(flowAsk);
-    fetchExceptions();
+    for (const p of [fleet, issues, normalsRead, flowRead, exceptionsRead]) p.now();
   }
 
   function chooseWindow(minutes: number) {

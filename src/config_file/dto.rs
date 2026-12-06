@@ -869,8 +869,8 @@ pub struct ListingDto {
     pub(crate) start: ListStartDto,
     #[serde(default, skip_serializing_if = "AfterCommitDto::is_default")]
     pub(crate) after_commit: AfterCommitDto,
-    /// Where `"move"` puts an object, in place of `prefix`. Named with `"move"` and only then.
-    /// Ends in `/` when `prefix` does or is empty, and only then, so a moved key keeps one `/` between them.
+    /// Where `"move"` puts an object, in place of `prefix`. Allowed only with `"move"`. Its leading `/` is dropped, and
+    /// it ends in `/` exactly when `prefix` does (`load::shared::move_target`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) move_prefix: Option<String>,
 }
@@ -1326,7 +1326,7 @@ impl SqlFieldDto {
 pub struct SqlBatch(pub u32);
 
 impl SqlBatch {
-    const DEFAULT: u32 = 5_000;
+    pub(crate) const DEFAULT: u32 = 5_000;
     pub(crate) const MAX: u32 = 100_000;
 
     fn is_default(&self) -> bool {
@@ -2306,7 +2306,8 @@ pub struct LookupTableDto {
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 pub enum LookupSourceDto {
     Csv {
-        path: String,
+        #[serde(with = "no_file_yet")]
+        path: Option<LookupPath>,
         /// One ASCII character, as a 1-character string.
         delimiter: String,
     },
@@ -2315,8 +2316,76 @@ pub enum LookupSourceDto {
         rows: Vec<Vec<String>>,
     },
     Mmdb {
-        path: String,
+        #[serde(with = "no_file_yet")]
+        path: Option<LookupPath>,
     },
+}
+
+impl LookupSourceDto {
+    /// The file the table reads. An inline table reads none, and neither does one whose file is not uploaded yet.
+    pub fn file(&self) -> Option<&LookupPath> {
+        match self {
+            LookupSourceDto::Csv { path, .. } | LookupSourceDto::Mmdb { path } => path.as_ref(),
+            LookupSourceDto::Inline { .. } => None,
+        }
+    }
+}
+
+/// A lookup file's path, relative to the bundle that names it: `lookups/<name>`, where an upload puts it. A table's
+/// contents can be read through its output fields, so a path outside `lookups/` is refused where it is parsed, and a
+/// link on disk is refused where the file is resolved.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct LookupPath(String);
+
+impl TryFrom<String> for LookupPath {
+    type Error = String;
+    fn try_from(path: String) -> Result<Self, String> {
+        // Split on `/` alone: a `\` is refused, not read as a separator, so a file has one spelling on every platform.
+        let mut parts = path.split('/');
+        let in_lookups = parts.next() == Some(super::LOOKUPS_DIR)
+            && parts.clone().next().is_some()
+            && parts.all(|p| !matches!(p, "" | "." | "..") && !p.contains('\\'));
+        match in_lookups {
+            true => Ok(LookupPath(path)),
+            false => Err(format!(
+                "lookup file `{path}` is not in `{dir}/`, where a bundle keeps its lookup files -- name it `{dir}/<name>`",
+                dir = super::LOOKUPS_DIR
+            )),
+        }
+    }
+}
+
+impl std::ops::Deref for LookupPath {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A table whose file is not uploaded yet has the path `""`.
+pub(crate) mod no_file_yet {
+    use super::LookupPath;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(path: &Option<LookupPath>, to: S) -> Result<S::Ok, S::Error> {
+        to.serialize_str(path.as_deref().unwrap_or(""))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Option<LookupPath>, D::Error> {
+        parse(&String::deserialize(from)?).map_err(serde::de::Error::custom)
+    }
+
+    pub(crate) fn parse(path: &str) -> Result<Option<LookupPath>, String> {
+        (!path.is_empty())
+            .then(|| LookupPath::try_from(path.to_string()))
+            .transpose()
+    }
+}
+
+impl std::fmt::Display for LookupPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
