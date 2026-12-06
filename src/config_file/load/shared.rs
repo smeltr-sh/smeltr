@@ -14,13 +14,13 @@ pub(super) use crate::io::framing::{ByteOrder, Counts, LengthPrefix};
 pub(super) use crate::io::line_breaker::{LineBreaker, PER_LINE};
 pub(super) use crate::io::logs::LogsSourceConfig;
 pub(super) use crate::io::settings::{
-    AccessKey, Acknowledgement, Address, AfterCommit, AssumedRole, AzureAccess, AzureCredential, BulkAction,
-    CatalogSignIn, Cloud, ConnectionLimits, DeltaDestinationConfig, DestinationKind, Endpoint, EntraSignIn, GcsAccess,
-    HttpDestinationConfig, IcebergDestinationConfig, KafkaDelivery, KafkaDestinationConfig, KafkaProps, KafkaService,
-    KafkaSourceConfig, ListPlace, ListStart, LogAnalyticsDestinationConfig, Newlines, ObjectFormat, ObjectQueue,
-    ObjectSourceConfig, ObjectsDestinationConfig, OktaSignIn, OtlpDestinationConfig, PrometheusDestinationConfig,
-    RemoteWriteVersion, RequestBody, S3Access, SftpAccess, SftpCredential, SftpStore, SourceKind,
-    SplunkHecDestinationConfig, StartPosition, StopPosition, Tls, Transport, UnityCatalogTable,
+    AccessKey, Acknowledgement, Address, AfterCommit, AssumedBy, AssumedRole, AwsSignIn, AzureAccess, AzureCredential,
+    BulkAction, CatalogSignIn, Cloud, ConnectionLimits, DeltaDestinationConfig, DestinationKind, Endpoint, EntraSignIn,
+    GcsAccess, HttpDestinationConfig, IcebergDestinationConfig, KafkaDelivery, KafkaDestinationConfig, KafkaProps,
+    KafkaService, KafkaSourceConfig, ListPlace, ListStart, LogAnalyticsDestinationConfig, Newlines, ObjectFormat,
+    ObjectQueue, ObjectSourceConfig, ObjectsDestinationConfig, OktaSignIn, OtlpDestinationConfig,
+    PrometheusDestinationConfig, RemoteWriteVersion, RequestBody, S3Access, SftpAccess, SftpCredential, SftpStore,
+    SourceKind, SplunkHecDestinationConfig, StartPosition, StopPosition, Tls, Transport, UnityCatalogTable,
 };
 pub(super) use crate::io::trust::Side;
 pub(super) use crate::metrics::MetricsSourceConfig;
@@ -517,18 +517,36 @@ pub(super) fn to_s3_access(dto: &S3AccessDto) -> S3Access {
         region: dto.region.clone(),
         endpoint: dto.endpoint.clone(),
         auth_endpoint: dto.auth_endpoint.clone(),
-        access_key: match (&dto.access_key_id, &dto.secret_access_key) {
-            (Some(id), Some(secret)) => Some(AccessKey {
-                id: to_secret_ref(id),
-                secret: to_secret_ref(secret),
-            }),
-            // Half a key is refused where the fields are checked.
-            _ => None,
+        sign_in: {
+            let key = match (&dto.access_key_id, &dto.secret_access_key) {
+                (Some(id), Some(secret)) => Some(AccessKey {
+                    id: to_secret_ref(id),
+                    secret: to_secret_ref(secret),
+                }),
+                // Half a key is refused where the fields are checked.
+                _ => None,
+            };
+            match (&dto.role_arn, key) {
+                (None, None) => AwsSignIn::Host,
+                (None, Some(key)) => AwsSignIn::Key(key),
+                // Part of a Roles Anywhere sign-in, or an access key beside one, is refused where the fields are
+                // checked.
+                (Some(arn), key) => AwsSignIn::Role(AssumedRole {
+                    arn: arn.clone(),
+                    by: match (&dto.roles_anywhere_certificate, &dto.trust_anchor_arn, &dto.profile_arn) {
+                        (Some(certificate), Some(trust_anchor_arn), Some(profile_arn)) => AssumedBy::RolesAnywhere {
+                            certificate: certificate.trim().to_string(),
+                            trust_anchor_arn: trust_anchor_arn.clone(),
+                            profile_arn: profile_arn.clone(),
+                        },
+                        _ => AssumedBy::Sts {
+                            key,
+                            external_id: dto.external_id.clone(),
+                        },
+                    },
+                }),
+            }
         },
-        role: dto.role_arn.as_ref().map(|arn| AssumedRole {
-            arn: arn.clone(),
-            external_id: dto.external_id.clone(),
-        }),
     }
 }
 
@@ -1877,6 +1895,9 @@ pub(super) fn check_unity_catalog(uc: &UnityCatalogDto, access: &S3AccessDto, wh
         ("secretAccessKey", access.secret_access_key.is_some()),
         ("roleArn", access.role_arn.is_some()),
         ("authEndpoint", access.auth_endpoint.is_some()),
+        ("rolesAnywhereCertificate", access.roles_anywhere_certificate.is_some()),
+        ("trustAnchorArn", access.trust_anchor_arn.is_some()),
+        ("profileArn", access.profile_arn.is_some()),
     ];
     for (field, _) in own.into_iter().filter(|(_, set)| *set) {
         errors.at(field).push(format!(

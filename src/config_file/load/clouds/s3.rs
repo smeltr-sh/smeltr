@@ -69,12 +69,16 @@ impl AccessDto for S3AccessDto {
                 "{what} has an externalId or authEndpoint and no roleArn; both serve assuming a role"
             ));
         }
+        self.check_roles_anywhere(what, errors);
         for (field, value) in [
             ("region", &self.region),
             ("endpoint", &self.endpoint),
             ("authEndpoint", &self.auth_endpoint),
             ("roleArn", &self.role_arn),
             ("externalId", &self.external_id),
+            ("rolesAnywhereCertificate", &self.roles_anywhere_certificate),
+            ("trustAnchorArn", &self.trust_anchor_arn),
+            ("profileArn", &self.profile_arn),
         ] {
             if value.as_deref().is_some_and(|v| v.trim().is_empty()) {
                 errors
@@ -90,6 +94,14 @@ impl AccessDto for S3AccessDto {
             .collect()
     }
 
+    fn certificates(&self) -> Vec<(&'static str, &str)> {
+        let certificate = self.roles_anywhere_certificate.as_deref();
+        certificate
+            .map(|c| ("rolesAnywhereCertificate", c))
+            .into_iter()
+            .collect()
+    }
+
     fn secrets(&self) -> Vec<(&'static str, &SecretRefDto)> {
         let id = self.access_key_id.iter().map(|r| ("accessKeyId", r));
         id.chain(self.secret_access_key.iter().map(|r| ("secretAccessKey", r)))
@@ -101,6 +113,52 @@ impl AccessDto for S3AccessDto {
             .into_iter()
             .flatten()
             .collect()
+    }
+}
+
+impl S3AccessDto {
+    /// Refuses part of a Roles Anywhere sign-in, and one beside what it replaces: an access key or an external ID,
+    /// which only STS reads.
+    fn check_roles_anywhere(&self, what: &str, errors: &mut ItemErrors<'_>) {
+        let fields = [
+            ("rolesAnywhereCertificate", &self.roles_anywhere_certificate),
+            ("trustAnchorArn", &self.trust_anchor_arn),
+            ("profileArn", &self.profile_arn),
+        ];
+        if fields.iter().all(|(_, v)| v.is_none()) {
+            return;
+        }
+        for (field, _) in fields.iter().filter(|(_, v)| v.is_none()) {
+            errors.at(field).push(format!(
+                "{what} names part of a Roles Anywhere sign-in; name rolesAnywhereCertificate, trustAnchorArn and \
+                 profileArn together"
+            ));
+        }
+        if self.role_arn.is_none() {
+            errors.at("roleArn").push(format!(
+                "{what} signs in through Roles Anywhere and names no roleArn to assume; name the roleArn"
+            ));
+        }
+        for (field, value) in [
+            ("accessKeyId", self.access_key_id.is_some()),
+            ("secretAccessKey", self.secret_access_key.is_some()),
+            ("externalId", self.external_id.is_some()),
+        ] {
+            if value {
+                errors.at(field).push(format!(
+                    "{what} signs in through Roles Anywhere, which takes no {field}; leave it out"
+                ));
+            }
+        }
+        if let Some(arn) = &self.trust_anchor_arn
+            && !blank(arn)
+            && crate::io::roles_anywhere::trust_anchor_region(arn).is_none()
+        {
+            errors.at("trustAnchorArn").push(format!(
+                "{what} has the trustAnchorArn {arn:?}, which is not a trust anchor's ARN \
+                 (arn:aws:rolesanywhere:region:account:trust-anchor/id)"
+            ));
+        }
     }
 }
 

@@ -17,7 +17,7 @@ use std::time::Duration;
 use smeltr::io::parquet::Columns;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
-    AccessKey, CatalogSignIn, Compression, DestinationKind, IcebergDestinationConfig, S3Access, SecretRef,
+    AccessKey, AwsSignIn, CatalogSignIn, Compression, DestinationKind, IcebergDestinationConfig, S3Access, SecretRef,
 };
 use smeltr::io::{Destination, OwnedRecord};
 
@@ -143,11 +143,10 @@ fn live_rows_are_committed_as_snapshots_of_a_table_it_creates() {
             region: Some("us-east-1".to_string()),
             endpoint: Some(s3.clone()),
             auth_endpoint: None,
-            access_key: Some(AccessKey {
+            sign_in: AwsSignIn::Key(AccessKey {
                 id: stored("key-id"),
                 secret: stored("key"),
             }),
-            role: None,
         }),
         compression: Compression::Zstd(3),
         in_flight: 2,
@@ -300,11 +299,10 @@ fn live_a_table_made_with_narrower_columns_takes_rows_as_its_types() {
             region: Some("us-east-1".to_string()),
             endpoint: Some(s3.clone()),
             auth_endpoint: None,
-            access_key: Some(AccessKey {
+            sign_in: AwsSignIn::Key(AccessKey {
                 id: stored("key-id"),
                 secret: stored("key"),
             }),
-            role: None,
         }),
         compression: Compression::Zstd(3),
         in_flight: 2,

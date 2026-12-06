@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { render } from 'svelte/server';
 import type { SourceDto } from './api';
 import {
   accessModified,
@@ -7,6 +8,7 @@ import {
   setField,
   shown,
 } from './ConnectorAccess.svelte';
+import ConnectorAccess from './ConnectorAccess.svelte';
 
 const azure = () => ({ id: 'a', type: 'azureBlob', account: 'acct', container: 'logs' });
 const sqs = (): Extract<SourceDto, { type: 's3Sqs' }> => ({
@@ -110,6 +112,70 @@ describe('an AWS role', () => {
     expect(d).toEqual({ ...sqs(), roleArn: role, externalId: 'x' });
     setCredential('s3', d, 'host');
     expect(d).toEqual(sqs());
+  });
+});
+
+describe('IAM Roles Anywhere', () => {
+  const role = 'arn:aws:iam::1:role/w';
+  const anywhere = {
+    rolesAnywhereCertificate: 'worker-1',
+    trustAnchorArn: 'arn:aws:rolesanywhere:us-east-1:1:trust-anchor/t',
+    profileArn: 'arn:aws:rolesanywhere:us-east-1:1:profile/p',
+  };
+
+  it('is the credential once its certificate, trust anchor and profile are named', () => {
+    expect(credentialOf('s3', { ...sqs(), roleArn: role, ...anywhere })).toBe('rolesAnywhere');
+    expect(credentialOf('iceberg', { roleArn: role, ...anywhere })).toBe('rolesAnywhere');
+  });
+
+  it('marks the certificate required, as the ARNs are', () => {
+    const body = render(ConnectorAccess, {
+      props: { store: 's3', value: { ...sqs(), roleArn: role, ...anywhere }, show: 'credential' },
+    }).body;
+    for (const label of ['certificate', 'trust anchor ARN', 'profile ARN', 'role ARN'])
+      expect(body).toMatch(
+        new RegExp(
+          `class="name[^"]*\\brequired\\b[^"]*">(?:<!--[^>]*-->)*<span id="[^"]*">${label}<`,
+        ),
+      );
+  });
+
+  it("explains each Roles Anywhere ARN, with AWS's page on it", () => {
+    const body = render(ConnectorAccess, {
+      props: { store: 's3', value: { ...sqs(), roleArn: role, ...anywhere }, show: 'credential' },
+    }).body;
+    for (const said of [
+      'for the certificate authority that issued',
+      'lists the role',
+      'must trust IAM Roles Anywhere',
+    ])
+      expect(body).toContain(said);
+    expect(body).toMatch(/IAM Roles Anywhere\.(?:<!--[^>]*-->)* See <a/);
+    expect(body).toContain(
+      'href="https://docs.aws.amazon.com/rolesanywhere/latest/userguide/trust-model.html"',
+    );
+    expect(body).toContain(
+      'href="https://docs.aws.amazon.com/rolesanywhere/latest/userguide/introduction.html"',
+    );
+  });
+
+  it('keeps the role across a switch from an IAM role, and drops its own fields for an access key', () => {
+    const d = sqs();
+    setCredential('s3', d, 'role');
+    setField('s3', d, 'roleArn', role);
+    setField('s3', d, 'externalId', 'x');
+    setCredential('s3', d, 'rolesAnywhere');
+    expect(d).toEqual({
+      ...sqs(),
+      roleArn: role,
+      rolesAnywhereCertificate: '',
+      trustAnchorArn: '',
+      profileArn: '',
+    });
+    expect(credentialOf('s3', d)).toBe('rolesAnywhere');
+    Object.assign(d, anywhere);
+    setCredential('s3', d, 'accessKey');
+    expect(d).toEqual({ ...sqs(), accessKeyId: '', secretAccessKey: '', roleArn: role });
   });
 });
 

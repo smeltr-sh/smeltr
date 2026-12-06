@@ -2682,7 +2682,7 @@ fn an_iceberg_destination_loads_with_every_field() {
     }
     let storage = c.storage.as_ref().expect("storage of its own");
     assert_eq!(storage.region.as_deref(), Some("eu-west-1"));
-    let key = storage.access_key.as_ref().expect("an access key");
+    let key = storage.access_key().expect("an access key");
     assert_eq!(key.id, SecretRef::WorkerLocal("AWS_KEY".into()));
     assert_eq!(c.compression, Compression::Snappy);
     assert_eq!(c.in_flight, 2);
@@ -2894,7 +2894,7 @@ fn a_minimal_s3_destination_loads_with_the_defaults() {
     assert_eq!(c.compression, Compression::Gzip(GzipLevel::Igzip(IgzipLevel::DEFAULT)));
     let s3 = s3(&system);
     assert_eq!(s3.bucket, "logs");
-    assert!(s3.access.access_key.is_none() && s3.access.role.is_none());
+    assert!(s3.access.access_key().is_none() && s3.access.role().is_none());
     assert!(system.topology.named_secrets.is_empty());
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
 }
@@ -2910,8 +2910,12 @@ fn an_s3_access_key_is_two_secrets_and_a_role_is_assumed_with_it() {
     );
     let system = load_str(&json).expect("must load");
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
-    let role = s3(&system).access.role.as_ref().unwrap();
-    assert_eq!(role.external_id.as_deref(), Some("x-1"));
+    let role = s3(&system).access.role().unwrap();
+    assert_eq!(role.external_id(), Some("x-1"));
+    assert!(
+        matches!(&role.by, smeltr::io::settings::AssumedBy::Sts { key: Some(_), .. }),
+        "the key assumes the role: {role:?}"
+    );
     assert_eq!(
         objects(&system).format,
         smeltr::io::settings::ObjectFormat::Text {
@@ -2960,6 +2964,77 @@ fn a_bytes_destination_writes_a_bytes_field_its_sources_declare() {
         e.contains("reaches destination `dlq`, which writes the bytes of `payload`"),
         "{e}"
     );
+}
+
+/// A role assumed through Roles Anywhere signs in with a certificate from Admin -> Certificates, so the worker is
+/// sent that certificate as it is sent a TLS one.
+#[test]
+fn an_s3_role_is_assumed_through_roles_anywhere_with_a_certificate() {
+    use smeltr::io::settings::AssumedBy;
+    let json = s3_config(
+        r#","roleArn":"arn:aws:iam::123456789012:role/writer","rolesAnywhereCertificate":" worker-1 ",
+           "trustAnchorArn":"arn:aws:rolesanywhere:eu-west-2:123456789012:trust-anchor/ta",
+           "profileArn":"arn:aws:rolesanywhere:eu-west-2:123456789012:profile/p","certificate":"acme""#,
+    );
+    assert!(refusal(&json).is_empty(), "{}", refusal(&json));
+    let system = load_str(&json).expect("must load");
+    let role = s3(&system).access.role().unwrap();
+    let AssumedBy::RolesAnywhere {
+        certificate,
+        trust_anchor_arn,
+        profile_arn,
+    } = &role.by
+    else {
+        panic!("{role:?}");
+    };
+    assert_eq!(certificate, "worker-1");
+    assert!(trust_anchor_arn.ends_with("trust-anchor/ta") && profile_arn.ends_with("profile/p"));
+    assert_eq!(role.external_id(), None);
+    let named: Vec<&str> = (system.topology.named_certificates.iter())
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(named, ["acme", "worker-1"]);
+}
+
+#[test]
+fn an_s3_roles_anywhere_sign_in_is_whole_and_alone() {
+    let anchor = r#""trustAnchorArn":"arn:aws:rolesanywhere:eu-west-2:1:trust-anchor/ta""#;
+    let whole = format!(
+        r#","roleArn":"arn:aws:iam::1:role/w","rolesAnywhereCertificate":"worker-1","profileArn":"p",{anchor}"#
+    );
+    assert!(
+        refusal(&s3_config(&whole)).is_empty(),
+        "{}",
+        refusal(&s3_config(&whole))
+    );
+    let part = format!(r#","roleArn":"arn:aws:iam::1:role/w",{anchor}"#);
+    for field in ["rolesAnywhereCertificate", "profileArn"] {
+        assert!(
+            refused_at(&s3_config(&part), field, "part of a Roles Anywhere sign-in"),
+            "{field}"
+        );
+    }
+    let roleless = whole.replace(r#""roleArn":"arn:aws:iam::1:role/w","#, "");
+    assert!(refused_at(&s3_config(&roleless), "roleArn", "names no roleArn"));
+    for (beside, field) in [
+        (r#","accessKeyId":"K","secretAccessKey":"S""#, "accessKeyId"),
+        (r#","accessKeyId":"K","secretAccessKey":"S""#, "secretAccessKey"),
+        (r#","externalId":"x""#, "externalId"),
+    ] {
+        let json = s3_config(&format!("{whole}{beside}"));
+        assert!(refused_at(&json, field, "Roles Anywhere, which takes no"), "{field}");
+    }
+    let profile = whole.replace(
+        anchor,
+        r#""trustAnchorArn":"arn:aws:rolesanywhere:eu-west-2:1:profile/p""#,
+    );
+    assert!(refused_at(
+        &s3_config(&profile),
+        "trustAnchorArn",
+        "not a trust anchor's ARN"
+    ));
+    let blank = whole.replace(r#""worker-1""#, r#"" ""#);
+    assert!(refused_at(&s3_config(&blank), "rolesAnywhereCertificate", "empty"));
 }
 
 #[test]
@@ -3199,7 +3274,7 @@ fn a_minimal_s3_sqs_source_loads_with_the_defaults() {
     assert_eq!(queue_url, "https://sqs.us-east-1.amazonaws.com/123456789012/logs");
     assert_eq!(o.framing, Framing::Lines);
     assert_eq!(o.visibility, std::time::Duration::from_secs(60));
-    assert!(access.access_key.is_none() && access.role.is_none() && system.topology.sources[0].tls.is_none());
+    assert!(access.access_key().is_none() && access.role().is_none() && system.topology.sources[0].tls.is_none());
     assert!(system.topology.named_secrets.is_empty());
 }
 
@@ -3220,7 +3295,7 @@ fn an_s3_sqs_source_loads_with_every_field() {
     assert_eq!(access.region.as_deref(), Some("eu-west-1"));
     assert_eq!(access.endpoint.as_deref(), Some("https://s3.internal"));
     assert_eq!(access.auth_endpoint.as_deref(), Some("https://sts.internal"));
-    assert_eq!(access.role.as_ref().unwrap().external_id.as_deref(), Some("x-1"));
+    assert_eq!(access.role().unwrap().external_id(), Some("x-1"));
     assert_eq!(
         system.topology.sources[0].tls.as_ref().unwrap().certificate.as_deref(),
         Some("acme")
@@ -3405,7 +3480,7 @@ fn a_minimal_s3_list_source_loads_with_the_defaults() {
     assert_eq!(*start, ListStart::Everything);
     assert_eq!(*after_commit, AfterCommit::Keep);
     assert_eq!(o.framing, Framing::Lines);
-    assert!(access.access_key.is_none() && access.role.is_none() && system.topology.sources[0].tls.is_none());
+    assert!(access.access_key().is_none() && access.role().is_none() && system.topology.sources[0].tls.is_none());
     assert!(system.topology.named_secrets.is_empty());
     assert_eq!(
         system.topology.sources[0].meta(),
@@ -3446,7 +3521,7 @@ fn an_s3_list_source_loads_with_every_field() {
     assert_eq!(prefix, "app/");
     assert_eq!(access.region.as_deref(), Some("eu-west-1"));
     assert_eq!(access.endpoint.as_deref(), Some("https://s3.internal"));
-    assert_eq!(access.role.as_ref().unwrap().external_id.as_deref(), Some("x-1"));
+    assert_eq!(access.role().unwrap().external_id(), Some("x-1"));
     assert_eq!(*poll_interval, std::time::Duration::from_secs(300));
     assert_eq!(*start, ListStart::Everything);
     assert_eq!(

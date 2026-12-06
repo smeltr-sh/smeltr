@@ -722,6 +722,31 @@
             "what": "The external id the role requires. Only with `roleArn`."
           },
           {
+            "name": "rolesAnywhereCertificate",
+            "type": "string",
+            "absent": "none",
+            "examples": ["worker-1", "onprem-docker"],
+            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`. Its key is RSA, ECDSA P-256 or ML-DSA."
+          },
+          {
+            "name": "trustAnchorArn",
+            "type": "string",
+            "absent": "none",
+            "examples": [
+              "arn:aws:rolesanywhere:us-east-1:111122223333:trust-anchor/4f1c9a2e-0d6b-4c38-9f0e-2a7b5d3e8c11"
+            ],
+            "what": "The IAM Roles Anywhere trust anchor that the certificate chains to. Only with `rolesAnywhereCertificate`."
+          },
+          {
+            "name": "profileArn",
+            "type": "string",
+            "absent": "none",
+            "examples": [
+              "arn:aws:rolesanywhere:us-east-1:111122223333:profile/7a2e5c90-1b3d-4e6f-8a9b-0c1d2e3f4a5b"
+            ],
+            "what": "The IAM Roles Anywhere profile that the certificate signs in under. Only with `rolesAnywhereCertificate`."
+          },
+          {
             "name": "authEndpoint",
             "type": "string",
             "absent": "the region's own",
@@ -806,6 +831,12 @@
               "queueUrl",
               "accessKeyId",
               "secretAccessKey",
+
+              "rolesAnywhereCertificate",
+
+              "trustAnchorArn",
+
+              "profileArn",
               "format",
               "fields",
               "framing",
@@ -1051,6 +1082,31 @@
             "what": "The external id the role requires. Only with `roleArn`."
           },
           {
+            "name": "rolesAnywhereCertificate",
+            "type": "string",
+            "absent": "none",
+            "examples": ["worker-1", "onprem-docker"],
+            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`. Its key is RSA, ECDSA P-256 or ML-DSA."
+          },
+          {
+            "name": "trustAnchorArn",
+            "type": "string",
+            "absent": "none",
+            "examples": [
+              "arn:aws:rolesanywhere:us-east-1:111122223333:trust-anchor/4f1c9a2e-0d6b-4c38-9f0e-2a7b5d3e8c11"
+            ],
+            "what": "The IAM Roles Anywhere trust anchor that the certificate chains to. Only with `rolesAnywhereCertificate`."
+          },
+          {
+            "name": "profileArn",
+            "type": "string",
+            "absent": "none",
+            "examples": [
+              "arn:aws:rolesanywhere:us-east-1:111122223333:profile/7a2e5c90-1b3d-4e6f-8a9b-0c1d2e3f4a5b"
+            ],
+            "what": "The IAM Roles Anywhere profile that the certificate signs in under. Only with `rolesAnywhereCertificate`."
+          },
+          {
             "name": "authEndpoint",
             "type": "string",
             "absent": "the region's own",
@@ -1129,6 +1185,12 @@
               "prefix",
               "accessKeyId",
               "secretAccessKey",
+
+              "rolesAnywhereCertificate",
+
+              "trustAnchorArn",
+
+              "profileArn",
               "format",
               "fields",
               "framing",
@@ -6387,6 +6449,31 @@
             "what": "The external id the role requires. Only with `roleArn`."
           },
           {
+            "name": "rolesAnywhereCertificate",
+            "type": "string",
+            "absent": "none",
+            "examples": ["worker-1", "onprem-docker"],
+            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`. Its key is RSA, ECDSA P-256 or ML-DSA."
+          },
+          {
+            "name": "trustAnchorArn",
+            "type": "string",
+            "absent": "none",
+            "examples": [
+              "arn:aws:rolesanywhere:us-east-1:111122223333:trust-anchor/4f1c9a2e-0d6b-4c38-9f0e-2a7b5d3e8c11"
+            ],
+            "what": "The IAM Roles Anywhere trust anchor that the certificate chains to. Only with `rolesAnywhereCertificate`."
+          },
+          {
+            "name": "profileArn",
+            "type": "string",
+            "absent": "none",
+            "examples": [
+              "arn:aws:rolesanywhere:us-east-1:111122223333:profile/7a2e5c90-1b3d-4e6f-8a9b-0c1d2e3f4a5b"
+            ],
+            "what": "The IAM Roles Anywhere profile that the certificate signs in under. Only with `rolesAnywhereCertificate`."
+          },
+          {
             "name": "authEndpoint",
             "type": "string",
             "absent": "the region's own",
@@ -6444,6 +6531,12 @@
               "bucket",
               "accessKeyId",
               "secretAccessKey",
+
+              "rolesAnywhereCertificate",
+
+              "trustAnchorArn",
+
+              "profileArn",
               "prefix",
               "format",
               "field",
@@ -7031,6 +7124,31 @@
             "what": "The external id the role requires. Only with `roleArn`."
           },
           {
+            "name": "rolesAnywhereCertificate",
+            "type": "string",
+            "absent": "none",
+            "examples": ["worker-1", "onprem-docker"],
+            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`. Its key is RSA, ECDSA P-256 or ML-DSA."
+          },
+          {
+            "name": "trustAnchorArn",
+            "type": "string",
+            "absent": "none",
+            "examples": [
+              "arn:aws:rolesanywhere:us-east-1:111122223333:trust-anchor/4f1c9a2e-0d6b-4c38-9f0e-2a7b5d3e8c11"
+            ],
+            "what": "The IAM Roles Anywhere trust anchor that the certificate chains to. Only with `rolesAnywhereCertificate`."
+          },
+          {
+            "name": "profileArn",
+            "type": "string",
+            "absent": "none",
+            "examples": [
+              "arn:aws:rolesanywhere:us-east-1:111122223333:profile/7a2e5c90-1b3d-4e6f-8a9b-0c1d2e3f4a5b"
+            ],
+            "what": "The IAM Roles Anywhere profile that the certificate signs in under. Only with `rolesAnywhereCertificate`."
+          },
+          {
             "name": "authEndpoint",
             "type": "string",
             "absent": "the region's own",
@@ -7155,6 +7273,12 @@
               "scope",
               "accessKeyId",
               "secretAccessKey",
+
+              "rolesAnywhereCertificate",
+
+              "trustAnchorArn",
+
+              "profileArn",
               "region",
               "endpoint",
               "roleArn",
@@ -7303,6 +7427,31 @@
             "what": "The external id the role requires. Only with `roleArn`."
           },
           {
+            "name": "rolesAnywhereCertificate",
+            "type": "string",
+            "absent": "none",
+            "examples": ["worker-1", "onprem-docker"],
+            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`. Its key is RSA, ECDSA P-256 or ML-DSA."
+          },
+          {
+            "name": "trustAnchorArn",
+            "type": "string",
+            "absent": "none",
+            "examples": [
+              "arn:aws:rolesanywhere:us-east-1:111122223333:trust-anchor/4f1c9a2e-0d6b-4c38-9f0e-2a7b5d3e8c11"
+            ],
+            "what": "The IAM Roles Anywhere trust anchor that the certificate chains to. Only with `rolesAnywhereCertificate`."
+          },
+          {
+            "name": "profileArn",
+            "type": "string",
+            "absent": "none",
+            "examples": [
+              "arn:aws:rolesanywhere:us-east-1:111122223333:profile/7a2e5c90-1b3d-4e6f-8a9b-0c1d2e3f4a5b"
+            ],
+            "what": "The IAM Roles Anywhere profile that the certificate signs in under. Only with `rolesAnywhereCertificate`."
+          },
+          {
             "name": "authEndpoint",
             "type": "string",
             "absent": "the region's own",
@@ -7409,6 +7558,12 @@
               "partitionBy",
               "accessKeyId",
               "secretAccessKey",
+
+              "rolesAnywhereCertificate",
+
+              "trustAnchorArn",
+
+              "profileArn",
               "otherKeys",
               "otherKeysColumn",
               "certificate",

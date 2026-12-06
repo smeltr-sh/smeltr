@@ -88,6 +88,10 @@ impl<Store, Access: AccessDto, Queue: QueueDto<Store, Access>> SourceSpec for Ob
         Some(self.tls.clone())
     }
 
+    fn access_certificates(&self) -> Vec<(&'static str, &str)> {
+        self.access.certificates()
+    }
+
     fn read(&self) -> Option<&ReadFormatDto> {
         Some(&self.read)
     }

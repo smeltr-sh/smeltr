@@ -65,6 +65,7 @@ pub mod raw;
 mod reads;
 pub mod receiver;
 pub mod remote_write;
+pub(crate) mod roles_anywhere;
 pub mod s2s;
 mod s2s_receiver;
 pub mod secrets;

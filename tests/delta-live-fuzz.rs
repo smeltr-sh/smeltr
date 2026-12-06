@@ -30,7 +30,7 @@ use serde_json::{Map, Value, json};
 use smeltr::io::parquet::Columns;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
-    AccessKey, Compression, DeltaDestinationConfig, DestinationKind, S3Access, SecretRef, UnityCatalogTable,
+    AccessKey, AwsSignIn, Compression, DeltaDestinationConfig, DestinationKind, S3Access, SecretRef, UnityCatalogTable,
 };
 use smeltr::io::{Destination, OwnedRecord};
 use tokio_util::bytes::Bytes;
@@ -613,11 +613,14 @@ fn run(s3: &str, seed: u64, case: &Case) -> Seen {
             region: Some("us-east-1".to_string()),
             endpoint: Some(s3.to_string()),
             auth_endpoint: None,
-            access_key: (!case.unity).then(|| AccessKey {
-                id: stored("key-id"),
-                secret: stored("key"),
-            }),
-            role: None,
+            sign_in: if case.unity {
+                AwsSignIn::Host
+            } else {
+                AwsSignIn::Key(AccessKey {
+                    id: stored("key-id"),
+                    secret: stored("key"),
+                })
+            },
         },
         compression: case.compression,
         in_flight: 2,
