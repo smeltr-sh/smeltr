@@ -196,9 +196,12 @@ export type Move = {
   weight: (w: World) => number;
   /** The moves it makes possible. */
   leadsTo?: readonly string[];
-  /** Does it through the GUI and checks it. Answers what it drew. */
-  run: (j: Journey) => Promise<string>;
+  /** Does it through the GUI and checks it. Answers what it drew, or why there was nothing to do. */
+  run: (j: Journey) => Promise<string | Nothing>;
 };
+
+/** A move that found nothing to do, so it is not counted as made. */
+export type Nothing = { nothing: string };
 
 /** A rate the GUI prints that is above zero. */
 const MOVING = /(0\.\d*[1-9]|[1-9][\d.]*) rows\/s/;
@@ -930,7 +933,7 @@ const moveSource: Move = {
     const declared = world.editing.sources.filter((s) =>
       shared.sources.some((x: { id: string }) => x.id === s),
     );
-    if (!declared.length) return 'no source in shared to move';
+    if (!declared.length) return { nothing: 'no source in shared to move' };
     const source = rng.pick(declared);
     const routes = startingAt(shared, source);
     const holds = async (area: string) => {
@@ -964,7 +967,7 @@ const moveDestination: Move = {
     const free = world.editing.destinations.filter(
       (d) => !delivered.has(d) && shared.destinations.some((x: { id: string }) => x.id === d),
     );
-    if (!free.length) return 'no destination in shared that no route delivers to';
+    if (!free.length) return { nothing: 'no destination in shared that no route delivers to' };
     const destination = rng.pick(free);
     const routes = async () =>
       [(await config('shared')).routes, (await config('default')).routes].map(
@@ -1649,7 +1652,8 @@ const declareFromProduction: Move = {
       .filter({ has: page.getByRole('button', { name: 'Add', exact: true }) })
       .filter({ hasNotText: 'not in production' });
     const rows = await offered.count();
-    if (rows === 0) return `nothing production read of "${pipeline}" is left to declare`;
+    if (rows === 0)
+      return { nothing: `nothing production read of "${pipeline}" is left to declare` };
     const row = offered.nth(rng.below(rows));
     const field = await row.getByRole('textbox').inputValue();
     const type = await row.getByRole('combobox').inputValue();
@@ -2152,7 +2156,7 @@ const mapSchemaField: Move = {
     for (let i = 0; i < (await selects.count()); i++) {
       if ((await selects.nth(i).locator('option').count()) > 1) choices.push(i);
     }
-    if (!choices.length) return `map nothing: every field of ${id} maps one way only`;
+    if (!choices.length) return { nothing: `map nothing: every field of ${id} maps one way only` };
     const select = selects.nth(rng.pick(choices));
     const field = (await select.getAttribute('aria-label'))!.replace('Elasticsearch type of ', '');
     // Another than it shows, so the choice is an edit. The first is its type's own, which saves no mapping.
@@ -2331,7 +2335,8 @@ const fixSchemaType: Move = {
       .flatMap((s) => (s.type === 'parser' ? s.declared! : []))
       .map((d) => d.name);
     const typed = schemaTyped(config.schemas, produces).filter((f) => !declared.includes(f.field));
-    if (!typed.length) return `nothing "${pipeline}" produces types a field other than str`;
+    if (!typed.length)
+      return { nothing: `nothing "${pipeline}" produces types a field other than str` };
     const { field, type } = rng.pick(typed);
     await goto(page, leader, '#/build/pipelines');
     await page.getByRole('link', { name: pipeline, exact: true }).click();
@@ -3852,7 +3857,7 @@ const bringCurrent: Move = {
   },
 };
 
-/** Seeds a run takes when nothing asks for more: one long journey, which makes every move. */
+/** Seeds a run takes when nothing asks for more: one long journey, which makes only some of the moves. */
 export const JOURNEY_SEEDS = 1;
 
 /** Every move. */
