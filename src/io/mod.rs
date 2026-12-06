@@ -42,6 +42,7 @@ mod http_api;
 pub mod http_post;
 pub mod iceberg;
 pub mod kafka;
+mod ledger;
 pub mod line_breaker;
 pub mod lines;
 pub mod listing;
@@ -919,8 +920,8 @@ pub trait Source: Send {
         0
     }
 
-    /// The bytes it holds now that its reader has not taken: what senders sent a receiver, its reserve's and what it
-    /// shares, or what a poll or an object read and has not handed out.
+    /// The bytes it holds now: what senders sent a receiver and its reader has not taken, its reserve's and what it
+    /// shares, what a poll or an object read and has not handed out, and its ledger.
     /// `None` for a source that holds nothing of its own.
     fn held_bytes(&self) -> Option<u64> {
         None

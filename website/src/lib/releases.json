@@ -509,6 +509,10 @@
           {
             "text": "A Prometheus remote_write destination refuses a histogram with no time. Routes → Exceptions → `Refused` decides what happens to it. Before, it sent only the histogram's metadata and dropped its counts.",
             "prs": [1186]
+          },
+          {
+            "text": "An SQL source with mode “By comparing values” now counts the keys it keeps between polls in the shared memory for sources. Before, it kept the key and a hash of up to 1,000,000 rows outside it, and a large table could take a worker past its memory limit. A table whose keys could never fit fails its poll with an error that says they do not fit.",
+            "prs": [1304]
           }
         ]
       },
