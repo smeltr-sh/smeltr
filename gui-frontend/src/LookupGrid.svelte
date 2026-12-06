@@ -15,7 +15,7 @@
   import { editable } from './access';
   import TypePicker from './TypePicker.svelte';
   import { LOOKUP_COLUMN_TYPE_GROUPS } from './pipeline';
-  import { columnStats, typed, typeOf } from './lookups';
+  import { columnStats, renamed, typed, typeOf } from './lookups';
 
   let {
     headers = $bindable(),
@@ -59,7 +59,7 @@
   /** Adds a column at the end, or removes column `at`, in the header and every row. */
   function column(at?: number) {
     if (at === undefined) headers.push(`col${headers.length + 1}`);
-    else headers.splice(at, 1);
+    else fields = renamed(fields, headers.splice(at, 1)[0]);
     for (const r of rows) {
       if (at === undefined) r.push('');
       else r.splice(at, 1);
@@ -105,7 +105,15 @@
           {#each headers as _, c (c)}
             <th>
               <span class="cell">
-                <input aria-label="column name" bind:value={headers[c]} oninput={onedit} />
+                <input
+                  aria-label="column name"
+                  value={headers[c]}
+                  oninput={(e) => {
+                    fields = renamed(fields, headers[c], e.currentTarget.value);
+                    headers[c] = e.currentTarget.value;
+                    onedit();
+                  }}
+                />
                 {#if !readOnly}
                   <span class="reveal"
                     ><CrossButton

@@ -2773,6 +2773,12 @@ test('A9: a lookup table typed in by hand enriches the records of a pipeline tha
   await admin.getByLabel('row 1 value').fill('west');
   await admin.getByLabel('row 2 key').fill('s2');
   await admin.getByLabel('row 2 value').fill('east');
+  // A column keeps its type through a rename.
+  await admin.getByRole('combobox', { name: 'value type' }).selectOption('str');
+  const name = admin.getByLabel('column name').nth(1);
+  await name.fill('region');
+  await expect(admin.getByRole('combobox', { name: 'region type' })).toHaveValue('str');
+  await name.fill('value');
   await admin.getByRole('button', { name: 'Save', exact: true }).click();
   // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
   await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
@@ -2787,6 +2793,7 @@ test('A9: a lookup table typed in by hand enriches the records of a pipeline tha
         ['s1', 'west'],
         ['s2', 'east'],
       ],
+      fields: [{ name: 'value', type: 'str' }],
     },
   ]);
 
