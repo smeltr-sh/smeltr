@@ -36,10 +36,7 @@ impl RowSchema {
     pub(crate) fn of(record: &DataType, other_keys: &OtherKeys) -> Result<RowSchema, String> {
         let written = crate::io::parquet::Schema::route(record)?.with_other_keys(other_keys)?;
         // Under `each` the schema's text holds a struct no key has reached as null, so the row writes it as null too.
-        let record = &match other_keys {
-            OtherKeys::Each => crate::io::parquet::without_empty_structs(record),
-            _ => record.clone(),
-        };
+        let record = &crate::io::parquet::without_empty_structs(record, other_keys);
         Ok(RowSchema {
             text: super::schema_of(written.named())?,
             root: node(record, matches!(other_keys, OtherKeys::Column(_))),
