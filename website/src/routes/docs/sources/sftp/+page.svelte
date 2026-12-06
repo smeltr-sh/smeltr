@@ -12,6 +12,7 @@
     { id: 'settings', title: 'Settings' },
     { id: 'fields-it-gives', title: 'Fields it gives' },
     { id: 'how-it-works', title: 'How it works' },
+    { id: 'when-it-reads', title: 'When it reads a file' },
     { id: 'verify', title: 'Verify' },
     { id: 'troubleshooting', title: 'Troubleshooting' },
     { id: 'see-also', title: 'See also' },
@@ -160,6 +161,58 @@
     The source connects only to the server holding the key in <code>hostKey</code>, and asks the
     server for a key of that kind only, so a server holding keys of several kinds shows the one
     pinned. The source refuses a server offering any other key before it signs in.
+  </p>
+
+  <h2 id="when-it-reads">When it reads a file</h2>
+  <p>
+    A file read while it is still being written is read only in part. <code>readWhen</code> sets how the
+    source waits for the writer to finish. Pick it by how files are written:
+  </p>
+  <table>
+    <thead
+      ><tr
+        ><th scope="col"><code>readWhen</code></th><th scope="col">Pick it when</th><th scope="col"
+          >Reads a file</th
+        ><th scope="col">Trade-off</th></tr
+      ></thead
+    >
+    <tbody>
+      <tr
+        ><td><code>immediately</code></td><td
+          >The writer uploads each file whole, or writes it under another name and renames it into
+          place when done.</td
+        ><td>At the first listing that shows it.</td><td
+          >A file still being written is read only in part.</td
+        ></tr
+      >
+      <tr
+        ><td><code>unchanged</code>, the default</td><td
+          >The writer may still be writing when a listing runs.</td
+        ><td
+          >Once two listings in a row find it the same: one to two poll intervals after its last
+          write.</td
+        ><td
+          >Every new file waits for a second listing, even one written long ago. The source
+          remembers at most 10,000 waiting files. More wait for later listings.</td
+        ></tr
+      >
+      <tr
+        ><td><code>settled</code></td><td
+          >As for <code>unchanged</code>, when more than 10,000 new files can wait at once.</td
+        ><td
+          >Once a poll interval has passed since its modification time, so a file written long ago
+          is read at the first listing.</td
+        ><td
+          >A file still being written is read if the server's clock is a poll interval or more
+          behind the worker's.</td
+        ></tr
+      >
+    </tbody>
+  </table>
+  <p>
+    With <code>unchanged</code> or <code>settled</code>, a writer that pauses in the middle of a
+    file for a poll interval or more looks finished. Set <code>pollIntervalSecs</code> above the longest
+    pause. Every read then waits longer.
   </p>
 
   <h2 id="verify">Verify</h2>

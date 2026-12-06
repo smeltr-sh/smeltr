@@ -158,15 +158,15 @@
   <Field field="readWhen" label="read when">
     {#snippet help()}
       When the source reads {noun === 'object' ? 'an' : 'a'}
-      {noun} it lists. <code>immediately</code> reads it at once, for a writer that uploads whole {noun}s
-      or renames them into place. <code>unchanged</code> waits until two listings in a row find it
-      the same.
-      <code>settled</code> waits until a poll interval has passed since its last-modified time.
-      {noun === 'object' ? 'An' : 'A'}
-      {noun} read while it is still being written is read only in part. With <code>keep</code>, it
-      is read again whole once it changes, so the records already read arrive twice. With
-      <code>delete</code> or <code>move</code>, it is removed once what was read is committed, so
-      the source never reads the rest.
+      {noun} it lists. Pick by how {noun}s are written, so that none is read part-written.
+      <code>immediately</code> fits a writer that uploads each {noun} whole or renames it into place when
+      done. <code>unchanged</code> fits a writer that may still be writing: it reads {noun ===
+      'object'
+        ? 'an'
+        : 'a'}
+      {noun} once two listings in a row find it the same. <code>settled</code> fits many new {noun}s
+      at once: it keeps no list of those waiting, and reads {noun === 'object' ? 'an' : 'a'}
+      {noun} once a poll interval has passed since its last-modified time.
     {/snippet}
     <select
       value={value.readWhen ?? readWhen}
