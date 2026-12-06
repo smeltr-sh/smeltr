@@ -357,19 +357,15 @@ pub fn holds_to_limits(connect: SocketAddr, limits: &ConnectionLimits) -> Result
         // yet seen end. So with one more than the cap, at least one is closed and at least one kept, whichever the
         // receiver admitted first.
         let mut opened: Vec<TcpStream> = (0..=cap).map(|_| TcpStream::connect(connect).unwrap()).collect();
-        // Well within any idle timeout, so only the cap could close one.
-        std::thread::sleep(Duration::from_millis(300));
-        let closed_now = opened
-            .iter_mut()
-            .map(|c| closed(c, Duration::from_millis(1)))
-            .filter(|&c| c)
-            .count();
-        if closed_now == 0 {
-            return Err(format!(
-                "all {} connections were kept, one more than a cap of {cap}",
-                cap + 1
-            ));
-        }
+        // A cap comes with no idle timeout, so only the cap closes one.
+        let closed_now = crate::harness::wait_for(
+            &format!("one of {} connections to close, one more than a cap of {cap}", cap + 1),
+            Duration::from_secs(10),
+            || {
+                let n = opened.iter_mut().map(|c| closed(c, Duration::from_millis(1))).filter(|&c| c).count();
+                (n > 0).then_some(n)
+            },
+        )?;
         if closed_now == cap + 1 {
             return Err(format!("all {} connections were closed, under a cap of {cap}", cap + 1));
         }
