@@ -62,6 +62,17 @@ const TERNARY_BP: u8 = 2;
 /// pieces of a template, which fold the same way.
 pub(crate) const MAX_DEPTH: u32 = 128;
 
+/// How deep in the tree a node stands, never past `MAX_DEPTH`.
+#[derive(Clone, Copy, Default)]
+struct Depth(u32);
+
+impl Depth {
+    /// This depth `levels` deeper, or `None` when that is past `MAX_DEPTH`.
+    fn deeper(self, levels: u32) -> Option<Depth> {
+        self.0.checked_add(levels).filter(|&d| d <= MAX_DEPTH).map(Depth)
+    }
+}
+
 /// The head of the name of the temporary `move(from, to)` desugars through: `let #move1 = from; delete(from);
 /// to = #move1;`. Code cannot spell it.
 pub(crate) const MOVE_TEMP: &str = "#move";
@@ -203,8 +214,7 @@ struct Parser<'s> {
     src: &'s str,
     tokens: Vec<Spanned>,
     pos: usize,
-    /// Current nesting depth, bounded by `MAX_DEPTH`.
-    depth: u32,
+    depth: Depth,
     /// How many temporaries this parser has made: the `n` of the next one's name, `#move{n}` or `#switch{n}`.
     temps: usize,
     /// Expression statements that end a block or a branch, with a `}` or an `else` straight after them: the value of a
@@ -237,7 +247,7 @@ fn shift_expr_spans(e: &mut Expr, offset: usize) {
 
 /// Parse one expression; the whole input must be consumed.
 pub(crate) fn parse_expr(src: &str) -> Result<Expr, ParseError> {
-    parse_expr_within(src, 0)
+    parse_expr_within(src, Depth::default())
 }
 
 /// `parse_expr`, with the text's [`Shape`].
@@ -256,7 +266,7 @@ const HOLE_DEPTH: u32 = 16;
 /// `parse_expr` for a fragment already `depth` levels into another expression: a template hole. The hole's tree
 /// hangs off the template's, so its nesting counts against the same `MAX_DEPTH`; a parser starting at 0 would let
 /// templates nested in templates grow the tree, and the stack under it, without bound.
-fn parse_expr_within(src: &str, depth: u32) -> Result<Expr, ParseError> {
+fn parse_expr_within(src: &str, depth: Depth) -> Result<Expr, ParseError> {
     let mut p = Parser::new(src)?;
     p.depth = depth;
     let e = p.expr_bp(0)?;
@@ -333,7 +343,7 @@ impl<'s> Parser<'s> {
             src,
             tokens,
             pos: 0,
-            depth: 0,
+            depth: Depth::default(),
             temps: 0,
             open_tails: Vec::new(),
             catches: Vec::new(),
@@ -475,8 +485,7 @@ impl<'s> Parser<'s> {
             let piece = match part {
                 TemplatePart::Lit(text) => Expr::new(sp, ExprKind::Literal(Value::Str(text))),
                 TemplatePart::Hole { src, offset } => {
-                    self.fits(chain + HOLE_DEPTH)?;
-                    let mut e = parse_expr_within(&src, self.depth + chain + HOLE_DEPTH).map_err(|mut e| {
+                    let mut e = parse_expr_within(&src, self.fits(chain + HOLE_DEPTH)?).map_err(|mut e| {
                         e.span = shift_span(e.span, offset);
                         e
                     })?;
@@ -553,20 +562,17 @@ impl<'s> Parser<'s> {
         levels: u32,
         f: impl FnOnce(&mut Self) -> Result<T, ParseError>,
     ) -> Result<T, ParseError> {
-        self.fits(levels)?;
-        self.depth += levels;
+        let inner = self.fits(levels)?;
+        let at = std::mem::replace(&mut self.depth, inner);
         let r = f(self);
-        self.depth -= levels;
+        self.depth = at;
         r
     }
 
     /// Refuses when `levels` more would be past `MAX_DEPTH`, for a loop that builds levels of tree without recursing (a
     /// fold, a wrap, template pieces).
-    fn fits(&self, levels: u32) -> Result<(), ParseError> {
-        match levels > MAX_DEPTH.saturating_sub(self.depth) {
-            true => Err(self.error(too_deep_message())),
-            false => Ok(()),
-        }
+    fn fits(&self, levels: u32) -> Result<Depth, ParseError> {
+        self.depth.deeper(levels).ok_or_else(|| self.error(too_deep_message()))
     }
 
     /// `try` and `switch` are contextual keywords: a name spelled so starts the statement only where the token after
@@ -2962,9 +2968,10 @@ mod tests {
     }
 
     #[test]
-    fn a_parse_started_past_the_bound_is_refused() {
-        let err = parse_expr_within("-1", MAX_DEPTH + 1).expect_err("past the bound");
-        assert!(err.message.contains("nests more than"), "{:?}", err.message);
+    fn a_depth_stops_at_the_bound() {
+        assert_eq!(Depth::default().deeper(MAX_DEPTH).map(|d| d.0), Some(MAX_DEPTH));
+        assert!(Depth(MAX_DEPTH).deeper(1).is_none());
+        assert!(Depth(1).deeper(u32::MAX).is_none());
     }
 
     /// Each `else if` nests its `if` one level deeper, so a long chain is refused as deep nesting is.
