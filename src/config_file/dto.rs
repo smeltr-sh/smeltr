@@ -2340,11 +2340,11 @@ pub struct LookupPath(String);
 impl TryFrom<String> for LookupPath {
     type Error = String;
     fn try_from(path: String) -> Result<Self, String> {
-        use std::path::Component;
-        let mut parts = std::path::Path::new(&path).components();
-        let in_lookups = matches!(parts.next(), Some(Component::Normal(first)) if first == super::LOOKUPS_DIR)
+        // Split on `/` alone: a `\` is refused, not read as a separator, so a file has one spelling on every platform.
+        let mut parts = path.split('/');
+        let in_lookups = parts.next() == Some(super::LOOKUPS_DIR)
             && parts.clone().next().is_some()
-            && parts.all(|c| matches!(c, Component::Normal(_)));
+            && parts.all(|p| !matches!(p, "" | "." | "..") && !p.contains('\\'));
         match in_lookups {
             true => Ok(LookupPath(path)),
             false => Err(format!(

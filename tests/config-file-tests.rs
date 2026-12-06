@@ -808,7 +808,7 @@ fn the_guis_array_of_objects_declared_type_loads_compiles_and_survives_a_save() 
 
 /// A bundle keeps its lookup files in `lookups/`, so a table naming a file anywhere else does not parse -- an absolute
 /// path, one at the root, one in `samples/`, or one reached out of `lookups/` by `..` -- whether or not a pipeline
-/// uses the table.
+/// uses the table. A path has one spelling, so a part that is `.` or empty, and a `\`, are refused too.
 #[test]
 fn a_lookup_file_outside_lookups_does_not_parse() {
     let parsed = |table: String| {
@@ -829,6 +829,12 @@ fn a_lookup_file_outside_lookups_does_not_parse() {
         "lookups/../samples/users.csv",
         "./lookups/users.csv",
         "lookups",
+        "lookups/",
+        "lookups/./users.csv",
+        "lookups//users.csv",
+        "lookups/users.csv/",
+        r"lookups/..\\users.csv",
+        r"lookups\\users.csv",
     ] {
         for table in [csv(path), mmdb(path)] {
             let err = parsed(table).expect_err(path).to_string();

@@ -1474,7 +1474,7 @@ fn save_lookup_tables(mut writing: Writing, edits: Vec<LookupTableEdit>, author:
                     j != i
                         && t.source
                             .file()
-                            .is_some_and(|p| **p == *own || p.starts_with(&format!("{own}/")))
+                            .is_some_and(|p| *p == own || p.starts_with(&format!("{own}/")))
                 }) =>
             {
                 Naming::AsGiven
@@ -1500,9 +1500,9 @@ fn save_lookup_tables(mut writing: Writing, edits: Vec<LookupTableEdit>, author:
 /// The path a table's rows are saved at: one per table, so each save rewrites the same pointer and git's history of
 /// that path is the table's. `None` for an id that is not a file name as it stands: cleaning it could give two ids
 /// one path, and two branches could each add one.
-fn own_file(id: &str) -> Option<String> {
+fn own_file(id: &str) -> Option<config_file::LookupPath> {
     let name = format!("{id}.csv");
-    (sanitize_filename(&name) == name).then(|| format!("{}/{name}", config_file::LOOKUPS_DIR))
+    (sanitize_filename(&name) == name).then(|| format!("{}/{name}", config_file::LOOKUPS_DIR).try_into().ok())?
 }
 
 /// Points `table` at `text`, put in `repo`'s store as the file of the bundle at `prefix`, and answers its pointer.

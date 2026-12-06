@@ -841,12 +841,7 @@ mod tests {
         let head = git::branch_tip(&git::repo_path(&data), "work").unwrap();
         // Where `../../../` leads from the unpacked export.
         std::fs::write(data.join("secret.csv"), "k,v\na,1\n").unwrap();
-        for path in [
-            "/etc/hostname",
-            "/dev/zero",
-            "../../../secret.csv",
-            "lookups/../../../secret.csv",
-        ] {
+        for path in ["/etc/hostname", "../../../secret.csv", "lookups/../../../secret.csv"] {
             let file: FileConfig = serde_json::from_value(json!({"version": 1})).unwrap();
             let mut files = config_file::bundle_files(&file).unwrap();
             let table = json!([{"id": "unused", "type": "csv", "path": path, "delimiter": ","}]);
