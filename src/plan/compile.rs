@@ -2982,16 +2982,8 @@ impl Compiler<'_> {
                 // the object by then: they go back to what the object held before, as a write whose value fails does
                 // not happen.
                 Some(guard) => {
-                    let field = |ty, slot| Ir::new(ty, Span::default(), IrKind::Field(slot));
-                    let null = Ir::new(DataType::Variant, Span::default(), IrKind::Literal(Value::Null));
-                    let prior = (self.syms.object(name).and_then(|p| p.unclaimed))
-                        .map_or(null, |p| field(DataType::Variant, p));
-                    let laid = field(DataType::Variant, o.out);
-                    let Some(ir) = self.blended(blend(Some(field(DataType::Bool, guard)), laid, prior)) else {
-                        return;
-                    };
-                    let out = self.syms.bind_unclaimed(name, Origin::Function(id));
-                    self.emit(Op::Eval { ir }, out, DataType::Variant, id);
+                    let here = Here { guard: Some(guard), id };
+                    self.bind_resolved(&Place::Unclaimed(name.clone()), Resolved::Slot(o.out), here);
                 }
                 None => self.syms.set_unclaimed(name, Some(o.out)),
             }
