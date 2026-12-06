@@ -1300,7 +1300,7 @@ mod tests {
         let mut spilled = load(&log);
         spilled.since.spilled = true;
         spilled.since.actions.clear();
-        // Room to read the commit, but not to hold its actions besides.
+        // Room to read the commit, but not to hold its actions as well: twice the commit's size.
         let room = 2 * lines.iter().map(|l| l.to_string().len() + 1).sum::<usize>();
         let log = on(&store, crate::memory_bank::MemoryBank::new(room).open(room));
 

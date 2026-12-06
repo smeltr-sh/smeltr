@@ -633,7 +633,8 @@ pub(crate) fn each_since(
     }
     for version in snapshot.checkpoint.as_ref().map_or(0, |c| c.version + 1)..=snapshot.version {
         let (mut state, mut actions, mut held) = (State::default(), Vec::new(), log.grant());
-        // A commit's actions are held until it is read whole, since whether it is ours may come last.
+        // A commit's actions are kept until it is read whole, since the line that says whether it is ours may come
+        // last; each is counted on `held`.
         let apply = |line: &str| {
             held.add(line.len() + size_of::<FileAction>())?;
             state.apply(Action::parse(line)?, &mut actions, &snapshot.app_id)
