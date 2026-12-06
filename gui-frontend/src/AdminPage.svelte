@@ -11,7 +11,8 @@
   import { slugify } from './slugify';
   import { bareError, errors, reported, unreported } from './errors.svelte';
   import InlineError from './InlineError.svelte';
-  import { onDestroy, untrack } from 'svelte';
+  import { untrack } from 'svelte';
+  import { Polled } from './poll.svelte';
   import SectionShell from './SectionShell.svelte';
   import PageHeader from './PageHeader.svelte';
   import Help from './Help.svelte';
@@ -79,18 +80,24 @@
   let workerSettings = $state<WorkerSettingsDto | null>(null);
   let loading = $state(true);
 
+  /** The groups, the workers and their threads: what a worker's state is drawn from. */
+  const readRoster = () => Promise.all([listWorkerGroups(true), listWorkers()]);
+
+  function adoptRoster([g, roster]: Awaited<ReturnType<typeof readRoster>>) {
+    groups = g.groups;
+    sharedHue = g.ok ? (g.sharedHue ?? null) : null;
+    workerRows = rowsOf(roster.workers);
+  }
+
   async function load() {
     loading = true;
     try {
-      const [g, roster, outstanding, settings] = await Promise.all([
-        listWorkerGroups(true),
-        listWorkers(),
+      const [roster, outstanding, settings] = await Promise.all([
+        readRoster(),
         listEnrollmentCodes(),
         getWorkerSettings(),
       ]);
-      groups = g.groups;
-      sharedHue = g.ok ? (g.sharedHue ?? null) : null;
-      workerRows = rowsOf(roster.workers);
+      adoptRoster(roster);
       codes = outstanding.codes;
       if (settings.settings) adoptWorkerSettings(settings.settings);
     } catch (e) {
@@ -528,7 +535,6 @@
   let workerActionsFor: string | null = $state(null);
   let actingOn = $state('');
   let workerError = $state('');
-  let lookingAgain: ReturnType<typeof setTimeout> | undefined;
 
   const ASKED_LABEL = { restart: 'Restarting…', shutdown: 'Shutting down…' } as const;
 
@@ -549,8 +555,8 @@
           errorText(res.errors) || `could not ${question.action.toLowerCase()} the worker`;
         return;
       }
-      await load();
-      lookAgainWhileAsked(20);
+      looksLeft = 20;
+      adoptRoster(await readRoster());
     } catch (e) {
       workerError = unreported(e);
     } finally {
@@ -558,15 +564,22 @@
     }
   }
 
-  function lookAgainWhileAsked(tries: number) {
-    clearTimeout(lookingAgain);
-    if (tries <= 0 || !workerRows.some((w) => w.asked)) return;
-    lookingAgain = setTimeout(async () => {
-      await load();
-      lookAgainWhileAsked(tries - 1);
-    }, 2000);
-  }
-  onDestroy(() => clearTimeout(lookingAgain));
+  /** Reads the roster every 2 s, up to 20 times, while a worker has been asked to act and has not yet. Only
+   * the roster: the page around the table, and a form being typed in, stay as they are. */
+  let looksLeft = 0;
+  new Polled(
+    () => {
+      looksLeft--;
+      return readRoster();
+    },
+    {
+      every: 2000,
+      // The rows first: a roster that says a worker was asked is what starts it again.
+      repeat: () => workerRows.some((w) => w.asked) && looksLeft > 0,
+      wait: true,
+      apply: adoptRoster,
+    },
+  );
 
   const restart = (id: string) =>
     act(id, { title: 'restart worker', body: `Restart ${id}?`, action: 'Restart' }, restartWorker);
