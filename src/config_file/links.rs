@@ -277,8 +277,8 @@ pub(super) fn delivered_to(layer: &Option<OnExceptionDto>) -> impl Iterator<Item
         })
 }
 
-/// Every table a `lookup("<id>", …)` in `code` names. A lookup names its table as a string literal, so the text
-/// finds it.
+/// Every table a `lookup("<id>", …)` in `code` names. A lookup names its table as a string literal, so a search of the
+/// text finds it; one in a comment or a string is found too.
 fn lookup_tables(code: &str) -> impl Iterator<Item = String> + '_ {
     code.match_indices("lookup(").filter_map(|(i, call)| {
         let id = code[i + call.len()..].trim_start().strip_prefix('"')?;
@@ -441,7 +441,8 @@ mod tests {
         assert!(ip.upstream.is_empty());
     }
 
-    /// A Code step's `lookup` reads its table as a Lookup step does.
+    /// A Code step's `lookup` reads its table as a Lookup step does: the table's downstream is the step's pipeline, its
+    /// route and its destinations.
     #[test]
     fn a_code_lookup_reads_its_table() {
         let readers = objects(&[

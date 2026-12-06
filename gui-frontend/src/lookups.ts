@@ -91,8 +91,8 @@ export function stepsReading(pipelines: { name: string; steps: unknown[] }[], id
   return found;
 }
 
-/** Every table a `lookup("<id>", …)` in `code` names. A lookup names its table as a string literal, so the text finds
- * it, as the leader's links do. */
+/** Every table a `lookup("<id>", …)` in `code` names. A lookup names its table as a string literal, so a search of the
+ * text finds it; one in a comment or a string is found too, as `config_file::links` does. */
 function codeLookups(code: string): string[] {
   return [...code.matchAll(/lookup\(\s*"([^"]*)"/g)].map((m) => m[1]);
 }
