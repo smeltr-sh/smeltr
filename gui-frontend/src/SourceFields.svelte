@@ -245,10 +245,11 @@
     }
   }
 
-  /** As `streamModified`, for an object source. */
+  /** Whether any of a source's framing settings is set. */
   const framingSet = (s: FramingSettings) =>
     [s.framing, s.lineBreaker, s.lengthPrefix, s.fixedBytes].some((v) => v !== undefined);
 
+  /** As `streamModified`, for an object source. */
   function objectsModified(s: ObjectSource): boolean {
     return (
       accessModified(OBJECT_STORE[s.type], s) ||
