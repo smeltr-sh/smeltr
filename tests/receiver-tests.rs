@@ -1478,8 +1478,6 @@ fn a_prometheus_receiver_refuses_before_anything_is_taken() {
     assert_eq!((status, answer.as_str()), (200, ""));
 }
 
-use crate::harness::remote_write::v2 as remote_write_v2;
-
 const REMOTE_WRITE_V2: &str = "Authorization: Bearer s3cret\r\n\
     Content-Type: application/x-protobuf;proto=io.prometheus.write.v2.Request\r\nContent-Encoding: snappy\r\n\
     X-Prometheus-Remote-Write-Version: 2.0.0\r\n";
@@ -1505,7 +1503,7 @@ fn remote_write_v2(at: SocketAddr, body: &[u8]) -> String {
 #[test]
 fn a_remote_write_2_request_is_read_as_1_0_is_and_answered_202() {
     use prost::Message;
-    use remote_write_v2::*;
+    use remote_write::v2::*;
 
     let at = free_loopback();
     let mut source = prometheus_receiver(at);
@@ -1605,7 +1603,7 @@ fn a_remote_write_2_request_is_read_as_1_0_is_and_answered_202() {
 #[test]
 fn a_remote_write_2_request_naming_a_string_past_its_table_does_not_decode() {
     use prost::Message;
-    use remote_write_v2::*;
+    use remote_write::v2::*;
 
     let at = free_loopback();
     let mut source = prometheus_receiver(at);

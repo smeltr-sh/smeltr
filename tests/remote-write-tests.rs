@@ -21,7 +21,7 @@ use crate::harness::receiver::free_loopback;
 use crate::harness::wait_until;
 use crate::live;
 
-use crate::harness::remote_write::{self as wire, span};
+use crate::harness::remote_write::{self, span};
 
 fn config(url: &str) -> PrometheusDestinationConfig {
     PrometheusDestinationConfig {
@@ -94,9 +94,9 @@ fn deliver<T: Transport>(
     send_and_wait(d, 0, rows)
 }
 
-fn decoded(body: &[u8]) -> wire::WriteRequest {
+fn decoded(body: &[u8]) -> remote_write::WriteRequest {
     let raw = snap::raw::Decoder::new().decompress_vec(body).unwrap();
-    wire::WriteRequest::decode(raw.as_slice()).unwrap()
+    remote_write::WriteRequest::decode(raw.as_slice()).unwrap()
 }
 
 /// A store refuses a request without naming the sample at fault, so the halves find it, and it alone is refused.
@@ -216,7 +216,7 @@ fn a_histogram_row_is_sent_as_a_native_or_a_classic_histogram() {
     let a = &request.timeseries[0].histograms[0];
     assert_eq!(
         (a.count_int, a.count_float, a.zero_count_int, a.schema, a.reset_hint),
-        (Some(10), None, Some(1), 0, wire::ResetHint::Unknown as i32)
+        (Some(10), None, Some(1), 0, remote_write::ResetHint::Unknown as i32)
     );
     assert_eq!((a.sum, a.zero_threshold, a.timestamp), (20.5, 0.001, 1_791_741_600_000));
     assert_eq!(a.positive_spans, [span(1, 1), span(3, 2)]);
@@ -228,7 +228,7 @@ fn a_histogram_row_is_sent_as_a_native_or_a_classic_histogram() {
     let b = &request.timeseries[1].histograms[0];
     assert_eq!(
         (b.count_int, b.count_float, b.schema, b.reset_hint),
-        (None, Some(2.5), 8, wire::ResetHint::Gauge as i32)
+        (None, Some(2.5), 8, remote_write::ResetHint::Gauge as i32)
     );
     // OTLP's buckets 4 and 5 at scale 10 are both 1 at scale 8, Prometheus's 2.
     assert_eq!(
@@ -308,7 +308,7 @@ fn a_series_mixing_samples_and_histograms_goes_oldest_first() {
     );
     assert_eq!(
         request.timeseries[0].histograms[0].reset_hint,
-        wire::ResetHint::No as i32
+        remote_write::ResetHint::No as i32
     );
 }
 
@@ -355,11 +355,11 @@ fn a_histogram_prometheus_does_not_store_is_refused() {
     assert_eq!(request.timeseries[0].histograms.len(), 1);
     assert_eq!(
         request.timeseries[0].histograms[0].reset_hint,
-        wire::ResetHint::Yes as i32
+        remote_write::ResetHint::Yes as i32
     );
 }
 
-fn exemplar_labels(e: &wire::Exemplar) -> Vec<(&str, &str)> {
+fn exemplar_labels(e: &remote_write::Exemplar) -> Vec<(&str, &str)> {
     e.labels.iter().map(|l| (l.name.as_str(), l.value.as_str())).collect()
 }
 
@@ -474,14 +474,14 @@ fn each_family_s_metadata_is_sent_once() {
     assert_eq!(
         request.metadata,
         [
-            wire::MetricMetadata {
-                r#type: wire::MetricType::Counter as i32,
+            remote_write::MetricMetadata {
+                r#type: remote_write::MetricType::Counter as i32,
                 metric_family_name: "requests".into(),
                 help: "Requests served.".into(),
                 unit: "requests".into(),
             },
-            wire::MetricMetadata {
-                r#type: wire::MetricType::GaugeHistogram as i32,
+            remote_write::MetricMetadata {
+                r#type: remote_write::MetricType::GaugeHistogram as i32,
                 metric_family_name: "latency".into(),
                 help: String::new(),
                 unit: "seconds".into(),
@@ -557,8 +557,6 @@ fn every_request_is_remote_write_with_its_headers() {
     assert_eq!((sample.value, sample.timestamp), (1.0, 1_791_741_600_250));
 }
 
-use crate::harness::remote_write::v2 as wire_v2;
-
 /// A destination set to 2.0 sends 2.0's `Content-Type` and version, its labels from the request's table, a row's
 /// start time, and a family's metadata on its series.
 #[test]
@@ -587,7 +585,7 @@ fn a_2_0_destination_sends_2_0_with_metadata_on_each_series() {
         assert!(head.contains(header), "{header} in {head}");
     }
     let raw = snap::raw::Decoder::new().decompress_vec(&body).unwrap();
-    let request = wire_v2::Request::decode(raw.as_slice()).unwrap();
+    let request = remote_write::v2::Request::decode(raw.as_slice()).unwrap();
     let s = |at: u32| request.symbols[at as usize].as_str();
     assert_eq!(s(0), "");
     let [series] = &request.timeseries[..] else {
