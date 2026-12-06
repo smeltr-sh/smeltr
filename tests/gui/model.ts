@@ -56,6 +56,9 @@ export class FakeModel {
   private server = http.createServer((req, res) => this.respond(req, res));
   base = '';
   private script: Block[][] = [];
+  /** How many requests have been answered, and the waits of the held ones, keyed by the count each is answered at. */
+  private answered = 0;
+  private held = new Map<number, Promise<void>>();
   /** The body of each request answered, in order. */
   asked: { messages: { role: string; content: unknown }[] }[] = [];
 
@@ -72,6 +75,13 @@ export class FakeModel {
     this.script.push(...replies);
   }
 
+  /** The `n`th request answered from now, counting from 1, waits until the returned function is called. */
+  hold(n: number): () => void {
+    let release = () => {};
+    this.held.set(this.answered + n, new Promise<void>((r) => (release = r)));
+    return () => release();
+  }
+
   async stop() {
     this.server.closeAllConnections();
     await new Promise((r) => this.server.close(r));
@@ -80,7 +90,7 @@ export class FakeModel {
   private respond(req: http.IncomingMessage, res: http.ServerResponse) {
     const chunks: Buffer[] = [];
     req.on('data', (c: Buffer) => chunks.push(c));
-    req.on('end', () => {
+    req.on('end', async () => {
       const allowed = req.headers['x-api-key'] === MODEL_KEY;
       const body =
         req.method === 'POST' ? JSON.parse(Buffer.concat(chunks).toString() || '{}') : {};
@@ -106,6 +116,7 @@ export class FakeModel {
         );
         return;
       }
+      await this.held.get(++this.answered);
       this.asked.push(body);
       const content = this.script.shift() ?? [{ type: 'text', text: 'ok' }];
       const stop_reason = content.some((b) => b.type === 'compaction')

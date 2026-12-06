@@ -1522,8 +1522,26 @@ fn an_agent_reads_back_only_its_own_conversation() {
     assert_eq!(status, 400);
     // Naming no turns, the GUI reads the conversation whole, as before.
     let (_, whole) = leader.get_as(&op.session, &format!("/api/agent/conversations/{id}"));
-    assert!(whole["conversation"].get("turns").is_none(), "{whole}");
     assert!(whole["conversation"]["items"][0].get("turn").is_none(), "{whole}");
+    // `since` reads only the turns after those the GUI holds, and says how many there are.
+    let (_, all) = leader.get_as(&op.session, &format!("/api/agent/conversations/{id}?since=0"));
+    assert_eq!(all["conversation"]["items"], whole["conversation"]["items"], "{all}");
+    let held = all["conversation"]["turns"].as_u64().unwrap();
+    let (_, none) = leader.get_as(&op.session, &format!("/api/agent/conversations/{id}?since={held}"));
+    assert_eq!(none["conversation"]["items"], serde_json::json!([]), "{none}");
+    assert_eq!(none["conversation"]["turns"], held, "{none}");
+    let (_, last) = leader.get_as(
+        &op.session,
+        &format!("/api/agent/conversations/{id}?since={}", held - 1),
+    );
+    let (items, newest) = (
+        whole["conversation"]["items"].as_array().unwrap(),
+        last["conversation"]["items"].as_array().unwrap(),
+    );
+    assert!(
+        !newest.is_empty() && newest.len() < items.len() && items.ends_with(newest),
+        "{last}"
+    );
 
     // Past its summary, the agent reads how the conversation started.
     let read = say(&id, "read back /api/agent/conversations/this?to=1");

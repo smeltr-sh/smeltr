@@ -43,6 +43,7 @@
   } from './api';
   import { session } from './session';
   import { Polled } from './poll.svelte';
+  import { untrack } from 'svelte';
 
   let {
     open,
@@ -84,39 +85,54 @@
     });
   });
 
-  async function read(id: string) {
-    try {
-      const got = await getConversation(id);
-      if (refused(got) || id !== open) return;
-      shown = got.conversation;
-    } catch (e) {
-      reported(e);
-    }
-  }
-
-  // A conversation's next answer starts from what made its last one.
-  $effect(() => {
-    shown = null;
-    model = fallback;
-    effort = '';
-    if (open)
-      void read(open).then(() => {
-        if (shown?.model) model = shown.model;
-        effort = shown?.effort ?? '';
-      });
-  });
-
+  /** How many turns `shown` holds, so a read while a turn runs asks only for the turns after them. */
+  let held = 0;
   const running = $derived(!!shown?.running);
-  new Polled(() => getConversation(open!), {
-    every: POLL_MS,
-    repeat: () => !!open && running,
-    wait: true,
-    apply: (got) => {
-      if (refused(got)) return;
-      shown = got.conversation;
-      if (!shown?.running) onchanged?.();
-    },
+
+  // Opening a conversation clears what is shown. Its next answer starts from the model and effort that made its last,
+  // set from the first read; the models list arriving later resets nothing.
+  $effect(() => {
+    void open;
+    shown = null;
+    model = untrack(() => fallback);
+    effort = '';
   });
+
+  // While a turn runs, only the turns after those held; otherwise whole, so the context the last turn filled counts
+  // from every turn.
+  const conversation = new Polled(
+    () => {
+      const since = running ? held : 0;
+      return getConversation(open!, since).then((got) => ({ got, since }));
+    },
+    { every: POLL_MS, repeat: () => !!open && running, wait: true, apply: take },
+  );
+  // Whole, once a conversation opens and once its turn ends.
+  $effect(() => {
+    if (open && !running) untrack(() => conversation.now());
+  });
+  $effect(() => {
+    if (conversation.error) reported(conversation.error);
+  });
+
+  function take(answer: { got: Awaited<ReturnType<typeof getConversation>>; since: number }) {
+    if (refused(answer.got)) return;
+    const latest = answer.got.conversation;
+    const opened = !shown;
+    if (running && !latest.running) onchanged?.();
+    shown =
+      answer.since && shown
+        ? {
+            ...latest,
+            items: [...shown.items, ...latest.items],
+            context: latest.context ?? shown.context,
+          }
+        : latest;
+    held = latest.turns;
+    if (!opened) return;
+    if (latest.model) model = latest.model;
+    effort = latest.effort ?? '';
+  }
 
   async function send(e: SubmitEvent) {
     e.preventDefault();
@@ -128,7 +144,7 @@
         const sent = await sendToConversation(open, text, asked);
         if (refused(sent)) return;
         message = '';
-        await read(open);
+        conversation.now();
       } else {
         const started = await startConversation(text, asked);
         if (refused(started)) return;
@@ -172,7 +188,7 @@
     }
     try {
       if (refused(await restartConversation(open, summarize))) return;
-      await read(open);
+      conversation.now();
     } catch (e) {
       reported(e);
     }
