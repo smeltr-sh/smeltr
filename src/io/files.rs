@@ -519,7 +519,7 @@ pub struct FileConfig {
     pub format: Arc<dyn FileFormat>,
     pub partitioner: Arc<dyn Partitioner>,
     /// Reads the table again after another writer changed it (`CommitError::Unfit`) and returns how rows become files
-    /// of it now; None for a destination that cannot, as only a Delta table can.
+    /// of it now; None for a destination with no Delta table to read.
     pub reopen: Option<Reopen>,
     /// How often open files are closed and committed.
     pub commit_interval: Duration,
