@@ -170,6 +170,8 @@ const OPTIONS: &[&str] = &[
     "listing.decoy",
     "message.several",
     "message.announcesNone",
+    "delete.failed",
+    "delete.slow",
     "message.version",
     "s3.records",
     "s3.sns",
@@ -1625,6 +1627,10 @@ trait Announcer {
 struct Calls {
     inbox: Vec<Message>,
     deleted: Vec<String>,
+    /// How many deletes fail before one succeeds.
+    deletes_failing: usize,
+    /// How long each delete takes.
+    delete_takes: Duration,
 }
 
 /// Hands out what is in its inbox once, and remembers every delete.
@@ -1647,10 +1653,26 @@ impl Queue for FakeQueue {
     }
 
     fn delete(&self, handles: &[String]) -> Vec<(String, String)> {
-        self.0.lock().deleted.extend_from_slice(handles);
+        let takes = self.0.lock().delete_takes;
+        std::thread::sleep(takes);
+        let mut calls = self.0.lock();
+        if calls.deletes_failing > 0 {
+            calls.deletes_failing -= 1;
+            // Every other handle, so a batch partly fails.
+            let (refused, done): (Vec<_>, Vec<_>) = handles.iter().enumerate().partition(|(i, _)| i % 2 == 0);
+            calls.deleted.extend(done.into_iter().map(|(_, h)| h.clone()));
+            return refused
+                .into_iter()
+                .map(|(_, h)| (h.clone(), "refused".to_string()))
+                .collect();
+        }
+        calls.deleted.extend_from_slice(handles);
         Vec::new()
     }
 }
+
+/// How long a slow delete takes: several of a reader's polls, so commits and polls go on while it runs.
+const SLOW_DELETE: Duration = Duration::from_millis(200);
 
 /// A [`FakeQueue`] each message goes on as its kind parsed it.
 #[derive(Default)]
@@ -2025,6 +2047,16 @@ fn offline_seed(seed: u64, reached: &mut Reached, runtime: &Arc<tokio::runtime::
             .iter()
             .map(|b| (b.to_string(), Arc::new(InMemory::new()) as Arc<dyn ObjectStore>))
             .collect();
+        // Drawn apart, so the draws after them are the seed's as before.
+        let mut faults = Rng::seeded(seed ^ 0xde1e7e);
+        if faults.chance(4) {
+            reached.reach("delete.failed");
+            announcer.queue.0.lock().deletes_failing = 1 + faults.below(3);
+        }
+        if faults.chance(4) {
+            reached.reach("delete.slow");
+            announcer.queue.0.lock().delete_takes = SLOW_DELETE;
+        }
         let queue = announcer.queue.clone();
         let by_bucket = stores.clone();
         let (framing, visibility, avro) = (c.framing.clone(), c.visibility, c.avro.clone());

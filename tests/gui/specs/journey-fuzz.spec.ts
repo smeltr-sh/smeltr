@@ -112,8 +112,9 @@ for (const seed of seeds(JOURNEY_SEEDS)) {
           if (!move) break;
           // Named before it runs, so a move that fails is the last one a replay lists.
           steps.push(move.name);
-          steps[steps.length - 1] = `${move.name}: ${await move.run(journey)}`;
-          made.add(move.name);
+          const did = await move.run(journey);
+          if (typeof did === 'string') made.add(move.name);
+          steps[steps.length - 1] = `${move.name}: ${typeof did === 'string' ? did : did.nothing}`;
           problems.push(...(await onScreen(page, false)));
         }
       } catch (e) {

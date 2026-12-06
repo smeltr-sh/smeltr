@@ -38,6 +38,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::outbound;
+use super::secrets::Secret;
 use super::store::{Store, StoreError};
 use crate::io::discovery::{check_url, said};
 
@@ -116,31 +117,17 @@ impl Provider {
 }
 
 /// What an administrator set under Admin › System › AI agents.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Settings {
     pub enabled: bool,
     pub provider: Provider,
     pub endpoint: String,
     pub model: String,
-    pub api_key: Option<String>,
+    pub api_key: Option<Secret>,
     /// How many days a conversation nobody adds to is kept.
     pub keep_days: u32,
     /// The tokens the model's context holds.
     pub context: u64,
-}
-
-impl std::fmt::Debug for Settings {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Settings")
-            .field("enabled", &self.enabled)
-            .field("provider", &self.provider)
-            .field("endpoint", &self.endpoint)
-            .field("model", &self.model)
-            .field("api_key_set", &self.api_key.is_some())
-            .field("keep_days", &self.keep_days)
-            .field("context", &self.context)
-            .finish()
-    }
 }
 
 impl Settings {
@@ -154,7 +141,7 @@ impl Settings {
             provider: provider.as_deref().and_then(Provider::parse).unwrap_or_default(),
             endpoint: store.setting(ENDPOINT_KEY)?.unwrap_or_default(),
             model: store.setting(MODEL_KEY)?.unwrap_or_default(),
-            api_key: store.opened_setting(API_KEY_KEY)?.filter(|k| !k.is_empty()),
+            api_key: store.opened_setting(API_KEY_KEY)?,
             keep_days: store
                 .setting(KEEP_DAYS_KEY)?
                 .and_then(|d| d.parse().ok())
@@ -187,25 +174,14 @@ pub fn on(store: &Store) -> Result<bool, StoreError> {
 }
 
 /// One model at one endpoint, and the key it is asked with.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Endpoint {
     pub provider: Provider,
     pub url: String,
     pub model: String,
-    pub api_key: String,
+    pub api_key: Secret,
     /// The tokens the model's context holds.
     pub context: u64,
-}
-
-impl std::fmt::Debug for Endpoint {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Endpoint")
-            .field("provider", &self.provider)
-            .field("url", &self.url)
-            .field("model", &self.model)
-            .field("context", &self.context)
-            .finish_non_exhaustive()
-    }
 }
 
 /// A tool the model may call.
@@ -535,7 +511,7 @@ impl Client {
                 let mut call = self
                     .client
                     .post(&url)
-                    .header("x-api-key", api_key)
+                    .header("x-api-key", api_key.expose())
                     .header("anthropic-version", ANTHROPIC_VERSION);
                 // A summary already in the conversation is read only under the beta it was written under.
                 let summarized = request
@@ -555,7 +531,7 @@ impl Client {
             }
             Provider::OpenAi => {
                 let url = format!("{}/v1/responses", self.base);
-                let call = self.client.post(&url).bearer_auth(api_key);
+                let call = self.client.post(&url).bearer_auth(api_key.expose());
                 self.answered(
                     call,
                     &url,
@@ -566,7 +542,7 @@ impl Client {
             }
             Provider::OpenAiCompatible => {
                 let url = format!("{}/chat/completions", self.base);
-                let call = self.client.post(&url).bearer_auth(api_key);
+                let call = self.client.post(&url).bearer_auth(api_key.expose());
                 self.answered(call, &url, compatible_body(model, request), request.heard)
                     .await
             }
@@ -990,9 +966,9 @@ async fn models_get(endpoint: &Endpoint, path: &str) -> Result<Value, String> {
     let call = match endpoint.provider {
         Provider::Anthropic => client
             .get(&url)
-            .header("x-api-key", &endpoint.api_key)
+            .header("x-api-key", endpoint.api_key.expose())
             .header("anthropic-version", ANTHROPIC_VERSION),
-        Provider::OpenAi | Provider::OpenAiCompatible => client.get(&url).bearer_auth(&endpoint.api_key),
+        Provider::OpenAi | Provider::OpenAiCompatible => client.get(&url).bearer_auth(endpoint.api_key.expose()),
     };
     Ok(send_json(call, &url).await?)
 }
@@ -1434,7 +1410,7 @@ mod tests {
             provider,
             url: url.to_string(),
             model: "m-1".to_string(),
-            api_key: "k-1".to_string(),
+            api_key: Secret::from("k-1".to_string()),
             context: DEFAULT_CONTEXT,
         }
     }
@@ -1599,6 +1575,14 @@ mod tests {
             person: None,
             heard: None,
         }
+    }
+
+    #[test]
+    fn an_endpoint_prints_no_part_of_its_key() {
+        let mut asked = endpoint(Provider::Anthropic, "https://api.example.com");
+        asked.api_key = Secret::from("sk-s3cret".to_string());
+        let printed = format!("{asked:?}");
+        assert!(!printed.contains("s3cret"), "{printed}");
     }
 
     #[test]

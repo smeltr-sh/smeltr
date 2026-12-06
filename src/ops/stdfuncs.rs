@@ -678,10 +678,13 @@ pub fn regex_test(ctx: &mut Ctx, value: &Column, pattern: &CompiledPattern) -> C
     out
 }
 
-/// JS spells a named group `$<name>` and the whole match `$&`; the regex crate spells them `${name}` and `${0}`.
-/// Rewritten only when a JS spelling is present, so the common case costs a scan. `$$` is left alone.
-fn js_replacement(repl: &str) -> std::borrow::Cow<'_, str> {
-    if !repl.contains("$<") && !repl.contains("$&") {
+/// Spells `repl`, a JS replacement, as the regex crate reads it, for a pattern with `groups` groups. JS spells a named
+/// group `$<name>` and the whole match `$&`; the regex crate spells them `${name}` and `${0}`. JS reads `$12` as group
+/// 12 when the pattern has that many groups, else as group 1 and a `2`, and reads a reference to a group the pattern
+/// lacks as written. The regex crate reads every name character after a `$` as one name, so `$1px` would be a group
+/// named `1px`. `$$` is spelled the same in both and is left alone. `repl` is rewritten only when it has a `$`.
+fn js_replacement(repl: &str, groups: usize) -> std::borrow::Cow<'_, str> {
+    if !repl.contains('$') {
         return std::borrow::Cow::Borrowed(repl);
     }
     let mut out = String::with_capacity(repl.len() + 8);
@@ -699,10 +702,15 @@ fn js_replacement(repl: &str) -> std::borrow::Cow<'_, str> {
             && let Some(close) = after.find('>')
             && close > 0
         {
-            out.push_str("${");
-            out.push_str(&after[..close]);
-            out.push('}');
+            out.extend(["${", &after[..close], "}"]);
             rest = &after[close + 1..];
+        } else if let Some(digits) = js_group(tail, 2, groups).or_else(|| js_group(tail, 1, groups)) {
+            out.extend(["${", digits, "}"]);
+            rest = &tail[1 + digits.len()..];
+        } else if tail[1..].starts_with(|c: char| c.is_ascii_digit()) {
+            // A group the pattern lacks stays as written.
+            out.push_str("$$");
+            rest = &tail[1..];
         } else {
             out.push('$');
             rest = &tail[1..];
@@ -710,6 +718,13 @@ fn js_replacement(repl: &str) -> std::borrow::Cow<'_, str> {
     }
     out.push_str(rest);
     std::borrow::Cow::Owned(out)
+}
+
+/// The `len` digits after `tail`'s `$`, when they name one of a pattern's `groups` groups.
+fn js_group(tail: &str, len: usize, groups: usize) -> Option<&str> {
+    let digits = tail.get(1..=len).filter(|d| d.bytes().all(|b| b.is_ascii_digit()))?;
+    let n: usize = digits.parse().ok()?;
+    (1..=groups).contains(&n).then_some(digits)
 }
 
 /// `replaceFirst`/`replaceAll(value, /pattern/, replacement)` -> `Str`. `all` is which of the two was called, so the
@@ -734,7 +749,7 @@ pub fn regex_replace(
         }
         let text = String::from_utf8_lossy(v.get(i));
         let repl = String::from_utf8_lossy(r.at(i));
-        let repl = js_replacement(&repl);
+        let repl = js_replacement(&repl, pattern.regex.captures_len() - 1);
         let out = if all {
             pattern.regex.replace_all(&text, repl.as_ref())
         } else {
@@ -1257,6 +1272,23 @@ mod constants {
         for c in [value, number, out] {
             c.reclaim(&mut p);
         }
+    }
+
+    /// A group reference reads as JS reads it: two digits when the pattern has that group, else one and a digit after
+    /// it, and a group the pattern lacks as written, whatever follows.
+    #[test]
+    fn a_group_reference_reads_as_javascript_reads_it() {
+        let replaced = |pattern: &str, replacement: &str| {
+            let regex = regex::Regex::new(pattern).unwrap();
+            let repl = js_replacement(replacement, regex.captures_len() - 1);
+            regex.replace("w=12;a=b", repl.as_ref()).into_owned()
+        };
+        assert_eq!(replaced(r"w=(\d+)", "$1px"), "12px;a=b");
+        assert_eq!(replaced(r"w=(\d)(\d)", "$1_$2"), "1_2;a=b");
+        assert_eq!(replaced(r"w=(\d+)", "$10"), "120;a=b");
+        assert_eq!(replaced(r"(w)(=)(1)(2)(;)(a)(=)(b)()(x?)", "$10|$1"), "|w");
+        assert_eq!(replaced(r"w=(\d+)", "$2$0"), "$2$0;a=b");
+        assert_eq!(replaced(r"w=(\d+)", "$$1"), "$1;a=b");
     }
 
     /// `replaceAll`'s replacement is dispatched around the table, and reads a constant the same way.

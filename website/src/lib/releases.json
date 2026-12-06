@@ -7,6 +7,10 @@
         "title": "Before you upgrade",
         "items": [
           {
+            "text": "Avro decimals of precision over 1,000: 1.4.0 refuses a schema that has one. A Kafka source's record framed with that schema gets an `Unparsable` exception, and an object source does not read a file whose header holds it. Give the decimal a precision of 1,000 or less.",
+            "prs": [1278]
+          },
+          {
             "text": "Lookup tables whose path was written by hand: if the path names a file outside the configuration's `lookups/` folder, or contains `./`, `//`, a trailing `/` or a `\\`, the table loses its file when the configuration loads, and each pipeline that uses the table reports that no file is uploaded for it. Before you upgrade, upload the table's file again.",
             "prs": [1272]
           },
@@ -105,6 +109,10 @@
           {
             "text": "Scripts that cut over, abandon or move the cutover of an authority rotation through the leader's API: a request without `incoming` is refused, with 415 when it has no body and 422 when its body lacks `incoming`. Send `incoming`, the open rotation's incoming fingerprint, as `/api/settings/tls` shows it. A request that names a rotation that is no longer open is refused with 409.",
             "prs": [1216]
+          },
+          {
+            "text": "A Code step with an `if` followed by more than 125 `else if`s, or a `switch` with more than 125 cases that end in `break`, is refused when saved. Before, it was saved. Each `else if`, and each case that ends in `break`, is one level of nesting. A Code step nests at most 128 levels, so each block around the `if` or `switch` lowers its limit by one. To map that many values, use a lookup table.",
+            "prs": [1234, 1235]
           },
           {
             "text": "An Unroll step with `keepParentFields` off: a later step that reads one of the parent's fields no longer compiles, because the field has left the record. Before, it read null. Turn `keepParentFields` on, or remove the read.",
@@ -207,6 +215,14 @@
           {
             "text": "Receivers accept requests of up to 64 MiB by default. Before, the default was 10 MiB. `maxRequestBytes` now has no upper limit. Before, it was at most 64 MiB. A request over 64 MiB borrows from the shared memory for sources, and one the shared memory can never hold is refused with 413. At the default, a receiver now keeps room for a 64 MiB request, up from 10 MiB. A syslog or S2S receiver keeps twice that, 128 MiB, up from 20 MiB. The increase comes off the memory the worker shares among everything else.",
             "prs": [1213]
+          },
+          {
+            "text": "A slow delete no longer holds up an object source's reading. The source deletes the queue messages it finished, and deletes or moves the objects it read when `afterCommit` is `delete` or `move`, while it goes on reading.",
+            "prs": [1297]
+          },
+          {
+            "text": "An object source with `afterCommit` set to `delete` or `move` deletes or moves up to 16 objects at once. Before, it did one at a time.",
+            "prs": [1300]
           }
         ]
       },
@@ -278,6 +294,10 @@
             "prs": [1319]
           },
           {
+            "text": "A \"Source blocked\" or \"Source unreachable\" warning clears within three heartbeats, 4.5 seconds by default, after no worker runs that source, such as after a deploy removes it or its worker moves to another group. Before, the warning stayed until the worker stopped or the leader forgot the worker.",
+            "prs": [1318]
+          },
+          {
             "text": "One client signing in under many invented usernames no longer stops everyone else from signing in, `admin` included. Before, once 4,096 different usernames had been tried within a minute, every username not among them was refused. A username that has used its 5 attempts now gets one back every 12 seconds. Before, it waited for its oldest attempt to be a minute old. Sign-in attempts from IPv6 addresses are now limited to 30 a minute per /64 network. Before, the limit was per address, so a client could get a new allowance by switching addresses within its network. Clients that share a /64 network now share its 30 attempts.",
             "prs": [1223]
           },
@@ -304,12 +324,20 @@
           {
             "text": "In Admin › System › Leader certificate, Cut over now, Abandon rotation, Abandon switch and a new Cut over by time act only on the rotation the page shows. Before, they acted on whichever rotation was open. Pressing Cut over now on a page that still showed a replaced rotation could put in force an authority no worker held yet. Every worker then had to be enrolled again.",
             "prs": [1216]
+          },
+          {
+            "text": "On the Secrets page, New value now points every reference at the new value. Before, it stored the value and pointed nothing at it when a group held a syslog receiver saved by 1.2 or earlier, or an HTTP receiver or HTTP API source saved by 1.3 or earlier with `records` or `recordsAt` set. It showed “Stored, but nothing was pointed at it” and that the file does not load.",
+            "prs": [1324]
           }
         ]
       },
       {
         "title": "Sources and destinations",
         "items": [
+          {
+            "text": "A Kafka source or object source reading Avro holds each decimal field to its schema's [precision](https://avro.apache.org/docs/1.12.0/specification/#decimal). A decimal with more digits gets an `UnparsableField` exception, and Routes → Exceptions → `UnparsableField` decides what happens to it. Before, it was read, and a decimal of 100 KB took 80 s.",
+            "prs": [1278]
+          },
           {
             "text": "The source and destination forms mark a value that saving would refuse, beside the field that holds it. Before, only the save refused it, often naming a field that was no longer on screen. The forms also drop a setting that another choice leaves unused.",
             "prs": [1275]
@@ -472,6 +500,10 @@
             "prs": [1239]
           },
           {
+            "text": "A Code step that nests more than 128 levels through `switch` cases, `else if`s, dotted field names in a type, or functions that call each other is refused when saved. Before, it could crash the leader or a worker.",
+            "prs": [1234, 1235, 1236, 1237]
+          },
+          {
             "text": "After an Unroll step with `keepParentFields` off, a later step can use a parent field's name again, at any type.",
             "prs": [1192]
           },
@@ -486,6 +518,14 @@
           {
             "text": "Opening a CSV lookup table on the Lookup tables page sends it from its file, without copying it into the leader's memory. Before, the leader held two copies of the whole file while it was sent, 4 GiB for a 2 GiB table.",
             "prs": [1263]
+          },
+          {
+            "text": "When an import keeps “Both, rename imported” for a destination, the imported tests expect the destination's new id. Before, they still expected the old id and failed on their first run.",
+            "prs": [1321]
+          },
+          {
+            "text": "When an import keeps “Both, rename imported” for a grok pattern and its new id is not a pattern name, Import refuses it. A pattern name uses only letters, digits and underscores. Before, the leader answered with an internal error.",
+            "prs": [1321]
           }
         ]
       },
