@@ -403,7 +403,7 @@ impl Objects {
     /// Points every reference to certificate `from` at `to`.
     pub fn match_certificate(&mut self, from: &str, to: &str) {
         let renamed = |key: Option<&str>, name: &mut String| {
-            if key == Some("certificate") && name == from {
+            if matches!(key, Some("certificate" | "rolesAnywhereCertificate")) && name == from {
                 *name = to.to_string();
             }
         };
@@ -713,5 +713,22 @@ mod tests {
         let source = serde_json::to_value(&objects.file.sources[0]).unwrap();
         assert_eq!(source["credentials"]["sasl.password"], json!("KAFKA_PASSWORD"));
         assert_eq!(source["certificate"], json!("fw-client"));
+    }
+
+    /// The certificate an S3 source signs in with through IAM Roles Anywhere is matched like a TLS one.
+    #[test]
+    fn a_roles_anywhere_certificate_is_matched_to_one_here() {
+        let mut objects = imported();
+        objects.file.sources = vec![
+            serde_json::from_value(json!({"id": "landing", "type": "s3List", "bucket": "b",
+                "rolesAnywhereCertificate": "aws-signer",
+                "trustAnchorArn": "arn:aws:rolesanywhere:us-east-1:1:trust-anchor/t",
+                "profileArn": "arn:aws:rolesanywhere:us-east-1:1:profile/p",
+                "roleArn": "arn:aws:iam::1:role/reader"}))
+            .unwrap(),
+        ];
+        objects.match_certificate("aws-signer", "signer-here");
+        let source = serde_json::to_value(&objects.file.sources[0]).unwrap();
+        assert_eq!(source["rolesAnywhereCertificate"], json!("signer-here"));
     }
 }

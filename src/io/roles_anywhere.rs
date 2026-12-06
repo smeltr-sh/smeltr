@@ -173,7 +173,8 @@ impl Certificate {
 pub(crate) fn trust_anchor_region(arn: &str) -> Option<&str> {
     match arn.trim().split(':').collect::<Vec<_>>()[..] {
         ["arn", _, "rolesanywhere", region, _, resource]
-            if !region.is_empty() && resource.starts_with("trust-anchor/") =>
+            if !region.is_empty()
+                && (resource.starts_with("trust-anchor/") || resource.starts_with("alias/trust-anchor/")) =>
         {
             Some(region)
         }
@@ -435,6 +436,11 @@ mod tests {
             ),
             (" arn:aws:rolesanywhere:us-east-1:1:trust-anchor/x ", Some("us-east-1")),
             ("arn:aws:rolesanywhere::1:trust-anchor/x", None),
+            (
+                "arn:aws:rolesanywhere:us-east-1:1:alias/trust-anchor/production-ca",
+                Some("us-east-1"),
+            ),
+            ("arn:aws:rolesanywhere:us-east-1:1:alias/profile/p", None),
             (ROLE.profile_arn, None),
             ("arn:aws:iam::1:role/writer", None),
             ("ta-1", None),
