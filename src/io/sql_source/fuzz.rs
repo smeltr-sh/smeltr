@@ -180,14 +180,9 @@ impl Driver for Fake {
         self.dialect
     }
 
-    fn run(
-        &mut self,
-        statement: &Statement,
-        values: &[Value],
-        account: &Arc<MemoryAccount>,
-    ) -> Result<(Rows, MemoryGrant), String> {
+    fn run(&mut self, statement: &Statement, values: &[Value], held: &Lent) -> Result<Rows, String> {
         let rows = self.rows(statement, values)?;
-        held_whole(account, rows)
+        held_whole(held, rows)
     }
 
     fn describe(&mut self, _: &Statement) -> Result<Vec<Described>, String> {

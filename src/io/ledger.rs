@@ -6,7 +6,7 @@
 //!   a read's keys ──► stamp(key, entry, generation) ──► New / Changed: to keep once read
 //!                                                       Same: nothing to read
 //!                                                       Again: the read named the key twice
-//!   keep(entries, room) ── room held first ──► entries
+//!   keep(entries, grant) ── grant grown first ──► entries
 //!   gone(generation) ──► every key that generation did not stamp, removed, its bytes given back
 //! ```
 //!
@@ -14,7 +14,8 @@
 //!
 //! 1. A ledger holds, for each key, the entry last kept for it and the last generation that stamped it.
 //! 2. The ledger measures what it takes: every key, every entry and the table they sit in, and holds that much of its
-//!    source's account.
+//!    owner's grant. The owner's grant also holds what the owner reads, so the bank sees both as one grant: a read
+//!    that could never fit beside the ledger is [`TooLarge`] at once.
 //! 3. An entry is kept only once room for it is held. If the room is refused, nothing is kept.
 //! 4. A removed entry gives its bytes back, and so does each entry a generation did not stamp, when `gone` runs for that
 //!    generation.
@@ -65,24 +66,24 @@ pub(crate) struct Ledger {
     /// The most slots its table has had. The table keeps them allocated after removals, though the capacity it reports
     /// then falls.
     slots: usize,
-    /// What [`Ledger::measured`] counts, held of its source's account.
-    held: MemoryGrant,
+    /// The bytes of its owner's grant that are its: what [`Ledger::measured`] counts.
+    held: usize,
 }
 
 impl Ledger {
-    /// An empty ledger that holds its bytes in `held`, a grant of its source's account.
-    pub(crate) fn new(held: MemoryGrant) -> Ledger {
+    /// An empty ledger, holding nothing yet of its owner's grant.
+    pub(crate) fn new() -> Ledger {
         Ledger {
             entries: HashMap::new(),
             strings: 0,
             slots: 0,
-            held,
+            held: 0,
         }
     }
 
-    /// The bytes it holds of its source's account.
+    /// The bytes of its owner's grant that are its.
     pub(crate) fn held(&self) -> usize {
-        self.held.bytes()
+        self.held
     }
 
     /// What a read that finds `key` with `entry` finds against the ledger. Stamps `key` with `generation` if the ledger
@@ -101,14 +102,14 @@ impl Ledger {
         }
     }
 
-    /// Keeps each of `entries`, a key and its entry, stamped with `generation`, once the bytes they add are held. Takes
-    /// those bytes from `room`, growing it, and waits on this thread while the bank has no room. A key twice keeps its
-    /// last entry. Err(`TooLarge`) keeps nothing.
+    /// Keeps each of `entries`, a key and its entry, stamped with `generation`, once the bytes they add are held. Grows
+    /// `grant`, its owner's grant, by those bytes, and waits on this thread while the bank has no room. A key twice
+    /// keeps its last entry. Err(`TooLarge`) keeps nothing.
     pub(crate) fn keep<'e>(
         &mut self,
         entries: impl Iterator<Item = (&'e str, &'e str)> + Clone,
         generation: Generation,
-        room: &mut MemoryGrant,
+        grant: &mut MemoryGrant,
     ) -> Result<(), TooLarge> {
         // At most what they add: an entry replaced gives its bytes back once kept. The strings are copied exactly, so
         // their lengths are their capacities.
@@ -129,9 +130,9 @@ impl Ledger {
             true => Self::measure(self.slots, 0),
             false => Self::measure((2 * needed.max(self.slots + 1)).max(4), 0) + Self::measure(self.slots, 0),
         };
-        let more = (tables + most).saturating_sub(self.held.bytes());
-        room.grow_blocking(more)?;
-        self.held.join(room.split(more));
+        let more = (tables + most).saturating_sub(self.held);
+        grant.grow_blocking(more)?;
+        self.held += more;
         self.entries.reserve(added);
         for (key, entry) in entries {
             let kept = Kept {
@@ -151,20 +152,21 @@ impl Ledger {
                 }
             }
         }
-        self.settle();
+        self.settle(grant);
         Ok(())
     }
 
-    /// Removes `key`'s entry, if it has one, and gives its bytes back.
-    pub(crate) fn remove(&mut self, key: &str) {
+    /// Removes `key`'s entry, if it has one, and gives its bytes back from `grant`, its owner's grant.
+    pub(crate) fn remove(&mut self, key: &str, grant: &mut MemoryGrant) {
         if let Some((key, kept)) = self.entries.remove_entry(key) {
             self.strings -= key.capacity() + kept.entry.capacity();
-            self.settle();
+            self.settle(grant);
         }
     }
 
-    /// Removes every key `generation` did not stamp, gives their bytes back, and returns them.
-    pub(crate) fn gone(&mut self, generation: Generation) -> Vec<String> {
+    /// Removes every key `generation` did not stamp, gives their bytes back from `grant`, its owner's grant, and
+    /// returns them.
+    pub(crate) fn gone(&mut self, generation: Generation, grant: &mut MemoryGrant) -> Vec<String> {
         let mut gone = Vec::new();
         let mut freed = 0;
         self.entries.retain(|key, kept| {
@@ -176,7 +178,7 @@ impl Ledger {
             stamped
         });
         self.strings -= freed;
-        self.settle();
+        self.settle(grant);
         gone
     }
 
@@ -192,15 +194,13 @@ impl Ledger {
         Self::measure(self.slots, self.strings)
     }
 
-    /// Gives back the bytes it holds past [`Ledger::measured`].
-    fn settle(&mut self) {
+    /// Gives back from `grant` the bytes it holds past [`Ledger::measured`].
+    fn settle(&mut self, grant: &mut MemoryGrant) {
         self.slots = self.slots.max(self.entries.capacity());
-        debug_assert!(
-            self.held.bytes() >= self.measured(),
-            "a ledger took bytes it had not held"
-        );
-        let surplus = self.held.bytes().saturating_sub(self.measured());
-        drop(self.held.split(surplus));
+        debug_assert!(self.held >= self.measured(), "a ledger took bytes it had not held");
+        let surplus = self.held - self.measured();
+        drop(grant.split(surplus));
+        self.held -= surplus;
     }
 }
 
@@ -222,12 +222,16 @@ mod tests {
     #[test]
     fn a_ledger_holds_what_it_measures_of_its_account() {
         let account = MemoryBank::new(MIB).open(0);
-        let mut ledger = Ledger::new(account.grant());
-        let mut room = account.grant();
+        let mut ledger = Ledger::new();
+        let mut grant = account.grant();
         ledger
-            .keep(pairs(&entries(1000, "abc")), Generation::default(), &mut room)
+            .keep(pairs(&entries(1000, "abc")), Generation::default(), &mut grant)
             .unwrap();
-        assert_eq!(room.bytes(), 0, "what it took went to the ledger");
+        assert_eq!(
+            grant.bytes(),
+            ledger.held(),
+            "the ledger's bytes are in its owner's grant"
+        );
         assert_eq!(ledger.held(), ledger.measured());
         assert_eq!(account.held(), ledger.held());
         let strings: usize = (0..1000).map(|i| format!("key-{i}").len() + 3).sum();
@@ -238,14 +242,28 @@ mod tests {
         );
     }
 
+    /// The ledger's bytes and what its owner reads are one grant, so a read that could never fit beside the ledger is
+    /// refused at once rather than waiting for room the ledger will not give back.
+    #[test]
+    fn a_read_that_could_never_fit_beside_the_ledger_is_too_large() {
+        let account = MemoryBank::new(MIB).open(0);
+        let mut ledger = Ledger::new();
+        let mut grant = account.grant();
+        ledger
+            .keep(pairs(&entries(1000, "a")), Generation::default(), &mut grant)
+            .unwrap();
+        let alone = MIB - ledger.held() / 2;
+        let refused = grant.try_grow(alone).unwrap_err();
+        assert_eq!((refused.bytes, refused.most), (ledger.held() + alone, MIB));
+    }
+
     #[test]
     fn a_stamp_tells_new_same_changed_and_again() {
         let account = MemoryBank::new(MIB).open(0);
-        let mut ledger = Ledger::new(account.grant());
+        let mut ledger = Ledger::new();
+        let mut grant = account.grant();
         let first = Generation::default();
-        ledger
-            .keep(pairs(&entries(2, "a")), first, &mut account.grant())
-            .unwrap();
+        ledger.keep(pairs(&entries(2, "a")), first, &mut grant).unwrap();
         let next = first.next();
         assert_eq!(ledger.stamp("key-0", "a", next), Seen::Same);
         assert_eq!(ledger.stamp("key-1", "b", next), Seen::Changed);
@@ -256,15 +274,14 @@ mod tests {
     #[test]
     fn keys_a_generation_did_not_stamp_are_gone_and_give_their_bytes_back() {
         let account = MemoryBank::new(MIB).open(0);
-        let mut ledger = Ledger::new(account.grant());
+        let mut ledger = Ledger::new();
+        let mut grant = account.grant();
         let first = Generation::default();
-        ledger
-            .keep(pairs(&entries(1000, "a")), first, &mut account.grant())
-            .unwrap();
+        ledger.keep(pairs(&entries(1000, "a")), first, &mut grant).unwrap();
         let full = ledger.held();
         let next = first.next();
         assert_eq!(ledger.stamp("key-7", "a", next), Seen::Same);
-        let mut gone = ledger.gone(next);
+        let mut gone = ledger.gone(next, &mut grant);
         gone.sort();
         let mut expected: Vec<String> = (0..1000).filter(|i| *i != 7).map(|i| format!("key-{i}")).collect();
         expected.sort();
@@ -282,18 +299,17 @@ mod tests {
     #[test]
     fn a_tables_slots_stay_held_after_removals() {
         let account = MemoryBank::new(MIB).open(0);
-        let mut ledger = Ledger::new(account.grant());
+        let mut ledger = Ledger::new();
+        let mut grant = account.grant();
         let first = Generation::default();
-        ledger
-            .keep(pairs(&entries(1000, "a")), first, &mut account.grant())
-            .unwrap();
+        ledger.keep(pairs(&entries(1000, "a")), first, &mut grant).unwrap();
         let slots = ledger.entries.capacity();
         for i in 0..990 {
-            ledger.remove(&format!("key-{i}"));
+            ledger.remove(&format!("key-{i}"), &mut grant);
         }
         assert_eq!(ledger.slots, slots, "removed entries leave their slots allocated");
         let more: Vec<(String, String)> = (0..2000).map(|i| (format!("new-{i}"), "b".to_string())).collect();
-        ledger.keep(pairs(&more), first.next(), &mut account.grant()).unwrap();
+        ledger.keep(pairs(&more), first.next(), &mut grant).unwrap();
         assert!(ledger.slots >= 2010, "the slots fit the 2,010 entries held");
         assert_eq!(account.held(), ledger.measured());
     }
@@ -301,17 +317,14 @@ mod tests {
     #[test]
     fn a_removed_entry_gives_its_bytes_back() {
         let account = MemoryBank::new(MIB).open(0);
-        let mut ledger = Ledger::new(account.grant());
+        let mut ledger = Ledger::new();
+        let mut grant = account.grant();
         ledger
-            .keep(
-                pairs(&entries(1, &"e".repeat(1000))),
-                Generation::default(),
-                &mut account.grant(),
-            )
+            .keep(pairs(&entries(1, &"e".repeat(1000))), Generation::default(), &mut grant)
             .unwrap();
         let full = ledger.held();
-        ledger.remove("key-0");
-        ledger.remove("never kept");
+        ledger.remove("key-0", &mut grant);
+        ledger.remove("never kept", &mut grant);
         assert!(
             full - ledger.held() >= 1000 + "key-0".len(),
             "{} of {full}",
@@ -323,15 +336,14 @@ mod tests {
     #[test]
     fn a_replaced_entry_is_measured_at_its_new_size() {
         let account = MemoryBank::new(MIB).open(0);
-        let mut ledger = Ledger::new(account.grant());
+        let mut ledger = Ledger::new();
+        let mut grant = account.grant();
         let first = Generation::default();
         ledger
-            .keep(pairs(&entries(1, &"e".repeat(1000))), first, &mut account.grant())
+            .keep(pairs(&entries(1, &"e".repeat(1000))), first, &mut grant)
             .unwrap();
         let long = ledger.held();
-        ledger
-            .keep(pairs(&entries(1, "e")), first.next(), &mut account.grant())
-            .unwrap();
+        ledger.keep(pairs(&entries(1, "e")), first.next(), &mut grant).unwrap();
         assert_eq!(long - ledger.held(), 999);
         assert_eq!(account.held(), ledger.measured());
     }
@@ -339,12 +351,11 @@ mod tests {
     #[test]
     fn a_key_kept_twice_at_once_is_measured_once() {
         let account = MemoryBank::new(MIB).open(0);
-        let mut ledger = Ledger::new(account.grant());
+        let mut ledger = Ledger::new();
+        let mut grant = account.grant();
         let mut twice = entries(1, "a");
         twice.extend(entries(1, "b"));
-        ledger
-            .keep(pairs(&twice), Generation::default(), &mut account.grant())
-            .unwrap();
+        ledger.keep(pairs(&twice), Generation::default(), &mut grant).unwrap();
         assert_eq!(
             ledger.stamp("key-0", "b", Generation::default().next()),
             Seen::Same,
@@ -356,20 +367,18 @@ mod tests {
     #[test]
     fn a_ledger_that_could_never_be_held_keeps_nothing() {
         let account = MemoryBank::new(64 * 1024).open(0);
-        let mut ledger = Ledger::new(account.grant());
+        let mut ledger = Ledger::new();
+        let mut grant = account.grant();
         let first = Generation::default();
-        ledger
-            .keep(pairs(&entries(10, "a")), first, &mut account.grant())
-            .unwrap();
+        ledger.keep(pairs(&entries(10, "a")), first, &mut grant).unwrap();
         let before = ledger.held();
         let capacity = ledger.entries.capacity();
-        let mut room = account.grant();
         assert!(
             ledger
-                .keep(pairs(&entries(10_000, "b")), first.next(), &mut room)
+                .keep(pairs(&entries(10_000, "b")), first.next(), &mut grant)
                 .is_err()
         );
-        assert_eq!(room.bytes(), 0);
+        assert_eq!(grant.bytes(), before);
         assert_eq!(ledger.held(), before);
         assert_eq!(account.held(), before);
         assert_eq!(
