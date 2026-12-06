@@ -57,8 +57,9 @@ test('a cutover pressed on a rotation that was abandoned and begun again is refu
   const api = await claimAdmin(leader);
   // A worker gone quiet without the incoming root holds each rotation open.
   const worker = await fleet.startWorker(leader, api, 'default', 'w-away');
-  const pinned = path.join(worker.dir, 'smeltr-worker-data', 'pinned-ca.pem');
-  await expect.poll(() => fs.existsSync(pinned), { timeout: 30_000 }).toBe(true);
+  // Its credential is saved once the leader has it on the roster; a worker pins its authority before that.
+  const enrolled = path.join(worker.dir, 'smeltr-worker-data', 'credential.token');
+  await expect.poll(() => fs.existsSync(enrolled), { timeout: 30_000 }).toBe(true);
   await fleet.stopWorker('w-away');
   const before = await api.get('/api/settings/tls');
   const shown = await api.post('/api/settings/tls/rotation', { waitHours: 1 });
