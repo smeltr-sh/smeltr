@@ -4621,6 +4621,8 @@ impl Compiler<'_> {
                 lower::parser(input, into, kind, declared, |n| self.held(n))
             }
             FunctionKind::Lookup(step) => {
+                // The step declares its outputs, and the object they go in, before the lookup, as a parser does, so it
+                // types them here. `lookup_call` reads the same table's types, so the two cannot disagree.
                 let fields = match self.tables.get(&step.table) {
                     Some(Ok(t)) => t.fields.as_slice(),
                     _ => &[],
