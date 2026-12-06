@@ -7,7 +7,7 @@
   an empty field with the default, or `placeholder`, as a hint. The hint is never text, so a field left alone is never
   written.
 -->
-<script lang="ts">
+<script lang="ts" generics="Required extends boolean = false">
   import { untrack } from 'svelte';
   import { type ByteCount, byteCount, exactBytes, parseBytes } from './bytes';
   import { pageValidation } from './validation.svelte';
@@ -16,22 +16,24 @@
     value,
     limit,
     bytes = false,
-    required = false,
+    required,
     placeholder,
     onchange,
   }: {
     /** What the bundle holds: absent means `limit.default`. */
     value: ByteCount | undefined;
-    /** The least and most the load takes, and the default where absent has one: a `LIMITS` entry. */
-    limit: { min: number; max: number; default?: number };
+    /** The least and most the load takes, and the default where absent has one: a `LIMITS` entry. With no `max`, the
+     * most is the largest whole number held exactly, `Number.MAX_SAFE_INTEGER`. */
+    limit: { min: number; max?: number; default?: number };
     /** A size in bytes, rather than a count. */
     bytes?: boolean;
-    /** Never absent: an emptied field is refused, not the default. */
-    required?: boolean;
+    /** Never absent: an emptied field is refused and not written, so `onchange` is always called with a number. */
+    required?: Required;
     /** The hint an absent value shows, in place of the default. */
     placeholder?: string;
-    /** Called with `undefined` when the field is cleared back to absent, the default. */
-    onchange: (n: number | undefined) => void;
+    /** Called with the number typed, or with `undefined` when the field is emptied or reads as the default, which is
+     * what absent means. */
+    onchange: (n: Required extends true ? number : number | undefined) => void;
   } = $props();
 
   const show = (n: number) => (bytes ? exactBytes(n) : String(n));
@@ -60,11 +62,13 @@
         ? bytes
           ? 'Not a size. Bytes, or a number with B, KB, MB, GB, TB, KiB, MiB, GiB or TiB. Empty is the default.'
           : 'Not a whole number.'
-        : n < limit.min || n > limit.max
-          ? limit.max >= Number.MAX_SAFE_INTEGER
+        : limit.max !== undefined && (n < limit.min || n > limit.max)
+          ? `From ${show(limit.min)} to ${show(limit.max)}.`
+          : n < limit.min
             ? `At least ${show(limit.min)}.`
-            : `From ${show(limit.min)} to ${show(limit.max)}.`
-          : undefined,
+            : n > Number.MAX_SAFE_INTEGER
+              ? 'Too large.'
+              : undefined,
   );
 
   const validation = pageValidation();
@@ -77,10 +81,7 @@
   // is never fought.
   $effect(() => {
     const v = held(value);
-    const typed = untrack(() =>
-      garbled ? undefined : text.trim() === '' ? undefined : read(text),
-    );
-    if ((typed ?? limit.default) !== (v ?? limit.default)) {
+    if ((untrack(() => n) ?? limit.default) !== (v ?? limit.default)) {
       garbled = false;
       text = v === undefined ? '' : show(v);
     }
@@ -100,7 +101,10 @@
   oninput={(e) => {
     garbled = e.currentTarget.validity.badInput;
     text = e.currentTarget.value;
-    if (n !== undefined || (cleared && !required)) onchange(n);
+    if (n !== undefined || (cleared && !required))
+      onchange(
+        (!required && n === limit.default ? undefined : n) as Parameters<typeof onchange>[0],
+      );
   }}
 />
 {#if refusal}

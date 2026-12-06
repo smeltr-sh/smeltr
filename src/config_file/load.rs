@@ -2540,14 +2540,12 @@ mod tests {
         let source = include_str!("../../gui-frontend/src/api.ts");
         let table = &source[source.find("export const LIMITS = {").expect("LIMITS")..];
         let table = &table[..table.find("} as const;").expect("the end of LIMITS")];
-        // `64 * 1024 * 1024` or `43_200`; `Number.MAX_SAFE_INTEGER` is no bound.
-        let number = |text: &str| -> Option<u64> {
+        // A number as `LIMITS` writes it: `64 * 1024 * 1024` or `43_200`.
+        let number = |text: &str| -> u64 {
             let text = text.trim();
-            (text != "Number.MAX_SAFE_INTEGER").then(|| {
-                text.split('*')
-                    .map(|n| n.trim().replace('_', "").parse::<u64>().expect(text))
-                    .product()
-            })
+            text.split('*')
+                .map(|n| n.trim().replace('_', "").parse::<u64>().expect(text))
+                .product()
         };
         let offered: Vec<(&str, u64, Option<u64>, Option<u64>)> = table
             .split("},")
@@ -2561,9 +2559,9 @@ mod tests {
                 };
                 (
                     name,
-                    field("min").expect("a min"),
-                    field("max"),
-                    entry.contains("default:").then(|| field("default").expect("a default")),
+                    field("min"),
+                    entry.contains("max:").then(|| field("max")),
+                    entry.contains("default:").then(|| field("default")),
                 )
             })
             .collect();
