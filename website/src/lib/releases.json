@@ -405,6 +405,18 @@
           {
             "text": "A worker decoding records holds less memory between batches. Decoding a 4,000-log OTLP JSON export, it held 33.7% less between batches and 15.1% less at its peak.",
             "prs": [1219]
+          },
+          {
+            "text": "OTLP and Prometheus remote_write destinations send a NaN or an infinite value as it is, so a Prometheus staleness marker or a summary's NaN quantile arrives as it was received. Before, the OTLP destination sent a NaN quantile or summary sum as 0, and a NaN gauge or sum point with no value. The Prometheus remote_write destination refused the record.",
+            "prs": [1186]
+          },
+          {
+            "text": "A Prometheus remote_write destination refuses a delta sum, as it already refuses a delta histogram. Routes → Exceptions → `Refused` decides what happens to it. Before, it sent each interval's change as the series' value.",
+            "prs": [1186]
+          },
+          {
+            "text": "A Prometheus remote_write destination refuses a histogram with no time. Routes → Exceptions → `Refused` decides what happens to it. Before, it sent only the histogram's metadata and dropped its counts.",
+            "prs": [1186]
           }
         ]
       },

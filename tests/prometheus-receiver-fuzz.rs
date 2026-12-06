@@ -168,9 +168,6 @@ mod wire {
 
 use wire::{BucketSpan, Histogram};
 
-/// The float Prometheus writes for a series that went stale: a NaN of its own bits, which must not read as any other.
-const STALE: u64 = 0x7ff0_0000_0000_0002;
-
 /// The times of the requests built here, in milliseconds since the epoch.
 const T: i64 = 1_700_000_000_000;
 
@@ -204,7 +201,7 @@ fn edge_floats() -> Vec<f64> {
     vec![
         1.5,
         f64::NAN,
-        f64::from_bits(STALE),
+        crate::harness::STALE,
         f64::INFINITY,
         f64::NEG_INFINITY,
         -0.0,
