@@ -1708,8 +1708,8 @@ mod tests {
         };
         let region = physical(&committer.schema, "region");
         let us = partitioner.partition(&row(0)).unwrap();
-        assert_eq!(us.values, [(region.clone(), r#""us""#.to_string())]);
-        assert_eq!(us.path, ["region=%22us%22"]);
+        assert_eq!(us.values, [(region.clone(), "us".to_string())]);
+        assert_eq!(us.path, ["region=us"]);
         let none = partitioner.partition(&row(1)).unwrap();
         assert_eq!(none.values, [(region, "eu".to_string())]);
         // Once the key's column is added, a row without the key still writes the default it partitions by.

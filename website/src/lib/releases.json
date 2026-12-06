@@ -7,6 +7,10 @@
         "title": "Before you upgrade",
         "items": [
           {
+            "text": "Parquet, Avro and CSV destinations, and Iceberg and Delta tables, that write a variant as text: a variant that is a string is now written as the string itself, `us` rather than `\"us\"`. A table partitioned by such a column puts new rows under `region=us`, while rows written before the upgrade keep `region=%22us%22`. Any other value is still written as its JSON, so the string `\"5\"` and the number `5` both read `5`. Update queries and partition filters that match the quoted value.",
+            "prs": [1325]
+          },
+          {
             "text": "Avro decimals of precision over 1,000: 1.4.0 refuses a schema that has one. A Kafka source's record framed with that schema gets an `Unparsable` exception, and an object source does not read a file whose header holds it. Give the decimal a precision of 1,000 or less.",
             "prs": [1278]
           },
