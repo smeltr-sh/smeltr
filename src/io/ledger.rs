@@ -62,8 +62,8 @@ pub(crate) struct Ledger {
     entries: HashMap<String, Kept>,
     /// The capacity in bytes of every key and entry it holds.
     strings: usize,
-    /// The largest capacity its table has had. Its slots stay allocated after removals, which lower the capacity the
-    /// table reports.
+    /// The most slots its table has had. The table keeps them allocated after removals, though the capacity it reports
+    /// then falls.
     slots: usize,
     /// What [`Ledger::measured`] counts, held of its source's account.
     held: MemoryGrant,
@@ -110,7 +110,8 @@ impl Ledger {
         generation: Generation,
         room: &mut MemoryGrant,
     ) -> Result<(), TooLarge> {
-        // At most what they add: an entry replaced gives its bytes back once kept.
+        // At most what they add: an entry replaced gives its bytes back once kept. The strings are copied exactly, so
+        // their lengths are their capacities.
         let mut most = self.strings;
         let mut added = 0;
         for (key, entry) in entries.clone() {
@@ -120,8 +121,9 @@ impl Ledger {
                 added += 1;
             }
         }
-        // A table that grows takes at most twice the larger of what it needs and what it had, and no fewer than four
-        // slots. It holds its old slots until it has moved them.
+        // The table is not grown before its bytes are held, so what it takes is bounded, not measured: a table that
+        // grows takes at most twice the larger of the slots it needs and one more than it had, and never fewer than
+        // four. It keeps its old slots until it has moved the entries.
         let needed = self.entries.len() + added;
         let tables = match needed <= self.entries.capacity() {
             true => Self::measure(self.slots, 0),
@@ -194,7 +196,7 @@ impl Ledger {
         self.slots = self.slots.max(self.entries.capacity());
         debug_assert!(
             self.held.bytes() >= self.measured(),
-            "a ledger held its bytes before it took them"
+            "a ledger took bytes it had not held"
         );
         let surplus = self.held.bytes().saturating_sub(self.measured());
         drop(self.held.split(surplus));
@@ -277,7 +279,7 @@ mod tests {
     }
 
     #[test]
-    fn the_slots_a_table_keeps_after_removals_stay_held() {
+    fn a_tables_slots_stay_held_after_removals() {
         let account = MemoryBank::new(MIB).open(0);
         let mut ledger = Ledger::new(account.grant());
         let first = Generation::default();
@@ -291,7 +293,7 @@ mod tests {
         assert_eq!(ledger.slots, slots, "removed entries leave their slots allocated");
         let more: Vec<(String, String)> = (0..2000).map(|i| (format!("new-{i}"), "b".to_string())).collect();
         ledger.keep(pairs(&more), first.next(), &mut account.grant()).unwrap();
-        assert!(ledger.slots >= 2010);
+        assert!(ledger.slots >= 2010, "the slots fit the 2,010 entries held");
         assert_eq!(account.held(), ledger.measured());
     }
 
