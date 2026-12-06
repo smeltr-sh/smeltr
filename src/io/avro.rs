@@ -107,7 +107,15 @@ impl Parsed {
     pub(crate) fn new(text: &str, referenced: &[String]) -> Result<Parsed, String> {
         let (schema, referenced) = Schema::parse_str_with_list(text, referenced).map_err(|e| e.to_string())?;
         referenced.iter().chain([&schema]).try_for_each(precise)?;
-        Ok(Parsed { schema, referenced })
+        let parsed = Parsed { schema, referenced };
+        match endless(parsed.resolved()?.get_names()) {
+            true => Err(concat!(
+                "a record that holds itself, directly or through other records, with no union, array or map between, ",
+                "so no value of it ends; make one of those fields a union with null"
+            )
+            .into()),
+            false => Ok(parsed),
+        }
     }
 
     /// The schema itself, without what it references.
@@ -136,6 +144,24 @@ fn precise(schema: &Schema) -> Result<(), String> {
         Schema::Union(u) => u.variants().iter().try_for_each(precise),
         _ => Ok(()),
     }
+}
+
+/// Whether a record in `names` holds itself with no union, array or map between: decoding it would never end.
+fn endless(names: &NamesRef<'_>) -> bool {
+    let mut ended = std::collections::HashSet::new();
+    // A record whose fields hold only records already known to end itself ends. Repeat until no more do; each record
+    // left never ends.
+    let ends =
+        |ended: &std::collections::HashSet<_>, f: &apache_avro::schema::RecordField| match resolve(&f.schema, names) {
+            Schema::Record(inner) => ended.contains(&inner.name),
+            _ => true,
+        };
+    while let Some((name, _)) = names.iter().find(|(name, s)| {
+        !ended.contains(name) && !matches!(s, Schema::Record(r) if !r.fields.iter().all(|f| ends(&ended, f)))
+    }) {
+        ended.insert(name);
+    }
+    ended.len() < names.len()
 }
 
 /// The schema `id` names, with every schema it references, asked of `registry`.
@@ -381,9 +407,8 @@ fn read_one<'s>(
         Ok((reader, names))
     });
     let (reader, names) = reader.as_ref().map_err(String::clone)?;
-    let value = reader
-        .read_value(&mut body)
-        .map_err(|e| format!("an Avro value that does not read with schema {id}: {e}"))?;
+    let value =
+        read_value(reader, &mut body).map_err(|e| format!("an Avro value that does not read with schema {id}: {e}"))?;
     if !body.is_empty() {
         return Err(format!("an Avro value with {} bytes after it", body.len()));
     }
@@ -410,6 +435,41 @@ fn read_one<'s>(
         }
     });
     Ok((id, read.collect()))
+}
+
+/// A value's bytes as the Avro decoder reads them. Each read checks the memory budget, then fails once decoding has
+/// used more than `STACK_ALLOWANCE` of stack, so a value nested too deep fails with an error and does not overflow the
+/// stack.
+struct Guarded<'r, 'b> {
+    bytes: &'r mut &'b [u8],
+    /// The stack's address when decoding began.
+    base: usize,
+}
+
+/// The most stack decoding one value may use.
+const STACK_ALLOWANCE: usize = 1024 * 1024;
+
+impl std::io::Read for Guarded<'_, '_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        crate::core::buffer::check();
+        if self.base.abs_diff(stack()) > STACK_ALLOWANCE {
+            return Err(std::io::Error::other("an Avro value nested too deep"));
+        }
+        self.bytes.read(buf)
+    }
+}
+
+/// Decodes the value at the front of `bytes` with `reader` and advances `bytes` past it. It checks the memory budget as
+/// it reads, and fails with an error where the value is nested too deep for the stack.
+pub(crate) fn read_value(reader: &GenericDatumReader<'_>, bytes: &mut &[u8]) -> apache_avro::AvroResult<Avro> {
+    reader.read_value(&mut Guarded { bytes, base: stack() })
+}
+
+/// The stack's current address: a local in this function's own frame, so it is never inlined into a caller's.
+#[inline(never)]
+fn stack() -> usize {
+    let here = 0u8;
+    std::hint::black_box(&here) as *const u8 as usize
 }
 
 /// The members of the object at `keys` that no field of the record claims by its key there, as one object; `held` is
