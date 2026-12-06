@@ -265,7 +265,8 @@ impl SymbolTable {
         scope
     }
 
-    /// Close `scope`, putting back what its name was before the scope opened, unless `forget_hidden_fields` forgot it.
+    /// Close `scope`, putting back what its name was before the scope opened, except for a field an unroll released
+    /// (`forget_hidden_fields`).
     pub(crate) fn close_scope(&mut self, scope: &Scope) {
         let saved = match self.open.iter().rposition(|s| s.name == scope.name) {
             Some(i) => self.open.remove(i).saved,
