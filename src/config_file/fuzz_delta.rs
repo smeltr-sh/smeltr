@@ -367,8 +367,8 @@ fn known(rng: &mut Rng) -> Case {
     {
         refused.insert("authEndpoint");
     }
-    // A Roles Anywhere sign-in. Unless the case is clean, keeping every value within its field's rules, each of its
-    // fields is left out one time in four.
+    // A Roles Anywhere sign-in. A clean case, which keeps every value within its field's rules, names all its fields;
+    // any other leaves each out one time in four.
     let mut roles_anywhere = Vec::new();
     if credentials > 0 && rng.chance(credentials) {
         for (field, pool) in ROLES_ANYWHERE {

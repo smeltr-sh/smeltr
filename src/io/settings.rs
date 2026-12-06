@@ -886,6 +886,7 @@ pub struct S3Access {
     /// `None` takes the host's credentials: its environment, a web identity, the container's or the instance's.
     /// Always `None` with a role assumed through Roles Anywhere, which signs in with a certificate instead.
     pub access_key: Option<AccessKey>,
+    /// A role to assume, with the credentials above or through Roles Anywhere.
     pub role: Option<AssumedRole>,
 }
 

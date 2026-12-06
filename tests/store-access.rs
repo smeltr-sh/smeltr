@@ -185,8 +185,8 @@ fn draw_s3(rng: &mut Rng, cov: &mut Reached, target: Target, d: &mut Map<String,
     if rng.chance(3) {
         cov.reach("s3.roleArn");
         d.insert("roleArn".into(), json!("arn:aws:iam::123456789012:role/writer"));
-        // Roles Anywhere replaces the key and quotes no external ID. So where no key is drawn, the fuzzer draws a
-        // Roles Anywhere sign-in where it would draw an external ID.
+        // Roles Anywhere replaces the key and quotes no external ID. So when no key is drawn, a Roles Anywhere
+        // sign-in is drawn in place of an external ID.
         if rng.chance(2) {
             if d.contains_key("accessKeyId") {
                 cov.reach("s3.externalId");

@@ -686,6 +686,7 @@ pub struct S3AccessDto {
     /// A role to assume, for a bucket in another account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) role_arn: Option<String>,
+    /// What the role's trust policy asks the caller to quote. Only STS reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) external_id: Option<String>,
     /// All three or none: the certificate, from Admin -> Certificates, that signs in to assume `roleArn` through IAM

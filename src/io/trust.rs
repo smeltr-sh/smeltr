@@ -158,7 +158,7 @@ pub(crate) fn held_certificate(of: &str, name: &str, secrets: &HeldSecrets) -> R
     })
 }
 
-/// Every certificate in `pem`, one of the TLS fields of the connector `of` names, in the order it was written.
+/// Every certificate in `pem`, one of the certificate fields of the connector `of` names, in the order it was written.
 /// `what` names the field for an operator reading the failure.
 pub(crate) fn certificates(of: &str, pem: &str, what: &str) -> Result<Vec<CertificateDer<'static>>, IoError> {
     let named = |why: String| IoError::transient(format!("{of}: {what} {why}"));

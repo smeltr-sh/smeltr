@@ -2962,8 +2962,8 @@ fn a_bytes_destination_writes_a_bytes_field_its_sources_declare() {
     );
 }
 
-/// A role assumed through Roles Anywhere signs in with a certificate from Admin -> Certificates, which the worker is
-/// then sent as it is for TLS.
+/// A role assumed through Roles Anywhere signs in with a certificate from Admin -> Certificates, so the worker is
+/// sent that certificate as it is sent a TLS one.
 #[test]
 fn an_s3_role_is_assumed_through_roles_anywhere_with_a_certificate() {
     use smeltr::io::settings::AssumedBy;

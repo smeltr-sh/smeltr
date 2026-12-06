@@ -19,7 +19,7 @@ use super::IoError;
 use super::secrets::HeldSecrets;
 use crate::ops::hashops::to_hex;
 
-/// How long a session lasts. An hour, as an assumed role's through STS does.
+/// How long a session is asked to last, as for a role assumed through STS.
 const SESSION: Duration = Duration::from_secs(3600);
 
 /// A certificate from Admin -> Certificates, ready to sign CreateSession requests.
@@ -49,8 +49,8 @@ impl Certificate {
         let refused = |why: String| IoError::transient(format!("{of}: the certificate {name:?} {why}"));
         let key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&presented.key)
             .map_err(|e| refused(format!("has a key that cannot sign: {e}")))?;
-        // Roles Anywhere signs over SHA-256 whatever the key, which, of the keys rustls signs with, an RSA or a P-256
-        // key does.
+        // Roles Anywhere signs over SHA-256 whatever the key's type; of the keys rustls signs with, only an RSA or
+        // P-256 key can.
         let signer = key
             .choose_scheme(&[
                 SignatureScheme::RSA_PKCS1_SHA256,
@@ -148,7 +148,8 @@ impl Certificate {
     }
 }
 
-/// The region a trust anchor's ARN names, which is where Roles Anywhere is asked for its sessions.
+/// The region a trust anchor's ARN names, which is where Roles Anywhere is asked for its sessions. `None` when `arn`
+/// is no trust anchor's.
 pub(crate) fn trust_anchor_region(arn: &str) -> Option<&str> {
     match arn.trim().split(':').collect::<Vec<_>>()[..] {
         ["arn", _, "rolesanywhere", region, _, resource]
@@ -228,8 +229,8 @@ mod tests {
         (holding_certificate(certificate.pem(), key.serialize_pem()), public)
     }
 
-    /// The canonical request and string to sign rebuilt from what `request` carries, apart from the code that built
-    /// it, and the signature its `Authorization` names, unhexed.
+    /// The credential, the string to sign and the signature that `request` names. The string is rebuilt from what
+    /// `request` carries, apart from the code that built it, and the signature is unhexed.
     fn signed_over(request: &http::Request<HttpRequestBody>, body: &str) -> (String, String, Vec<u8>) {
         let authorization = request.headers()["authorization"].to_str().unwrap();
         let (algorithm, rest) = authorization.split_once(' ').unwrap();

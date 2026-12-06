@@ -117,7 +117,7 @@ impl AccessDto for S3AccessDto {
 }
 
 impl S3AccessDto {
-    /// Refuses part of a Roles Anywhere sign-in, and one beside what it replaces: an access key, or an external ID,
+    /// Refuses part of a Roles Anywhere sign-in, and one beside what it replaces: an access key or an external ID,
     /// which only STS reads.
     fn check_roles_anywhere(&self, what: &str, errors: &mut ItemErrors<'_>) {
         let fields = [

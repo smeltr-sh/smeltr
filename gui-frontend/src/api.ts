@@ -901,6 +901,7 @@ export interface S3Access {
   secretAccessKey?: SecretRef;
   /** A role to assume, for a bucket in another account. */
   roleArn?: string;
+  /** What the role's trust policy asks the caller to quote. Only STS reads it. */
   externalId?: string;
   /** All three or none: the certificate, from Admin -> Certificates, that signs in to assume `roleArn` through IAM
    * Roles Anywhere in place of an access key, and the trust anchor and the profile that admit it. */

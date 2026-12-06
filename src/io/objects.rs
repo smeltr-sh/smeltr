@@ -596,7 +596,8 @@ impl Aws {
         let credentials: AwsCredentialProvider = match &access.role {
             None => found,
             Some(role) => {
-                // The bundle's, else the host's for STS, else the region's own, as set on the builder above.
+                // The endpoint is the bundle's, else the host's for STS, else the region's own, as set on the builder
+                // above.
                 let (grant, endpoint, signing_region) = match &role.by {
                     // The base credentials sign the AssumeRole call; everything else is signed with what it returns.
                     AssumedBy::Sts { external_id } => (
@@ -1192,7 +1193,7 @@ pub(crate) fn client_config(tls: Option<&Tls>, secrets: &HeldSecrets) -> Result<
 /// put signed just before expiry must still be valid when it lands, retries included.
 pub(crate) const RENEW_BEFORE: Duration = Duration::from_secs(5 * 60);
 
-/// Credentials for a role, assumed as `role` says and kept until shortly before they expire.
+/// Credentials for a role, assumed as `grant` says and kept until shortly before they expire.
 #[derive(Debug)]
 struct AssumeRole {
     grant: Grant,
