@@ -7598,3 +7598,17 @@ fn a_field_survives_a_local_named_like_it_that_holds_a_function() {
     ]);
     assert_eq!(cols(&run(&plan, &["{}"]), &["m", "n"]), rows![[7, 2]]);
 }
+
+/// A value cannot take the name of a function a `let` holds: one name is one thing.
+#[test]
+fn a_let_cannot_take_a_function_locals_name() {
+    let e = err(vec![code(0, "let f = x => x + 1; let f = 2; out = f(3);")]);
+    assert!(e.contains("`f` names a function"), "{e}");
+}
+
+/// `move` takes its value through a local of its own, which the record does not hold.
+#[test]
+fn a_move_leaves_nothing_in_the_record() {
+    let plan = ok(vec![code(0, "a = 1; move(a, b); snapshot = $;")]);
+    assert_eq!(fields(&run(&plan, &["{}"])[0]), json!({"b": 1, "snapshot": {"_raw": "{}", "b": 1}}));
+}
