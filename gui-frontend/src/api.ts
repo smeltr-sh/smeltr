@@ -936,6 +936,10 @@ export const SFTP_MIN_STALL_AFTER = 15;
  * needs `afterCommit` `keep`, whose ledger records the first listing as read. */
 export type ListStart = 'everything' | 'new';
 
+/** When a listing source reads an object it lists: as soon as a listing shows it, once two listings in a row find it
+ * unchanged, or once the poll interval has passed since its last write. */
+export type ReadWhen = 'immediately' | 'unchanged' | 'settled';
+
 /** What a listing source does with an object once every record of it is committed: leaves it and records it in
  * its ledger, deletes it, or moves it under `movePrefix`. */
 export type AfterCommit = 'keep' | 'delete' | 'move';
@@ -1000,6 +1004,8 @@ export interface ListingSettings extends ReadFormat, FramingSettings {
   afterCommit?: AfterCommit;
   /** Where `move` puts an object, in place of `prefix`. Named with `move` and only then. */
   movePrefix?: string;
+  /** Absent is the kind's default, `LISTED`'s `readWhen`. */
+  readWhen?: ReadWhen;
 }
 
 /** What a row written as one line does when it holds a line break. */

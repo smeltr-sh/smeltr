@@ -1047,6 +1047,27 @@
             "what": "Seconds from the start of one listing to the start of the next. At least 1."
           },
           {
+            "name": "readWhen",
+            "type": "string",
+            "absent": "`immediately`",
+            "examples": ["settled"],
+            "what": "When the source reads an object it lists. An object read while it is still being written is read only in part. With `keep`, it is read again whole once it changes, so the records already read arrive twice. With `delete` or `move`, it is removed once what was read is committed, so the source never reads the rest.",
+            "values": [
+              {
+                "value": "immediately",
+                "what": "Reads it at once. For a writer that uploads whole objects or renames them into place."
+              },
+              {
+                "value": "unchanged",
+                "what": "Reads it once two listings in a row find it the same."
+              },
+              {
+                "value": "settled",
+                "what": "Reads it once a poll interval has passed since its last-modified time. An object still being written is read if the store's clock is a poll interval or more behind the worker's."
+              }
+            ]
+          },
+          {
             "name": "region",
             "type": "string",
             "absent": "the host's",
@@ -1209,6 +1230,7 @@
             "settings": [
               "start",
               "pollIntervalSecs",
+              "readWhen",
               "region",
               "endpoint",
               "roleArn",
@@ -1391,6 +1413,27 @@
             "what": "Seconds from the start of one listing to the start of the next. At least 1."
           },
           {
+            "name": "readWhen",
+            "type": "string",
+            "absent": "`immediately`",
+            "examples": ["settled"],
+            "what": "When the source reads an object it lists. An object read while it is still being written is read only in part. With `keep`, it is read again whole once it changes, so the records already read arrive twice. With `delete` or `move`, it is removed once what was read is committed, so the source never reads the rest.",
+            "values": [
+              {
+                "value": "immediately",
+                "what": "Reads it at once. For a writer that uploads whole objects or renames them into place."
+              },
+              {
+                "value": "unchanged",
+                "what": "Reads it once two listings in a row find it the same."
+              },
+              {
+                "value": "settled",
+                "what": "Reads it once a poll interval has passed since its last-modified time. An object still being written is read if the store's clock is a poll interval or more behind the worker's."
+              }
+            ]
+          },
+          {
             "name": "endpoint",
             "type": "string",
             "absent": "the key's own cloud",
@@ -1479,14 +1522,14 @@
           },
           {
             "section": "Advanced",
-            "settings": ["start", "pollIntervalSecs", "endpoint", "encoding"]
+            "settings": ["start", "pollIntervalSecs", "readWhen", "endpoint", "encoding"]
           }
         ]
       },
       {
         "type": "azureBlobList",
         "name": "Azure Blob Storage",
-        "summary": "Reads each blob under a prefix of one container, found by listing it, split into records. A blob is read once two listings in a row find it unchanged, since an append blob grows; one that changes after it is read is read again whole. One worker reads it. Use Azure Blob via Storage queue when the account can notify; otherwise delete or move each blob once it is delivered.",
+        "summary": "Reads each blob under a prefix of one container, found by listing it, split into records. A blob is read once two listings in a row find it the same, since an append blob grows. `readWhen` sets another wait. A blob that changes after it is read is read again, whole. One worker reads it. Use Azure Blob via Storage queue when the account can notify; otherwise delete or move each blob once it is delivered.",
         "settings": [
           {
             "name": "container",
@@ -1709,6 +1752,27 @@
             "what": "Seconds from the start of one listing to the start of the next. At least 1."
           },
           {
+            "name": "readWhen",
+            "type": "string",
+            "absent": "`unchanged`",
+            "examples": ["settled"],
+            "what": "When the source reads a blob it lists. A blob read while it is still being written is read only in part. With `keep`, it is read again whole once it changes, so the records already read arrive twice. With `delete` or `move`, it is removed once what was read is committed, so the source never reads the rest.",
+            "values": [
+              {
+                "value": "unchanged",
+                "what": "Reads it once two listings in a row find it the same."
+              },
+              {
+                "value": "immediately",
+                "what": "Reads it at once. For a writer that uploads whole blobs or renames them into place."
+              },
+              {
+                "value": "settled",
+                "what": "Reads it once a poll interval has passed since its last-modified time. A blob still being written is read if the store's clock is a poll interval or more behind the worker's."
+              }
+            ]
+          },
+          {
             "name": "endpoint",
             "type": "string",
             "absent": "the account's, in Azure's public cloud",
@@ -1813,14 +1877,21 @@
           },
           {
             "section": "Advanced",
-            "settings": ["start", "pollIntervalSecs", "endpoint", "authEndpoint", "encoding"]
+            "settings": [
+              "start",
+              "pollIntervalSecs",
+              "readWhen",
+              "endpoint",
+              "authEndpoint",
+              "encoding"
+            ]
           }
         ]
       },
       {
         "type": "sftp",
         "name": "SFTP",
-        "summary": "Reads each file under a prefix of one directory on an SFTP server, its subdirectories included, found by listing it, split into records. A file is read once two listings in a row find it unchanged, since an upload may be under way; one that changes after it is read is read again whole. One worker reads it. A record's `__source.bucket` is the directory and its `__source.key` the file's path under it.",
+        "summary": "Reads each file under a prefix of one directory on an SFTP server, its subdirectories included, found by listing it, split into records. A file is read once two listings in a row find it the same, since an upload may be under way. `readWhen` sets another wait. A file that changes after it is read is read again, whole. One worker reads it. A record's `__source.bucket` is the directory and its `__source.key` the file's path under it.",
         "settings": [
           {
             "name": "host",
@@ -2010,6 +2081,27 @@
             "what": "Seconds from the start of one listing to the start of the next. At least 1."
           },
           {
+            "name": "readWhen",
+            "type": "string",
+            "absent": "`unchanged`",
+            "examples": ["settled"],
+            "what": "When the source reads a file it lists. A file read while it is still being written is read only in part. With `keep`, it is read again whole once it changes, so the records already read arrive twice. With `delete` or `move`, it is removed once what was read is committed, so the source never reads the rest.",
+            "values": [
+              {
+                "value": "unchanged",
+                "what": "Reads it once two listings in a row find it the same."
+              },
+              {
+                "value": "immediately",
+                "what": "Reads it at once. For a writer that uploads whole files or renames them into place."
+              },
+              {
+                "value": "settled",
+                "what": "Reads it once a poll interval has passed since its last-modified time. A file still being written is read if the store's clock is a poll interval or more behind the worker's."
+              }
+            ]
+          },
+          {
             "name": "encoding",
             "type": "string",
             "default": "auto",
@@ -2093,7 +2185,7 @@
           },
           {
             "section": "Advanced",
-            "settings": ["start", "pollIntervalSecs", "encoding"]
+            "settings": ["start", "pollIntervalSecs", "readWhen", "encoding"]
           }
         ]
       },

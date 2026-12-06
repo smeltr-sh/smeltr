@@ -19,8 +19,8 @@ pub(super) use crate::io::settings::{
     GcsAccess, HttpDestinationConfig, IcebergDestinationConfig, KafkaDelivery, KafkaDestinationConfig, KafkaProps,
     KafkaService, KafkaSourceConfig, ListPlace, ListStart, LogAnalyticsDestinationConfig, Newlines, ObjectFormat,
     ObjectQueue, ObjectSourceConfig, ObjectsDestinationConfig, OktaSignIn, OtlpDestinationConfig,
-    PrometheusDestinationConfig, RemoteWriteVersion, RequestBody, S3Access, SftpAccess, SftpCredential, SftpStore,
-    SourceKind, SplunkHecDestinationConfig, StartPosition, StopPosition, Tls, Transport, UnityCatalogTable,
+    PrometheusDestinationConfig, ReadWhen, RemoteWriteVersion, RequestBody, S3Access, SftpAccess, SftpCredential,
+    SftpStore, SourceKind, SplunkHecDestinationConfig, StartPosition, StopPosition, Tls, Transport, UnityCatalogTable,
 };
 pub(super) use crate::io::trust::Side;
 pub(super) use crate::metrics::MetricsSourceConfig;
@@ -402,7 +402,17 @@ pub(super) fn listed(queue: ObjectQueue, framing: &FramingSettingsDto) -> Source
 
 /// The listing of `prefix` in `place`.
 pub(super) fn to_list(place: ListPlace, listing: &ListingDto) -> ObjectQueue {
+    let read_when = match listing.read_when {
+        Some(ReadWhenDto::Immediately) => ReadWhen::Immediately,
+        Some(ReadWhenDto::Unchanged) => ReadWhen::Unchanged,
+        Some(ReadWhenDto::Settled) => ReadWhen::Settled,
+        None => match place {
+            ListPlace::S3 { .. } | ListPlace::Gcs(_) => ReadWhen::Immediately,
+            ListPlace::Azure(_) | ListPlace::Sftp(_) => ReadWhen::Unchanged,
+        },
+    };
     ObjectQueue::List {
+        read_when,
         place,
         prefix: listed_prefix(&listing.prefix).to_string(),
         poll_interval: Duration::from_secs(listing.poll_interval_secs.0),
@@ -580,6 +590,7 @@ pub(super) fn check_listing(listing: &ListingDto, what: &str, errors: &mut ItemE
         start: _,
         after_commit,
         move_prefix,
+        read_when: _,
     } = listing;
     let (poll_interval, after_commit) = (*poll_interval, *after_commit);
     if poll_interval.0 == 0 {

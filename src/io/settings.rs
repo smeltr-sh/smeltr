@@ -1254,6 +1254,7 @@ pub enum ObjectQueue {
         poll_interval: std::time::Duration,
         start: ListStart,
         after_commit: AfterCommit,
+        read_when: ReadWhen,
     },
     /// Event Grid's `BlobCreated` events on an Azure Storage queue, from whichever container of `access`'s account
     /// each names.
@@ -1292,6 +1293,17 @@ pub enum ListStart {
     Everything,
     /// Only objects that arrive after its first listing, which is recorded as read.
     New,
+}
+
+/// When a listing source reads an object it lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadWhen {
+    /// As soon as a listing shows it, for a store or writer that shows only whole objects.
+    Immediately,
+    /// Once two listings in a row find it unchanged.
+    Unchanged,
+    /// Once the poll interval has passed since its modified time.
+    Settled,
 }
 
 /// What a listing source does with an object once every record of it is committed.

@@ -639,6 +639,7 @@ fn live_a_listed_object_is_read_and_deleted_once_committed() {
             prefix: "in/2024".to_string(),
             poll_interval: Duration::from_secs(1),
             start: smeltr::io::settings::ListStart::Everything,
+            read_when: smeltr::io::settings::ReadWhen::Immediately,
             after_commit: smeltr::io::settings::AfterCommit::Delete,
         },
         framing: smeltr::io::framing::Framing::Lines,
@@ -976,12 +977,19 @@ fn listing_source(
     prefix: &str,
     after_commit: smeltr::io::settings::AfterCommit,
 ) -> Box<dyn smeltr::io::Source> {
+    // Azure lists a blob while it is still being written; S3 and GCS list only whole objects.
+    let read_when = if matches!(place, smeltr::io::settings::ListPlace::Azure(_)) {
+        smeltr::io::settings::ReadWhen::Unchanged
+    } else {
+        smeltr::io::settings::ReadWhen::Immediately
+    };
     let config = smeltr::io::settings::ObjectSourceConfig {
         queue: smeltr::io::settings::ObjectQueue::List {
             place,
             prefix: prefix.to_string(),
             poll_interval: Duration::from_secs(1),
             start: smeltr::io::settings::ListStart::Everything,
+            read_when,
             after_commit,
         },
         framing: smeltr::io::framing::Framing::Lines,
@@ -1256,6 +1264,7 @@ fn sftp_source(
             prefix: prefix.to_string(),
             poll_interval: Duration::from_secs(1),
             start: smeltr::io::settings::ListStart::Everything,
+            read_when: smeltr::io::settings::ReadWhen::Unchanged,
             after_commit,
         },
         framing: smeltr::io::framing::Framing::Lines,
