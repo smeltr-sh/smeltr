@@ -80,7 +80,13 @@ fn field(node: &Node, value: Option<RowValue>, path: &str, now: i64, out: &mut V
         return Ok(());
     }
     // A JSON field of a value JSON cannot show, such as NaN, takes the null branch.
-    match value.filter(|v| !v.is_null() && (!matches!(node, Node::Json) || v.shows_in_json())) {
+    match value.filter(|v| {
+        if matches!(node, Node::Json) {
+            v.shows_in_json()
+        } else {
+            !v.is_null()
+        }
+    }) {
         None => put_long(out, 0),
         Some(v) => {
             put_long(out, 1);
