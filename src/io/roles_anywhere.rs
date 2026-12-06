@@ -80,6 +80,8 @@ impl Certificate {
         })
     }
 
+    /// The name Roles Anywhere gives the algorithm this key signs with
+    /// (<https://docs.aws.amazon.com/rolesanywhere/latest/userguide/authentication-sign-process.html>).
     fn algorithm(&self) -> &'static str {
         match self.signer.scheme() {
             SignatureScheme::RSA_PKCS1_SHA256 => "AWS4-X509-RSA-SHA256",
@@ -322,7 +324,8 @@ mod tests {
     }
 
     /// An ML-DSA key signs the string to sign as it is, under `AWS4-X509-MLDSA`, the one algorithm Roles Anywhere
-    /// names for all three ML-DSA parameter sets.
+    /// names for all three ML-DSA parameter sets. It does not cover loading an ML-DSA certificate: rcgen issues none
+    /// without an unstable feature, so the certificate beside the key is P-256.
     #[test]
     fn an_ml_dsa_key_signs_the_string_to_sign() {
         use aws_lc_rs::signature::{KeyPair, ML_DSA_65, ML_DSA_65_SIGNING, PqdsaKeyPair};
