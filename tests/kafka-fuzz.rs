@@ -1075,7 +1075,8 @@ fn settle(plan: &Plan, readers: &[Reader], live: &[usize], reached: &mut BTreeSe
             Start::Time(_) => "start time",
             Start::Latest => "start latest",
         });
-        if spec.moved {
+        // The older commit's start is latest, so only another start moves it.
+        if spec.moved && !matches!(spec.start, Start::Latest) {
             reached.insert("a start moved over an older commit");
         }
         reached.insert(if spec.stop.is_some() { "stop time" } else { "no stop" });
@@ -1215,7 +1216,7 @@ enum HubStart {
     Earliest,
     /// An hour before the seed sends.
     Time,
-    /// Seed 0 starts earliest and commits, so a later seed's latest places nothing and it reads on from there.
+    /// The group has committed where the seed begins, so it reads on from there.
     Latest,
 }
 
@@ -1333,21 +1334,36 @@ fn hub_execute(plan: &HubPlan, namespace: &str) -> Result<BTreeSet<&'static str>
     let SourceKind::Kafka(signing_in) = &signing_in.kind else {
         unreachable!("load_hub_source only answers a Kafka source")
     };
-    let mut producer_config = ClientConfig::new();
-    producer_config
-        .set("bootstrap.servers", &signing_in.brokers)
-        // One request in flight, so a retry cannot reorder what is sent.
-        .set("max.in.flight.requests.per.connection", "1");
+    let mut signed_in = ClientConfig::new();
+    signed_in.set("bootstrap.servers", &signing_in.brokers);
     for (k, v) in &signing_in.props.literal {
-        producer_config.set(k, v);
+        signed_in.set(k, v);
     }
-    producer_config.set("sasl.password", EVENT_HUBS_EMULATOR);
-    let producer: BaseProducer = producer_config
+    signed_in.set("sasl.password", EVENT_HUBS_EMULATOR);
+    let producer: BaseProducer = signed_in
+        .clone()
+        // One request in flight, so a retry cannot reorder what is sent.
+        .set("max.in.flight.requests.per.connection", "1")
         .create()
         .map_err(|e| format!("a producer for the emulator: {e}"))?;
     let mut first: Vec<i64> = Vec::new();
     for p in 0..HUB_PARTITIONS {
         first.push(watermark(&producer, HUB, p)?);
+    }
+    // Latest places a partition with no commit after what is sent next, so the group commits where this seed begins.
+    if let HubStart::Latest = plan.start {
+        let committer: rdkafka::consumer::BaseConsumer = signed_in
+            .clone()
+            .set("group.id", HUB_GROUP)
+            .create()
+            .map_err(|e| format!("a committer for the emulator: {e}"))?;
+        let mut ends = rdkafka::TopicPartitionList::new();
+        for p in 0..HUB_PARTITIONS {
+            ends.add_partition_offset(HUB, p, rdkafka::Offset::Offset(first[p as usize]))
+                .map_err(|e| e.to_string())?;
+        }
+        rdkafka::consumer::Consumer::commit(&committer, &ends, rdkafka::consumer::CommitMode::Sync)
+            .map_err(|e| format!("committing where the seed begins: {e}"))?;
     }
     // The hub stamps each record with when it took it, so the stop is a time taken between sends: each
     // partition's first `k` records go before it, the rest after.
