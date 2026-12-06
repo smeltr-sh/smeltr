@@ -1006,14 +1006,14 @@ pub(crate) async fn put_channels(
             let key = secret_key(&put.channel.id);
             let moved = was.get(&put.channel.id).is_none_or(|w| url(w) != url(&put.channel));
             let save = SecretSave::sent(put.secret.clone(), moved);
-            let held = s.setting(&key)?.filter(|v| !v.is_empty());
+            let held = s.opened_setting(&key)?;
             if matches!(
                 &put.channel.kind,
                 Kind::Webhook {
                     format: Format::PagerDuty,
                     ..
                 }
-            ) && save.held(held.as_deref()).is_none()
+            ) && save.held(held.as_ref()).is_none()
             {
                 return Ok(Err(format!("{}: give the routing key", put.channel.name)));
             }
@@ -1100,7 +1100,7 @@ async fn test(state: &AppState, channel: &Channel, secret: Option<String>) -> Re
                 return Err(format!("{}: enter the {} again", channel.name, secret_name(*format)));
             }
             let save = SecretSave::sent(secret, moved);
-            let secret = save.held(stored.as_ref().map(Secret::expose));
+            let secret = save.held(stored.as_ref());
             let secret = secret.and_then(|v| Carried::of(*format, secret_header.as_deref(), v));
             let status = post(url, *format, secret, Status::Test, &told)
                 .await

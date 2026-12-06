@@ -966,8 +966,7 @@ async fn write_settings(auth: &Auth, actor: Actor, request: PutSettings) -> Enve
         request.client_secret,
         issuer != was.issuer || client_id != was.client_id,
     );
-    let was_secret = was.client_secret.as_ref().map(Secret::expose);
-    let will_hold_secret = secret.held(was_secret).is_some();
+    let will_hold_secret = secret.held(was.client_secret.as_ref()).is_some();
     if request.enabled {
         if issuer.is_empty() || client_id.is_empty() || !will_hold_secret {
             return answer(
@@ -993,7 +992,7 @@ async fn write_settings(auth: &Auth, actor: Actor, request: PutSettings) -> Enve
         "" => DEFAULT_GROUPS_CLAIM,
         claim => claim,
     };
-    let secret_moved = secret.held(was_secret) != was_secret;
+    let secret_moved = secret.changes(was.client_secret.as_ref());
     let what = accounts::changed(&[
         (request.enabled && !was.enabled, "turned on"),
         (!request.enabled && was.enabled, "turned off"),
