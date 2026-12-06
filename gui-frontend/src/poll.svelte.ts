@@ -23,22 +23,12 @@ export type Polling<T> = {
   apply?: (answer: T) => void;
 };
 
-/** Where a poll stands, which is all that decides its next read. */
-export type PollState = {
-  /** Whether the tab is shown. */
-  shown: boolean;
-  /** Whether a read has begun and not yet answered or failed. */
-  out: boolean;
-  /** What `repeat` says now. */
-  live: boolean;
-  /** When the poll last held a current answer: a read's answer or failure, or with `wait` the moment the page held
-   * one. `null` when it has nothing current: it has not read yet, what it asks for changed, or `now()` was called. */
-  at: number | null;
-  /** Milliseconds an answer stays current. */
-  every: number;
-  /** The time, from `Date.now()`. */
-  now: number;
-};
+/** Where a poll stands, which is all that decides its next read. `out`: a read has begun and not yet answered or
+ * failed. `live`: what `repeat` says now. `at`: when the poll last held a current answer (a read's answer or failure,
+ * or with `wait` the moment the page held one), or `null` with nothing current: it has not read yet, what it asks
+ * for changed, or `now()` was called. */
+export type PollState = Record<'shown' | 'out' | 'live', boolean> &
+  Record<'every' | 'now', number> & { at: number | null };
 
 /** Milliseconds until the next read, `0` for now, or `null` for none until the state changes. Never while a read
  * is out or the tab is hidden. A poll with nothing current reads at once, whether `repeat` holds or not; otherwise,
@@ -56,8 +46,7 @@ export class Polled<T> {
   value: T | undefined = $state.raw();
   /** The last read's failure, until an answer clears it. */
   error: unknown = $state.raw();
-  #at: number | null = null;
-  #out = false;
+  #s: Pick<PollState, 'out' | 'at'> = { out: false, at: null };
   /** Changes when a read begins or is dropped, so an answer can tell whether a newer read has begun or this one was
    * dropped. */
   #round = 0;
@@ -69,15 +58,15 @@ export class Polled<T> {
     { every, repeat = () => true, follow, wait = false, apply }: Polling<T>,
   ) {
     const ms = typeof every === 'number' ? () => every : every;
-    if (wait) this.#at = Date.now();
+    if (wait) this.#s.at = Date.now();
     const tick = () => {
       const mine = ++this.#round;
-      this.#out = true;
+      this.#s.out = true;
       // Settled before `apply`, so a change `apply` makes finds this read done.
       const settled = () => {
         if (mine !== this.#round) return false;
-        this.#at = Date.now();
-        this.#out = false;
+        this.#s.at = Date.now();
+        this.#s.out = false;
         return true;
       };
       untrack(read).then(
@@ -98,33 +87,24 @@ export class Polled<T> {
     this.#schedule = () => {
       clearTimeout(this.#timer);
       const next = untrack(() =>
-        nextRead({
-          shown: tab.shown,
-          out: this.#out,
-          live: repeat(),
-          at: this.#at,
-          every: ms(),
-          now: Date.now(),
-        }),
+        nextRead({ ...this.#s, shown: tab.shown, live: repeat(), every: ms(), now: Date.now() }),
       );
       if (next === 0) tick();
       else if (next !== null) this.#timer = setTimeout(tick, next);
     };
 
-    let started = false;
-    let asked: unknown;
+    let asked = untrack(() => follow?.());
     let live = false;
     $effect(() => {
       const ask = follow?.();
       const nowLive = repeat();
       void tab.shown;
       untrack(() => {
-        if (started && !Object.is(ask, asked)) this.#forget();
-        else if (wait && nowLive && !live) this.#at = Date.now();
-        started = true;
-        asked = ask;
+        if (wait && nowLive && !live) this.#s.at = Date.now();
         live = nowLive;
-        this.#schedule();
+        if (Object.is(ask, asked)) return this.#schedule();
+        asked = ask;
+        this.now();
       });
     });
     // Its own effect, which tracks nothing, so that only the component going runs its teardown.
@@ -135,16 +115,10 @@ export class Polled<T> {
     });
   }
 
-  /** Drops the read in flight, and leaves the poll with nothing current. */
-  #forget() {
-    this.#round++;
-    this.#out = false;
-    this.#at = null;
-  }
-
   /** Reads at once, or once the tab is shown, dropping the answer to a read in flight. */
   now(): void {
-    this.#forget();
+    this.#round++;
+    this.#s = { out: false, at: null };
     this.#schedule();
   }
 }
