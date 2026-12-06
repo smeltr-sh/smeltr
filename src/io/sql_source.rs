@@ -56,12 +56,6 @@ pub(crate) fn cause(e: &(dyn std::error::Error + 'static)) -> String {
     cause.to_string()
 }
 
-/// Takes what `row` holds, by [`held`], into `result`, waiting while the sources' bank has no room. Err once the
-/// result is larger than its source could ever hold.
-async fn hold_row(result: &mut MemoryGrant, row: &[Value]) -> Result<(), String> {
-    result.grow(held(row)).await.map_err(|e| too_large(&e))
-}
-
 /// `rows`, with what they hold taken of `held` at once: a driver's answer for a test.
 #[cfg(test)]
 pub(crate) fn held_whole(held: &DriverGrant, rows: Rows) -> Result<Rows, String> {
@@ -73,18 +67,37 @@ pub(crate) fn held_whole(held: &DriverGrant, rows: Rows) -> Result<Rows, String>
             Ok(rows)
         }
         Ok(false) => Err("no room for the result".to_string()),
-        Err(e) => Err(too_large(&e)),
+        Err(e) => Err(attempt.refuse(rows.rows.len(), e)),
     }
 }
 
 /// The source's grant, handed to the driver while a statement runs: the source's ledger and the rows the statement
 /// reads are held of the one grant, so a result that could never fit beside the ledger is [`TooLarge`] at once.
 #[derive(Clone)]
-pub struct DriverGrant(Rc<RefCell<Option<MemoryGrant>>>);
+pub struct DriverGrant(Rc<RefCell<Handed>>);
+
+/// What a [`DriverGrant`] carries between the source and the driver's attempts.
+#[derive(Debug)]
+struct Handed {
+    /// `None` while an attempt holds it.
+    grant: Option<MemoryGrant>,
+    /// Why the last attempt stopped reading, when the grant could never hold its rows.
+    refused: Option<Refused>,
+}
+
+/// The rows an attempt read before the grant refused the next as [`TooLarge`]: the rows it held, and the one refused.
+#[derive(Clone, Copy, Debug)]
+struct Refused {
+    rows: usize,
+    refused: TooLarge,
+}
 
 impl DriverGrant {
     fn new(grant: MemoryGrant) -> DriverGrant {
-        DriverGrant(Rc::new(RefCell::new(Some(grant))))
+        DriverGrant(Rc::new(RefCell::new(Handed {
+            grant: Some(grant),
+            refused: None,
+        })))
     }
 
     /// Hands out a new grant of `account`, holding nothing yet: for a driver run alone.
@@ -94,19 +107,25 @@ impl DriverGrant {
 
     /// Takes the grant for one attempt at the statement. One attempt runs at a time.
     pub(crate) fn attempt(&self) -> Attempt {
-        let grant = self.0.borrow_mut().take().expect("one attempt at a time");
+        let mut handed = self.0.borrow_mut();
+        let grant = handed.grant.take().expect("one attempt at a time");
+        handed.refused = None;
         Attempt {
             from: self.clone(),
             base: grant.bytes(),
             grant,
+            rows: 0,
             answered: false,
         }
     }
 
-    /// Returns the grant, once the driver is done with it and no attempt holds it.
-    fn give_back(self) -> MemoryGrant {
-        let grant = Rc::try_unwrap(self.0).expect("the driver keeps no attempt");
-        grant.into_inner().expect("no attempt is running")
+    /// Returns the grant, once the driver is done with it and no attempt holds it, and why the last attempt stopped
+    /// reading if the grant could never hold its rows.
+    fn give_back(self) -> (MemoryGrant, Option<Refused>) {
+        let handed = Rc::try_unwrap(self.0)
+            .expect("the driver keeps no attempt")
+            .into_inner();
+        (handed.grant.expect("no attempt is running"), handed.refused)
     }
 }
 
@@ -118,13 +137,26 @@ pub(crate) struct Attempt {
     grant: MemoryGrant,
     /// What the grant held before the attempt.
     base: usize,
+    /// The rows it holds.
+    rows: usize,
     answered: bool,
 }
 
 impl Attempt {
-    /// Takes what `row` holds, as [`hold_row`] does.
+    /// Takes what `row` holds, by [`held`], waiting while the sources' bank has no room. Err once the result is larger
+    /// than its source could ever hold.
     pub(crate) async fn hold(&mut self, row: &[Value]) -> Result<(), String> {
-        hold_row(&mut self.grant, row).await
+        if let Err(refused) = self.grant.grow(held(row)).await {
+            return Err(self.refuse(self.rows + 1, refused));
+        }
+        self.rows += 1;
+        Ok(())
+    }
+
+    /// Keeps why the grant could never hold `rows` rows, for the source, and says it as the driver does.
+    fn refuse(&mut self, rows: usize, refused: TooLarge) -> String {
+        self.from.0.borrow_mut().refused = Some(Refused { rows, refused });
+        too_large(&refused)
     }
 
     /// Marks the attempt answered: it read the whole result, so its rows stay held.
@@ -139,7 +171,7 @@ impl Drop for Attempt {
             drop(self.grant.split(self.grant.bytes() - self.base));
         }
         let grant = std::mem::replace(&mut self.grant, MemoryGrant::nothing());
-        *self.from.0.borrow_mut() = Some(grant);
+        self.from.0.borrow_mut().grant = Some(grant);
     }
 }
 
@@ -463,7 +495,25 @@ struct Reached {
 }
 
 /// What a statement answers: its rows, or why it failed.
-type Answer = Result<Rows, String>;
+type Answer = Result<Rows, Failed>;
+
+/// Why a statement failed.
+enum Failed {
+    /// The database's own message, or the driver's.
+    Said(String),
+    /// The source's grant could never hold the rows read beside the ledger.
+    TooLarge(Refused),
+}
+
+impl Failed {
+    /// The failure as the driver said it.
+    fn said(self) -> String {
+        match self {
+            Failed::Said(text) => text,
+            Failed::TooLarge(refused) => too_large(&refused.refused),
+        }
+    }
+}
 
 pub struct SqlSource<D: Driver> {
     /// `None` while a statement runs; it comes back with the answer.
@@ -662,8 +712,10 @@ impl<D: Driver + 'static> SqlSource<D> {
                 let said = crate::logs::panic_text(&*panic);
                 Err(format!("the driver panicked running the statement: {said}"))
             });
+            let (held, refused) = handed.give_back();
+            let result = result.map_err(|said| refused.map_or(Failed::Said(said), Failed::TooLarge));
             // The source may be gone; the answer then has no one to go to.
-            let _ = answer.send((driver, handed.give_back(), result));
+            let _ = answer.send((driver, held, result));
         });
         self.running = Some(running);
     }
@@ -683,7 +735,13 @@ impl<D: Driver + 'static> SqlSource<D> {
     }
 
     fn poll(&mut self, result: Answer) -> Result<(), String> {
-        let result = result?;
+        let result = match result {
+            Ok(rows) => rows,
+            Err(Failed::TooLarge(refused)) if matches!(self.config.mode, Mode::Comparing { .. }) => {
+                return Err(too_many(Counted::First(refused.rows), &refused.refused));
+            }
+            Err(failed) => return Err(failed.said()),
+        };
         let index = |name: &str| result.columns.iter().position(|c| c == name);
         self.columns = Some(self.match_fields(&result.columns)?);
         let mut pending = Pending {
@@ -786,7 +844,9 @@ impl<D: Driver + 'static> SqlSource<D> {
                 // `stamp` does not see a new key twice, as it stamps a key only once kept: sort the new keys and look for a
                 // pair.
                 let sorting = pending.entries.len() * std::mem::size_of::<&str>();
-                self.held.grow_blocking(sorting).map_err(|e| too_many(rows, &e))?;
+                self.held
+                    .grow_blocking(sorting)
+                    .map_err(|e| too_many(Counted::All(rows), &e))?;
                 let mut new: Vec<&str> = pending.entries.iter().map(|e| e.item.as_str()).collect();
                 new.sort_unstable();
                 if let Some(pair) = new.windows(2).find(|pair| pair[0] == pair[1]) {
@@ -798,7 +858,7 @@ impl<D: Driver + 'static> SqlSource<D> {
                 let kept = pending.entries.iter().map(|e| (e.item.as_str(), e.entry.as_str()));
                 self.ledger
                     .keep(kept, generation, &mut self.held)
-                    .map_err(|e| too_many(rows, &e))?;
+                    .map_err(|e| too_many(Counted::All(rows), &e))?;
                 pending.removed = self.ledger.gone(generation, &mut self.held);
             }
             Mode::EveryPoll => {
@@ -1022,7 +1082,7 @@ impl<D: Driver + 'static> Source for SqlSource<D> {
                 return Ok(Vec::new());
             };
             if std::mem::take(&mut self.finding_from) {
-                let found = self.found_from(result);
+                let found = self.found_from(result.map_err(Failed::said));
                 self.trim();
                 match found {
                     Ok(()) => self.pacer.landed(),
@@ -1113,19 +1173,32 @@ impl<D: Driver + 'static> Source for SqlSource<D> {
         let added = from.added.iter().map(|e| (e.item.as_str(), e.entry.as_str()));
         let kept = self.ledger.keep(added, self.generation, &mut self.held);
         self.trim();
-        kept.map_err(|e| IoError::rejected(too_many(rows, &e)))
+        kept.map_err(|e| IoError::rejected(too_many(Counted::All(rows), &e)))
     }
 }
 
-/// Why a source comparing values cannot hold `rows` rows and what it remembers of them: the memory bank refused them as
-/// [`TooLarge`]. `rows` is the rows a poll read, or on resume the rows its ledger remembered.
-fn too_many(rows: usize, e: &TooLarge) -> String {
+/// How many rows a source comparing values counted when the memory bank refused them.
+#[derive(Clone, Copy, Debug)]
+enum Counted {
+    /// Every row: a poll's whole result, or on resume the rows its ledger remembered.
+    All(usize),
+    /// The rows a statement had read when the next could not be held, the rest still unread.
+    First(usize),
+}
+
+/// Why a source comparing values cannot hold `rows` and what it remembers of them: the memory bank refused them as
+/// [`TooLarge`].
+fn too_many(rows: Counted, e: &TooLarge) -> String {
+    let (first, n, need) = match rows {
+        Counted::All(n) => ("", n, "need"),
+        Counted::First(n) => ("first ", n, "already need"),
+    };
     format!(
-        "Comparing values reads and remembers every row the query returns, and its {} rows need {}, more than the {} \
-         this worker can hold for this source, so none are sent until it fits. Select fewer rows in the query, give the \
-         worker more memory, or choose By an incrementing column or By updated at.",
+        "Comparing values reads and remembers every row the query returns, and its {first}{} rows {need} {}, more than \
+         the {} this worker can hold for this source, so none are sent until it fits. Select fewer rows in the query, \
+         give the worker more memory, or choose By an incrementing column or By updated at.",
         // A row count is below 2^53, which an f64 holds exactly.
-        crate::leader::throughput::grouped(rows as f64),
+        crate::leader::throughput::grouped(n as f64),
         crate::worker::memory::mib(e.bytes as u64),
         crate::worker::memory::mib(e.most as u64),
     )
@@ -1401,13 +1474,16 @@ mod tests {
     async fn a_result_past_what_its_source_could_hold_fails() {
         let a = row(1, "a");
         let account = MemoryBank::new(0).open(held(&a));
-        let mut result = account.grant();
-        hold_row(&mut result, &a).await.unwrap();
+        let handed = DriverGrant::of(&account);
+        let mut result = handed.attempt();
+        result.hold(&a).await.unwrap();
         assert_eq!(account.held(), held(&a));
-        let refused = hold_row(&mut result, &a).await.unwrap_err();
-        assert!(refused.contains("too large"), "{refused}");
+        let said = result.hold(&a).await.unwrap_err();
+        assert!(said.contains("too large"), "{said}");
         drop(result);
         assert_eq!(account.held(), 0);
+        let refused = handed.give_back().1.expect("the refusal is kept");
+        assert_eq!((refused.rows, refused.refused.bytes), (2, 2 * held(&a)));
     }
 
     /// An attempt that does not answer, such as one retried on a new connection, gives back what its rows took; one
@@ -1425,7 +1501,7 @@ mod tests {
         let mut answered = handed.attempt();
         answered.hold(&a).await.unwrap();
         answered.answered();
-        assert_eq!(handed.give_back().bytes(), held(&a));
+        assert_eq!(handed.give_back().0.bytes(), held(&a));
     }
 
     #[test]
@@ -1765,7 +1841,7 @@ mod tests {
             most: 268_435_456,
         };
         assert_eq!(
-            too_many(1_000_000, &refused),
+            too_many(Counted::All(1_000_000), &refused),
             "Comparing values reads and remembers every row the query returns, and its 1,000,000 rows need 393 MiB, \
              more than the 256 MiB this worker can hold for this source, so none are sent until it fits. Select fewer \
              rows in the query, give the worker more memory, or choose By an incrementing column or By updated at."
@@ -1815,8 +1891,20 @@ mod tests {
         assert!(alone <= s.account.largest() && kept + alone > s.account.largest());
         assert!(poll(&mut s, usize::MAX).is_empty());
         let error = s.connection_error().unwrap();
-        assert!(error.contains("too large"), "{error}");
+        assert!(error.contains("its first 600,000 rows already need"), "{error}");
         assert_eq!((s.ledger.held(), s.account.held()), (kept, kept));
+    }
+
+    /// A source reading by position remembers no ledger, so a result it could never hold says to read fewer rows a poll.
+    #[test]
+    fn a_result_too_large_for_a_position_source_says_to_make_the_batch_smaller() {
+        let driver = Scripted::default();
+        let rows = PAYLOAD_RESERVE as usize / held(&row(0, "")) + 1;
+        driver.answer(COLUMNS, (0..rows as i64).map(|i| row(i, "")).collect());
+        let mut s = source(&driver, by_id(), 100);
+        assert!(poll(&mut s, 10).is_empty());
+        let error = s.connection_error().unwrap();
+        assert!(error.contains("make `batch` smaller"), "{error}");
     }
 
     #[test]
