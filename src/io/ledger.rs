@@ -1,5 +1,6 @@
-//! A source's ledger: what it has read, by key, kept between reads so that a key read again unchanged is not read
-//! twice, and a key no longer there is found gone.
+//! A source's ledger: what it has read, each key with its entry, a string that changes when what is read of the key
+//! does. It is kept between reads so that a key read again unchanged is not read twice, and a key no longer there is
+//! found gone.
 //!
 //! ```text
 //!   a read's keys ──► stamp(key, entry, generation) ──► New / Changed: to keep once read
@@ -12,16 +13,18 @@
 //! The rules:
 //!
 //! 1. A ledger holds, for each key, the entry last kept for it and the last generation that stamped it.
-//! 2. What it holds is measured, every key, entry and the table they sit in, and held of its source's account.
-//! 3. An entry is kept only once room for it is held. Refused room keeps nothing.
-//! 4. A removed entry, and each entry a generation did not stamp once that generation is gone, gives its bytes back.
+//! 2. The ledger measures what it takes: every key, every entry and the table they sit in, and holds that much of its
+//!    source's account.
+//! 3. An entry is kept only once room for it is held. If the room is refused, nothing is kept.
+//! 4. A removed entry gives its bytes back, and so does each entry a generation did not stamp, when `gone` runs for that
+//!    generation.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
 use crate::memory_bank::{MemoryGrant, TooLarge};
 
-/// One read of a source's ledger: each read stamps the keys it finds with its own.
+/// Names one read of a source: it stamps each key it finds.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Generation(u64);
 
@@ -55,16 +58,17 @@ struct Kept {
 /// byte.
 const SLOT: usize = std::mem::size_of::<(String, Kept)>() + 1;
 
+/// What a source has read, by key; see the module doc.
 pub(crate) struct Ledger {
     entries: HashMap<String, Kept>,
-    /// The capacity of every key and entry it holds.
+    /// The capacity in bytes of every key and entry it holds.
     strings: usize,
-    /// What [`Ledger::measured`] counted when it last changed, held of its source's account.
+    /// What [`Ledger::measured`] counts, held of its source's account.
     held: MemoryGrant,
 }
 
 impl Ledger {
-    /// An empty ledger, its bytes to be held in `held`, a grant of its source's account.
+    /// An empty ledger that holds its bytes in `held`, a grant of its source's account.
     pub(crate) fn new(held: MemoryGrant) -> Ledger {
         Ledger {
             entries: HashMap::new(),
@@ -78,7 +82,8 @@ impl Ledger {
         self.held.bytes()
     }
 
-    /// What `key` at `entry` is against the ledger, the key stamped with `generation` when it has an entry.
+    /// What a read that finds `key` with `entry` finds against the ledger. Stamps `key` with `generation` if the ledger
+    /// has an entry for it, so a key the ledger lacks is New each time it is found.
     pub(crate) fn stamp(&mut self, key: &str, entry: &str, generation: Generation) -> Seen {
         let Some(kept) = self.entries.get_mut(key) else {
             return Seen::New;
@@ -93,8 +98,9 @@ impl Ledger {
         }
     }
 
-    /// Keeps each key's entry, stamped with `generation`, once the bytes they add are held: taken of `room`, which
-    /// grows by them, waiting on this thread while its bank has no room. `TooLarge` keeps nothing.
+    /// Keeps each of `entries`, a key and its entry, stamped with `generation`, once the bytes they add are held. Takes
+    /// those bytes from `room`, growing it, and waits on this thread while the bank has no room. A key twice keeps its
+    /// last entry. Err(`TooLarge`) keeps nothing.
     pub(crate) fn keep(
         &mut self,
         entries: Vec<(String, String)>,
@@ -141,7 +147,7 @@ impl Ledger {
         Ok(())
     }
 
-    /// Removes `key`'s entry, if it has one.
+    /// Removes `key`'s entry, if it has one, and gives its bytes back.
     pub(crate) fn remove(&mut self, key: &str) {
         if let Some((key, kept)) = self.entries.remove_entry(key) {
             self.strings -= key.capacity() + kept.entry.capacity();
@@ -149,7 +155,7 @@ impl Ledger {
         }
     }
 
-    /// Removes every key `generation` did not stamp, and returns them.
+    /// Removes every key `generation` did not stamp, gives their bytes back, and returns them.
     pub(crate) fn gone(&mut self, generation: Generation) -> Vec<String> {
         let mut gone = Vec::new();
         let mut freed = 0;
@@ -166,17 +172,19 @@ impl Ledger {
         gone
     }
 
-    /// The bytes a table of `capacity` slots and `strings` bytes of keys and entries take. The table has a slot for
-    /// every eighth of capacity more than it fills.
+    /// The bytes a table and its keys and entries take. `capacity` is what the table fills before it grows, seven
+    /// eighths of its slots, so it has a seventh more slots than `capacity`; `strings` is the bytes of its keys and
+    /// entries.
     fn measure(capacity: usize, strings: usize) -> usize {
         (capacity + capacity / 7) * SLOT + strings
     }
 
+    /// The bytes the ledger takes now.
     fn measured(&self) -> usize {
         Self::measure(self.entries.capacity(), self.strings)
     }
 
-    /// Gives back what it holds past what it measures.
+    /// Gives back the bytes it holds past [`Ledger::measured`].
     fn settle(&mut self) {
         let surplus = self.held.bytes().saturating_sub(self.measured());
         drop(self.held.split(surplus));

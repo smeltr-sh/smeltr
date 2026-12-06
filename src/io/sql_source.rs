@@ -421,7 +421,7 @@ pub struct SqlSource<D: Driver> {
     finding_from: bool,
     /// What comparing values last saw: each key, and the hash of its row.
     ledger: Ledger,
-    /// The poll comparing values last ran.
+    /// The last poll that compared values.
     generation: Generation,
     pending: Option<Pending>,
     /// Reads not yet committed whole, each carrying what it reached.
@@ -713,7 +713,8 @@ impl<D: Driver + 'static> SqlSource<D> {
                         }
                     }
                 }
-                // A key the ledger lacks is stamped only once kept, so a new key twice is found among the new.
+                // `stamp` does not see a new key twice, as it stamps a key only once kept: sort the new keys and look for a
+                // pair.
                 let sorting = pending.entries.len() * std::mem::size_of::<&str>();
                 pending.held.grow_blocking(sorting).map_err(|e| too_large(&e))?;
                 let mut new: Vec<&str> = pending.entries.iter().map(|e| e.item.as_str()).collect();
@@ -1649,7 +1650,7 @@ mod tests {
         assert_eq!(s.account.held(), s.ledger.held());
     }
 
-    /// Rows whose result fits the source's reserve, and whose ledger, with them, does not.
+    /// How many rows make a result that fits the source's reserve, while the ledger held with it does not.
     const PAST_THE_RESERVE: i64 = 400_000;
 
     #[test]
