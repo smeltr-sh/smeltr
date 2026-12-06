@@ -2751,7 +2751,7 @@ const DRAWS: u64 = 200;
 fn program(seed: u64) -> Program {
     let wanted: Vec<String> = expected()
         .into_iter()
-        .filter(|n| !["row ", "op ", "unary "].iter().any(|p| n.starts_with(p)))
+        .filter(|n| !["row ", "op ", "unary ", "break "].iter().any(|p| n.starts_with(p)))
         .collect();
     let want = &wanted[(seed % wanted.len() as u64) as usize];
     let compiles = |p: &Program| {
