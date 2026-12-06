@@ -14,6 +14,7 @@ use smeltr::config_file::{SHARED_DIR, group_subtree};
 use smeltr::leader::access::{AgentPermissions, ByAgent};
 use smeltr::leader::envelope::{Envelope, Refusal};
 use smeltr::leader::model::{self, Provider, Settings};
+use smeltr::leader::secrets::Secret;
 use smeltr::leader::store::{Actor, SecretSave};
 use smeltr::leader::{accounts, blocking};
 
@@ -220,7 +221,7 @@ async fn write_settings(auth: &Auth, actor: &Actor, request: PutSettings) -> Env
     );
     let keep_days = request.keep_days.unwrap_or(was.keep_days);
     let mut context = request.context_tokens.unwrap_or(was.context);
-    let will_hold = key.held(was.api_key.as_deref()).map(str::to_string);
+    let will_hold = key.held(was.api_key.as_ref());
     if request.enabled {
         let missing: Vec<&str> = [
             (endpoint.is_empty(), "endpoint URL"),
@@ -244,7 +245,7 @@ async fn write_settings(auth: &Auth, actor: &Actor, request: PutSettings) -> Env
             provider: request.provider,
             url: endpoint.clone(),
             model: model_name.clone(),
-            api_key: will_hold.clone().unwrap_or_default(),
+            api_key: Secret::from(will_hold.unwrap_or_default().to_string()),
             context,
         };
         if let Some(said) = model::context_of(&asked).await {
@@ -261,7 +262,7 @@ async fn write_settings(auth: &Auth, actor: &Actor, request: PutSettings) -> Env
         (request.provider != was.provider, "provider"),
         (endpoint != was.endpoint, "endpoint"),
         (model_name != was.model, "model"),
-        (will_hold != was.api_key, "API key"),
+        (key.changes(was.api_key.as_ref()), "API key"),
         (keep_days != was.keep_days, "days conversations are kept"),
         (context != was.context, "context window"),
     ]);

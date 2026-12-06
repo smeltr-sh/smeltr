@@ -13,7 +13,7 @@
 //! everything here holds for every cloud.
 
 use crate::sync::{Condvar, Mutex, MutexGuard};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -107,7 +107,13 @@ pub trait Queue: Send + Sync {
     /// not, and why.
     fn extend(&self, handles: &[String], visibility: Duration) -> Vec<(String, String)>;
 
-    /// Deletes each of `handles`. Answers each handle it could not, and why.
+    /// Every record the message `handle` names is committed. Notes that in memory at once, for
+    /// [`Queue::take_progress`], and answers whether the message is still to be deleted. By default it is.
+    fn record(&self, _handle: &str) -> bool {
+        true
+    }
+
+    /// Deletes each of `handles`, the ones `record` answered true for. Answers each handle it could not, and why.
     fn delete(&self, handles: &[String]) -> Vec<(String, String)>;
     /// What an operator calls this queue: its URL or subscription, for the lines about it.
     fn name(&self) -> &str;
@@ -321,12 +327,13 @@ pub fn open(
 /// The store a bucket is read from, built on its first object.
 type Stores = Box<dyn FnMut(&str) -> Result<Arc<dyn ObjectStore>, IoError> + Send>;
 
-/// A message received and not yet deleted.
+/// A message received and not yet recorded or deleted. It is kept hidden until it is recorded and, where the queue still deletes
+/// it, its delete succeeds, so no one reads it again.
 struct Held {
     handle: String,
     /// When it shows again to every other worker unless extended.
     until: Instant,
-    /// Its objects not yet read to the end and committed.
+    /// Its objects not yet read to the end and committed. At none, the message is finished: it is recorded, and then waits for its delete if the queue deletes it.
     open: usize,
 }
 
@@ -350,8 +357,20 @@ impl Current {
     }
 }
 
-/// A receive under way, the time it started and where its answer arrives.
-type Receiving = (Instant, Receiver<Result<Vec<Message>, IoError>>);
+/// One call to the queue under way on a thread of its own, so the reader never waits on the queue: when it started,
+/// and where its answer arrives. A call that panics ends the process, so every call answers.
+type Call<T> = (Instant, Receiver<T>);
+
+/// Runs `body` on a thread named `name`, and answers where its result arrives.
+fn call<T: Send + 'static>(name: &str, body: impl FnOnce() -> T + Send + 'static) -> Result<Call<T>, IoError> {
+    let (tx, answer) = std::sync::mpsc::channel();
+    crate::sync::spawn(name, move || tx.send(body()))
+        .map_err(|e| IoError::transient(format!("could not start {name}: {e}")))?;
+    Ok((Instant::now(), answer))
+}
+
+/// How many messages a delete deleted, and the handles it failed on, each with the reason.
+type Deleted = (usize, Vec<(String, String)>);
 
 /// Messages held, by this source's number for each. Shared with the thread that extends them.
 type HeldMap = Arc<Mutex<HashMap<u64, Held>>>;
@@ -393,8 +412,6 @@ pub struct ObjectSource {
     /// Each object being read, finished once read to the end and every batch holding its records is done, whatever
     /// the others do. It carries its message.
     reads: Reads<u64>,
-    /// Handles of finished messages a delete has not yet taken.
-    finished: Vec<String>,
     blocked: bool,
     /// Objects and messages this source could not read since it opened, carried by each report of one.
     unreadable: u64,
@@ -402,7 +419,9 @@ pub struct ObjectSource {
     receive_error: Option<String>,
     /// The one receive waiting on the queue. It waits on a thread of its own so an idle source asks rarely, while
     /// the reader keeps polling at its own pace.
-    receiving: Option<Receiving>,
+    receiving: Option<Call<Result<Vec<Message>, IoError>>>,
+    /// The one delete of finished messages under way, on a thread of its own: a delete can take minutes.
+    deleting: Option<Call<Deleted>>,
     /// A receive failing, said once per change and on the interval.
     receive_failing: Relog,
     /// Deleting finished messages failing, said once per change and on the interval: every tend tries again.
@@ -455,11 +474,11 @@ impl ObjectSource {
             ahead_target: 1,
             current: None,
             reads: Reads::each_on_its_own(),
-            finished: Vec::new(),
             blocked: false,
             unreadable: 0,
             receive_error: None,
             receiving: None,
+            deleting: None,
             receive_failing: Relog::default(),
             delete_failing: Relog::default(),
         })
@@ -483,13 +502,30 @@ impl ObjectSource {
         self.delete_finished();
     }
 
+    /// Takes what the delete under way answered, then, if none is under way, starts a delete of every finished
+    /// message. A delete whose thread cannot start is tried again on the next tend.
     fn delete_finished(&mut self) {
-        if self.finished.is_empty() {
-            return;
+        if let Some(deleting) = &self.deleting {
+            let Ok(deleted) = deleting.1.try_recv() else {
+                return;
+            };
+            self.deleting = None;
+            self.deleted(deleted);
         }
-        let finished = std::mem::take(&mut self.finished);
-        let failed = self.queue.delete(&finished);
-        self.messages_finished += finished.len().saturating_sub(failed.len()) as u64;
+        if self.held.lock().values().any(|h| h.open == 0) {
+            let (queue, held) = (self.queue.clone(), self.held.clone());
+            match call("object-source-delete", move || delete(&*queue, &held)) {
+                Ok(deleting) => self.deleting = Some(deleting),
+                Err(e) => tracing::warn!(name: "delete_failed", target: "sources", error = %e.message,
+                    "a source could not start deleting its finished messages; trying again"),
+            }
+        }
+    }
+
+    /// Counts what a delete deleted, and reports the ones that failed. A message whose delete failed stays kept
+    /// hidden, and the next tend tries it again.
+    fn deleted(&mut self, (deleted, failed): Deleted) {
+        self.messages_finished += deleted as u64;
         match failed.first() {
             Some((_, why)) => {
                 if let Some(error) = self.delete_failing.fail_due(why.clone()) {
@@ -506,34 +542,21 @@ impl ObjectSource {
                 self.delete_failing.clear();
             }
         }
-        for (handle, _) in failed {
-            self.finished.push(handle);
-        }
     }
 
     /// Takes what the receive under way answers within `timeout` into `held` and `waiting`, starting one first if
     /// `ask` and none is.
     fn receive(&mut self, timeout: Duration, ask: bool) -> Result<(), IoError> {
         if self.receiving.is_none() && ask {
-            let (tx, rx) = std::sync::mpsc::channel();
             let (queue, visibility) = (self.queue.clone(), self.visibility);
-            std::thread::Builder::new()
-                .name("object-source-receive".to_string())
-                .spawn(move || {
-                    let _ = tx.send(queue.receive(RECEIVE_MAX, RECEIVE_WAIT, visibility));
-                })
-                .map_err(|e| IoError::transient(format!("could not start a receive: {e}")))?;
-            self.receiving = Some((Instant::now(), rx));
+            let receive = move || queue.receive(RECEIVE_MAX, RECEIVE_WAIT, visibility);
+            self.receiving = Some(call("object-source-receive", receive)?);
         }
         let Some((started, rx)) = &self.receiving else {
             return Ok(());
         };
-        let answer = match rx.recv_timeout(timeout) {
-            Ok(answer) => answer,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Ok(()),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                Err(IoError::transient("a receive ended without an answer".to_string()))
-            }
+        let Ok(answer) = rx.recv_timeout(timeout) else {
+            return Ok(());
         };
         // Visibility runs from when the receive began, the earliest SQS can have started it.
         let until = *started + self.visibility;
@@ -561,8 +584,10 @@ impl ObjectSource {
                     continue;
                 }
             };
-            if objects.is_empty() {
-                self.finished.push(message.handle);
+            // A message that names no object is finished at once, as `settle` finishes a message when it has read the last
+            // of its objects.
+            if objects.is_empty() && !self.queue.record(&message.handle) {
+                self.messages_finished += 1;
                 continue;
             }
             let id = self.next_message;
@@ -680,9 +705,9 @@ impl ObjectSource {
             let mut held = self.held.lock();
             if let Some(h) = held.get_mut(&message) {
                 h.open -= 1;
-                if h.open == 0 {
-                    let h = held.remove(&message).expect("held");
-                    self.finished.push(h.handle);
+                if h.open == 0 && !self.queue.record(&h.handle) {
+                    held.remove(&message);
+                    self.messages_finished += 1;
                 }
             }
         }
@@ -693,12 +718,19 @@ impl Drop for ObjectSource {
     /// Shows every message this source holds again at once, rather than when its visibility lapses, those a receive
     /// still under way returns among them.
     fn drop(&mut self) {
-        // Stopped first, so it extends nothing shown again below.
+        // The delete under way, then a delete of what finished meanwhile, while the keeper still extends.
+        if let Some((_, deleting)) = self.deleting.take()
+            && let Ok(deleted) = deleting.recv()
+        {
+            self.deleted(deleted);
+        }
+        let deleted = delete(&*self.queue, &self.held);
+        self.deleted(deleted);
+        // The keeper stops before the rest is shown again below, so it extends none of it.
         if let Some((stop, thread)) = self.keeper.take() {
             drop(stop);
             let _ = thread.join();
         }
-        self.delete_finished();
         let mut handles = Vec::new();
         self.queue.stop();
         if let Some((_, rx)) = self.receiving.take()
@@ -707,7 +739,15 @@ impl Drop for ObjectSource {
         {
             handles.extend(messages.into_iter().map(|m| m.handle));
         }
-        handles.extend(self.held.lock().drain().map(|(_, h)| h.handle));
+        // A finished message whose delete failed is not given back: it is committed, and shows again only when its
+        // visibility runs out.
+        handles.extend(
+            self.held
+                .lock()
+                .drain()
+                .filter(|(_, h)| h.open > 0)
+                .map(|(_, h)| h.handle),
+        );
         if let Some((_, why)) = self.queue.extend(&handles, Duration::ZERO).first() {
             tracing::warn!(
                 name: "extend", target: "sources",
@@ -716,6 +756,19 @@ impl Drop for ObjectSource {
             );
         }
     }
+}
+
+/// Deletes each finished message in `held` and drops each one deleted from `held` at once, so the keeper never extends
+/// a message already deleted. Answers how many it deleted, and the ones it failed on.
+fn delete(queue: &dyn Queue, held: &Mutex<HashMap<u64, Held>>) -> Deleted {
+    let (ids, handles): (Vec<u64>, Vec<String>) = (held.lock().iter().filter(|(_, h)| h.open == 0))
+        .map(|(id, h)| (*id, h.handle.clone()))
+        .unzip();
+    let failed = queue.delete(&handles);
+    let undeleted: HashSet<&String> = failed.iter().map(|(h, _)| h).collect();
+    let mut held = held.lock();
+    let deleted = ids.iter().zip(&handles).filter(|(_, h)| !undeleted.contains(h));
+    (deleted.filter_map(|(id, _)| held.remove(id)).count(), failed)
 }
 
 /// Extends each message in `held` before it shows again, until `stop` disconnects. On a thread of its own, so a read
