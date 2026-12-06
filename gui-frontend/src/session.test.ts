@@ -223,6 +223,47 @@ describe('telling the leader somebody is working', () => {
       vi.useRealTimers();
     }
   });
+  /// The minute is measured on a clock that only moves forward, so a system
+  /// clock set back cannot hold reports off.
+  it('reports a minute later though the system clock was set back', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async () => answer(SIGNED_IN));
+      await signIn('morgan', 'a password');
+      const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => answer({}));
+      const reports = () =>
+        fetch.mock.calls.filter(([url]) => url === '/api/auth/session/activity').length;
+      await reportActivity();
+      vi.setSystemTime(Date.now() - 60 * 60_000);
+      vi.advanceTimersByTime(60_000);
+      await reportActivity();
+      expect(reports()).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  /// A report that never arrived holds nothing off: the next interaction
+  /// tries again, rather than waiting out the minute.
+  it('sends again at the next interaction after a report fails', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async () => answer(SIGNED_IN));
+      await signIn('morgan', 'a password');
+      const fetch = vi
+        .spyOn(globalThis, 'fetch')
+        .mockRejectedValueOnce(new Error('connection refused'))
+        .mockImplementation(async () => answer({}));
+      const reports = () =>
+        fetch.mock.calls.filter(([url]) => url === '/api/auth/session/activity').length;
+      await reportActivity();
+      await reportActivity();
+      expect(reports()).toBe(2);
+      await reportActivity();
+      expect(reports()).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe('whether single sign-on is offered', () => {

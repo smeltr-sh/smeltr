@@ -121,6 +121,7 @@ export async function load(): Promise<SessionDto> {
  * Called by `api.ts` rather than by every screen. */
 export function signedOut(): void {
   adopt(SIGNED_OUT);
+  reportedAt = -Infinity;
 }
 
 let rechecking: Promise<SessionDto> | null = null;
@@ -239,8 +240,8 @@ let reportedAt = -Infinity;
  * person working, and a heartbeat would make it look like one. */
 export async function reportActivity(): Promise<void> {
   const token = csrf();
-  if (token === null || Date.now() - reportedAt < REPORT_EVERY_MS) return;
-  reportedAt = Date.now();
+  if (token === null || performance.now() - reportedAt < REPORT_EVERY_MS) return;
+  reportedAt = performance.now();
   try {
     const res = await fetch('/api/auth/session/activity', {
       method: 'POST',
@@ -251,9 +252,10 @@ export async function reportActivity(): Promise<void> {
     // leaving the operator surface on screen until an unrelated call notices.
     if (res.status === 401) signedOut();
   } catch {
-    // A report that never arrived says nothing about the session, so it costs
-    // a little idle time and nothing else. Interrupting somebody mid-keystroke
-    // to say a heartbeat failed would be worse than losing it.
+    // A report that never arrived says nothing about the session, so the next
+    // interaction sends another. Showing an error for it mid-keystroke would be
+    // worse than losing it.
+    reportedAt = -Infinity;
   }
 }
 
