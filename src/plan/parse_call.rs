@@ -156,8 +156,9 @@ impl<'e> ParseCall<'e> {
             Some(ExprKind::Literal(Value::Str(c))) => c.clone(),
             Some(_) => return Err("`lookup`'s `column` is the key column's name, written as a string".to_string()),
         };
-        const FIELDS: &str = "`lookup`'s `fields` maps each output to its column, `\"column\"`, or to its column and its \
-                              default, `[\"column\", \"default\"]`";
+        const FIELDS: &str = "`lookup`'s `fields` maps each output to its column, `\"column\"`, or to its column \
+                              and its default, `[\"column\", \"default\"]`; an output can sit in an object, \
+                              `{geo: {city: \"column\"}}`, which writes `geo.city`";
         let Some(ExprKind::Object(entries)) = get("fields") else {
             return Err(FIELDS.to_string());
         };
@@ -165,7 +166,7 @@ impl<'e> ParseCall<'e> {
             ExprKind::Literal(Value::Str(s)) => Some(s.clone()),
             _ => None,
         };
-        // An object under a key holds outputs under that key's object.
+        // An entry that is an object holds outputs, written under that entry's name.
         let mut fields = Vec::new();
         let mut objects = vec![(String::new(), entries)];
         while let Some((under, entries)) = objects.pop() {

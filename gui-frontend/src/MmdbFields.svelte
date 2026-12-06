@@ -5,6 +5,7 @@
   import FieldTree, { pathTree } from './FieldTree.svelte';
   import TypePicker from './TypePicker.svelte';
   import InlineError from './InlineError.svelte';
+  import Help from './Help.svelte';
   import { LOOKUP_COLUMN_TYPE_GROUPS } from './pipeline';
   import { typed, typeOf } from './lookups';
   import { errorMessage, errorText, getLookupColumns, type LookupTableDto } from './api';
@@ -51,6 +52,11 @@
   <p class="dim">Reading the file&hellip;</p>
 {:else}
   <FieldTree all={tree.all} bind:query bind:collapsed {readOnly}>
+    {#snippet actions()}
+      <Help label="Fields"
+        >The type each value is written as. <code>variant</code> where none is set.</Help
+      >
+    {/snippet}
     {#snippet trail(n)}
       {@const name = tree.sources.get(n.path)}
       {#if name !== undefined}

@@ -2318,7 +2318,7 @@ pub struct LookupTableDto {
     pub id: String,
     #[serde(flatten)]
     pub source: LookupSourceDto,
-    /// Each column's or MMDB path's type. One not named here is a `variant`.
+    /// Each column's or MMDB path's type. A column or path not named here is a `variant`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<FieldDto>,
 }

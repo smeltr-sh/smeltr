@@ -1356,7 +1356,7 @@
                   >
                     <option value="">(choose a column)</option>
                     {#if step.keyColumn !== '' && !columns.includes(step.keyColumn)}
-                      <option value={step.keyColumn}>{step.keyColumn} (not in this file!)</option>
+                      <option value={step.keyColumn}>{step.keyColumn} (not in this table)</option>
                     {/if}
                     {#each columns as h}
                       <option value={h}>{h}</option>

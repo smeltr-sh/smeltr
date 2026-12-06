@@ -80,8 +80,8 @@ pub(super) fn file(file: &mut Value) {
     file["version"] = CURRENT_VERSION.into();
 }
 
-/// Brings a pipeline to the current version. A pipeline's file names no version, so each step finds what it changes by
-/// its shape.
+/// Brings a pipeline to the current version. A pipeline's file names no version, so each upgrade finds what it changes
+/// by its shape.
 pub(super) fn pipeline(pipeline: &mut Value) {
     if let Some(Value::Array(steps)) = pipeline.get_mut("steps") {
         steps.iter_mut().for_each(a_lookup_written_before_is_its_code);
@@ -90,8 +90,8 @@ pub(super) fn pipeline(pipeline: &mut Value) {
 
 /// Version 6: a lookup step writes each column or MMDB path it names at that path under one object, at the type its
 /// table gives it. A step written before named each output's field, miss default and type, and becomes the code it
-/// ran: its `lookup` call, then each output converted to its type. Its outputs are objects; a current step's are
-/// names.
+/// ran: its `lookup` call, then each output converted to its type. An older step is told by its outputs: objects, where
+/// a current step's are names.
 fn a_lookup_written_before_is_its_code(step: &mut Value) {
     for branch in ["then", "else"] {
         if let Some(Value::Array(steps)) = step.get_mut(branch) {
@@ -112,7 +112,8 @@ fn a_lookup_written_before_is_its_code(step: &mut Value) {
     *step = Value::Object(written);
 }
 
-/// The code a lookup step written before version 6 ran, or `None` for any other step.
+/// The code a lookup step written before version 6 ran, or `None` for any other step, or where an output's name does
+/// not parse.
 fn lookup_code(step: &Value) -> Option<String> {
     let outputs = step.get("outputs")?.as_array()?;
     if step.get("type")?.as_str()? != "lookup" || !outputs.iter().any(Value::is_object) {
@@ -155,8 +156,8 @@ fn lookup_code(step: &Value) -> Option<String> {
     Some(format!("Object.assign($, {call});\n{}", converts.join("\n")))
 }
 
-/// `name: T = …`, `name` converted to `ty`, the type an output was written with; absent is `str`. Under `all` each
-/// element is.
+/// The line that declares `name` as `ty`, the type an output was written with (`str` where absent), and converts it.
+/// Under `all` it declares an `array` of `ty` and converts each element.
 fn converted(name: &str, ty: Option<&Value>, all: bool) -> String {
     let (scalar, format) = match ty {
         Some(Value::Object(t)) => ("datetime", t.get("format").and_then(Value::as_str)),
@@ -185,7 +186,7 @@ enum Field {
 }
 
 impl Fields {
-    /// `column`, the code of one output's column and default, at `keys`.
+    /// Puts `column`, the code of one output's column and default, at `keys`.
     fn insert(&mut self, keys: &[String], column: String) {
         let Some((key, below)) = keys.split_first() else {
             return;

@@ -606,8 +606,8 @@ pub struct LookupStep {
     pub outputs: Vec<String>,
 }
 
-/// A bundle's lookup table: where its rows come from, and the type of each column or MMDB path it names. One it does
-/// not name is a `variant`.
+/// A bundle's lookup table: where its rows come from, and the type of each column or MMDB path it names. A column or
+/// path not named here is a `variant`.
 #[derive(Clone, PartialEq, Debug)]
 pub struct LookupTable {
     pub source: LookupSource,

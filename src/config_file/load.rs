@@ -586,9 +586,6 @@ fn to_declared_fields(fields: &[FieldDto]) -> Result<Vec<DeclaredField>, String>
         .collect()
 }
 
-/// A lookup output's type is a scalar or a top-level `datetime`, spelled as a declared field's is; absent is `str`.
-/// Array and struct are refused: a table cell is one value. The default, when there is one, must fit the type, so a
-/// miss cannot write what the field cannot hold.
 /// A CSV step's `declared` list is its column table: entry `i` describes column `i`, left to right. An entry typed
 /// `"skip"` holds its position and produces no field, which is how a column the author does not want keeps every column
 /// after it aligned.

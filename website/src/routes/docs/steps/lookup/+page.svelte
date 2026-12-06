@@ -47,8 +47,11 @@
   <p>
     The table gives each output its type: <code>str</code>, <code>i64</code>, <code>f64</code>,
     <code>bool</code>, <code>datetime</code> or <code>variant</code>. A column with no type is a
-    <code>variant</code>. A <code>datetime</code> reads an epoch number or a common date text. To
-    give an output another name, or a value on a miss, follow the step with a
+    <code>variant</code>. A <code>datetime</code> reads an epoch number or a common date text. For
+    another date format, leave the column a <code>variant</code> and convert it with
+    <code>parseTime</code>
+    in an <a href="/docs/steps/eval">Eval</a> step. To give an output another name, or a value on a
+    miss, follow the step with a
     <a href="/docs/steps/rename">Rename</a>
     or <a href="/docs/steps/eval">Eval</a> step.
   </p>
@@ -56,7 +59,7 @@
     In the editor, <code>multiplicity</code> is <strong>match effort</strong>,
     <code>keyColumn</code> is <strong>key / match column</strong> and <code>into</code> is
     <strong>write into</strong>. <code>outputs</code> shows as a tree of the table's columns, or of
-    an MMDB file's paths, each with a tick; ticking an object ticks every value under it. Set the
+    an MMDB file's paths, each with a tick. Ticking an object ticks every value under it. Set the
     types on the <strong>Lookup tables</strong> page: in the type row under the column names on
     <strong>Rows</strong>, or on an MMDB table's <strong>Fields</strong>.
   </p>

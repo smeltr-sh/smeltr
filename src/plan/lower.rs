@@ -484,7 +484,8 @@ fn with_entry(mut options: Expr, key: &str, value: Expr) -> Expr {
     options
 }
 
-/// `value` at `keys` in the object `into`, inside an object at each key before the last, as `lookup` reads `fields`.
+/// Puts `value` at `keys` in the object `into`, with an object at each key before the last, the way `lookup` reads
+/// `fields`.
 fn put(into: &mut Expr, keys: &[Cow<str>], value: Expr) {
     let (ExprKind::Object(entries), Some((key, below))) = (&mut into.kind, keys.split_first()) else {
         return;

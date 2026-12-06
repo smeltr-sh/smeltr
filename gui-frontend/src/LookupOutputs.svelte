@@ -25,7 +25,7 @@
   let query = $state('');
   let collapsed = $state<Set<string>>(new Set());
 
-  /** A name the table does not have, which an output still names, is a row of its own. */
+  /** An output the table has no column for stays a row of its own, so it can be unticked. */
   let { all, sources } = $derived(
     pathTree([...(columns ?? []), ...step.outputs.filter((o) => !columns?.includes(o))]),
   );
@@ -52,7 +52,7 @@
   ontick={tick}
 >
   {#snippet actions()}
-    <span class="dim">{step.outputs.length} written</span>
+    <span class="dim">{step.outputs.length} values written</span>
   {/snippet}
   {#snippet tag(n)}
     {@const name = sources.get(n.path)}
@@ -60,7 +60,7 @@
         >key</span
       >{/if}
     {#if name !== undefined && columns && !columns.includes(name)}<span class="field-error"
-        >&nbsp;(not in this file!)</span
+        >&nbsp;(not in this table)</span
       >{/if}
   {/snippet}
   {#snippet trail(n)}

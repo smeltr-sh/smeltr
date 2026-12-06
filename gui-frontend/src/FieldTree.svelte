@@ -1,6 +1,7 @@
 <!--
-  Fields as a tree, each with a tick: a search box that shows each match and the objects above it, twisties that close
-  an object, and a partial tick on an object some of whose fields are ticked. What a tick means is the caller's.
+  Fields as a tree, each with a tick where the caller gives `ontick`: a search box that shows each match and the
+  objects above it, twisties that close an object, and a partial tick on an object some of whose fields are ticked.
+  What a tick means is the caller's.
 -->
 <script lang="ts" module>
   import { keySpans, pushKey } from './names';
@@ -11,7 +12,7 @@
     return ns.flatMap((n) => [n, ...flat(n.children)]);
   }
 
-  /** `names` as rows, each split at its dots. `sources` is the name each leaf row stands for. */
+  /** `names` as rows, each split at its dots. `sources` maps a row's path to the name it stands for. */
   export function pathTree(names: string[]): { all: TreeNode[]; sources: Map<string, string> } {
     const roots: TreeNode[] = [];
     const sources = new Map<string, string>();
@@ -57,12 +58,13 @@
     /** Every row, each object before what is under it. */
     all: TreeNode[];
     query?: string;
-    /** The objects closed. */
+    /** The paths of the objects that are closed. */
     collapsed?: Set<string>;
     readOnly: boolean;
     ticked?: (n: TreeNode) => boolean;
     /** Whether the unticked object `n` holds a ticked field. */
     partial?: (n: TreeNode) => boolean;
+    /** Whether `n`'s tick cannot change. */
     locked?: (n: TreeNode) => boolean;
     /** What a tick does; without it a row has no tick. */
     ontick?: (n: TreeNode, on: boolean) => void;
@@ -77,7 +79,7 @@
     dim?: (n: TreeNode) => boolean;
   } = $props();
 
-  /** The names above `path`, nearest last. */
+  /** The paths of the objects above `path`, the nearest last. */
   function ancestors(path: string): string[] {
     const keys = keySpans(path).map((k) => k.key);
     return keys.slice(0, -1).map((_, i) => keys.slice(0, i + 1).reduce(pushKey, ''));

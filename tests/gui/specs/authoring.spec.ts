@@ -2988,7 +2988,7 @@ test('A9: an MMDB lookup ticks its outputs in the paths the file holds', async (
     admin.getByRole('checkbox', { name: 'country.iso_code', exact: true }),
   ).toBeChecked();
   await expect(admin.getByRole('checkbox', { name: 'country', exact: true })).not.toBeChecked();
-  await expect(admin.getByText('(not in this file!)')).toBeVisible();
+  await expect(admin.getByText('(not in this table)')).toBeVisible();
   await expect(admin.getByText('→ geo.country.iso_code', { exact: true })).toBeVisible();
 
   const row = admin

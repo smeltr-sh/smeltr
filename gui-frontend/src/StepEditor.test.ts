@@ -450,6 +450,6 @@ describe('a lookup card', () => {
     expect(body).toContain('→ shop.region');
     expect(body).toMatch(/>i64</);
     expect(body).toMatch(/>variant</);
-    expect(body).toContain('(not in this file!)');
+    expect(body).toContain('(not in this table)');
   });
 });

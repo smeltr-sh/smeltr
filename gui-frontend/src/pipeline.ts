@@ -58,7 +58,7 @@ export function declaredTypeGroups(skips: boolean): TypeKey[][] {
 /** An object's own field takes a named type only. */
 export const OBJECT_FIELD_TYPE_GROUPS: TypeKey[][] = [PICKED_NAMED];
 
-/** A CSV or inline table's column holds one value; `variant`, the type of a column given none, keeps it as it reads. */
+/** A CSV or inline table's column holds one value, of a scalar type or `variant`, the type of a column given none. */
 export const LOOKUP_COLUMN_TYPE_GROUPS: TypeKey[][] = [
   ['str', 'i64', 'f64', 'bool', 'datetime', 'variant'],
 ];
@@ -659,7 +659,7 @@ export function stepsRun(steps: Step[], target: Step, includeTarget: boolean): S
   return run;
 }
 
-/** Where the field a parser declares, or a lookup writes, as `name` lands in the record: under the object its `into`
+/** Where the field a parser declares, or a lookup writes, as `name` is in the record: under the object its `into`
  * names. */
 export function declaredPath(
   step: Extract<Step, { type: 'parser' | 'lookup' }>,

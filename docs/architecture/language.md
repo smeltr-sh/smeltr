@@ -343,9 +343,9 @@ A lookup's `fields` maps each output to its column, or to its column and its
 default, and an object there holds outputs under its key: `fields: {geo:
 {city: "city"}}` writes `geo.city`. `first: true` takes table order, `all:
 true` an array of every match, and the longest match otherwise. A lookup
-output is a declared field of one value: a scalar, a `datetime` or a
-`variant`. Its type is the one its name holds, else the one its table gives
-the column, else `variant`. A miss writes the default or null and is never an
+output is a declared field of one value, or of an array of them under `all:
+true`: a scalar, a `datetime` or a `variant`. Its type is the one declared
+under its name, else the one its table gives the column, else `variant`. A miss writes the call's default or null and is never an
 exception. A key that is a number or a bool matches the cell that
 holds its text, so `404` finds `"404"` with no cast. A row table is read
 whole before a worker runs, so a cell or a default that does not fit the type

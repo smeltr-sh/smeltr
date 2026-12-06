@@ -234,7 +234,7 @@
     {
       "name": "lookup",
       "signature": "lookup(table, key, {match, column, first, all, fields, formats})",
-      "summary": "An object of the `fields` read from the row of the lookup table `table` that `key` matches. A field with no match and no default is left out. Each field has the type its name holds, else the type the table gives its column, else `variant`.",
+      "summary": "An object of the `fields` read from the row of the lookup table `table` that `key` matches. A field with no match and no default is left out. Each field has its declared type, else the type the table gives its column, else `variant`.",
       "options": [
         {
           "name": "match",

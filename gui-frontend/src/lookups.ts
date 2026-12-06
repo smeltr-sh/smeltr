@@ -91,7 +91,7 @@ export function stepsReading(pipelines: { name: string; steps: unknown[] }[], id
 
 type Typed = { name: string; type: unknown }[];
 
-/** The type `fields`, a table's own, gives `name`: `variant` where they name none. */
+/** The type `fields`, a table's own, gives `name`: `variant` where `fields` has no entry for `name`. */
 export function typeOf(fields: Typed | undefined, name: string): TypeKey {
   const field = fields?.find((f) => f.name === name);
   return field ? typeKey(dtoToDataType(field.type, name)) : 'variant';
