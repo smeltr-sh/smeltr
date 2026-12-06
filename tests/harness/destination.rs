@@ -226,12 +226,7 @@ pub fn run(
     options: impl IntoIterator<Item = &'static str>,
     seed: impl Fn(u64, &mut Reached) -> Result<(), String> + Sync,
 ) {
-    run_on(
-        std::thread::available_parallelism().map_or(1, usize::from),
-        seeds,
-        options,
-        seed,
-    );
+    run_on(fuzz::hardware_threads(), seeds, options, seed);
 }
 
 /// [`run`] on `threads` threads: more than the hardware has, for seeds that spend most of their time waiting.

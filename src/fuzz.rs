@@ -95,7 +95,7 @@ pub(crate) fn run_parallel_on<T: Send>(
 }
 
 /// How many threads this machine runs at once.
-fn hardware_threads() -> usize {
+pub(crate) fn hardware_threads() -> usize {
     std::thread::available_parallelism().map_or(1, usize::from)
 }
 
