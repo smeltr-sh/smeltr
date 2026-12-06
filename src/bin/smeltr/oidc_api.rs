@@ -33,6 +33,7 @@ use axum::response::{IntoResponse, Response};
 use smeltr::leader::access::{Role, given_by};
 use smeltr::leader::envelope::{Envelope, Refusal};
 use smeltr::leader::oidc::{self, Jwks, Provider, RefreshFailure};
+use smeltr::leader::secrets::Secret;
 use smeltr::leader::sessions::{Due, Grant};
 use smeltr::leader::store::{Actor, OidcSignIn, SecretSave, Store, StoreError};
 use smeltr::leader::{accounts, blocking};
@@ -77,7 +78,7 @@ pub struct Settings {
     pub enabled: bool,
     pub issuer: String,
     pub client_id: String,
-    pub client_secret: Option<String>,
+    pub client_secret: Option<Secret>,
     pub groups_claim: String,
 }
 
@@ -87,7 +88,10 @@ impl Settings {
             enabled: store.setting(ENABLED_KEY)?.as_deref() == Some("true"),
             issuer: store.setting(ISSUER_KEY)?.unwrap_or_default(),
             client_id: store.setting(CLIENT_ID_KEY)?.unwrap_or_default(),
-            client_secret: store.opened_setting(SECRET_KEY)?.filter(|s| !s.is_empty()),
+            client_secret: store
+                .opened_setting(SECRET_KEY)?
+                .filter(|s| !s.is_empty())
+                .map(Secret::from),
             groups_claim: store
                 .setting(GROUPS_CLAIM_KEY)?
                 .filter(|claim| !claim.is_empty())
@@ -376,7 +380,7 @@ fn append_cookie(response: &mut Response, cookie: &str) {
 struct Usable {
     issuer: String,
     client_id: String,
-    client_secret: String,
+    client_secret: Secret,
     groups_claim: String,
 }
 
@@ -533,7 +537,7 @@ pub async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query)
         &known.client,
         &known.provider,
         &settings.client_id,
-        &settings.client_secret,
+        settings.client_secret.expose(),
         &redirect_uri(&auth),
         &code,
         &flow.verifier,
@@ -622,7 +626,7 @@ pub async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query)
     };
     if let Some(refresh_token) = refresh_token {
         let grant = Grant {
-            refresh_token,
+            refresh_token: Secret::from(refresh_token),
             nonce: flow.nonce.clone(),
             issuer: settings.issuer.clone(),
             client_id: settings.client_id.clone(),
@@ -706,8 +710,8 @@ pub async fn refresh_due(auth: &Auth, every: Duration) {
             &known.client,
             &known.provider,
             &settings.client_id,
-            &settings.client_secret,
-            &d.grant.refresh_token,
+            settings.client_secret.expose(),
+            d.grant.refresh_token.expose(),
         )
         .await;
         match refreshed {
@@ -957,7 +961,8 @@ async fn write_settings(auth: &Auth, actor: Actor, request: PutSettings) -> Enve
         request.client_secret,
         issuer != was.issuer || client_id != was.client_id,
     );
-    let will_hold_secret = secret.held(was.client_secret.as_deref()).is_some();
+    let was_secret = was.client_secret.as_ref().map(Secret::expose);
+    let will_hold_secret = secret.held(was_secret).is_some();
     if request.enabled {
         if issuer.is_empty() || client_id.is_empty() || !will_hold_secret {
             return answer(
@@ -983,7 +988,7 @@ async fn write_settings(auth: &Auth, actor: Actor, request: PutSettings) -> Enve
         "" => DEFAULT_GROUPS_CLAIM,
         claim => claim,
     };
-    let secret_moved = secret.held(was.client_secret.as_deref()) != was.client_secret.as_deref();
+    let secret_moved = secret.held(was_secret) != was_secret;
     let what = accounts::changed(&[
         (request.enabled && !was.enabled, "turned on"),
         (!request.enabled && was.enabled, "turned off"),

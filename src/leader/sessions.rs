@@ -21,6 +21,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use super::auth;
+use super::secrets::Secret;
 
 /// How long a session survives with nothing but automatic traffic on it, until an operator says otherwise.
 const DEFAULT_IDLE: Duration = Duration::from_secs(30 * 60);
@@ -170,27 +171,15 @@ pub struct Session {
 }
 
 /// What refreshes an OIDC session at its provider.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Grant {
-    pub refresh_token: String,
+    pub refresh_token: Secret,
     /// The nonce the session's ID token was issued with. A refreshed ID token that carries one must carry this.
     pub nonce: String,
     /// The provider (`issuer`) and client (`client_id`) the grant was issued to. A grant whose provider or client
     /// is no longer the one configured can never be spent, so its session ends.
     pub issuer: String,
     pub client_id: String,
-}
-
-// Written out so a log line or a panic message carrying a grant does not carry the credential in it.
-impl std::fmt::Debug for Grant {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Grant")
-            .field("refresh_token", &"<redacted>")
-            .field("nonce", &self.nonce)
-            .field("issuer", &self.issuer)
-            .field("client_id", &self.client_id)
-            .finish()
-    }
 }
 
 /// Names one session to this module without being able to sign in as it: the digest of its token, which is
@@ -446,7 +435,7 @@ impl Sessions {
             g.in_flight = false;
             g.refreshed = now;
             if let Some(token) = refresh_token {
-                g.grant.refresh_token = token;
+                g.grant.refresh_token = Secret::from(token);
             }
         });
     }
@@ -639,7 +628,7 @@ mod tests {
 
     fn grant(refresh_token: &str) -> Grant {
         Grant {
-            refresh_token: refresh_token.to_string(),
+            refresh_token: Secret::from(refresh_token.to_string()),
             nonce: "n_1".to_string(),
             issuer: "https://idp.example".to_string(),
             client_id: "smeltr".to_string(),
@@ -662,7 +651,7 @@ mod tests {
         let due = s.due_grants(now + EVERY, EVERY);
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].user_id, "u_1");
-        assert_eq!(due[0].grant.refresh_token, "rt_1");
+        assert_eq!(due[0].grant.refresh_token.expose(), "rt_1");
     }
 
     #[test]
@@ -700,12 +689,15 @@ mod tests {
         );
         let due = s.due_grants(renewed_at + EVERY, EVERY);
         assert_eq!(due.len(), 1);
-        assert_eq!(due[0].grant.refresh_token, "rt_2");
+        assert_eq!(due[0].grant.refresh_token.expose(), "rt_2");
 
         // A provider that does not rotate leaves the token as it was.
         s.renewed(&key, None, renewed_at + EVERY);
         assert_eq!(
-            s.due_grants(renewed_at + EVERY * 2, EVERY)[0].grant.refresh_token,
+            s.due_grants(renewed_at + EVERY * 2, EVERY)[0]
+                .grant
+                .refresh_token
+                .expose(),
             "rt_2"
         );
     }
@@ -720,6 +712,16 @@ mod tests {
         s.retry_later(&key, now + EVERY);
         assert!(s.due_grants(now + EVERY * 2 - Duration::from_secs(1), EVERY).is_empty());
         assert_eq!(s.due_grants(now + EVERY * 2, EVERY).len(), 1);
+    }
+
+    #[test]
+    fn a_grant_prints_no_part_of_its_refresh_token() {
+        let printed = format!("{:?}", grant("rt_secret_1"));
+        assert!(!printed.contains("rt_secret_1"), "{printed}");
+        assert!(
+            printed.contains("https://idp.example"),
+            "the rest is still shown: {printed}"
+        );
     }
 
     #[test]

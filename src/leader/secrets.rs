@@ -17,6 +17,29 @@ use aws_lc_rs::rand::SecureRandom;
 use super::auth;
 use crate::disk::{self, Readers, write_whole};
 
+/// A secret's value in memory, in the clear. Its `Debug` prints none of the value, so a log line or a panic
+/// message that carries a `Secret` does not carry the secret. [`Secret::expose`] reads the value.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for Secret {
+    fn from(value: String) -> Secret {
+        Secret(value)
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
 #[derive(Debug)]
 pub struct KeyError(pub String);
 
@@ -235,6 +258,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("smeltr-secrets-{}-{tag}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         dir.join("sealing.key")
+    }
+
+    #[test]
+    fn a_secret_prints_no_part_of_its_value() {
+        let secret = Secret::from("s3cret-value".to_string());
+        assert_eq!(secret.expose(), "s3cret-value");
+        for printed in [format!("{secret:?}"), format!("{:?}", Some(&secret))] {
+            assert!(!printed.contains("s3cret"), "{printed}");
+        }
     }
 
     #[test]
