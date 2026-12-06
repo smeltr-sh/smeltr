@@ -21,6 +21,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use super::auth;
+use super::secrets::Secret;
 
 /// How long a session survives with nothing but automatic traffic on it, until an operator says otherwise.
 const DEFAULT_IDLE: Duration = Duration::from_secs(30 * 60);
@@ -170,24 +171,15 @@ pub struct Session {
 }
 
 /// What refreshes an OIDC session at its provider.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Grant {
-    pub refresh_token: String,
+    pub refresh_token: Secret,
     /// The nonce the session's ID token was issued with. A refreshed ID token that carries one must carry this.
     pub nonce: String,
-    /// The provider that issued the grant. A grant from a provider no longer configured is not refreshed.
+    /// The provider (`issuer`) and client (`client_id`) the grant was issued to. A grant whose provider or client
+    /// is no longer the one configured can never be spent, so its session ends.
     pub issuer: String,
-}
-
-// Written out so a log line or a panic message carrying a grant does not carry the credential in it.
-impl std::fmt::Debug for Grant {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Grant")
-            .field("refresh_token", &"<redacted>")
-            .field("nonce", &self.nonce)
-            .field("issuer", &self.issuer)
-            .finish()
-    }
+    pub client_id: String,
 }
 
 /// Names one session to this module without being able to sign in as it: the digest of its token, which is
@@ -196,8 +188,7 @@ impl std::fmt::Debug for Grant {
 pub struct SessionKey(String);
 
 /// A grant whose refresh is due, handed out to the one caller that will make it. Until that caller answers with
-/// [`Sessions::renewed`], [`Sessions::retry_later`], [`Sessions::drop_grant`] or [`Sessions::end`], the grant
-/// is not handed out again.
+/// [`Sessions::renewed`], [`Sessions::retry_later`] or [`Sessions::end`], the grant is not handed out again.
 #[derive(Debug)]
 pub struct Due {
     pub key: SessionKey,
@@ -444,7 +435,7 @@ impl Sessions {
             g.in_flight = false;
             g.refreshed = now;
             if let Some(token) = refresh_token {
-                g.grant.refresh_token = token;
+                g.grant.refresh_token = Secret::from(token);
             }
         });
     }
@@ -458,14 +449,8 @@ impl Sessions {
         });
     }
 
-    /// Stop refreshing this session and leave it signed in, for when the provider's settings changed under it.
-    pub fn drop_grant(&self, key: &SessionKey) {
-        if let Some(entry) = self.0.lock().entries.get_mut(&key.0) {
-            entry.grant = None;
-        }
-    }
-
-    /// End the session `key` names, for when the provider refused its grant. Whether there was one to end.
+    /// Ends the session `key` names, when its grant was refused or can no longer be spent. Answers whether there was
+    /// one.
     pub fn end(&self, key: &SessionKey) -> bool {
         self.0.lock().entries.remove(&key.0).is_some()
     }
@@ -643,9 +628,10 @@ mod tests {
 
     fn grant(refresh_token: &str) -> Grant {
         Grant {
-            refresh_token: refresh_token.to_string(),
+            refresh_token: Secret::from(refresh_token.to_string()),
             nonce: "n_1".to_string(),
             issuer: "https://idp.example".to_string(),
+            client_id: "smeltr".to_string(),
         }
     }
 
@@ -665,7 +651,7 @@ mod tests {
         let due = s.due_grants(now + EVERY, EVERY);
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].user_id, "u_1");
-        assert_eq!(due[0].grant.refresh_token, "rt_1");
+        assert_eq!(due[0].grant.refresh_token.expose(), "rt_1");
     }
 
     #[test]
@@ -703,12 +689,15 @@ mod tests {
         );
         let due = s.due_grants(renewed_at + EVERY, EVERY);
         assert_eq!(due.len(), 1);
-        assert_eq!(due[0].grant.refresh_token, "rt_2");
+        assert_eq!(due[0].grant.refresh_token.expose(), "rt_2");
 
         // A provider that does not rotate leaves the token as it was.
         s.renewed(&key, None, renewed_at + EVERY);
         assert_eq!(
-            s.due_grants(renewed_at + EVERY * 2, EVERY)[0].grant.refresh_token,
+            s.due_grants(renewed_at + EVERY * 2, EVERY)[0]
+                .grant
+                .refresh_token
+                .expose(),
             "rt_2"
         );
     }
@@ -726,15 +715,13 @@ mod tests {
     }
 
     #[test]
-    fn a_dropped_grant_is_never_due_and_the_session_stays() {
-        let s = Sessions::default();
-        let now = Instant::now();
-        let token = signed_in(&s, "u_1", now);
-        let key = s.due_grants(now + EVERY, EVERY).remove(0).key;
-
-        s.drop_grant(&key);
-        assert!(s.due_grants(now + EVERY * 3, EVERY).is_empty());
-        assert!(s.resolve(&token, now + EVERY * 3).is_ok());
+    fn a_grant_prints_no_part_of_its_refresh_token() {
+        let printed = format!("{:?}", grant("rt_secret_1"));
+        assert!(!printed.contains("rt_secret_1"), "{printed}");
+        assert!(
+            printed.contains("https://idp.example"),
+            "the rest is still shown: {printed}"
+        );
     }
 
     #[test]

@@ -6775,8 +6775,8 @@ fn a_copy_of_an_unrolled_array_stays_whole() {
     assert_eq!(cols(&rows, &["items", "copy"]), rows![[1, [1, 2]], [2, [1, 2]]]);
 }
 
-/// A field a `let` hides is not dead to an unroll: the block's end puts it back, and every row the unroll makes keeps
-/// it.
+/// A field named like a `let` is a parent field like any other: an unroll that keeps parent fields keeps it on every
+/// row.
 #[test]
 fn a_field_a_let_hides_survives_an_unroll() {
     let plan = ok(vec![
@@ -6787,16 +6787,55 @@ fn a_field_a_let_hides_survives_an_unroll() {
     assert_eq!(cols(&rows, &["a", "y"]), rows![[1, 7], [2, 7]]);
 }
 
-/// An unroll that keeps no parent field releases a field a `let` hides as it releases the rest: the block's end puts
-/// the name back, empty.
+/// An unroll that keeps no parent field takes a field named like a `let` out of the record, as it takes the rest:
+/// a later step may bind the name at another type, and reading it is refused as not a field.
 #[test]
 fn an_unroll_releases_a_field_a_let_hides() {
-    let plan = ok(vec![
-        code(0, "y = 7; z = 8; a = [1, 2];"),
-        code(1, "let y = 0; unroll(a, false);"),
-    ]);
+    let made = code(0, "y = 7; z = 8; a = [1, 2];");
+    let unroll = code(1, "let y = 0; unroll(a, false);");
+    let plan = ok(vec![made.clone(), unroll.clone()]);
     let rows = run(&plan, &["{}"]);
     assert_eq!(cols(&rows, &["a", "y", "z"]), rows![[1, null, null], [2, null, null]]);
+    let plan = ok(vec![made.clone(), unroll.clone(), code(2, r#"y = "s";"#)]);
+    assert_eq!(cols(&run(&plan, &["{}"]), &["y"]), rows![["s"], ["s"]]);
+    let e = err(vec![made, unroll, code(2, "r = y;")]);
+    assert!(e.contains("not a field"), "{e}");
+}
+
+/// An unroll that keeps no parent field takes each one out of the record, the object over the unrolled field too: a
+/// later step may bind the name at another type and cannot read it.
+#[test]
+fn an_unroll_without_parent_fields_unbinds_them() {
+    let made = code(0, r#"region = "us"; o = {arr: [1, 2], b: 1};"#);
+    let plan = ok(vec![
+        made.clone(),
+        code(1, "unroll(o.arr, false);"),
+        code(2, "region = 5; n = o.arr;"),
+    ]);
+    assert_eq!(cols(&run(&plan, &["{}"]), &["region", "n"]), rows![[5, 1], [5, 2]]);
+    for read in ["r = region;", "r = o.b;"] {
+        let e = err(vec![made.clone(), code(1, "unroll(o.arr, false);"), code(2, read)]);
+        assert!(e.contains("not a field"), "{read}: {e}");
+    }
+    ok(vec![
+        made,
+        code(1, "unroll(o.arr, true);"),
+        code(2, "r: str = region; b: i64 = o.b;"),
+    ]);
+}
+
+/// `$ = …` replaces the record, a field named like a `let` included, on the rows it runs on.
+#[test]
+fn replacing_the_record_drops_a_field_a_let_hides() {
+    for (step, want) in [
+        ("let y = 0; $ = {z: 1};", rows![[null, 1], [null, 1]]),
+        ("let y = 0; $ = json(_raw);", rows![[null, 1], [null, 1]]),
+        ("if (c) { let y = 0; $ = {z: 1}; }", rows![[null, 1], [7, 1]]),
+    ] {
+        let plan = ok(vec![code(0, &format!("{JSON} c: bool = $.c; y = 7;")), code(1, step)]);
+        let rows = run(&plan, &[r#"{"c": true, "z": 1}"#, r#"{"c": false, "z": 1}"#]);
+        assert_eq!(cols(&rows, &["y", "z"]), want, "{step}");
+    }
 }
 
 /// A local is the step's own, not a parent field: it keeps its value on every row an unroll makes, as does a copy of
@@ -7548,4 +7587,31 @@ fn a_float_divided_by_null_throws_nothing() {
         rows![[1.0, 0.75, null], [null, null, null]]
     );
     assert_eq!(run(&plan, &docs[1..]), all[1..]);
+}
+
+/// A local that holds a function is still a local: a field of its name survives the block.
+#[test]
+fn a_field_survives_a_local_named_like_it_that_holds_a_function() {
+    let plan = ok(vec![
+        code(0, "m = 7;"),
+        code(1, "function f(x) { return x + 1; } if (true) { let m = f; n = m(1); }"),
+    ]);
+    assert_eq!(cols(&run(&plan, &["{}"]), &["m", "n"]), rows![[7, 2]]);
+}
+
+/// A value cannot take the name of a function a `let` holds: one name is one thing.
+#[test]
+fn a_let_cannot_take_a_function_locals_name() {
+    let e = err(vec![code(0, "let f = x => x + 1; let f = 2; out = f(3);")]);
+    assert!(e.contains("`f` names a function"), "{e}");
+}
+
+/// `move` takes its value through a local of its own, which the record does not hold.
+#[test]
+fn a_move_leaves_nothing_in_the_record() {
+    let plan = ok(vec![code(0, "a = 1; move(a, b); snapshot = $;")]);
+    assert_eq!(
+        fields(&run(&plan, &["{}"])[0]),
+        json!({"b": 1, "snapshot": {"_raw": "{}", "b": 1}})
+    );
 }
