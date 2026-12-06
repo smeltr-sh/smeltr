@@ -2201,7 +2201,7 @@ mod tests {
     fn table() -> SymbolTable {
         let leaf = |name: &str, ty| (Place::Leaf(name.to_string()), ty);
         SymbolTable::new(&[
-            leaf("__live", DataType::Bool),
+            leaf("<live>", DataType::Bool),
             leaf("__source.offset", DataType::I64),
             leaf("_raw", DataType::Str),
             leaf("__source.topic", DataType::Str),

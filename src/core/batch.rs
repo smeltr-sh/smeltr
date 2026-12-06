@@ -8,7 +8,7 @@ use crate::core::buffer::BufferPool;
 use crate::core::column::{Column, DataType};
 
 /// The prefix every plan's layout begins with, so `gather` and Drop need no special case for it: one column, the
-/// liveness mask. The record follows it -- whatever fields the source declares (`plan::fields::SourceMeta`) -- and
+/// pipeline's mask. The record follows it -- whatever fields the source declares (`plan::fields::SourceMeta`) -- and
 /// the source's `__source` fields follow the record.
 ///
 /// No name in a pipeline reaches the prefix: the runtime alone writes it. A record's fields are a pipeline's to drop

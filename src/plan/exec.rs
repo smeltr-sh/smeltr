@@ -40,7 +40,7 @@ struct MetricsScope<'a> {
 ///
 /// With `metrics`, records `smeltr_function_calls_total` per instruction dispatched -- a loop body's included, so a step's
 /// count is how many waves its loop took -- `smeltr_function_seconds_total` per top-level instruction, `smeltr_rows_dropped_total`
-/// for a `Drop` step's instruction, and `smeltr_rows_errored_total` per `(function, kind)` over the exceptions this call
+/// per `drop()`, and `smeltr_rows_errored_total` per `(function, kind)` over the exceptions this call
 /// added.
 pub fn run_scoped<'a>(
     plan: &'a Plan,
@@ -188,12 +188,10 @@ fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &m
             ctx.regions.pop().flatten().expect("a region is open");
         }
         Op::Leave { to, rows } => {
+            // A row a `drop()` took before has left already, so no `Leave` takes it again.
+            let taken = spread::selected(batch, Some(*rows), pipeline_mask(ctx));
+            let leaving: Vec<u32> = (0..batch.rows() as u32).filter(|&r| taken[r as usize]).collect();
             let drops = *to == Region::Pipeline;
-            let leaving: Vec<u32> = (0..batch.rows() as u32)
-                .filter(|&r| row_is_live(batch, Some(*rows), r as usize))
-                // A row a `drop()` took before has left already, and is not dropped twice.
-                .filter(|&r| !drops || row_is_live(batch, Some(SLOT_LIVE), r as usize))
-                .collect();
             if drops {
                 if let Some(m) = scope.metrics {
                     let dropped = leaving.len() as u64;

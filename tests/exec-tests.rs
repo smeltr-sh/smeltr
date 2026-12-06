@@ -102,9 +102,9 @@ fn drop_with_an_unknown_condition_does_not_drop() {
     // A Drop condition that reads a null field (e.g. one nulled by an
     // upstream Unparsable) is neither definitely true nor definitely
     // false -- "unknown is not true", so the row
-    // must stay live. Before the fix, Kleene AND/NOT made the new `__live`
-    // binding itself invalid rather than `true`, and every `__live` reader
-    // treats an invalid row exactly like a dropped one.
+    // must stay live: a row whose condition is null does not leave the
+    // pipeline, since every reader of its mask treats an invalid row exactly
+    // like a dropped one.
     let plan = compile_ok(vec![code(0, "x: i64 = null;"), code(1, "if (x == 5) drop()")]);
     let mut env = Env::new();
     let mut b = Batch::new(&plan.slot_layout, 3, 0);
