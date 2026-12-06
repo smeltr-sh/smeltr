@@ -110,8 +110,9 @@ pub(crate) struct Widening<T> {
     current: Result<Arc<T>, String>,
     /// How many times it has widened.
     version: usize,
-    /// Each set of new keys a build refused for good (`IoError::is_rejection`), and why. More keys never make such a
-    /// record writable, so a row whose new keys hold every key of one is refused without a build.
+    /// Each set of new keys a build refused for good (`IoError::is_rejection`), with the reason. More keys never make a
+    /// record writable that a set refused, so a row whose new keys include every key of a set here is refused without a
+    /// build. A refusal for now is not kept.
     refused: Vec<(Vec<(String, String)>, String)>,
 }
 
@@ -426,7 +427,7 @@ mod tests {
     }
 
     /// A key refused for good is refused again without a build, alone or with other new keys; a key refused for now
-    /// is built again by the next row that brings it.
+    /// gets a new build from the next row that brings it.
     #[test]
     fn a_widening_builds_each_new_key_once_and_a_key_refused_for_good_never_again() {
         let record = st(&[("a", DataType::Str)], true);
