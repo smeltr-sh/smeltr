@@ -735,7 +735,7 @@ fn committer(
 ) -> Result<IcebergCommitter, IoError> {
     let mut catalog = client(config, d, secrets);
     let (loaded, schema) = open(&mut catalog, "d", config, record)?;
-    let refused = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
+    let transient = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
     IcebergCommitter::new(
         catalog,
         d,
@@ -745,7 +745,7 @@ fn committer(
         store.clone(),
         runtime.clone(),
     )
-    .map_err(refused)
+    .map_err(transient)
 }
 
 /// Under `each`, adds to `committer` a key the table holds as a column of another type, refused for good, then a new key
@@ -802,7 +802,7 @@ fn writer(
     runtime: &Arc<tokio::runtime::Runtime>,
 ) -> Result<FileDestination, IoError> {
     let committer = committer(config, d, secrets, record, store, runtime)?;
-    let refused = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
+    let transient = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
     // An open record's other keys are a column of the table under the setting's name, or none.
     let names: Vec<&str> = committer.schema.fields.iter().map(|f| f.name.as_str()).collect();
     let column = match (record, &config.other_keys) {
@@ -811,7 +811,7 @@ fn writer(
     };
     let held = (["rest", "extra"].into_iter()).find(|n| names.contains(n));
     if held != column {
-        return Err(refused(format!(
+        return Err(transient(format!(
             "the table holds {held:?} for the other keys, not {column:?}"
         )));
     }

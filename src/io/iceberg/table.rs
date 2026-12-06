@@ -65,8 +65,8 @@ const EXPIRES_AT_MS: &str = "s3.session-token-expires-at-ms";
 const UNDATED_LIFE: Duration = Duration::from_secs(15 * 60);
 
 /// The destination `config` names. Its table is loaded, or created from the record when missing, and the record's
-/// new columns are added to it before any file is written. Err is for now when the catalog cannot be reached, and for
-/// good when the table cannot take the record, which only a change to the table or the record fixes.
+/// new columns are added to it before any file is written. Err is for good when the table cannot take the record's
+/// new columns, which only a change to the table or the record fixes, and for now otherwise.
 pub(crate) fn destination(
     config: &IcebergDestinationConfig,
     d: &DestinationConfig,
