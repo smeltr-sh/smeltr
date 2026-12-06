@@ -346,7 +346,7 @@ impl MemoryGrant {
         })
     }
 
-    /// Takes `bytes` more, as [`MemoryGrant::try_add`] does. Err says why it cannot: its bank has no room now, or never
+    /// Takes `bytes` more, as [`MemoryGrant::try_add`] does. Err says why it cannot: the bank has no room now, or never
     /// could.
     pub(crate) fn add(&mut self, bytes: usize) -> Result<(), String> {
         match self.try_add(bytes) {

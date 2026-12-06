@@ -49,7 +49,8 @@ pub(crate) struct Entry {
 }
 
 impl Log {
-    /// The log of the table whose root is `table`, a key in the bucket of `objects`: empty for the bucket's root.
+    /// The log of the table whose root is the key `table` in the bucket of `objects`; `table` is empty for the bucket's
+    /// root.
     pub(crate) fn new(objects: Objects, table: &str) -> Log {
         let table = table.trim_matches('/');
         Log {
@@ -567,7 +568,7 @@ pub(crate) struct Checkpoint {
 /// The file actions of the commits since the last checkpoint, in commit order.
 #[derive(Debug)]
 pub(crate) struct Since {
-    /// Every action, unless `spilled`.
+    /// Every action since the last checkpoint; none when `spilled`.
     pub(crate) actions: Vec<SinceAction>,
     /// The bytes of `actions`, counted on the destination's account.
     held: MemoryGrant,
@@ -580,7 +581,7 @@ pub(crate) struct Since {
 #[derive(Debug)]
 pub(crate) struct SinceAction {
     pub(crate) action: FileAction,
-    /// This writer's commit made it.
+    /// Whether this writer's commit made it.
     pub(crate) ours: bool,
 }
 

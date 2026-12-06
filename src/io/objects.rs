@@ -60,7 +60,7 @@ use crate::io::settings::{
 use crate::plan::config::OtherKeys;
 
 /// The bucket a table's files are in: each call is bounded by `stall_after`, and what each read holds is counted on
-/// `memory`, the destination's egress queue's account.
+/// `memory`, the account of the destination's egress queue.
 #[derive(Clone, Debug)]
 pub(crate) struct Objects {
     pub(crate) store: Arc<dyn ObjectStore>,
