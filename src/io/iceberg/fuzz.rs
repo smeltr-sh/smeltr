@@ -670,7 +670,7 @@ fn drive(
     let mut refused: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
     let mut waiting = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(120);
-    // Takes what has landed, and when `all`, waits until nothing is waiting.
+    // Takes what has been delivered, and when `all`, waits until nothing is waiting.
     let land = |d: &mut dyn Destination, waiting: &mut Vec<u64>, refused: &mut BTreeMap<_, Vec<_>>, all: bool| loop {
         for c in d.poll_completions().map_err(|e| format!("not landed: {e:?}"))? {
             refused
