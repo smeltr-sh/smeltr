@@ -1519,7 +1519,7 @@ fn contains_return(stmt: &Stmt) -> bool {
 }
 
 /// Rename, in `stmts`, each local `map` names, and each name whose head is a local `map` names. A function's own
-/// locals keep their names here: they are renamed where it is called. Each `let` and loop variable takes the name
+/// locals keep their names here: they are renamed when it is called. Each `let` and loop variable takes the name
 /// `fresh` gives it, from where it is bound to the end of its block, as the compiler scopes it; one `fresh` leaves as
 /// it is hides a same-named local of `map` there.
 fn rename(
