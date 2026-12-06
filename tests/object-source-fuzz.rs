@@ -31,7 +31,7 @@ use smeltr::io::framing::{ByteOrder, Counts, LengthPrefix};
 use smeltr::io::line_breaker::LineBreaker;
 use smeltr::io::object_source::{Message, ObjectRef, ObjectSource, Queue};
 use smeltr::io::settings::{
-    AfterCommit, ListPlace, ListStart, ObjectQueue, ObjectSourceConfig, SecretRef, SourceConfig, SourceKind,
+    AfterCommit, ListPlace, ListReady, ListStart, ObjectQueue, ObjectSourceConfig, SecretRef, SourceConfig, SourceKind,
 };
 use smeltr::io::{BatchId, IoError, Source, SourceRecord};
 use smeltr::memory_bank::MemoryBank;
@@ -151,6 +151,9 @@ const OPTIONS: &[&str] = &[
     "prefix.partial",
     "pollIntervalSecs",
     "start.new",
+    "readWhen.immediately",
+    "readWhen.unchanged",
+    "readWhen.settled",
     "afterCommit.keep",
     "afterCommit.delete",
     "afterCommit.move",
@@ -355,7 +358,7 @@ fn draw_visibility(rng: &mut Rng, cov: &mut Reached, max: u64, d: &mut Map<Strin
     }
 }
 
-/// A listing source's prefix, poll, start and what it does with an object once committed.
+/// A listing source's prefix, poll, start, when it reads an object and what it does with one once committed.
 fn draw_listing(rng: &mut Rng, cov: &mut Reached, d: &mut Map<String, Value>) {
     let after = *rng.pick(&["keep", "delete", "move"]);
     // A move under a listing of the whole bucket would list what it moved again.
@@ -384,6 +387,11 @@ fn draw_listing(rng: &mut Rng, cov: &mut Reached, d: &mut Map<String, Value>) {
         d.insert("start".into(), json!("new"));
     } else if rng.chance(4) {
         d.insert("start".into(), json!("everything"));
+    }
+    if rng.chance(2) {
+        let when = *rng.pick(&["immediately", "unchanged", "settled"]);
+        cov.reach(format!("readWhen.{when}"));
+        d.insert("readWhen".into(), json!(when));
     }
 }
 
@@ -784,6 +792,7 @@ fn check_loaded(draw: &Draw, loaded: &SourceConfig, named: &[SecretRef]) -> Resu
             prefix,
             poll_interval,
             start,
+            ready,
             after_commit,
         } => {
             cmp.expect("prefix", text(d, "prefix").unwrap_or_default(), prefix);
@@ -797,6 +806,14 @@ fn check_loaded(draw: &Draw, loaded: &SourceConfig, named: &[SecretRef]) -> Resu
                 _ => ListStart::Everything,
             };
             cmp.expect("start", drawn_start, start);
+            let drawn_ready = match text(d, "readWhen").as_deref() {
+                Some("immediately") => ListReady::Immediately,
+                Some("unchanged") => ListReady::Unchanged,
+                Some("settled") => ListReady::Settled,
+                _ if matches!(place, ListPlace::Azure(_) | ListPlace::Sftp(_)) => ListReady::Unchanged,
+                _ => ListReady::Immediately,
+            };
+            cmp.expect("readWhen", drawn_ready, ready);
             let drawn_after = match text(d, "afterCommit").as_deref() {
                 Some("delete") => AfterCommit::Delete,
                 Some("move") => AfterCommit::Move {
@@ -1421,7 +1438,7 @@ const OFFLINE: Pace = Pace {
     patience: Duration::from_secs(30),
 };
 
-/// A live listing lists once a second, and a steady one reads an object once a second has passed since its last write.
+/// A live listing lists once a second, so a settled one reads an object once a second has passed since its last write.
 const LIVE: Pace = Pace {
     poll: Duration::from_millis(250),
     patience: Duration::from_secs(120),
@@ -2001,6 +2018,7 @@ fn offline_seed(seed: u64, reached: &mut Reached, runtime: &Arc<tokio::runtime::
             place,
             prefix,
             start,
+            ready,
             after_commit,
             ..
         } = &c.queue
@@ -2008,22 +2026,25 @@ fn offline_seed(seed: u64, reached: &mut Reached, runtime: &Arc<tokio::runtime::
             unreachable!("a listing kind loads as a listing");
         };
         // The listing `open` makes, over the in-memory store and listing as often as it is asked.
-        let steady = matches!(place, ListPlace::Azure(_) | ListPlace::Sftp(_));
         let open = || {
-            // A steady listing holds an object back for its poll interval, which a zero one never does.
-            let mut listing = smeltr::io::listing::Listing::new(
+            // A listing that waits holds an object back across listings or for its poll interval, which a zero
+            // interval would never let pass.
+            let poll = if *ready == ListReady::Immediately {
+                Duration::ZERO
+            } else {
+                OFFLINE.poll
+            };
+            let listing = smeltr::io::listing::Listing::new(
                 store.clone(),
                 &list_root(place),
                 prefix,
-                if steady { OFFLINE.poll } else { Duration::ZERO },
+                poll,
                 *start,
                 after_commit.clone(),
                 runtime.clone(),
             )
-            .map_err(|e| format!("no listing: {e:?}"))?;
-            if steady {
-                listing = listing.when_steady();
-            }
+            .map_err(|e| format!("no listing: {e:?}"))?
+            .when_ready(*ready);
             in_memory(Arc::new(listing), store.clone(), c, runtime)
         };
         let backend = Backend {
@@ -2195,6 +2216,9 @@ fn live_options(kind: Kind) -> Vec<String> {
             "afterCommit.delete",
             "afterCommit.move",
             "start.new",
+            "readWhen.immediately",
+            "readWhen.unchanged",
+            "readWhen.settled",
         ]);
     } else {
         options.push("message.announcesNone");

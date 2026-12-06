@@ -873,6 +873,9 @@ pub struct ListingDto {
     /// it ends in `/` exactly when `prefix` does (`load::shared::move_target`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) move_prefix: Option<String>,
+    /// Absent is `immediately` on S3 and GCS, which list only whole objects, and `unchanged` on Azure and SFTP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) read_when: Option<ReadWhenDto>,
 }
 
 /// How a stream's bytes are framed into payloads: an object source's objects, what a socket receiver's senders send
@@ -1355,6 +1358,18 @@ impl ListStartDto {
     pub(crate) fn is_default(&self) -> bool {
         *self == ListStartDto::Everything
     }
+}
+
+/// When a listing source reads an object it lists.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ReadWhenDto {
+    /// As soon as a listing shows it.
+    Immediately,
+    /// Once two listings in a row find it unchanged.
+    Unchanged,
+    /// Once the poll interval has passed since its last write, by its modified time.
+    Settled,
 }
 
 /// What a listing source does with an object once every record of it is committed.

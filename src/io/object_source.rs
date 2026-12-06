@@ -231,6 +231,7 @@ pub fn open(
             poll_interval,
             start,
             after_commit,
+            ready,
         } => {
             let (store, bucket) = match place {
                 ListPlace::S3 { bucket, access } => {
@@ -258,7 +259,7 @@ pub fn open(
                     (sftp, &f.directory)
                 }
             };
-            let mut queue = crate::io::listing::Listing::new(
+            let queue = crate::io::listing::Listing::new(
                 store.clone(),
                 bucket,
                 prefix,
@@ -266,12 +267,8 @@ pub fn open(
                 *start,
                 after_commit.clone(),
                 runtime.clone(),
-            )?;
-            // An Azure append blob grows, and a file server shows an upload under way: an object there is read once
-            // it has stopped changing. S3 and GCS show an object only once it is whole.
-            if matches!(place, ListPlace::Azure(_) | ListPlace::Sftp(_)) {
-                queue = queue.when_steady();
-            }
+            )?
+            .when_ready(*ready);
             let stores = move |_: &str| Ok(store.clone());
             (Arc::new(queue), Box::new(stores))
         }
