@@ -399,7 +399,8 @@ fn the_bootstrap_password_signs_in_and_must_be_changed_first() {
     assert_eq!(body["username"], "admin");
 }
 
-/// A session that must change its password can still sign out, so an operator who cannot finish can leave.
+/// A session that must change its password can still sign out, so an operator who cannot choose a new password can
+/// leave.
 #[test]
 fn a_session_that_must_change_its_password_can_sign_out() {
     let leader = start("must-change-logout");
@@ -413,7 +414,11 @@ fn a_session_that_must_change_its_password_can_sign_out() {
         "logout",
     );
     assert_eq!(status, 200);
-    assert_eq!(leader.get_as(&session, "/api/accounts").0, 401, "the session outlived signing out");
+    assert_eq!(
+        leader.get_as(&session, "/api/accounts").0,
+        401,
+        "the session outlived signing out"
+    );
 }
 
 /// The whole flow: sign in with the temporary password, choose one, sign in again, use the fleet.
