@@ -906,9 +906,8 @@ enum Ran {
 
 /// The multiple of its `rows` of records that a run over `transport` adds to the brokers' logs, counting its output as
 /// `grows` times its records' bytes, when the corpus's input topic holds `holds` records. A run from Kafka reads the
-/// last `rows` records of that topic, adding those it lacks. Every run's output counts as `rows` records: a run from a
-/// finite input delivers each record it holds, and one from HTTP what its speed gives over at most `MOST_WARM` and
-/// `TIMED`, which `rows` holds at its last run's speed.
+/// last `rows` records of that topic, adding those it lacks. Every run's output counts as the records `fits` is given:
+/// a run from a finite input delivers each record it holds, and one from a pushed input what [`grows_to`] gives.
 fn adds(transport: Transport, rows: u64, holds: u64, grows: f64) -> f64 {
     let seeded = match transport.from {
         In::Kafka => rows.saturating_sub(holds) as f64 / rows as f64,
@@ -2854,6 +2853,7 @@ fn speed() {
                             if let (Some(broker), true) = (&services.broker, t.kafka()) {
                                 let grown = grows.iter().find(|g| same(g.0, (w, t))).map_or(1.0, |g| g.1);
                                 let holds = broker.holds(&Corpus::Input(rows).topic(w.records));
+                                // A pushed input is never Kafka, so a larger count scales only the run's output.
                                 let ceiling = ceiling_of(w, t).filter(|_| t.from.push(e).is_some());
                                 broker.fits(&run, w.records, grows_to(rows, ceiling), adds(t, rows, holds, grown));
                             }
