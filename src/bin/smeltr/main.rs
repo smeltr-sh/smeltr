@@ -1895,9 +1895,6 @@ fn start() {
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .expect("install rustls crypto provider (called exactly once, at startup)");
-    // Before any thread, as setting the environment needs; every HTTP client reads it when it builds a request.
-    let own = smeltr::startup_config::leader_enabled().then(|| reached_at(&smeltr::startup_config::gui_bind()));
-    smeltr::startup_config::never_proxy_this_host(own);
     smeltr::io::kafka::cache_in_memory();
 
     // A runtime is neither role: it is one deployment, started by the worker that supervises it and ended when
@@ -1923,6 +1920,9 @@ fn start() {
         load_and_apply_config_file();
         smeltr::startup_config::check_lazy_settings();
     }
+    // Before any thread, as setting the environment needs; every HTTP client reads it when it builds a request.
+    let own = smeltr::startup_config::leader_enabled().then(|| reached_at(&smeltr::startup_config::gui_bind()));
+    smeltr::startup_config::never_proxy_this_host(own);
     // After the environment is set: `ctrlc` starts a thread, and `set_var` must run before any thread exists.
     ctrlc::set_handler(on_signal).expect("install the signal handler (called exactly once, at startup)");
 
