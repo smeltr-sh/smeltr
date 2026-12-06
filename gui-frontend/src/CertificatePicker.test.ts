@@ -73,12 +73,12 @@ it('says why a chosen certificate cannot be used for what it is picked for', asy
   );
 });
 
-it('takes a certificate for signing whatever its Extended Key Usage, but not one whose key may not sign', async () => {
+it('takes a certificate for signing whatever its Extended Key Usage', async () => {
   await options('signing', 'web');
   expect(error()).toBeUndefined();
-  unmount(picker!);
-  picker = undefined;
-  document.body.innerHTML = '';
+});
+
+it('refuses a certificate for signing whose key may not sign', async () => {
   await options('signing', 'encrypts');
   expect(error()).toContain('IAM Roles Anywhere requires');
 });
