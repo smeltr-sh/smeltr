@@ -430,12 +430,12 @@ impl Sessions {
 
     /// The provider accepted the grant. The clock restarts at `now`; a provider that rotates refresh tokens hands
     /// back the one to use next time.
-    pub fn renewed(&self, key: &SessionKey, refresh_token: Option<String>, now: Instant) {
+    pub fn renewed(&self, key: &SessionKey, refresh_token: Option<Secret>, now: Instant) {
         self.with_grant(key, |g| {
             g.in_flight = false;
             g.refreshed = now;
             if let Some(token) = refresh_token {
-                g.grant.refresh_token = Secret::from(token);
+                g.grant.refresh_token = token;
             }
         });
     }
@@ -682,7 +682,7 @@ mod tests {
         let key = s.due_grants(now + EVERY, EVERY).remove(0).key;
 
         let renewed_at = now + EVERY + Duration::from_secs(10);
-        s.renewed(&key, Some("rt_2".to_string()), renewed_at);
+        s.renewed(&key, Some(Secret::from("rt_2".to_string())), renewed_at);
         assert!(
             s.due_grants(renewed_at + EVERY - Duration::from_secs(1), EVERY)
                 .is_empty()

@@ -967,7 +967,7 @@ fn mint_embedded_enrollment_code(
             "" => smeltr::enrollment_code::Authority::System,
             fingerprint => smeltr::enrollment_code::Authority::Pinned(fingerprint.to_string()),
         },
-        secret,
+        secret: smeltr::leader::secrets::Secret::from(secret),
     }
     .to_string()
 }
