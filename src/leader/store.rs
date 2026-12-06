@@ -7,6 +7,7 @@
 //! secrets encryption key already has: a copy of it can be attacked offline.
 
 use super::envelope::ErrorKind;
+use super::secrets::Secret;
 use crate::heartbeat::SourceKey;
 
 pub use super::sqlite_store::Store;
@@ -605,12 +606,17 @@ impl SecretSave {
     }
 
     /// The credential held after the save, given the one held now.
-    pub fn held<'a>(&'a self, now: Option<&'a str>) -> Option<&'a str> {
+    pub fn held<'a>(&'a self, now: Option<&'a Secret>) -> Option<&'a str> {
         match self {
-            SecretSave::Keep => now,
+            SecretSave::Keep => now.map(Secret::expose),
             SecretSave::Forget => None,
             SecretSave::Replace(s) => Some(s),
         }
+    }
+
+    /// Whether the save changes the credential held now.
+    pub fn changes(&self, now: Option<&Secret>) -> bool {
+        self.held(now) != now.map(Secret::expose)
     }
 
     /// The entry for [`Store::put_settings`] that makes the save to `key`, sealed; none to keep it.
@@ -743,4 +749,32 @@ pub(crate) struct AlertTold {
     pub(crate) told_at: i64,
     /// The warning as told, as JSON, so that its clearing can say what cleared.
     pub(crate) body: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_save_holds_and_changes_what_it_says() {
+        let now = Secret::from("old".to_string());
+        let keep = SecretSave::sent(None, false);
+        assert_eq!(keep.held(Some(&now)), Some("old"));
+        assert!(!keep.changes(Some(&now)));
+        assert!(!keep.changes(None));
+
+        let replace = SecretSave::sent(Some("new".to_string()), false);
+        assert_eq!(replace.held(Some(&now)), Some("new"));
+        assert!(replace.changes(Some(&now)));
+        assert!(!SecretSave::sent(Some("old".to_string()), false).changes(Some(&now)));
+
+        for forget in [
+            SecretSave::sent(Some(String::new()), false),
+            SecretSave::sent(None, true),
+        ] {
+            assert_eq!(forget.held(Some(&now)), None);
+            assert!(forget.changes(Some(&now)));
+            assert!(!forget.changes(None));
+        }
+    }
 }
