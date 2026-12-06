@@ -254,7 +254,7 @@ async function pickFields(j: Journey, card: Locator, step: StepModel & { type: '
     })),
   );
   const paths = rows.map((r) => r.path);
-  const given = paths.filter((f) => !/^[fgl]\d+$/.test(f));
+  const given = paths.filter((f) => !/^[fgl]\d+(\.|$)/.test(f));
   const under = (f: string, a: string) => f.startsWith(`${a}.`);
   // A removed object takes what is under it, so a name under one leaves the list.
   const settle = (names: Set<string>) =>
@@ -832,10 +832,11 @@ function ranBy(steps: StepModel[], id: string, including: boolean): Set<string> 
 
 /** The steps that do not compile, by id, in the editor's order:
  * - a Remove or a Rename that names a field nothing before it makes. The fields it can name are `_raw` and those a
- *   Call before it makes, unless a Rename since has taken them; the model counts none of an Eval's, a Rename's or a
- *   Lookup's, because `pickFields` never names one;
+ *   Call before it makes, unless a Rename at the top has taken them since (one inside an if clears them on its rows
+ *   and keeps them); the model counts none of an Eval's, a Rename's or a Lookup's, because `pickFields` never names
+ *   one;
  * - an Unroll inside an if, which compiles only at the top, or one whose array no Call at the top has made since the
- *   last Unroll of it, which leaves an element there. */
+ *   last Unroll of it at the top, which leaves an element there. */
 function brokenSteps(model: Model): string[] {
   const all = flat(model.editing);
   const top = new Set(model.editing.map((s) => s.id));
@@ -847,7 +848,9 @@ function brokenSteps(model: Model): string[] {
     const before = all.filter((c) => 'disabled' in c && !c.disabled && ran.has(c.id));
     if (s.type === 'unroll') {
       const last = before.findLast(
-        (c) => (c.type === 'call' && c.pipeline === ARRAY_CALLEE) || c.type === 'unroll',
+        (c) =>
+          (c.type === 'call' && c.pipeline === ARRAY_CALLEE) ||
+          (c.type === 'unroll' && top.has(c.id)),
       );
       if (!top.has(s.id) || last?.type !== 'call' || !top.has(last.id)) broken.push(s.id);
       continue;
@@ -856,7 +859,8 @@ function brokenSteps(model: Model): string[] {
       const root = f.split('.')[0];
       const last = before.findLast(
         (c) =>
-          (c.type === 'call' && c.pipeline === root) || (c.type === 'rename' && c.from === root),
+          (c.type === 'call' && c.pipeline === root) ||
+          (c.type === 'rename' && c.from === root && top.has(c.id)),
       );
       return f === '_raw' || last?.type === 'call';
     };
