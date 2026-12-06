@@ -82,11 +82,19 @@ export function stepsReading(pipelines: { name: string; steps: unknown[] }[], id
         const step = { into: typeof s.into === 'string' ? s.into : '' };
         const reads = outputs.map((o) => `${o} → ${declaredPath(step, o)}`).join(', ');
         found.push([`${pipeline} › ${s.id}`, String(s.input), String(s.keyColumn ?? ''), reads]);
+      } else if (s?.type === 'code' && codeLookups(String(s.body)).includes(id)) {
+        found.push([`${pipeline} › ${s.id}`, '', '', '']);
       }
     }
   };
   for (const p of pipelines) visit(p.name, p.steps);
   return found;
+}
+
+/** Every table a `lookup("<id>", …)` in `code` names. A lookup names its table as a string literal, so the text finds
+ * it, as the leader's links do. */
+function codeLookups(code: string): string[] {
+  return [...code.matchAll(/lookup\(\s*"([^"]*)"/g)].map((m) => m[1]);
 }
 
 type Typed = { name: string; type: unknown }[];
