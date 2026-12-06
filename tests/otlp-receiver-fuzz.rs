@@ -266,8 +266,8 @@ pub struct Gen {
     pub labels: Vec<String>,
     /// Draws only what an OpenTelemetry Collector passes on as it was given.
     pub collected: bool,
-    /// Draws only doubles that a row and an OTLP request each carry as they are: no NaN or infinity, which a row's
-    /// JSON leaves out, and no -0, which protobuf writes as no value.
+    /// Draws only doubles that a row and an OTLP request each carry as they are: no -0, which protobuf writes as no
+    /// value.
     pub exact: bool,
 }
 
@@ -609,9 +609,11 @@ fn double(g: &mut Gen) -> f64 {
         false => *g.pick(DOUBLES),
     };
     // Protobuf writes a -0 as no value, which reads back as 0, as the collector does.
-    match ((g.collected || g.exact) && d == 0.0, g.exact && !d.is_finite()) {
-        (true, _) => 0.0,
-        (_, true) => 1.5,
+    match d {
+        0.0 if g.collected || g.exact => 0.0,
+        // A NaN of its own bits, which a row and a request must carry as it is, drawn only where they are held to it
+        // so that no other fuzzer's seeds move.
+        _ if g.exact && d.is_nan() && g.chance(2) => crate::harness::STALE,
         _ => d,
     }
 }

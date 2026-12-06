@@ -97,14 +97,6 @@ fn row(document: Vec<u8>) -> OwnedRecord {
     crate::harness::encoded(&Payload::RemoteWrite, &String::from_utf8_lossy(&document))
 }
 
-/// The values JSON cannot hold, so that only a receiver's records carry them, each with the name coverage gives it.
-const UNWRITABLE: [(f64, &str); 4] = [
-    (crate::harness::STALE, "a staleness marker"),
-    (f64::NAN, "NaN"),
-    (f64::INFINITY, "+Inf"),
-    (f64::NEG_INFINITY, "-Inf"),
-];
-
 const RELAY_HEADERS: &[u8] =
     b"Authorization: Bearer s3cret\r\nContent-Type: application/x-protobuf\r\nContent-Encoding: snappy\r\n";
 
@@ -142,7 +134,7 @@ impl Relay {
     /// receiver and taken from it; and the bits of each value. The series of value `i` is named `relayed_{first + i}`.
     fn rows(&mut self, rng: &mut Rng, first: usize) -> (Vec<OwnedRecord>, Vec<u64>) {
         let bits: Vec<u64> = (0..1 + rng.below(4))
-            .map(|_| rng.pick(&UNWRITABLE).0.to_bits())
+            .map(|_| rng.pick(&crate::harness::UNWRITABLE).0.to_bits())
             .collect();
         let series = (bits.iter().enumerate())
             .map(|(i, &value)| {
@@ -1349,7 +1341,10 @@ fn fuzz_one(seed: u64, relay: &mut Relay, coverage: &mut Coverage) -> Result<(),
                     if at.and_then(|i| relayed.get(i)) != Some(&bits) {
                         return Err(format!("sent {series} as bits {bits:#x}; relayed {relayed:#x?}"));
                     }
-                    let (_, name) = UNWRITABLE.iter().find(|(f, _)| f.to_bits() == bits).expect("relayed");
+                    let (_, name) = crate::harness::UNWRITABLE
+                        .iter()
+                        .find(|(f, _)| f.to_bits() == bits)
+                        .expect("relayed");
                     coverage.reach(format!("{name} read back"));
                 }
             }

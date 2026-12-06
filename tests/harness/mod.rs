@@ -177,6 +177,15 @@ pub fn slot_of(meta: SourceMeta, name: &str) -> SlotId {
 /// The float Prometheus writes for a series that went stale: a NaN of its own bits, which must not read as any other.
 pub const STALE: f64 = f64::from_bits(0x7ff0_0000_0000_0002);
 
+/// The doubles JSON cannot hold, so that a record's JSON document leaves them out, each with the name a fuzzer's
+/// coverage gives it.
+pub const UNWRITABLE: [(f64, &str); 4] = [
+    (STALE, "a staleness marker"),
+    (f64::NAN, "NaN"),
+    (f64::INFINITY, "+Inf"),
+    (f64::NEG_INFINITY, "-Inf"),
+];
+
 pub struct Env {
     pub pool: BufferPool,
     pub errors: ErrorSink,
