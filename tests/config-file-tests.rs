@@ -2999,9 +2999,9 @@ fn an_s3_role_is_assumed_through_roles_anywhere_with_a_certificate() {
 #[test]
 fn an_s3_roles_anywhere_sign_in_is_whole_and_alone() {
     let anchor = r#""trustAnchorArn":"arn:aws:rolesanywhere:eu-west-2:1:trust-anchor/ta""#;
-    let whole = format!(
-        r#","roleArn":"arn:aws:iam::1:role/w","rolesAnywhereCertificate":"worker-1","profileArn":"p",{anchor}"#
-    );
+    let profile = r#""profileArn":"arn:aws:rolesanywhere:eu-west-2:1:profile/p""#;
+    let whole =
+        format!(r#","roleArn":"arn:aws:iam::1:role/w","rolesAnywhereCertificate":"worker-1",{profile},{anchor}"#);
     assert!(
         refusal(&s3_config(&whole)).is_empty(),
         "{}",
@@ -3024,17 +3024,26 @@ fn an_s3_roles_anywhere_sign_in_is_whole_and_alone() {
         let json = s3_config(&format!("{whole}{beside}"));
         assert!(refused_at(&json, field, "Roles Anywhere, which takes no"), "{field}");
     }
-    let profile = whole.replace(
+    let profile_as_anchor = whole.replace(
         anchor,
         r#""trustAnchorArn":"arn:aws:rolesanywhere:eu-west-2:1:profile/p""#,
     );
     assert!(refused_at(
-        &s3_config(&profile),
+        &s3_config(&profile_as_anchor),
         "trustAnchorArn",
         "which is not a trust anchor's ARN"
     ));
-    let e = refusal(&s3_config(&profile));
+    let e = refusal(&s3_config(&profile_as_anchor));
     assert!(!e.contains("arn:aws:rolesanywhere:region"), "{e}");
+    let anchor_as_profile = whole.replace(
+        profile,
+        r#""profileArn":"arn:aws:rolesanywhere:eu-west-2:1:trust-anchor/ta""#,
+    );
+    assert!(refused_at(
+        &s3_config(&anchor_as_profile),
+        "profileArn",
+        "which is not a profile's ARN"
+    ));
     let blank = whole.replace(r#""worker-1""#, r#"" ""#);
     assert!(refused_at(&s3_config(&blank), "rolesAnywhereCertificate", "empty"));
 }

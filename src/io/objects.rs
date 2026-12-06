@@ -618,8 +618,11 @@ impl Aws {
                         profile_arn,
                     } => {
                         // Sessions are asked for in the trust anchor's region, which may not be the bucket's.
-                        let anchored = super::roles_anywhere::trust_anchor_region(trust_anchor_arn)
-                            .ok_or_else(|| IoError::transient(format!("s3: {trust_anchor_arn} is no trust anchor")))?;
+                        let anchored = super::roles_anywhere::region_of(
+                            trust_anchor_arn,
+                            super::roles_anywhere::Resource::TrustAnchor,
+                        )
+                        .ok_or_else(|| IoError::transient(format!("s3: {trust_anchor_arn} is no trust anchor")))?;
                         let endpoint = access
                             .auth_endpoint
                             .clone()
@@ -1098,8 +1101,13 @@ impl Signing for Azure {
 /// The address and the region of the S3 access point `arn`, `arn:{partition}:s3:{region}:{account}:accesspoint/{name}`.
 fn access_point_address(arn: &str) -> Result<(String, String), String> {
     let refused = || format!("{arn:?} is not an S3 access point's ARN");
-    let parts: Vec<&str> = arn.splitn(6, ':').collect();
-    let [_, _, "s3", region, account, resource] = parts[..] else {
+    let Some(super::arn::Arn {
+        service: "s3",
+        region,
+        account,
+        resource,
+    }) = super::arn::Arn::read(arn)
+    else {
         return Err(refused());
     };
     let name = resource
@@ -1112,7 +1120,7 @@ fn access_point_address(arn: &str) -> Result<(String, String), String> {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     };
     let account_ok = account.len() == 12 && account.bytes().all(|b| b.is_ascii_digit());
-    if parts[0] != "arn" || !account_ok {
+    if !account_ok {
         return Err(refused());
     }
     if region.is_empty() {

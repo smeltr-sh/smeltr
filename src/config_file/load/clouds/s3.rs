@@ -150,13 +150,24 @@ impl S3AccessDto {
                 ));
             }
         }
-        if let Some(arn) = &self.trust_anchor_arn
-            && !blank(arn)
-            && crate::io::roles_anywhere::trust_anchor_region(arn).is_none()
-        {
-            errors.at("trustAnchorArn").push(format!(
-                "{what} has the trustAnchorArn {arn:?}, which is not a trust anchor's ARN"
-            ));
+        use crate::io::roles_anywhere::{Resource, region_of};
+        for (field, value, of, noun) in [
+            (
+                "trustAnchorArn",
+                &self.trust_anchor_arn,
+                Resource::TrustAnchor,
+                "a trust anchor",
+            ),
+            ("profileArn", &self.profile_arn, Resource::Profile, "a profile"),
+        ] {
+            if let Some(arn) = value
+                && !blank(arn)
+                && region_of(arn, of).is_none()
+            {
+                errors
+                    .at(field)
+                    .push(format!("{what} has the {field} {arn:?}, which is not {noun}'s ARN"));
+            }
         }
     }
 }

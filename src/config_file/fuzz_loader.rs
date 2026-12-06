@@ -44,6 +44,15 @@ pub(crate) const ROLES_ANYWHERE: [(&str, Pool); 3] = [
         "profileArn",
         &[
             (r#""arn:aws:rolesanywhere:us-west-2:123456789012:profile/p""#, false),
+            (
+                r#""arn:aws:rolesanywhere:us-west-2:123456789012:alias/profile/p""#,
+                false,
+            ),
+            (
+                r#""arn:aws:rolesanywhere:us-west-2:123456789012:trust-anchor/ta""#,
+                true,
+            ),
+            (r#""p""#, true),
             (r#""""#, true),
         ],
     ),

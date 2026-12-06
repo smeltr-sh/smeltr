@@ -168,18 +168,30 @@ impl Certificate {
     }
 }
 
-/// The region a trust anchor's ARN names, which is where Roles Anywhere is asked for its sessions. `None` when `arn`
-/// is no trust anchor's.
-pub(crate) fn trust_anchor_region(arn: &str) -> Option<&str> {
-    match arn.trim().split(':').collect::<Vec<_>>()[..] {
-        ["arn", _, "rolesanywhere", region, _, resource]
-            if !region.is_empty()
-                && (resource.starts_with("trust-anchor/") || resource.starts_with("alias/trust-anchor/")) =>
-        {
-            Some(region)
+/// What a Roles Anywhere ARN names.
+#[derive(Clone, Copy)]
+pub(crate) enum Resource {
+    TrustAnchor,
+    Profile,
+}
+
+impl Resource {
+    /// The resource type, as an ARN spells it.
+    fn kind(self) -> &'static str {
+        match self {
+            Resource::TrustAnchor => "trust-anchor",
+            Resource::Profile => "profile",
         }
-        _ => None,
     }
+}
+
+/// The region `arn` names, when it is the ARN of an `of`, by its ID or by an alias. A trust anchor's region is where
+/// Roles Anywhere is asked for its sessions.
+pub(crate) fn region_of(arn: &str, of: Resource) -> Option<&str> {
+    let arn = super::arn::Arn::read(arn.trim())?;
+    let named = arn.resource.strip_prefix("alias/").unwrap_or(arn.resource);
+    let is_of = named.strip_prefix(of.kind()).is_some_and(|id| id.starts_with('/'));
+    (arn.service == "rolesanywhere" && !arn.region.is_empty() && is_of).then_some(arn.region)
 }
 
 /// What a session is asked for.
@@ -427,25 +439,41 @@ mod tests {
     }
 
     #[test]
-    fn a_trust_anchor_names_its_region() {
-        for (arn, region) in [
-            (ROLE.trust_anchor_arn, Some("eu-west-2")),
+    fn a_trust_anchor_or_a_profile_names_its_region() {
+        use Resource::{Profile, TrustAnchor};
+        for (arn, of, region) in [
+            (ROLE.trust_anchor_arn, TrustAnchor, Some("eu-west-2")),
             (
                 "arn:aws-us-gov:rolesanywhere:us-gov-west-1:1:trust-anchor/x",
+                TrustAnchor,
                 Some("us-gov-west-1"),
             ),
-            (" arn:aws:rolesanywhere:us-east-1:1:trust-anchor/x ", Some("us-east-1")),
-            ("arn:aws:rolesanywhere::1:trust-anchor/x", None),
             (
-                "arn:aws:rolesanywhere:us-east-1:1:alias/trust-anchor/production-ca",
+                " arn:aws:rolesanywhere:us-east-1:1:trust-anchor/x ",
+                TrustAnchor,
                 Some("us-east-1"),
             ),
-            ("arn:aws:rolesanywhere:us-east-1:1:alias/profile/p", None),
-            (ROLE.profile_arn, None),
-            ("arn:aws:iam::1:role/writer", None),
-            ("ta-1", None),
+            ("arn:aws:rolesanywhere::1:trust-anchor/x", TrustAnchor, None),
+            (
+                "arn:aws:rolesanywhere:us-east-1:1:alias/trust-anchor/production-ca",
+                TrustAnchor,
+                Some("us-east-1"),
+            ),
+            ("arn:aws:rolesanywhere:us-east-1:1:alias/profile/p", TrustAnchor, None),
+            ("arn:aws:rolesanywhere:us-east-1:1:trust-anchors/x", TrustAnchor, None),
+            (ROLE.profile_arn, TrustAnchor, None),
+            (ROLE.profile_arn, Profile, Some("eu-west-2")),
+            (
+                "arn:aws:rolesanywhere:us-east-1:1:alias/profile/p",
+                Profile,
+                Some("us-east-1"),
+            ),
+            ("arn:aws:rolesanywhere::1:profile/p", Profile, None),
+            (ROLE.trust_anchor_arn, Profile, None),
+            ("arn:aws:iam::1:role/writer", Profile, None),
+            ("ta-1", TrustAnchor, None),
         ] {
-            assert_eq!(trust_anchor_region(arn), region, "{arn}");
+            assert_eq!(region_of(arn, of), region, "{arn}");
         }
     }
 }

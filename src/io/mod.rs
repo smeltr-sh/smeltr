@@ -17,6 +17,7 @@ use std::time::Duration;
 
 pub mod api;
 mod app_sign_in;
+mod arn;
 pub mod avro;
 mod batch_wait;
 pub(crate) mod client_credentials;
