@@ -203,6 +203,10 @@
           {
             "text": "A slow delete no longer holds up an object source's reading. The source deletes the queue messages it finished, and deletes or moves the objects it read when `afterCommit` is `delete` or `move`, while it goes on reading.",
             "prs": [1297]
+          },
+          {
+            "text": "An object source with `afterCommit` set to `delete` or `move` deletes or moves up to 16 objects at once. Before, it did one at a time.",
+            "prs": [1300]
           }
         ]
       },
