@@ -67,7 +67,7 @@ pub struct Listing {
     /// under way.
     steady: bool,
     state: Mutex<State>,
-    /// The pages of the listing under way, if one is.
+    /// The pages of the listing under way, or `None` when none is.
     pages: Mutex<Option<BoxStream<'static, object_store::Result<ObjectMeta>>>>,
     /// Wakes a receive waiting for the next listing when the source closes.
     stopped: Condvar,
@@ -309,10 +309,10 @@ impl Listing {
         }
     }
 
-    /// Walks the listing under way, or starts one, until it has found `max` objects to read, marking each ledger key
-    /// seen and finding what is new or changed, so it holds at most a page ahead of what is read. A first listing from
-    /// new walks to the end. Answers whether the listing goes on; only one that completes says what is gone. One the
-    /// source's closing stops fails.
+    /// Walks the listing under way, or starts one, until it has found `max` objects to read. Marks each ledger key
+    /// found as seen and finds what is new or changed, so it holds at most a page ahead of what is read. A first
+    /// listing that starts from [`ListStart::New`] walks to the end. Answers whether the listing goes on; only one that
+    /// completes says what is gone. One the source's closing stops fails.
     fn pull(&self, max: usize) -> Result<bool, IoError> {
         let mut walk = self.pages.lock();
         let pages = walk.get_or_insert_with(|| {
@@ -552,8 +552,9 @@ impl Queue for Listing {
         &self.bucket
     }
 
-    /// What the last listing found, or if nothing and one is due, what a new listing finds. Otherwise waits until one
-    /// is due, up to `wait` or until the source closes, and answers nothing.
+    /// What the listing under way has found, walking it further if need be; or, with none under way and one due, what
+    /// a new listing finds. Otherwise waits until one is due, up to `wait` or until the source closes, and answers
+    /// nothing.
     fn receive(&self, max: usize, wait: Duration, visibility: Duration) -> Result<Vec<Message>, IoError> {
         let offered = self.offer(max, visibility);
         if !offered.is_empty() {
