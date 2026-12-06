@@ -19,6 +19,7 @@ pub mod http;
 pub mod leader_tls;
 pub mod receiver;
 pub mod registry;
+pub mod routes;
 pub mod sender;
 pub mod tick;
 
