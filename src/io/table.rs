@@ -96,7 +96,8 @@ pub enum Literal {
 /// Why compile refuses a table destination whose routes write different records.
 pub(crate) const MIXED_RECORDS: &str = "the routes writing here write different records, and a table has one schema";
 
-/// The one record every route writing here writes: compile refused a table its routes write different records to.
+/// The one record every route writing to this table writes, which compile guarantees by refusing a table whose routes
+/// write different records. Err when no route writes to it.
 pub(crate) fn one_record(records: Option<&Records>) -> Result<&DataType, String> {
     (records.and_then(|r| r.values().next()))
         .ok_or_else(|| "no route writes here, so there is no record to write".into())

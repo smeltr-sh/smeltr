@@ -487,7 +487,7 @@ impl LoadedSystem {
                 ))
             })
             .collect::<Vec<_>>();
-        // A table has one schema, so every route writing one writes the same record (`io::table::one_record`).
+        // A table has one schema, so every route writing to one must write the same record (`io::table::one_record`).
         let mixed = |r: &Records| r.values().any(|t| Some(t) != r.values().next());
         let tables =
             (parquet.iter()).filter(|d| matches!(d.kind, DestinationKind::Iceberg(_) | DestinationKind::Delta(_)));
