@@ -791,9 +791,10 @@ fn delete(queue: &dyn Queue, held: &Mutex<HashMap<u64, Held>>, which: fn(&Held) 
     let mut held = held.lock();
     let mut deleted = 0;
     for (id, handle) in ids.iter().zip(&handles) {
-        match undeleted.contains(handle) {
-            true => held.get_mut(id).into_iter().for_each(|h| h.delete.failed(None)),
-            false => deleted += usize::from(held.remove(id).is_some()),
+        if !undeleted.contains(handle) {
+            deleted += usize::from(held.remove(id).is_some());
+        } else if let Some(h) = held.get_mut(id) {
+            h.delete.failed(None);
         }
     }
     (deleted, failed)
