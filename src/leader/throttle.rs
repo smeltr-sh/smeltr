@@ -1,6 +1,6 @@
-//! What bounds the rate passwords and secret values may be guessed at.
+//! Bounds the rate at which passwords and secret values may be guessed.
 //!
-//! Two buckets, because the two attacks have different shapes: many passwords against one account, and one
+//! Sign-in has two buckets, because the two attacks have different shapes: many passwords against one account, and one
 //! password against many accounts. A per-username bucket stops the first; a per-address bucket stops the second,
 //! which a per-username one never sees.
 //!
@@ -202,7 +202,7 @@ impl Default for VerifyLimiter {
 }
 
 impl VerifyLimiter {
-    /// Whether secret `name` may be asked about again, counting the attempt either way.
+    /// Returns whether secret `name` may be asked about now. The attempt counts whether or not it is allowed.
     pub(crate) fn allow(&self, name: &str, now: Instant) -> bool {
         self.0.allow(name, now)
     }
