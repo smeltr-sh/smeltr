@@ -17,7 +17,7 @@ use std::time::Duration;
 use serde::Serialize;
 
 use super::SOURCE_LAG_METRIC;
-use crate::heartbeat::{MetricValueDto, ThreadKind};
+use crate::heartbeat::{MetricSampleDto, MetricValueDto, ThreadKind};
 use crate::leader::access::{Access, Level};
 use crate::leader::alerts::{self, Channel};
 use crate::leader::deploy_checks::{FailingTest, Findings};
@@ -1026,7 +1026,7 @@ fn source_texts<'a>(
     snapshot: &'a [ThreadHealth],
     stale_after: i64,
     metric: &'a str,
-) -> impl Iterator<Item = (&'a str, &'a str, &'a crate::heartbeat::MetricSampleDto, &'a String)> {
+) -> impl Iterator<Item = (&'a str, &'a str, &'a MetricSampleDto, &'a String)> {
     let mut threads: Vec<&ThreadHealth> = snapshot.iter().filter(|t| is_current(t, stale_after)).collect();
     threads.sort_by(|a, b| (&a.worker_id, &a.report.thread_id).cmp(&(&b.worker_id, &b.report.thread_id)));
     threads.into_iter().flat_map(move |t| {
@@ -1054,7 +1054,7 @@ pub fn holding_for_capture(
     source: Option<&str>,
     destination: Option<&str>,
 ) -> HashSet<String> {
-    let holds = |m: &crate::heartbeat::MetricSampleDto| match (&m.value, source, destination) {
+    let holds = |m: &MetricSampleDto| match (&m.value, source, destination) {
         (MetricValueDto::Text(_), Some(source), _) if m.metric == SOURCE_BLOCKED_REASON => {
             label(&m.labels, "source") == Some(source)
                 && label(&m.labels, "cause")
@@ -1139,7 +1139,10 @@ fn refusing_destinations(
     let stale_after = stale_after_ms(heartbeat_interval);
     let mut freshest: HashMap<(String, String), (i64, String)> = HashMap::new();
 
-    for t in snapshot {
+    for t in snapshot
+        .iter()
+        .filter(|t| is_current(t, stale_after) && t.report.kind.is_some())
+    {
         for m in &t.report.metrics {
             let (Some(dest_id), Some(at_millis)) = (label(&m.labels, "destination"), refused_at(m)) else {
                 continue;
@@ -1166,8 +1169,11 @@ fn refusing_destinations(
 }
 
 /// Returns when the refusal that `m` reports happened, or None when `m` reports no refusal.
-fn refused_at(m: &crate::heartbeat::MetricSampleDto) -> Option<i64> {
-    (m.metric == DESTINATION_LAST_REFUSAL).then(|| label(&m.labels, "at_millis")?.parse().ok())?
+fn refused_at(m: &MetricSampleDto) -> Option<i64> {
+    if m.metric != DESTINATION_LAST_REFUSAL {
+        return None;
+    }
+    label(&m.labels, "at_millis")?.parse().ok()
 }
 
 /// Counts the workers in `group` that have a current thread with a sample `shows` holds for. Over every sample about
@@ -1178,7 +1184,7 @@ fn workers_showing(
     snapshot: &[ThreadHealth],
     group: &str,
     stale_after: i64,
-    shows: impl Fn(&crate::heartbeat::MetricSampleDto) -> bool,
+    shows: impl Fn(&MetricSampleDto) -> bool,
 ) -> usize {
     snapshot
         .iter()
@@ -1549,7 +1555,7 @@ fn source_errors(snapshot: &[ThreadHealth], stale_after: i64) -> Vec<Warning> {
     let mut out: Vec<Warning> = failing_sources(snapshot, stale_after)
         .into_iter()
         .map(|((group, source_id), reason)| {
-            let about = |m: &crate::heartbeat::MetricSampleDto| label(&m.labels, "source") == Some(source_id.as_str());
+            let about = |m: &MetricSampleDto| label(&m.labels, "source") == Some(source_id.as_str());
             let reporting = workers_showing(snapshot, &group, stale_after, |m| {
                 m.metric == SOURCE_CONNECTION_ERROR && about(m)
             });
@@ -1582,8 +1588,7 @@ fn destination_refusing(snapshot: &[ThreadHealth], now_ms: i64, heartbeat_interv
     let mut out: Vec<Warning> = refusing_destinations(snapshot, now_ms, heartbeat_interval)
         .into_iter()
         .map(|((group, dest_id), cluster_message)| {
-            let about =
-                |m: &crate::heartbeat::MetricSampleDto| label(&m.labels, "destination") == Some(dest_id.as_str());
+            let about = |m: &MetricSampleDto| label(&m.labels, "destination") == Some(dest_id.as_str());
             // A refusal stays in the ring after the refusing stops, so only a fresh refusal counts, as in
             // [`refusing_destinations`].
             let reporting = workers_showing(snapshot, &group, stale_after, |m| {
@@ -1625,9 +1630,8 @@ fn destination_unreachable(snapshot: &[ThreadHealth], heartbeat_interval: Durati
     let mut out: Vec<Warning> = unreachable_destinations(snapshot, heartbeat_interval)
         .into_iter()
         .map(|(group, dest_id)| {
-            let about =
-                |m: &crate::heartbeat::MetricSampleDto| label(&m.labels, "destination") == Some(dest_id.as_str());
-            let unhealthy = |m: &crate::heartbeat::MetricSampleDto| {
+            let about = |m: &MetricSampleDto| label(&m.labels, "destination") == Some(dest_id.as_str());
+            let unhealthy = |m: &MetricSampleDto| {
                 about(m) && m.metric == DESTINATION_HEALTHY && matches!(m.value, MetricValueDto::Gauge(v) if v == 0.0)
             };
             let reporting = workers_showing(snapshot, &group, stale_after, unhealthy);
