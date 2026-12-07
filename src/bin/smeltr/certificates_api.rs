@@ -160,7 +160,7 @@ async fn read(tls: Option<&Arc<Tls>>) -> Result<CertificatesDto, String> {
     let rotation = tls::rotation(&serving.dir)?;
     let unserved = tls::unserved(&serving.dir);
     let workers = match &rotation {
-        Some(state) => smeltr::leader::rotation_workers(&serving.leader, &state.incoming, state.started_millis)
+        Some(state) => smeltr::leader::registry::rotation_workers(&serving.leader, &state.incoming, state.started_millis)
             .await?
             .into_iter()
             .map(|(id, holds_incoming)| RotationWorkerDto { id, holds_incoming })
@@ -218,7 +218,7 @@ async fn show(State(state): State<Certificates>) -> Response {
     // Before reading, so a rotation whose deadline has passed is over by the time this answers rather than one
     // refresh later. Cheap where nothing is rotating, which is almost always.
     if let Some(serving) = &state.tls {
-        smeltr::leader::cut_over_if_due(&serving.leader, now_millis()).await;
+        smeltr::leader::registry::cut_over_if_due(&serving.leader, now_millis()).await;
     }
     answer(&state).await
 }

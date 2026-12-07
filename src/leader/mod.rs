@@ -90,7 +90,7 @@ use crate::heartbeat::{
     CaptureInvitation, HeartbeatRequest, HeartbeatResponse, Hold, SecretDelivery, SenderFields, ThreadHeartbeat,
 };
 use envelope::{Envelope, Refusal};
-use registry::{Registry, ThreadHealth, WorkerFacts};
+use registry::{Registry, ThreadHealth, WorkerFacts, authority_to_hand};
 use secrets::{SecretOut, SecretVersionOut, VerifyLimiter, is_certificate, store_value};
 use store::{Issued, Kept, Store, StoreError};
 
@@ -1394,7 +1394,6 @@ const fn relogged() -> Mutex<crate::logs::Relog> {
 static CERTIFICATES_UNREADABLE: Mutex<crate::logs::Relog> = relogged();
 static SECRETS_NOT_DELIVERED: Mutex<crate::logs::Relog> = relogged();
 static LEDGER_UNREADABLE: Mutex<crate::logs::Relog> = relogged();
-static ROTATION_UNREADABLE: Mutex<crate::logs::Relog> = relogged();
 
 /// How recently a worker must have beaten to count as heartbeating: the window past which what it said stops
 /// counting as current.
@@ -1969,156 +1968,6 @@ fn enroll_router() -> Router<AppState> {
     Router::new()
         .route("/api/worker/enroll", post(enrollment_codes::enroll))
         .route("/api/worker/authority", get(authority))
-}
-
-/// The trust store to hand this worker, when what it reports holding is not what this leader publishes.
-///
-/// Whole, not the roots it lacks: a worker takes this as everything it will verify by. Sending only what is
-/// missing would drop the root it is verifying this very connection with -- and a root leaves a worker's trust
-/// store only by being absent from a set handed whole, which is what carries a retirement out to the fleet.
-///
-/// Answered off the published bundle rather than off an open rotation, because a retirement outlives the
-/// rotation that ordered it: the intent is gone by the time the shortened bundle needs to reach anybody.
-///
-/// `takes_authority` is false for a worker started with `SMELTR_LEADER_CA`. Its trust is its operator's, it
-/// reports what they gave it and refuses what this leader offers, so it would differ here on every beat forever.
-///
-/// The bundle is the authority of whatever set is in force, an operator's uploaded one included: a switch from
-/// one source to another is a rotation like any other, and the worker that follows it is the one handed the
-/// incoming root here.
-fn authority_to_hand(data_dir: &std::path::Path, held: &[String], takes_authority: bool) -> Option<String> {
-    if !takes_authority {
-        return None;
-    }
-    let dir = tls::dir_of(data_dir);
-    // Agreement and the bundle as one answer. Asked separately, a beat can be told the socket agrees and then be
-    // handed a set an upload swapped in underneath -- a worker pinning what nothing presents.
-    let materials = tls::current_if_agreed(&dir).ok()?;
-    let published: std::collections::HashSet<String> = tls::describe_each(&materials.ca_pem, tls::CA_CERT)
-        .ok()?
-        .into_iter()
-        .map(|root| root.fingerprint)
-        .collect();
-    if published == held.iter().cloned().collect() {
-        return None;
-    }
-    String::from_utf8(materials.ca_pem).ok()
-}
-
-/// Every worker an open rotation waits for, or `None` where the roster could not be read.
-async fn expected_workers(state: &AppState) -> Result<std::collections::HashSet<String>, String> {
-    // Every worker enrolled, which is the roster rather than whoever has spoken: one that enrolled and has never
-    // reported a thread, or has not beaten since this leader started, is exactly the worker a rotation must not
-    // sign away from. Read here rather than kept, because an enrollment or a revocation during a rotation counts.
-    //
-    // A revoked worker is refused at the gate and can never report anything, so waiting on one is waiting on
-    // nobody.
-    // A roster this leader could not read is not a fleet with nobody in it. Taken as one, every remaining entry
-    // reads as ready and the rotation signs away from every worker enrolled. So readiness goes unanswered -- but
-    // only readiness: a store that stays unreadable would otherwise hold the rotation open past the deadline an
-    // operator set for the case where waiting is not working, while the outgoing authority runs down.
-    let credentials = match run_store(state.store.clone(), |s| s.list_worker_credentials()).await {
-        Ok(credentials) => Ok(credentials),
-        Err(e) => {
-            tracing::warn!(
-                name: "rotation_roster_unreadable", target: "enrollment",
-                error = %e,
-                "could not read which workers are enrolled, so this leader cannot tell whether its fleet holds the \
-                 authority it is rotating to. The deadline still decides"
-            );
-            Err(format!("could not read which workers are enrolled: {e}"))
-        }
-    };
-    credentials.map(|credentials| {
-        let gone: std::collections::HashSet<&str> = credentials
-            .iter()
-            .filter(|c| c.revoked)
-            .map(|c| c.worker_id.as_str())
-            .collect();
-        let mut expected: std::collections::HashSet<String> = credentials
-            .iter()
-            .filter(|c| !c.revoked)
-            .map(|c| c.worker_id.clone())
-            .collect();
-        // Beside the roster: a worker heartbeating is evidence no roster read can contradict.
-        expected.extend(
-            state
-                .registry
-                .known_workers()
-                .into_iter()
-                .filter(|worker| !gone.contains(worker.as_str())),
-        );
-        expected
-    })
-}
-
-/// Each worker an open rotation waits for, by id, and whether it has said it holds `incoming` since `since_ms`, as
-/// [`Registry::authorities_held`]. An error where the roster could not be read, which is not a fleet with nobody in it.
-pub async fn rotation_workers(state: &AppState, incoming: &str, since_ms: i64) -> Result<Vec<(String, bool)>, String> {
-    let expected = expected_workers(state).await?;
-    Ok(state
-        .registry
-        .holders(&expected, since_ms)
-        .into_iter()
-        .map(|(worker, held)| (worker, held.iter().any(|root| root == incoming)))
-        .collect())
-}
-
-/// Signs under the incoming root once the fleet holds it, or once the operator's deadline says to stop waiting.
-///
-/// Called wherever the leader has a reason to look: the heartbeat that carries the evidence, and the page an
-/// operator watches it on -- a leader with no workers left has no beats and would otherwise wait out a deadline
-/// nobody is coming to satisfy.
-pub async fn cut_over_if_due(state: &AppState, now_ms: i64) {
-    let dir = tls::dir_of(&state.data_dir);
-    // Asked first, and cheaply: no rotation is the ordinary state, and everything below -- a roster read included
-    // -- is worth doing only while one is open.
-    let rotation = match tls::rotation(&dir) {
-        Ok(Some(rotation)) => rotation,
-        Ok(None) => return,
-        Err(e) => {
-            if let Some(error) = relog(&ROTATION_UNREADABLE, e) {
-                tracing::warn!(name: "rotation_unreadable", target: "enrollment", error, "the fleet's certificate authority rotation could not be read, so it does not cut over");
-            }
-            return;
-        }
-    };
-    let holders = expected_workers(state)
-        .await
-        .ok()
-        .map(|expected| state.registry.authorities_held(&expected, rotation.started_millis));
-    let cut_over = match tls::cut_over_if_due(
-        &dir,
-        crate::startup_config::leader_certificate_names(&state.origin_hosts),
-        crate::startup_config::leader_ca_validity(),
-        holders.as_deref(),
-        now_ms,
-    ) {
-        Ok(cut_over) => cut_over,
-        Err(e) => {
-            tracing::warn!(
-                name: "authority_not_cut_over", target: "enrollment",
-                error = %e,
-                "this leader could not sign under the authority it is rotating to, and keeps serving the one it \
-                 was signing under"
-            );
-            return;
-        }
-    };
-    if cut_over {
-        tls::reload(&dir);
-        // Nobody asked for this one: it is the deadline arriving, or the fleet ready. The operator's own button
-        // records itself, before it acts; this one is recorded after, because it is known only once it happened.
-        accounts::record_async(
-            state.store.clone(),
-            &store::Actor::system(),
-            "authority-cut-over",
-            "leader",
-            &rotation.incoming,
-        )
-        .await;
-        enrollment_codes::withdraw_off_authority(state, &store::Actor::system()).await;
-    }
 }
 
 /// `GET /api/worker/authority`: `ca.pem`, for a worker to pin against and an operator to hand around.
@@ -2819,7 +2668,7 @@ mod warnings_endpoint_tests {
             store: Arc::new(store),
             ..state("roster-unreadable")
         };
-        let read = rotation_workers(&state, "incoming", 0).await;
+        let read = registry::rotation_workers(&state, "incoming", 0).await;
         assert!(
             read.as_ref()
                 .is_err_and(|e| e.starts_with("could not read which workers are enrolled: ")),
@@ -3235,7 +3084,7 @@ mod authority_delivery_tests {
             log_levels: Default::default(),
             data_dir,
         };
-        cut_over_if_due(&state, now_ms).await;
+        registry::cut_over_if_due(&state, now_ms).await;
         assert!(
             tls::rotation(&dir).unwrap().is_none(),
             "the deadline did not end the rotation"

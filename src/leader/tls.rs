@@ -1395,7 +1395,7 @@ pub fn cut_over_if_due(
     if state.installs == Installs::NextKey && serves_another(dir)? {
         return Ok(false);
     }
-    // No worker has been handed the incoming root while this holds: `leader::authority_to_hand` withholds the
+    // No worker has been handed the incoming root while this holds: `leader::registry::authority_to_hand` withholds the
     // bundle for exactly the same reason, so the deadline would otherwise sign under a root nobody in the fleet
     // could have. Held open rather than cut over, and the aging warning comes back to say so.
     //
@@ -1457,7 +1457,7 @@ pub fn cut_over(dir: &Path, incoming: &str, sans: Vec<String>, validity: Duratio
                 still_signs(&state, now_millis())?;
                 // Re-asked here, under the lock, because that is the only place the answer holds still: a reissue
                 // can replace and fail to reload between a caller's check and this one, and a cutover reached
-                // that way promotes a root while [`leader::authority_to_hand`] is withholding it from every
+                // that way promotes a root while [`leader::registry::authority_to_hand`] is withholding it from every
                 // worker.
                 socket_agrees(dir)?;
                 let next_key_path = dir.join(NEXT_CA_KEY);
@@ -1610,7 +1610,7 @@ pub fn cut_over_is_possible(dir: &Path) -> Result<(), Refused> {
 
 /// Refuses while a replacement of what is served is on its way to the socket ([`reload_pending`]).
 ///
-/// A rotation is a promise carried on the heartbeat, and [`leader::authority_to_hand`] withholds the bundle for
+/// A rotation is a promise carried on the heartbeat, and [`leader::registry::authority_to_hand`] withholds the bundle for
 /// as long as the two are parted -- so no worker can have been handed the incoming root, and a cutover reached
 /// past a replacement in flight would move the rotation past a fleet that never saw it.
 fn socket_agrees(dir: &Path) -> Result<(), String> {
