@@ -684,15 +684,13 @@
       {#if stepCounts && (stepCounts.dropped > 0 || stepCounts.failed > 0)}
         <span class="counts">
           {#if stepCounts.dropped > 0}
-            <button type="button" class="count link-button" onclick={() => onCount(step, 'dropped')}
+            <button type="button" class="count link" onclick={() => onCount(step, 'dropped')}
               >&minus;{stepCounts.dropped} dropped</button
             >
           {/if}
           {#if stepCounts.failed > 0}
-            <button
-              type="button"
-              class="count failed link-button"
-              onclick={() => onCount(step, 'failed')}>{stepCounts.failed} failed</button
+            <button type="button" class="count failed link" onclick={() => onCount(step, 'failed')}
+              >{stepCounts.failed} failed</button
             >
           {/if}
         </span>
