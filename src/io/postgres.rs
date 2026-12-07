@@ -31,10 +31,10 @@ use tokio_postgres::{Client, Column, Config, NoTls, Row};
 use tokio_rustls::TlsConnector;
 
 use super::IoError;
-use super::sql::{Dialect, Statement, quote};
+use super::sql::{Dialect, Statement};
 use super::sql_source::{
-    CALL_TIMEOUT, CONNECT_TIMEOUT, Connection, Described, Driver, DriverGrant, Encrypted, Failure, Rows,
-    STATEMENT_MARGIN, Shell, Verdict, text_at,
+    AsText, CALL_TIMEOUT, CONNECT_TIMEOUT, Connection, Described, Driver, DriverGrant, Encrypted, Failure, Rows,
+    STATEMENT_MARGIN, Shell, Verdict, cast_unreadable, text_at,
 };
 use super::values::Value;
 use crate::core::column::DataType;
@@ -183,7 +183,8 @@ impl Driver for PostgresDriver {
                 // Prepared through the extended protocol, which takes exactly one statement: a second one smuggled
                 // into the query is refused here, before anything runs.
                 let mut prepared = tx.prepare(&sql).await.map_err(failed)?;
-                let cast = cast_unreadable(&sql, prepared.columns());
+                let columns = prepared.columns().iter().map(|c| (c.name().into(), as_text(c.type_())));
+                let cast = cast_unreadable(&sql, Dialect::Postgres, columns);
                 if let Some((cast_sql, _)) = &cast {
                     prepared = tx.prepare(cast_sql).await.map_err(failed)?;
                 }
@@ -557,32 +558,13 @@ fn readable(ty: &Type) -> bool {
     }
 }
 
-/// `sql` reading each column of a type smeltr cannot read as its text, or None when it reads every column. A
-/// query's own types are the user's to choose, and `SELECT *` takes whatever the table holds; text keeps the value.
-fn cast_unreadable(sql: &str, columns: &[Column]) -> Option<(String, Vec<String>)> {
-    let mut names = std::collections::HashSet::new();
-    // Two columns of one name cannot be named apart; the poll refuses them, saying so, without the cast.
-    if columns.iter().all(|c| readable(c.type_())) || !columns.iter().all(|c| names.insert(c.name())) {
-        return None;
+/// How a column of type `ty` is read as its text, where smeltr cannot read the type: as PostgreSQL prints it.
+fn as_text(ty: &Type) -> Option<AsText> {
+    if readable(ty) {
+        None
+    } else {
+        Some(|q| format!("{q}::text"))
     }
-    let rest = sql.strip_prefix("SELECT *")?;
-    let list: Vec<String> = columns
-        .iter()
-        .map(|c| {
-            let name = quote(Dialect::Postgres, c.name());
-            if readable(c.type_()) {
-                format!("q.{name}")
-            } else {
-                format!("q.{name}::text AS {name}")
-            }
-        })
-        .collect();
-    let cast = columns
-        .iter()
-        .filter(|c| !readable(c.type_()))
-        .map(|c| c.name().to_string())
-        .collect();
-    Some((format!("SELECT {}{rest}", list.join(", ")), cast))
 }
 
 /// Types whose binary form is their text.
@@ -1195,34 +1177,39 @@ fn items(list: Option<Encoded>) -> impl Iterator<Item = Encoded> {
     .flatten()
 }
 
+/// Every node of each plan in `EXPLAIN (FORMAT JSON)` output, each before the nodes under it.
+fn plan_nodes(explained: Encoded) -> Vec<Encoded> {
+    fn walk<'e>(node: Encoded<'e>, nodes: &mut Vec<Encoded<'e>>) {
+        nodes.push(node);
+        for child in items(variant::member(node, "Plans")) {
+            walk(child, nodes);
+        }
+    }
+    let mut nodes = Vec::new();
+    for plan in items(Some(explained)).filter_map(|statement| variant::member(statement, "Plan")) {
+        walk(plan, &mut nodes);
+    }
+    nodes
+}
+
 /// Every sequential scan in `EXPLAIN (FORMAT JSON)` output, at any depth, with the planner's row estimate.
 fn scans(explained: Encoded) -> Vec<Scan> {
-    fn walk(node: Encoded, found: &mut Vec<Scan>) {
-        if text_at(node, "Node Type") == Some("Seq Scan")
-            && let Some(name) = text_at(node, "Relation Name")
-        {
-            found.push(Scan {
+    (plan_nodes(explained).into_iter())
+        .filter(|&node| text_at(node, "Node Type") == Some("Seq Scan"))
+        .filter_map(|node| {
+            Some(Scan {
                 schema: text_at(node, "Schema").map(str::to_string),
-                name: name.to_string(),
+                name: text_at(node, "Relation Name")?.to_string(),
                 rows: number_at(node, "Plan Rows").map_or(0, |r| r as u64),
-            });
-        }
-        for child in items(variant::member(node, "Plans")) {
-            walk(child, found);
-        }
-    }
-    let mut found = Vec::new();
-    for statement in items(Some(explained)) {
-        if let Some(plan) = variant::member(statement, "Plan") {
-            walk(plan, &mut found);
-        }
-    }
-    found
+            })
+        })
+        .collect()
 }
 
 /// Each index `EXPLAIN (FORMAT JSON)` output reads through, by name, in plan order, once.
 fn indexes(explained: Encoded) -> Vec<String> {
-    fn walk(node: Encoded, found: &mut Vec<String>) {
+    let mut found: Vec<String> = Vec::new();
+    for node in plan_nodes(explained) {
         let reads_index = matches!(
             text_at(node, "Node Type"),
             Some("Index Scan" | "Index Only Scan" | "Bitmap Index Scan")
@@ -1232,15 +1219,6 @@ fn indexes(explained: Encoded) -> Vec<String> {
             && !found.iter().any(|f| f == name)
         {
             found.push(name.to_string());
-        }
-        for child in items(variant::member(node, "Plans")) {
-            walk(child, found);
-        }
-    }
-    let mut found = Vec::new();
-    for statement in items(Some(explained)) {
-        if let Some(plan) = variant::member(statement, "Plan") {
-            walk(plan, &mut found);
         }
     }
     found
@@ -1265,6 +1243,22 @@ mod tests {
             Value::Json(plan) => plan,
             other => panic!("not JSON: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_column_smeltr_cannot_read_is_read_as_its_text() {
+        let sql = "SELECT * FROM (\nSELECT * FROM t\n) AS q\nLIMIT 10";
+        let columns = [
+            ("id".into(), as_text(&Type::INT8)),
+            ("spot".into(), as_text(&Type::POINT)),
+        ];
+        let (cast, names) = cast_unreadable(sql, Dialect::Postgres, columns.clone()).unwrap();
+        assert_eq!(
+            cast,
+            "SELECT q.\"id\", q.\"spot\"::text AS \"spot\" FROM (\nSELECT * FROM t\n) AS q\nLIMIT 10"
+        );
+        assert_eq!(names, ["spot"]);
+        assert_eq!(cast_unreadable(sql, Dialect::Postgres, columns[..1].to_vec()), None);
     }
 
     /// A self-signed certificate signed with `algorithm`, as DER.
