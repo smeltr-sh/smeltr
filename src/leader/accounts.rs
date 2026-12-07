@@ -10,6 +10,7 @@ use argon2::{Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVe
 
 use super::auth;
 use super::store::{AccountError, Actor, LocalCredentialRecord, NewLocalUser, SecurityEvent, Store, StoreError};
+use crate::core::time::now_millis;
 
 /// The account bootstrap creates and recovery restores. Fixed, so recovery always has a target and never has to be
 /// told which account to reach for.
@@ -415,7 +416,7 @@ pub fn choose_first_password(
 pub fn event_for(actor: &Actor, action: &str, target: &str, outcome: &str) -> SecurityEvent {
     SecurityEvent {
         id: auth::generate_secret().split_at(24).0.to_string(),
-        at: crate::core::time::now_millis(),
+        at: now_millis(),
         actor: actor.id.clone(),
         action: action.to_string(),
         target: target.to_string(),

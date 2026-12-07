@@ -11,8 +11,7 @@
 //! only record of that. Not a warning table -- a key and a millisecond, forgotten the instant its fact is, and now
 //! durable for the same reason `latest_state` is: a fact that began before a restart must keep its true start.
 
-use crate::core::time::millis;
-use crate::core::time::now_millis;
+use crate::core::time::{millis, now_millis};
 use crate::sync::{Mutex, MutexGuard};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;

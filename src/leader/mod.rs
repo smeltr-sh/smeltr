@@ -73,8 +73,7 @@ pub mod updates;
 mod upload_pack;
 pub mod warnings;
 
-use crate::core::time::millis;
-use crate::core::time::now_millis;
+use crate::core::time::{millis, now_millis};
 use crate::sync::Mutex;
 use std::io::Write as _;
 use std::path::PathBuf;

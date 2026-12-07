@@ -2,6 +2,7 @@
 //! per-thread [`MetricsHandle`], read through cursors, one per subscriber. Writes are per batch or per instruction,
 //! never per row. [`MetricsSource`] reads it back as an ordinary `Source`.
 
+use crate::core::time::now_millis;
 use crate::sync::Mutex;
 use std::collections::HashMap;
 use std::io::Write as _;
@@ -557,7 +558,7 @@ impl Drain {
             return Vec::new();
         }
         state.last_drain = Some(Instant::now());
-        let ts_millis = crate::core::time::now_millis();
+        let ts_millis = now_millis();
 
         // Samples past `max_rows`/`max_bytes` stay owed: a cursor moves past only what a batch carries.
         let mut out = crate::io::RecordChunkBuilder::new();

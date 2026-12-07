@@ -1,8 +1,9 @@
+//! Every deadline in this file is measured on a monotonic clock; the wall clock only says when something last happened,
+//! to a leader that compares it against its own clock.
+
 use super::slot::{Exited, Slot, Vacant};
 use super::{capture, child, held, memory, slot};
 use crate::config_file::LoadedSystem;
-// Every deadline in this file is measured on a monotonic clock; the wall clock only says when something last happened,
-// to a leader that compares it against its own clock.
 use crate::core::time::now_millis;
 use crate::format::bytes_text::BytesForm;
 use crate::heartbeat::{self, HeartbeatClient, HeartbeatRequest};
