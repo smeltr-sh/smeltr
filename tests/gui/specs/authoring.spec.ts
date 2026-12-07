@@ -2984,6 +2984,11 @@ test('A9: a lookup output with a long name and destination keeps both on its row
   const list = (await admin.getByRole('group', { name: 'Fields' }).boundingBox())!;
   expect(name.x + name.width).toBeLessThanOrEqual(to.x);
   expect(to.x + to.width).toBeLessThanOrEqual(list.x + list.width);
+  // Hovering either shows it whole.
+  await expect(admin.getByTitle(long, { exact: true })).toBeVisible();
+  await expect(
+    admin.getByTitle(`enrichment.from_the_user_directory.owner_details.${long}`, { exact: true }),
+  ).toBeVisible();
 });
 
 // A9, reference data. An MMDB lookup's outputs are ticked in a tree of the paths the file's records hold, and one

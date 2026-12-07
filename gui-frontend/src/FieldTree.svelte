@@ -139,7 +139,7 @@
                 disabled={readOnly || locked(n)}
                 onchange={(e) => ontick(n, e.currentTarget.checked)}
               />{/if}
-            <span class="mono name ellipsis"
+            <span class="mono name ellipsis" title={n.path}
               >{before}<mark>{match}</mark>{rest}{#if tag}{@render tag(n)}{/if}</span
             >
           </label>
