@@ -426,10 +426,7 @@ impl LoadedSystem {
     /// type it cannot hold. A destination writing Parquet, Iceberg or Delta holds it as columns; one writing Avro or CSV
     /// writes each row against it (`io::avro`, `io::csv`).
     fn parquet_records(&self, compiled: &CompiledTopology) -> (HashMap<DestId, Records>, Vec<CompileError>) {
-        let parquet: Vec<_> = self
-            .topology
-            .destinations
-            .iter()
+        let parquet: Vec<_> = (self.topology.destinations.iter())
             .filter(|d| d.kind.other_keys().is_some())
             .collect();
         let mut records: HashMap<DestId, Records> = HashMap::new();
