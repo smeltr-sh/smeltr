@@ -347,7 +347,7 @@ fn own_current(dir: &Path, issued: &Issued) -> Result<Entry, String> {
 /// The newest version of the leader's own entry, with its chain as stored and its private key.
 fn own_newest(dir: &Path) -> Result<(Entry, String, String), String> {
     let list = list_of(dir)?;
-    let (version, chain, key) = super::newest_certificate(list.as_ref(), OWN_ENTRY)
+    let (version, chain, key) = super::certificates::newest_certificate(list.as_ref(), OWN_ENTRY)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("the certificate list holds no {OWN_ENTRY:?} this leader can open"))?;
     let (_, ca) = split_root(chain.as_bytes(), b"")?

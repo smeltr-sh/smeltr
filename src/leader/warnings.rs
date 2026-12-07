@@ -16,9 +16,10 @@ use std::time::Duration;
 
 use serde::Serialize;
 
+use super::certificates::newest_chain;
 use super::{
     AppState, SOURCE_LAG_METRIC, acme, deployed_configs, deployed_groups, deployed_shared_pipelines, enrollment_codes,
-    git, marks, newest_chain, run_store, tls, tree,
+    git, marks, run_store, tls, tree,
 };
 use crate::core::time::now_millis;
 use crate::heartbeat::{MetricValueDto, ThreadKind};
@@ -3411,7 +3412,7 @@ pub(crate) async fn catalog(state: &AppState) -> Result<Vec<Warning>, StoreError
     out.extend(deploy_warnings);
     out.extend(normal_warnings);
     out.extend(key_warnings);
-    out.extend(super::issued_certificates_not_renewed(state, now_ms).await?);
+    out.extend(super::certificates::issued_certificates_not_renewed(state, now_ms).await?);
     out.extend(serving.map(|s| leader_certificate(&s, now_ms)).unwrap_or_default());
     for w in out.iter_mut().filter(|w| w.subject_kind == SubjectKind::Pipeline) {
         w.area = match shared_pipelines.contains(&w.subject_id) {

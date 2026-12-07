@@ -1387,7 +1387,7 @@ mod tests {
             if issued.rotates {
                 tls::cut_over(&dir, &tls::tests::open_incoming(&dir), names(), A_YEAR).unwrap();
             }
-            let (_, chain, _) = crate::leader::newest_certificate(store.as_ref(), ENTRY)
+            let (_, chain, _) = crate::leader::certificates::newest_certificate(store.as_ref(), ENTRY)
                 .unwrap()
                 .unwrap();
             assert_eq!(
@@ -1403,7 +1403,7 @@ mod tests {
             .unwrap();
         assert_eq!(entry.versions.len(), 2);
         assert_eq!(store.kept_certificates().unwrap().get(ENTRY), Some(&Kept::Acme));
-        assert_eq!(crate::leader::served_names(&dir).unwrap(), [ENTRY]);
+        assert_eq!(crate::leader::certificates::served_names(&dir).unwrap(), [ENTRY]);
 
         let other = scratch("listed-taken");
         let taken = tls::tests::list_in(&other);
