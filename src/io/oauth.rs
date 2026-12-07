@@ -183,10 +183,12 @@ impl SignIn {
         let url = self.token_url.clone();
         for _ in 0..2 {
             let assertion = self.assertion()?;
-            let mut headers = Vec::new();
-            if self.offer_dpop {
-                headers.push(("DPoP", self.proof("POST", &url, None, self.token_nonce.clone())?));
-            }
+            let dpop = (self.offer_dpop)
+                .then(|| {
+                    self.proof("POST", &url, None, self.token_nonce.clone())
+                        .map(|p| ("DPoP", p))
+                })
+                .transpose()?;
             let mut form = vec![
                 ("grant_type", "client_credentials"),
                 ("client_assertion_type", JWT_BEARER),
@@ -195,7 +197,7 @@ impl SignIn {
             if let Some(scope) = &self.scope {
                 form.push(("scope", scope.as_str()));
             }
-            let mut response = ask_token(agent, timeout, &url, headers, form)?;
+            let mut response = ask_token(agent, timeout, &url, dpop, form)?;
             if let Some(nonce) = response.headers().get("dpop-nonce").and_then(|v| v.to_str().ok()) {
                 self.token_nonce = Some(nonce.to_string());
             }

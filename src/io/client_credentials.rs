@@ -161,17 +161,17 @@ impl HoldsToken for ClientCredentials {
     }
 
     fn forget(&mut self) {
-        ClientCredentials::forget(self)
+        self.token = None;
     }
 }
 
-/// Posts `form` to the token endpoint at `url` with `headers` beside `Accept`: one sign-in's request, bounded by
-/// `timeout`; the caller reads its status.
+/// Posts `form` to the token endpoint at `url` with `header`, when given, beside `Accept`: one sign-in's request,
+/// bounded by `timeout`; the caller reads its status.
 pub(crate) fn ask_token(
     agent: &ureq::Agent,
     timeout: Duration,
     url: &str,
-    headers: Vec<(&str, String)>,
+    header: Option<(&str, String)>,
     form: Vec<(&str, &str)>,
 ) -> Result<ureq::http::Response<ureq::Body>, IoError> {
     let mut request = agent
@@ -182,7 +182,7 @@ pub(crate) fn ask_token(
         .max_redirects(0)
         .build()
         .header("Accept", "application/json");
-    for (name, value) in headers {
+    if let Some((name, value)) = header {
         request = request.header(name, value);
     }
     request
@@ -295,11 +295,6 @@ impl ClientCredentials {
         Ok(self.token.as_ref().expect("signed in above"))
     }
 
-    /// Drops the token held, for one a call was refused with: the next [`ClientCredentials::bearer`] signs in again.
-    pub(crate) fn forget(&mut self) {
-        self.token = None;
-    }
-
     /// Trades the client's credentials for a token.
     fn sign_in(&self) -> Result<Token, IoError> {
         let url = &self.token_url;
@@ -323,11 +318,9 @@ impl ClientCredentials {
         if let Some(scope) = &self.scope {
             form.push(("scope", scope.as_str()));
         }
-        let mut headers = Vec::new();
-        if assertion.is_none() && self.auth == TokenAuth::Basic {
-            headers.push(("Authorization", basic(&self.client_id, &self.client_secret)));
-        }
-        let mut response = ask_token(&self.agent, self.timeout, url, headers, form)?;
+        let authorization = (assertion.is_none() && self.auth == TokenAuth::Basic)
+            .then(|| ("Authorization", basic(&self.client_id, &self.client_secret)));
+        let mut response = ask_token(&self.agent, self.timeout, url, authorization, form)?;
         let (status, body, answer) = read_answer(url, &mut response)?;
         if !(200..300).contains(&status) {
             return Err(sign_in_refused(url, status, &why_refused(&body, &answer)));

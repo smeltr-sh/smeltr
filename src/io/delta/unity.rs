@@ -21,7 +21,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::io::IoError;
-use crate::io::client_credentials::{ClientCredentials, TokenAuth};
+use crate::io::client_credentials::{ClientCredentials, HoldsToken, TokenAuth};
 use crate::io::http::percent_encode;
 
 /// The most one answer may hold.
