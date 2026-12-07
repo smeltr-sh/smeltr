@@ -18,7 +18,7 @@ use super::pipelined::{self, Pool};
 use super::{BatchCompletion, BatchId, Destination, IoError, OwnedRecord, Rejection, Unsent};
 use crate::core::id::DestId;
 use crate::io::secrets::HeldSecrets;
-use crate::io::settings::{IgzipLevel, Tls};
+use crate::io::settings::{DestinationConfig, IgzipLevel, Tls};
 use crate::metrics::MetricsHandle;
 
 /// Total time one request's round may spend, retries included.
@@ -344,17 +344,13 @@ impl<P: Protocol> HttpDestinationBuilder<P> {
 
     /// The builder of destination `d`: its lines name it as its author named it, its throttled time is counted into
     /// `metrics` under `d`'s id, and it is stalled after `d`'s stall time.
-    pub(crate) fn for_destination(
-        protocol: P,
-        d: &crate::io::settings::DestinationConfig,
-        metrics: crate::metrics::MetricsHandle,
-    ) -> Self {
+    pub(crate) fn for_destination(protocol: P, d: &DestinationConfig, metrics: MetricsHandle) -> Self {
         HttpDestinationBuilder {
             subject: Arc::from(d.name.as_str()),
+            stall_after: d.stall_after,
             ..Self::new(protocol)
         }
         .with_metrics(metrics, d.id)
-        .with_stall_after(d.stall_after)
     }
 
     /// Count throttled time into `metrics` under `destination`.
@@ -1110,11 +1106,9 @@ mod tests {
     /// A destination's builder takes its name, its id for the throttled time, and its stall time from the destination.
     #[test]
     fn a_destinations_builder_takes_what_the_destination_says() {
-        use crate::io::settings::{
-            Address, DestinationConfig, DestinationKind, HttpDestinationConfig, Newlines, RequestBody,
-        };
+        use crate::io::settings::{Address, DestinationKind, HttpDestinationConfig, Newlines, RequestBody};
         let d = DestinationConfig {
-            id: crate::core::id::DestId::new(7),
+            id: DestId::new(7),
             name: "intake".into(),
             kind: DestinationKind::Http(HttpDestinationConfig {
                 address: Address::new("http://collector/in"),
@@ -1131,7 +1125,7 @@ mod tests {
             tls: None,
             stall_after: Duration::from_secs(42),
         };
-        let metrics = crate::metrics::MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7");
+        let metrics = MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7");
         let b = HttpDestinationBuilder::for_destination(crate::io::elastic::Elastic::new("logs"), &d, metrics);
         assert_eq!(&*b.subject, "intake");
         assert_eq!(b.stall_after, Duration::from_secs(42));
