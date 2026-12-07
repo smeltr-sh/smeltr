@@ -628,14 +628,9 @@
     () => workerRows.find((w) => w.workerId === selectedWorkerId) ?? null,
   );
   let selectedMemory = $derived(selectedWorker ? workerMemory(selectedWorker.threads) : null);
-  let displayedGroups = $derived.by(() => {
-    const groups = new Map<string, typeof filteredWorkers>();
-    for (const worker of filteredWorkers) {
-      const key = worker.groupId ?? 'unassigned';
-      groups.set(key, [...(groups.get(key) ?? []), worker]);
-    }
-    return [...groups.entries()];
-  });
+  let displayedGroups = $derived([
+    ...Map.groupBy(filteredWorkers, (worker) => worker.groupId ?? 'unassigned'),
+  ]);
   let allGroupsOpen = $derived(
     displayedGroups.length > 0 && displayedGroups.every(([group]) => isExpanded(group)),
   );
