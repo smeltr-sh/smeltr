@@ -5,6 +5,7 @@
 
 use super::container::{put_bytes, put_long};
 use crate::core::column::DataType;
+use crate::format::json;
 use crate::format::row_value::{LeafValue, Read, RowValue};
 use crate::io::parquet::at;
 use crate::plan::config::OtherKeys;
@@ -23,7 +24,7 @@ enum Node {
     /// A bool, a long (an `i64`, a duration's microseconds or a datetime's microseconds since the epoch), a double, a
     /// string or bytes.
     Leaf(DataType),
-    /// A variant, as its JSON text.
+    /// A variant, written as its string (`json::as_string`).
     Json,
     Array(Box<Node>),
     /// Its fields, and whether it writes its other keys after them, as a JSON object.
@@ -128,7 +129,7 @@ fn put(node: &Node, value: RowValue, path: &str, now: i64, out: &mut Vec<u8>) ->
         (Node::Json, _) => {
             let mut text = Vec::new();
             value.write_json(&mut text);
-            put_bytes(out, &text);
+            put_bytes(out, json::as_string(&text).as_bytes());
         }
         (Node::Array(item), Read::Array(items)) => {
             if !items.is_empty() {
@@ -193,6 +194,19 @@ mod tests {
 
     fn of(fields: Vec<(&str, DataType)>, open: bool) -> DataType {
         DataType::Struct(fields.into_iter().map(|(k, t)| (k.to_string(), t)).collect(), open)
+    }
+
+    /// A variant is written as a string: a string as itself, and any other value as its JSON.
+    #[test]
+    fn a_variant_is_written_as_its_string() {
+        let ty = of(vec![("s", DataType::Variant), ("o", DataType::Variant)], false);
+        assert_eq!(
+            written(&ty, r#"{"s":"us","o":{"k":"v"}}"#).unwrap(),
+            record(vec![
+                ("s", some(Avro::String("us".into()))),
+                ("o", some(Avro::String(r#"{"k":"v"}"#.into()))),
+            ])
+        );
     }
 
     /// A NaN is written as a double, and a JSON field of it is null, because JSON cannot hold it.

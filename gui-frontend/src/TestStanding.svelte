@@ -3,6 +3,7 @@
   its run comes back. Given the `error` it could not run with, a `?` beside it says what that was.
 -->
 <script lang="ts">
+  import Ticked from './Ticked.svelte';
   import Help from './Help.svelte';
   import type { Standing } from './objectChanges';
 
@@ -13,7 +14,7 @@
   <span class="test-failing">Failing</span>
 {:else if standing === 'error'}
   <span class="test-error"
-    >Could not run{#if error}<Help label="could not run">{error}</Help>{/if}</span
+    >Could not run{#if error}<Help label="could not run"><Ticked text={error} /></Help>{/if}</span
   >
 {:else if standing === 'passing'}
   <span class="test-passing">Passing</span>

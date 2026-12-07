@@ -8,6 +8,12 @@
         "rows": [
           ["alice", "payments", "3"],
           ["bob", "search", "1"]
+        ],
+        "fields": [
+          {
+            "name": "level",
+            "type": "i64"
+          }
         ]
       }
     ],
@@ -34,19 +40,8 @@
         "matchKind": "exact",
         "multiplicity": "best",
         "keyColumn": "user",
-        "outputs": [
-          {
-            "source": "team",
-            "field": "team",
-            "default": "unknown"
-          },
-          {
-            "source": "level",
-            "field": "user_level",
-            "default": "",
-            "type": "i64"
-          }
-        ]
+        "outputs": ["team", "level"],
+        "into": "owner"
       }
     ],
     "input": [
@@ -60,12 +55,13 @@
     "output": [
       {
         "user": "alice",
-        "team": "payments",
-        "user_level": 3
+        "owner": {
+          "team": "payments",
+          "level": 3
+        }
       },
       {
-        "user": "carol",
-        "team": "unknown"
+        "user": "carol"
       }
     ]
   },
@@ -104,13 +100,7 @@
         "matchKind": "cidr",
         "multiplicity": "best",
         "keyColumn": "network",
-        "outputs": [
-          {
-            "source": "zone",
-            "field": "zone",
-            "default": "external"
-          }
-        ]
+        "outputs": ["zone"]
       }
     ],
     "input": [
@@ -134,8 +124,7 @@
         "zone": "internal"
       },
       {
-        "client_ip": "8.8.8.8",
-        "zone": "external"
+        "client_ip": "8.8.8.8"
       }
     ]
   },
@@ -174,13 +163,7 @@
         "matchKind": "cidr",
         "multiplicity": "all",
         "keyColumn": "network",
-        "outputs": [
-          {
-            "source": "zone",
-            "field": "zones",
-            "default": ""
-          }
-        ]
+        "outputs": ["zone"]
       }
     ],
     "input": [
@@ -194,11 +177,11 @@
     "output": [
       {
         "client_ip": "10.1.2.3",
-        "zones": ["internal", "office"]
+        "zone": ["internal", "office"]
       },
       {
         "client_ip": "8.8.8.8",
-        "zones": []
+        "zone": []
       }
     ]
   },
@@ -238,13 +221,7 @@
         "matchKind": "regex",
         "multiplicity": "best",
         "keyColumn": "pattern",
-        "outputs": [
-          {
-            "source": "role",
-            "field": "role",
-            "default": "other"
-          }
-        ]
+        "outputs": ["role"]
       }
     ],
     "input": [
@@ -275,8 +252,7 @@
         "role": "web"
       },
       {
-        "host": "cache-01",
-        "role": "other"
+        "host": "cache-01"
       }
     ]
   }

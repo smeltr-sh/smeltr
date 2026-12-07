@@ -209,17 +209,20 @@ mod tests {
             "objects",
             "raw",
             "receiver",
+            "roles_anywhere",
             "socket_receiver",
             "vended",
         ];
         // Each talks to no outside service.
         const NONE: &[&str] = &[
+            "arn",
             "avro",
             "batch_wait",
             "columns",
             "csv",
             "forms",
             "gzip",
+            "ledger",
             "line_breaker",
             "lines",
             "logs",

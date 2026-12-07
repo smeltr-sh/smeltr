@@ -115,7 +115,7 @@
   function listingSourceModified(s: ListingSource): boolean {
     return (
       accessModified(LISTING_STORE[s.type], s) ||
-      listingModified(s) ||
+      listingModified(s, LISTED[s.type].readWhen) ||
       framingSet(s) ||
       (s.encoding ?? 'auto') !== 'auto'
     );
@@ -467,14 +467,26 @@
   {#if source.type !== 'sftp'}
     <ConnectorAccess {store} value={source} show="credential" {secrets} />
   {/if}
-  <ListingFields value={source} noun={listed.noun} within={listed.within} show="main" />
+  <ListingFields
+    value={source}
+    noun={listed.noun}
+    within={listed.within}
+    readWhen={listed.readWhen}
+    show="main"
+  />
   <AvroRead value={source} stream={false} {secrets} />
   {#if source.type !== 'sftp'}
     <TlsFields value={source} farEnd="source" />
   {/if}
   <Advanced label="Advanced" modified={listingSourceModified(source)}>
     <ConnectorAccess {store} value={source} show="advanced" />
-    <ListingFields value={source} noun={listed.noun} within={listed.within} show="advanced" />
+    <ListingFields
+      value={source}
+      noun={listed.noun}
+      within={listed.within}
+      readWhen={listed.readWhen}
+      show="advanced"
+    />
     {@render objectFramingField(source)}
     {@render encodingField(source)}
   </Advanced>

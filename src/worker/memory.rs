@@ -447,7 +447,7 @@ fn describe(parts: &[Part]) -> String {
         .join(", ")
 }
 
-fn mib(bytes: u64) -> String {
+pub(crate) fn mib(bytes: u64) -> String {
     format!("{:.0} MiB", bytes as f64 / (1024.0 * 1024.0))
 }
 

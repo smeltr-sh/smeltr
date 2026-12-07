@@ -2886,6 +2886,8 @@ struct ProviderState {
     codes: Mutex<std::collections::HashMap<String, Issued>>,
     /// The refresh tokens it will still take. Each is spent by one use and replaced by a new one.
     refresh_tokens: Mutex<std::collections::HashSet<String>>,
+    /// Set once the person's session here has ended: no refresh is taken after.
+    grants_withdrawn: std::sync::atomic::AtomicBool,
 }
 
 /// An OpenID provider in this process: discovery, its key, an authorize endpoint that signs in [`Person`] at once,
@@ -2919,6 +2921,7 @@ impl Provider {
             person: Mutex::new(person),
             codes: Mutex::new(std::collections::HashMap::new()),
             refresh_tokens: Mutex::new(std::collections::HashSet::new()),
+            grants_withdrawn: std::sync::atomic::AtomicBool::new(false),
         });
         let app = axum::Router::new()
             .route("/.well-known/openid-configuration", get(discovery))
@@ -2938,9 +2941,10 @@ impl Provider {
         *self.state.person.lock() = person;
     }
 
-    /// Withdraw every refresh token handed out, as a provider does when the person's session there ends.
+    /// Withdraw every refresh token handed out, as a provider does when the person's session there ends. A refresh
+    /// already past its check still hands out a new token, so a flag, not the set, refuses each refresh after.
     fn withdraws_grants(&self) {
-        self.state.refresh_tokens.lock().clear();
+        (self.state.grants_withdrawn).store(true, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -3018,7 +3022,7 @@ async fn token(
         let spent = form
             .get("refresh_token")
             .is_some_and(|t| p.refresh_tokens.lock().remove(t));
-        if !spent {
+        if !spent || p.grants_withdrawn.load(std::sync::atomic::Ordering::SeqCst) {
             return refused("unknown refresh token");
         }
         // A refreshed ID token carries no nonce (OpenID Connect Core 12.2).

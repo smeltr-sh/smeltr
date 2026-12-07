@@ -13,14 +13,32 @@
   import ShowAll from './ShowAll.svelte';
   import Locked from './Locked.svelte';
   import { editable } from './access';
+  import TypePicker from './TypePicker.svelte';
+  import { LOOKUP_COLUMN_TYPE_GROUPS } from './pipeline';
+  import { columnStats, typed, typeOf } from './lookups';
 
   let {
     headers = $bindable(),
     rows = $bindable(),
+    fields = $bindable(),
     onedit,
-  }: { headers: string[]; rows: string[][]; onedit: () => void } = $props();
+  }: {
+    headers: string[];
+    rows: string[][];
+    /** The table's type for each column it names. */
+    fields: { name: string; type: unknown }[] | undefined;
+    onedit: () => void;
+  } = $props();
 
   const readOnly = !editable();
+
+  /** Each column's type, kept by the column's position while the grid edits, so renaming or removing a column changes no other column's type. */
+  let types = $state(headers.map((h) => fields?.find((f) => f.name === h)?.type));
+  function save() {
+    fields = headers.flatMap((name, c) =>
+      types[c] === undefined ? [] : [{ name, type: types[c] }],
+    );
+  }
 
   const PAGE = 100;
   let q = $state('');
@@ -35,6 +53,7 @@
   });
   let pages = $derived(Math.max(1, Math.ceil(matches.length / PAGE)));
   let shown = $derived(matches.slice(page * PAGE, (page + 1) * PAGE));
+  let stats = $derived(columnStats(headers, rows));
   let ragged = $derived(rows.flatMap((r, i) => (r.length === headers.length ? [] : [i])));
   /** The ragged rows listed before a button lists the rest. */
   const RAGGED_NAMED = 5;
@@ -49,6 +68,9 @@
   function column(at?: number) {
     if (at === undefined) headers.push(`col${headers.length + 1}`);
     else headers.splice(at, 1);
+    if (at === undefined) types.push(undefined);
+    else types.splice(at, 1);
+    save();
     for (const r of rows) {
       if (at === undefined) r.push('');
       else r.splice(at, 1);
@@ -94,7 +116,14 @@
           {#each headers as _, c (c)}
             <th>
               <span class="cell">
-                <input aria-label="column name" bind:value={headers[c]} oninput={onedit} />
+                <input
+                  aria-label="column name"
+                  bind:value={headers[c]}
+                  oninput={() => {
+                    save();
+                    onedit();
+                  }}
+                />
                 {#if !readOnly}
                   <span class="reveal"
                     ><CrossButton
@@ -105,6 +134,24 @@
                   >
                 {/if}
               </span>
+            </th>
+          {/each}
+        </tr>
+        <tr class="types">
+          <th class="rn"></th>
+          {#each headers as h, c (c)}
+            <th>
+              <TypePicker
+                value={typeOf(types[c] === undefined ? [] : [{ name: h, type: types[c] }], h)}
+                groups={LOOKUP_COLUMN_TYPE_GROUPS}
+                disabled={readOnly}
+                ariaLabel={`${h} type`}
+                onpick={(key) => {
+                  types[c] = typed([], h, key)[0]?.type;
+                  save();
+                }}
+              />
+              <span class="stats">{stats[c]?.[1]} distinct · {stats[c]?.[2]} empty</span>
             </th>
           {/each}
         </tr>
@@ -183,10 +230,14 @@
     border-width: 0 1px 1px 0;
   }
 
-  thead th {
+  /* The head sticks whole, so its type row stays under the names. */
+  thead {
     position: sticky;
     top: 0;
     z-index: 1;
+  }
+
+  thead th {
     background: var(--panel);
   }
 
@@ -231,6 +282,19 @@
       color-mix(in oklch, var(--error) 14%, transparent) 0 4px,
       transparent 4px 8px
     );
+  }
+
+  /* The type row closes the head, so what types a column reads as part of its name. */
+  .types th {
+    font-weight: 400;
+    padding-bottom: 0.2rem;
+    border-bottom: 2px solid var(--accent);
+  }
+
+  .stats {
+    display: block;
+    color: var(--dim);
+    font-size: var(--text-note);
   }
 
   tr.focus td {

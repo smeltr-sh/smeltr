@@ -3488,7 +3488,9 @@ const OBJECTS_WAIT_AT_MOST: Duration = Duration::from_secs(5);
 
 /// Takes [`OBJECTS`] alone, polling for a moment nothing holds it rather than queuing: a queued request for it alone
 /// would stop new handles from opening, and a function that opens the repository while it holds a handle would then
-/// wait on itself. `None` when no such moment came within [`OBJECTS_WAIT_AT_MOST`].
+/// wait on itself. `upload_pack`'s listing cache relies on this too: `ls_refs` takes its lock and then opens a
+/// handle, and `edit_refs` takes it while holding one, and the two cannot deadlock only while no request for
+/// [`OBJECTS`] alone queues. `None` when no such moment came within [`OBJECTS_WAIT_AT_MOST`].
 fn objects_alone() -> Option<RwLockWriteGuard<'static, ()>> {
     let deadline = std::time::Instant::now() + OBJECTS_WAIT_AT_MOST;
     loop {

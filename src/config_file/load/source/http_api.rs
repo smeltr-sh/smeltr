@@ -75,9 +75,9 @@ impl SourceSpec for HttpApiSourceDto {
             errors,
         );
         if self.body.is_some() && self.method != ApiMethodDto::Post {
-            errors
-                .at("body")
-                .push(format!("{what} sends a body only with a POST; set method to \"POST\""));
+            errors.at("body").push(format!(
+                "{what} sends a `body` only with a POST; set `method` to \"POST\""
+            ));
         }
         match &self.since_param {
             Some(param) if param.is_empty() || !param.bytes().all(is_query_name_byte) => errors.at("sinceParam").push(
@@ -88,7 +88,7 @@ impl SourceSpec for HttpApiSourceDto {
                     .is_ok_and(|u| u.query_pairs().any(|(name, _)| name == param.as_str())) =>
             {
                 errors.at("sinceParam").push(format!(
-                    "{what} asks for {param:?} in its URL already, and sinceParam adds it on every poll; \
+                    "{what} asks for {param:?} in its URL already, and `since parameter` adds it on every poll; \
                          take it out of the URL"
                 ))
             }
@@ -96,13 +96,13 @@ impl SourceSpec for HttpApiSourceDto {
             None => {
                 if self.since_overlap_secs != 0 {
                     errors.at("sinceOverlapSecs").push(format!(
-                        "{what} sets an overlap and no sinceParam; the overlap is how far back sinceParam \
+                        "{what} sets `overlap seconds` and no `since parameter`; the overlap is how far back `since parameter` \
                              asks from"
                     ));
                 }
                 if self.start != ListStartDto::Everything {
                     errors.at("start").push(format!(
-                        "{what} starts at new records and has no sinceParam to ask for them with; with \
+                        "{what} starts at new records and has no `since parameter` to ask for them with; with \
                              none, every poll reads everything"
                     ));
                 }

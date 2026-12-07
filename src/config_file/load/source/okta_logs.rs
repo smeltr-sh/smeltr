@@ -55,21 +55,21 @@ impl SourceSpec for OktaLogsSourceDto {
         let service_app = client_id.is_some() || private_key.is_some();
         match (token, service_app) {
             (Some(_), true) => errors.at("token").push(format!(
-                "{what} names both a token and a service app; give the token, or clientId and privateKey"
+                "{what} names both a `token` and a service app; give the `token`, or `client id` and `private key`"
             )),
             (None, false) => errors.at("token").push(format!(
-                "{what} names no sign-in; give a token, or a service app's clientId and privateKey"
+                "{what} names no sign-in; give a `token`, or a service app's `client id` and `private key`"
             )),
             (None, true) => {
                 if client_id.is_none() {
                     errors.at("clientId").push(format!(
-                        "{what} names a service app's private key and no client id; give its clientId"
+                        "{what} names a service app's `private key` and no `client id`; give its `client id`"
                     ));
                 }
                 if private_key.is_none() {
                     errors.at("privateKey").push(format!(
-                        "{what} names a service app's client id and no private key; give the credential \
-                             holding it as privateKey"
+                        "{what} names a service app's `client id` and no `private key`; give the \
+                             credential holding it as `private key`"
                     ));
                 }
             }
@@ -77,7 +77,7 @@ impl SourceSpec for OktaLogsSourceDto {
         }
         if key_id.is_some() && !service_app {
             errors.at("keyId").push(format!(
-                "{what} names a keyId with no service app; give it beside clientId and privateKey, or drop it"
+                "{what} names a `key id` with no service app; give it beside `client id` and `private key`, or drop it"
             ));
         }
     }

@@ -78,7 +78,7 @@ impl Entra {
                     authority.as_deref().unwrap_or(super::entra_authority(resource))
                 ),
                 client_id: client_id.clone(),
-                secret: super::held(secrets, secret, what, "clientSecret")?,
+                secret: super::held(secrets, secret, what, "client secret")?,
             },
             EntraSignIn::ManagedIdentity { client_id: None } if in_workload() => {
                 How::Workload(Workload::from_env(&|name| std::env::var(name).ok(), resource)?)
@@ -388,7 +388,7 @@ mod tests {
         .unwrap();
         assert!(
             err.to_string()
-                .contains("Log Analytics destination takes its clientSecret"),
+                .contains("Log Analytics destination takes its `client secret`"),
             "{err}"
         );
     }

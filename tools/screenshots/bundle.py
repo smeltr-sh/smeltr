@@ -65,12 +65,24 @@ NETWORK_DESTINATIONS = ["es-network", "kafka-alerts", "kafka-dlq", "s3-archive"]
 SIEM_DESTINATIONS = ["splunk"]
 APPS_DESTINATIONS = ["es-web", "es-security", "kafka-alerts", "kafka-dlq", "s3-archive"]
 
+def fields(*pairs):
+    return [{"name": n, "type": t} for n, t in pairs]
+
+
 def sites_table():
-    return {"id": "sites", "type": "inline", **tables()["sites"]}
+    # `city` is named for its ECS field, so a Lookup step into `source` writes `source.geo.city_name`.
+    t = tables()["sites"]
+    headers = ["geo.city_name" if h == "city" else h for h in t["headers"]]
+    return {"id": "sites", "type": "inline", **t, "headers": headers,
+            "fields": fields(("site", "str"), ("geo.city_name", "str"), ("tier", "str"))}
 
 
 def apps_table():
-    return {"id": "app-risk", "type": "inline", **tables()["apps"]}
+    return {"id": "app-risk", "type": "inline", **tables()["apps"],
+            "fields": fields(("category", "str"), ("risk", "i64"))}
+
+
+DIRECTORY_FIELDS = fields(("department", "str"), ("full_name", "str"))
 
 
 def directory_csv():
@@ -142,17 +154,12 @@ PANOS = {
         {"type": "parser", "id": "fields", "input": "panos", "kind": {"type": "csv", "delimiter": ","},
          "declared": panos_columns()},
         {"type": "lookup", "id": "site", "input": "source_address", "table": "sites", "matchKind": "cidr",
-         "multiplicity": "best", "keyColumn": "network",
-         "outputs": [{"source": "site", "field": "source.site"}, {"source": "city", "field": "source.geo.city_name"},
-                     {"source": "tier", "field": "source.tier"}]},
+         "multiplicity": "best", "keyColumn": "network", "into": "source",
+         "outputs": ["site", "geo.city_name", "tier"]},
         {"type": "lookup", "id": "who", "input": "source_user", "table": "directory", "matchKind": "exact",
-         "multiplicity": "first", "keyColumn": "account",
-         "outputs": [{"source": "department", "field": "user.department"},
-                     {"source": "full_name", "field": "user.full_name"}]},
+         "multiplicity": "first", "keyColumn": "account", "into": "user", "outputs": ["department", "full_name"]},
         {"type": "lookup", "id": "app", "input": "application", "table": "app-risk", "matchKind": "exact",
-         "multiplicity": "first", "keyColumn": "name",
-         "outputs": [{"source": "category", "field": "panw.app.category"},
-                     {"source": "risk", "field": "panw.app.risk", "type": "i64"}]},
+         "multiplicity": "first", "keyColumn": "name", "into": "panw.app", "outputs": ["category", "risk"]},
         {"type": "eval", "id": "derive", "assignments": ev([
             ("event.dataset", '"panw.panos"'),
             ("event.kind", '"event"'),
@@ -277,8 +284,7 @@ FORTIGATE = {
          "declared": [{"name": n, "type": t} for n, t in FORTI_FIELDS]},
         {"type": "drop", "id": "drop-ntp", "condition": 'service == "NTP"'},
         {"type": "lookup", "id": "site", "input": "srcip", "table": "sites", "matchKind": "cidr",
-         "multiplicity": "best", "keyColumn": "network",
-         "outputs": [{"source": "site", "field": "source.site"}, {"source": "city", "field": "source.geo.city_name"}]},
+         "multiplicity": "best", "keyColumn": "network", "into": "source", "outputs": ["site", "geo.city_name"]},
         {"type": "eval", "id": "derive", "assignments": ev([
             ("@timestamp", '(date + " " + time).parseTime()'),
             ("event.dataset", '"fortinet_fortigate.log"'),
