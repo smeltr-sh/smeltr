@@ -67,7 +67,7 @@ macro_rules! conditions {
     ($($(#[$doc:meta])* $variant:ident => $name:literal, $label:literal, $section:ident;)*) => {
         /// Which catalog entry raised this warning. The catalog is fixed (design doc, Control plane), so a reader can
         /// switch on it and a new entry is a compile error rather than a blank label.
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, serde::Deserialize)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, serde::Deserialize)]
         pub(crate) enum Condition {
             $($(#[$doc])* #[serde(rename = $name)] $variant,)*
         }
@@ -539,7 +539,7 @@ fn authority_expiring(snapshot: &[ThreadHealth], credentials: &[WorkerCredential
     // given a new one. Taking the soonest expiry lets that retired row outvote every live one, and the warning it
     // raises can never be cleared by the worker it names. A worker whose freshest row names no expiry says nothing
     // about the authority it holds.
-    let soonest: HashMap<&str, (i64, Option<String>)> = freshest_per_worker(snapshot)
+    let soonest: BTreeMap<&str, (i64, Option<String>)> = freshest_per_worker(snapshot)
         .into_iter()
         .filter(|(worker_id, _)| !revoked.contains(worker_id))
         .filter_map(|(worker_id, t)| {
@@ -548,7 +548,7 @@ fn authority_expiring(snapshot: &[ThreadHealth], credentials: &[WorkerCredential
         })
         .collect();
 
-    let mut out: Vec<Warning> = soonest
+    soonest
         .into_iter()
         .filter(|(_, (expires, _))| *expires - now_ms <= notice)
         .map(|(worker_id, (expires, group))| {
@@ -575,9 +575,7 @@ fn authority_expiring(snapshot: &[ThreadHealth], credentials: &[WorkerCredential
                 },
             )
         })
-        .collect();
-    out.sort_by(|a, b| a.subject_id.cmp(&b.subject_id));
-    out
+        .collect()
 }
 
 /// Which side of a connector's TLS a certificate sits on. The two run out differently, so they are said differently.
@@ -1324,8 +1322,8 @@ pub(crate) fn not_deploying_key(worker_id: &str, desired: &str) -> FactKey {
 
 /// One row per worker: the one from its most recent heartbeat. Every thread of a worker reports in the same
 /// request, so the smallest age is that request, and rows older than it belong to threads that have gone.
-fn freshest_per_worker(snapshot: &[ThreadHealth]) -> HashMap<&str, &ThreadHealth> {
-    let mut newest: HashMap<&str, &ThreadHealth> = HashMap::new();
+fn freshest_per_worker(snapshot: &[ThreadHealth]) -> BTreeMap<&str, &ThreadHealth> {
+    let mut newest: BTreeMap<&str, &ThreadHealth> = BTreeMap::new();
     for t in snapshot {
         newest
             .entry(t.worker_id.as_str())
@@ -1347,7 +1345,7 @@ fn workers_on_another_build(
     leader_commit: &str,
     leader_release: Option<&str>,
 ) -> Vec<Warning> {
-    let mut out: Vec<Warning> = freshest_per_worker(snapshot)
+    freshest_per_worker(snapshot)
         .into_iter()
         .filter(|(_, t)| t.stopped_at_millis.is_none())
         .filter(|(_, t)| {
@@ -1364,9 +1362,7 @@ fn workers_on_another_build(
                 crate::leader::build_name(crate::version::commit_of(&t.smeltr_version), t.release.as_deref()),
                 crate::leader::build_name(leader_commit, leader_release),
             )))
-        .collect();
-    out.sort_by(|a, b| a.subject_id.cmp(&b.subject_id));
-    out
+        .collect()
 }
 
 /// Every worker on another release than the leader's that it is still compatible with: it takes deployments, and is
@@ -1380,7 +1376,7 @@ fn workers_on_another_release(
     let Some(leader_release) = leader_release else {
         return Vec::new();
     };
-    let mut out: Vec<Warning> = freshest_per_worker(snapshot)
+    freshest_per_worker(snapshot)
         .into_iter()
         .filter(|(_, t)| t.stopped_at_millis.is_none())
         .filter_map(|(worker_id, t)| {
@@ -1398,9 +1394,7 @@ fn workers_on_another_release(
                 )
             })
         })
-        .collect();
-    out.sort_by(|a, b| a.subject_id.cmp(&b.subject_id));
-    out
+        .collect()
 }
 
 /// The share of its memory limit, in percent, at which a worker is raised. Far enough below the limit that there is
@@ -1412,7 +1406,7 @@ const MEMORY_HIGH_PERCENT: u64 = 90;
 /// reading too old to act on -- [`worker_silent`] says what is wrong with that one.
 fn workers_memory_high(snapshot: &[ThreadHealth], heartbeat_interval: Duration) -> Vec<Warning> {
     let stale_after = stale_after_ms(heartbeat_interval);
-    let mut out: Vec<Warning> = freshest_per_worker(snapshot)
+    freshest_per_worker(snapshot)
         .into_iter()
         .filter(|(_, t)| t.stopped_at_millis.is_none() && is_current(t, stale_after))
         .filter_map(|(worker_id, t)| {
@@ -1428,9 +1422,7 @@ fn workers_memory_high(snapshot: &[ThreadHealth], heartbeat_interval: Duration) 
                     humanize_bytes(limit),
                 )))
         })
-        .collect();
-    out.sort_by(|a, b| a.subject_id.cmp(&b.subject_id));
-    out
+        .collect()
 }
 
 /// A byte count in the largest binary unit that keeps it at one or more, to one decimal place.
@@ -1463,7 +1455,7 @@ fn worker_silent(
         .map(|c| c.worker_id.as_str())
         .collect();
 
-    let mut out: Vec<Warning> = freshest_per_worker(snapshot)
+    freshest_per_worker(snapshot)
         .into_iter()
         .filter(|(worker_id, t)| {
             WorkerStatus::of(
@@ -1487,9 +1479,7 @@ fn worker_silent(
                 ),
             )
         })
-        .collect();
-    out.sort_by(|a, b| a.subject_id.cmp(&b.subject_id));
-    out
+        .collect()
 }
 
 /// A credential that has never produced a thread in the registry. The registry rebuilds from nothing on every
@@ -1497,7 +1487,7 @@ fn worker_silent(
 /// design (design doc, Control plane), which is why it carries no start time.
 fn enrolled_never_heartbeating(snapshot: &[ThreadHealth], credentials: &[WorkerCredentialRecord]) -> Vec<Warning> {
     let known: HashSet<&str> = snapshot.iter().map(|t| t.worker_id.as_str()).collect();
-    let mut out: Vec<Warning> = credentials
+    credentials
         .iter()
         .filter(|c| !c.revoked && !known.contains(c.worker_id.as_str()))
         .map(|c| Warning::new(Condition::WorkerNeverHeartbeated, SubjectKind::Worker, c.worker_id.clone(),
@@ -1507,9 +1497,7 @@ None, Severity::Warning, None, format!(
                  credential",
                 c.worker_id
             )))
-        .collect();
-    out.sort_by(|a, b| a.subject_id.cmp(&b.subject_id));
-    out
+        .collect()
 }
 
 /// A source blocked, under the condition its cause names: records held until the config changes, rows a destination
@@ -1517,7 +1505,7 @@ None, Severity::Warning, None, format!(
 /// (`Reader::blocked_fact`). It says nothing of how many workers show it: records or a destination block a source,
 /// never a host, and only a worker holding the records can block on them.
 fn source_blocked(snapshot: &[ThreadHealth], stale_after: i64) -> Vec<Warning> {
-    let mut out: Vec<Warning> = blocked_sources(snapshot, stale_after)
+    blocked_sources(snapshot, stale_after)
         .into_iter()
         .map(|((group, source_id, cause), reason)| {
             let (condition, severity) = block_condition(cause);
@@ -1531,20 +1519,7 @@ fn source_blocked(snapshot: &[ThreadHealth], stale_after: i64) -> Vec<Warning> {
                 reason,
             )
         })
-        .collect();
-    out.sort_by(|a, b| {
-        (
-            a.group.as_deref().unwrap_or(""),
-            a.subject_id.as_str(),
-            a.condition.name(),
-        )
-            .cmp(&(
-                b.group.as_deref().unwrap_or(""),
-                b.subject_id.as_str(),
-                b.condition.name(),
-            ))
-    });
-    out
+        .collect()
 }
 
 /// A source that cannot read (E4), with its own reason quoted: distinct from `SourceBlocked`, which is a downstream
@@ -1552,7 +1527,7 @@ fn source_blocked(snapshot: &[ThreadHealth], stale_after: i64) -> Vec<Warning> {
 /// standing `SourceBlocked` gets. The warning quotes the reason as the source worded it, because only the source knows
 /// whether it could not reach what it reads from or failed after reaching it.
 fn source_errors(snapshot: &[ThreadHealth], stale_after: i64) -> Vec<Warning> {
-    let mut out: Vec<Warning> = failing_sources(snapshot, stale_after)
+    failing_sources(snapshot, stale_after)
         .into_iter()
         .map(|((group, source_id), reason)| {
             let about = |m: &MetricSampleDto| label(&m.labels, "source") == Some(source_id.as_str());
@@ -1573,19 +1548,14 @@ fn source_errors(snapshot: &[ThreadHealth], stale_after: i64) -> Vec<Warning> {
                 ),
             )
         })
-        .collect();
-    out.sort_by(|a, b| {
-        (a.group.as_deref().unwrap_or(""), a.subject_id.as_str())
-            .cmp(&(b.group.as_deref().unwrap_or(""), b.subject_id.as_str()))
-    });
-    out
+        .collect()
 }
 
 /// A destination whose most recent refusal is still fresh -- refusing now, not merely refused at some point in its
 /// kept history (`RefusalRing`).
 fn destination_refusing(snapshot: &[ThreadHealth], now_ms: i64, heartbeat_interval: Duration) -> Vec<Warning> {
     let stale_after = stale_after_ms(heartbeat_interval);
-    let mut out: Vec<Warning> = refusing_destinations(snapshot, now_ms, heartbeat_interval)
+    refusing_destinations(snapshot, now_ms, heartbeat_interval)
         .into_iter()
         .map(|((group, dest_id), cluster_message)| {
             let about = |m: &MetricSampleDto| label(&m.labels, "destination") == Some(dest_id.as_str());
@@ -1609,12 +1579,7 @@ fn destination_refusing(snapshot: &[ThreadHealth], now_ms: i64, heartbeat_interv
                 ),
             )
         })
-        .collect();
-    out.sort_by(|a, b| {
-        (a.group.as_deref().unwrap_or(""), a.subject_id.as_str())
-            .cmp(&(b.group.as_deref().unwrap_or(""), b.subject_id.as_str()))
-    });
-    out
+        .collect()
 }
 
 /// A destination no worker running it can currently reach at all: distinct from [`destination_refusing`], which is
@@ -1627,7 +1592,7 @@ fn destination_refusing(snapshot: &[ThreadHealth], now_ms: i64, heartbeat_interv
 /// [`fold_logged_details`] tells the latest of those on this warning.
 fn destination_unreachable(snapshot: &[ThreadHealth], heartbeat_interval: Duration) -> Vec<Warning> {
     let stale_after = stale_after_ms(heartbeat_interval);
-    let mut out: Vec<Warning> = unreachable_destinations(snapshot, heartbeat_interval)
+    unreachable_destinations(snapshot, heartbeat_interval)
         .into_iter()
         .map(|(group, dest_id)| {
             let about = |m: &MetricSampleDto| label(&m.labels, "destination") == Some(dest_id.as_str());
@@ -1650,19 +1615,14 @@ fn destination_unreachable(snapshot: &[ThreadHealth], heartbeat_interval: Durati
                 ),
             )
         })
-        .collect();
-    out.sort_by(|a, b| {
-        (a.group.as_deref().unwrap_or(""), a.subject_id.as_str())
-            .cmp(&(b.group.as_deref().unwrap_or(""), b.subject_id.as_str()))
-    });
-    out
+        .collect()
 }
 
 /// A worker heartbeating for a group the deployed commit holds no subtree for. The worker itself is fine -- it is running the
 /// empty deployment a commit with no subtree for its group always means (`leader::tree::load_group_at`) -- so this
 /// is the silence that condition leaves: nothing else says the group was never approved.
 fn group_not_deployed(snapshot: &[ThreadHealth], deployed_groups: &HashSet<String>) -> Vec<Warning> {
-    let mut out: Vec<Warning> = groups_not_deployed(snapshot, deployed_groups)
+    groups_not_deployed(snapshot, deployed_groups)
         .into_iter()
         .map(|(worker_id, group_id)| {
             Warning::new(Condition::GroupNotDeployed, SubjectKind::Worker, worker_id, Some(group_id.clone()), Severity::Warning, None, format!(
@@ -1671,9 +1631,7 @@ fn group_not_deployed(snapshot: &[ThreadHealth], deployed_groups: &HashSet<Strin
                      a group that exists"
                 ))
         })
-        .collect();
-    out.sort_by(|a, b| a.subject_id.cmp(&b.subject_id));
-    out
+        .collect()
 }
 
 /// The longest run of strictly rising values at the end of `points` (oldest first): its length, and the bucket it
@@ -1729,7 +1687,7 @@ fn destinations_memory_bound(store: Option<&RegistryStore>, now_ms: i64) -> Vec<
                 .extend(points.iter().filter(|(_, bytes)| *bytes > 0.0).map(|(at, _)| *at));
         }
     }
-    let mut out: Vec<Warning> = series
+    series
         .into_iter()
         .filter_map(|(subject_key, points)| {
             let labels = subject_labels(&subject_key)?;
@@ -1749,9 +1707,7 @@ fn destinations_memory_bound(store: Option<&RegistryStore>, now_ms: i64) -> Vec<
                     MEMORY_BOUND_FOR.as_secs() / 60
                 )))
         })
-        .collect();
-    out.sort_by(|a, b| (&a.group, &a.subject_id).cmp(&(&b.group, &b.subject_id)));
-    out
+        .collect()
 }
 
 /// A span of time in the largest whole unit that reads naturally.
@@ -2294,13 +2250,6 @@ fn lag_climbing(store: Option<&RegistryStore>, now_ms: i64) -> Vec<Warning> {
             "lag series subjects were dropped for naming no group, source, topic or partition"
         );
     }
-    out.sort_by(|a, b| {
-        (a.group.as_deref().unwrap_or(""), a.subject_id.as_str(), a.since_millis).cmp(&(
-            b.group.as_deref().unwrap_or(""),
-            b.subject_id.as_str(),
-            b.since_millis,
-        ))
-    });
     out
 }
 
@@ -2428,7 +2377,7 @@ fn worker_logged_warnings(logged: &[Logged]) -> Vec<Warning> {
             })
             .or_insert((l, l.row.first_ms));
     }
-    let mut out: Vec<Warning> = by_line
+    by_line
         .into_values()
         .map(|(l, first_ms)| {
             let row = &l.row;
@@ -2458,9 +2407,7 @@ fn worker_logged_warnings(logged: &[Logged]) -> Vec<Warning> {
                 )
             }
         })
-        .collect();
-    out.sort_by(|a, b| (&a.subject_id, &a.class, &a.r#type).cmp(&(&b.subject_id, &b.class, &b.r#type)));
-    out
+        .collect()
 }
 
 /// Tell each catalog warning a [`FOLDS`] line repeats the latest detail any worker logged there about its subject.
@@ -2513,7 +2460,7 @@ fn worker_not_deploying_its_target(
     // The group comes from the same row the rest of this does. A worker keeps its rows for every thread id it has
     // ever reported, so one that restarted into another group still has rows naming the old one, and reading the
     // group from all of them would file the failure under whichever the snapshot happened to hold last.
-    let behind: HashMap<&str, BehindTarget<'_>> = freshest_per_worker(snapshot)
+    let behind: BTreeMap<&str, BehindTarget<'_>> = freshest_per_worker(snapshot)
         .into_iter()
         .filter(|(_, t)| t.stopped_at_millis.is_none())
         .filter_map(|(worker_id, t)| {
@@ -2531,7 +2478,7 @@ fn worker_not_deploying_its_target(
         })
         .collect();
 
-    let mut out: Vec<Warning> = behind
+    behind
         .into_iter()
         .filter_map(|(worker_id, behind)| {
             let BehindTarget {
@@ -2567,9 +2514,7 @@ match (failure, running) {
                     (None, _) => format!("worker {worker_id} has found {desired} and is not running it; read its logs"),
                 }))
         })
-        .collect();
-    out.sort_by(|a, b| a.subject_id.cmp(&b.subject_id));
-    out
+        .collect()
 }
 
 /// How long a worker may be behind the commit it found before that is a warning. Longer than the startup budget a
@@ -2618,6 +2563,13 @@ pub(crate) fn derive(
     out.extend(declared_fields_drifted(series_store, now_ms));
     out.extend(streams_unrouted(series_store, now_ms, deployed));
     fold_logged_details(&mut out, &logged);
+    out.sort_by(|a, b| {
+        (a.condition, a.group.as_deref().unwrap_or(""), a.subject_id.as_str()).cmp(&(
+            b.condition,
+            b.group.as_deref().unwrap_or(""),
+            b.subject_id.as_str(),
+        ))
+    });
     out
 }
 
@@ -5499,6 +5451,26 @@ mod tests {
             &deployed(),
         );
         assert!(warnings.is_empty(), "revocation is deliberate, not a failure");
+    }
+
+    /// The fleet's warnings come in one order whatever raised them: the catalog's order of conditions, then group,
+    /// then subject.
+    #[test]
+    fn the_fleets_warnings_come_in_catalog_order_then_group_then_subject() {
+        let mut other = thread_health("w3", "reader-0", 0, vec![]);
+        other.smeltr_version = "2026.1.1+main.0000000".to_string();
+        let creds = [
+            credential("w2", false),
+            credential("w1", false),
+            credential("w3", false),
+        ];
+        let warnings = derive(&[other], &creds, &HashMap::new(), NOW, INTERVAL, None, &deployed());
+        let keys: Vec<_> = (warnings.iter())
+            .map(|w| (w.condition, w.group.as_deref().unwrap_or(""), w.subject_id.as_str()))
+            .collect();
+        let conditions: HashSet<_> = keys.iter().map(|k| k.0).collect();
+        assert!(conditions.len() >= 2, "{keys:?}");
+        assert!(keys.is_sorted(), "{keys:?}");
     }
 
     #[test]
