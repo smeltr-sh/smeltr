@@ -2984,7 +2984,7 @@ test('A9: a lookup output with a long name and destination keeps both on its row
   const list = (await admin.getByRole('group', { name: 'Fields' }).boundingBox())!;
   expect(name.x + name.width).toBeLessThanOrEqual(to.x);
   expect(to.x + to.width).toBeLessThanOrEqual(list.x + list.width);
-  // Hovering either shows it whole.
+  // Each carries its full text as a title, so hovering shows it whole.
   await expect(admin.getByTitle(long, { exact: true })).toBeVisible();
   await expect(
     admin.getByTitle(`enrichment.from_the_user_directory.owner_details.${long}`, { exact: true }),
