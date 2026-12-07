@@ -84,7 +84,11 @@ pub(crate) const SOCKETS_ENV: &str = "SMELTR_RECEIVER_SOCKETS";
 /// protocol decodes it, or for a receiver that streams, what framing one request holds and the room a connection takes
 /// before it reads on; and the inflater's state, which a gzip request holds while it is read.
 pub(crate) fn reserve(config: &ReceiverConfig) -> usize {
-    holds(config, config.max_request_bytes.min(INBOX_BYTES))
+    let acks = match &config.receiver {
+        Receiver::Hec(hec) if !hec.acknowledging.is_empty() => hec::ACKS_HELD,
+        _ => 0,
+    };
+    holds(config, config.max_request_bytes.min(INBOX_BYTES)) + acks
 }
 
 /// What one request of `request` bytes holds in a receiver started from `config`.
@@ -2277,16 +2281,18 @@ async fn answer_ack(
         Ok(read) => read,
         Err(outcome) => return server.answer(outcome),
     };
-    let Some(asked) = asked(&body) else {
+    let Some(mut asked) = asked(&body) else {
         return hec_answer(StatusCode::BAD_REQUEST, Some(6), "Invalid data format");
     };
+    // Each id once and sorted, before the lock is taken: the reader and every request wait on it.
+    asked.sort_unstable();
+    asked.dedup();
     let answered = server.shared.state.lock().acks.ask(&channel, &asked, Instant::now());
-    // Each id once, in the order of its text, as HEC's answer has them.
+    // Sorted by the IDs' text, as HEC's answer lists them.
     let mut answered: Vec<(String, bool)> = (answered.into_iter())
         .map(|(id, done)| (id.to_string(), done))
         .collect();
-    answered.sort_by(|a, b| a.0.cmp(&b.0));
-    answered.dedup_by(|later, kept| later.0 == kept.0);
+    answered.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     let mut body = br#"{"acks":{"#.to_vec();
     for (n, (id, done)) in answered.iter().enumerate() {
         let comma = if n > 0 { "," } else { "" };
@@ -4411,5 +4417,18 @@ mod tests {
         assert_eq!(reserve(&small), (1 << 20) + inflate);
         let large = http_config(4 * INBOX_BYTES);
         assert_eq!(reserve(&large), INBOX_BYTES + inflate);
+    }
+
+    /// A HEC receiver whose senders ask after their `ackId`s also keeps room for the most those IDs hold.
+    #[test]
+    fn a_hec_receiver_that_acknowledges_keeps_room_for_its_ids() {
+        let hec = |acknowledging: &[&str]| ReceiverConfig {
+            receiver: Receiver::Hec(crate::io::settings::HecReceiverConfig {
+                acknowledging: acknowledging.iter().map(|t| t.to_string()).collect(),
+                sourcetypes: BTreeMap::new(),
+            }),
+            ..http_config(1 << 20)
+        };
+        assert_eq!(reserve(&hec(&["acks"])), reserve(&hec(&[])) + hec::ACKS_HELD);
     }
 }
