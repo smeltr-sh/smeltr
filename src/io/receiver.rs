@@ -1679,11 +1679,14 @@ async fn receive(
         unreachable!("only an HTTP receiver routes here")
     };
     // A body is held whole before it is framed, so a frame is never longer than `max_request_bytes`.
-    let cut = |body, _: &mut Holding<'_>| match frame_whole(framing.clone(), server.max_request_bytes, body) {
-        Ok(framed) => Ok(Cutter::Framed(framed)),
-        Err(why) => Err(Box::new(
-            (StatusCode::BAD_REQUEST, format!("the body is unreadable: {why}\n")).into_response(),
-        )),
+    let cut = |body: Vec<u8>, holding: &mut Holding<'_>| {
+        hold_framing(holding, &server, &body)?;
+        match frame_whole(framing.clone(), server.max_request_bytes, body) {
+            Ok(framed) => Ok(Cutter::Framed(framed)),
+            Err(why) => Err(Box::new(
+                (StatusCode::BAD_REQUEST, format!("the body is unreadable: {why}\n")).into_response(),
+            )),
+        }
     };
     take_in(&server, peer, &headers, Ok(None), Incoming::Http(body), cut, |o| {
         server.answer(o)
@@ -1854,7 +1857,7 @@ async fn hec_raw(
     headers: HeaderMap,
     body: axum::body::Body,
 ) -> Response {
-    let cut = |body: Vec<u8>, _: &mut Holding<'_>| {
+    let cut = |body: Vec<u8>, holding: &mut Holding<'_>| {
         if body.trim_ascii().is_empty() {
             return Err(Box::new(hec_refused(hec::Invalid::NO_DATA)));
         }
@@ -1864,6 +1867,7 @@ async fn hec_raw(
         };
         // An event per line where the sourcetype names no line breaker, as an indexer breaks one.
         let line_breaker = line_breaker.unwrap_or(LineBreaker::per_line()).clone();
+        hold_framing(holding, &server, &body)?;
         // A body is at most `max_request_bytes`, so no event is longer than a frame may be and framing cannot fail.
         let framed = frame_whole(Framing::LineBreaker(line_breaker), server.max_request_bytes, body)
             .expect("a body within max_request_bytes");
@@ -2393,9 +2397,9 @@ async fn answer_request(
         Err(outcome) => return answer(outcome),
     };
     let mut holding = Holding {
+        taken: reading.bytes(),
         reading,
         shared: &server.shared,
-        taken: body.len(),
         bytes: body.len(),
     };
     let records = match cut(body, &mut holding) {
@@ -2434,6 +2438,13 @@ enum Incoming {
     Snappy(axum::body::Body),
     /// As a forwarder's `httpout` sends it: read as HTTP sends it, and answered once delivered.
     Httpout(axum::body::Body),
+}
+
+/// Holds, while a body is framed whole, its own room and the room for the records' copy of its bytes.
+fn hold_framing(holding: &mut Holding<'_>, server: &Server, body: &Vec<u8>) -> Result<(), Box<Response>> {
+    holding
+        .hold(body.capacity() + body.len())
+        .map_err(|o| Box::new(server.answer(o)))
 }
 
 /// What a request holds while it is cut: the read budget it has taken, and what the inbox counts it as once
@@ -2480,7 +2491,11 @@ async fn read_body(
         }
     };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(BODY_READ_SECS);
-    read_into(body.into_data_stream(), Bytes::new(), gzip, None, deadline, server).await
+    let declared = http_body::Body::size_hint(&body)
+        .exact()
+        .and_then(|n| usize::try_from(n).ok());
+    let chunks = body.into_data_stream();
+    read_into(chunks, Bytes::new(), gzip, None, declared, deadline, server).await
 }
 
 /// A gRPC request's one message, inflated where its prefix marks it compressed and its `grpc-encoding` is gzip, and
@@ -2534,7 +2549,7 @@ async fn read_grpc(
     if length > server.max_request_bytes {
         return Err(Outcome::TooLarge);
     }
-    read_into(chunks, rest, gzip, Some(length), deadline, server).await
+    read_into(chunks, rest, gzip, Some(length), Some(length), deadline, server).await
 }
 
 /// The next chunk of a body, `None` at its end, read by `deadline`.
@@ -2550,13 +2565,15 @@ async fn next_chunk(
     }
 }
 
-/// `first`, then the rest of `chunks`, held as [`Taken`] holds them and inflated where `gzip`. With `exactly`, they
-/// are one gRPC message of that many bytes.
+/// `first`, then the rest of `chunks`, held as [`Taken`] holds them and inflated where `gzip`. With `exactly`, the
+/// bytes read are one gRPC message of that many bytes. A body the sender `declared` the length of, and that is not
+/// inflated, is given room for that many bytes from the start.
 async fn read_into(
     mut chunks: axum::body::BodyDataStream,
     first: Bytes,
     gzip: bool,
     exactly: Option<usize>,
+    declared: Option<usize>,
     deadline: tokio::time::Instant,
     server: &Server,
 ) -> Result<(Vec<u8>, MemoryGrant), Outcome> {
@@ -2570,6 +2587,9 @@ async fn read_into(
         budget(&mut taken.reading, &server.shared, crate::io::gzip::INFLATE_STATE_BYTES)?;
     }
     let mut inflater = gzip.then(|| crate::io::gzip::Inflater::new(crate::io::gzip::Wrap::Gzip));
+    if let Some(declared) = declared.filter(|_| !gzip) {
+        taken.grow_to(declared.min(server.max_request_bytes))?;
+    }
     let mut sent = 0usize;
     let mut chunk = Some(first);
     while let Some(read) = chunk {
@@ -2599,13 +2619,13 @@ async fn read_into(
             ));
         }
         drop(inflater);
-        let _ = resize(&mut taken.reading, taken.body.len());
+        let _ = resize(&mut taken.reading, taken.body.capacity());
     }
     Ok((taken.body, taken.reading))
 }
 
-/// Where a body's bytes go as they are read: grown only as budgeted bytes arrive, never to what a sender declares, and
-/// refused past `max_request_bytes`. A gzip body's are what it inflates to, so its compressed bytes are never held
+/// Where a body's bytes go as they are read: its room is reserved before it grows, and a body past
+/// `max_request_bytes` is refused. A gzip body's are what it inflates to, so its compressed bytes are never held
 /// whole and a small body that inflates without bound holds no more than a large one.
 struct Taken<'a> {
     body: Vec<u8>,
@@ -2618,8 +2638,19 @@ impl Taken<'_> {
         if self.body.len() + bytes.len() > self.server.max_request_bytes {
             return Err(Outcome::TooLarge);
         }
-        budget(&mut self.reading, &self.server.shared, bytes.len())?;
+        let needed = self.body.len() + bytes.len();
+        if needed > self.body.capacity() {
+            // Grows as a Vec does, by doubling, so a body taken in pieces is copied a few times, not once a piece.
+            self.grow_to(needed.max(2 * self.body.capacity()).min(self.server.max_request_bytes))?;
+        }
         self.body.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    /// Reserves room for `capacity` bytes, then allocates it.
+    fn grow_to(&mut self, capacity: usize) -> Result<(), Outcome> {
+        budget(&mut self.reading, &self.server.shared, capacity - self.body.capacity())?;
+        self.body.reserve_exact(capacity - self.body.len());
         Ok(())
     }
 
@@ -3871,7 +3902,11 @@ mod tests {
         let body = |n: usize| axum::body::Body::from(vec![b'x'; n]);
 
         let (first, held) = read_body(body(8), None, &server).await.ok().unwrap();
-        assert_eq!(first.len(), 8);
+        assert_eq!(
+            (first.len(), first.capacity()),
+            (8, 8),
+            "a declared length is the room it takes"
+        );
         assert_eq!(server.shared.account.held(), 8);
         let busy = read_body(body(8), None, &server).await.err().unwrap();
         assert!(matches!(busy, Outcome::Busy));
@@ -3885,6 +3920,52 @@ mod tests {
             0,
             "a refused body gives back what it took"
         );
+    }
+
+    /// A body of no declared length, taken in pieces, is charged for the room it grows to, which is more than its
+    /// bytes, and is refused when that room does not fit.
+    #[tokio::test]
+    async fn a_body_holds_the_room_it_grows_to() {
+        let server = server(Speaks::Http(Framing::Object), &[], 14);
+        let chunked = |sizes: &[usize]| {
+            let pieces: Vec<Result<Vec<u8>, std::io::Error>> = sizes.iter().map(|&n| Ok(vec![b'x'; n])).collect();
+            axum::body::Body::from_stream(futures_util::stream::iter(pieces))
+        };
+
+        let (body, held) = read_body(chunked(&[3, 3, 3]), None, &server).await.ok().unwrap();
+        assert_eq!(
+            (body.len(), body.capacity()),
+            (9, 12),
+            "it doubles as its chunks arrive"
+        );
+        assert_eq!(server.shared.account.held(), 12);
+        let busy = read_body(chunked(&[3]), None, &server).await.err().unwrap();
+        assert!(matches!(busy, Outcome::Busy), "2 bytes are left, and it needs 3");
+        drop(held);
+        assert_eq!(server.shared.account.held(), 0);
+    }
+
+    /// A body framed whole is held twice while it is framed, as its own bytes and as its records' copy of them, so a
+    /// body that fits the receiver once but not twice is too large.
+    #[tokio::test]
+    async fn a_body_framed_whole_holds_its_copy_too() {
+        let posted = |ceiling: usize| async move {
+            let server = Arc::new(Server {
+                answer_after_delivery: false,
+                ..server(Speaks::Http(Framing::Object), &["t"], ceiling)
+            });
+            let peer = SocketAddr::from(([127, 0, 0, 1], 1));
+            let body = axum::body::Body::from(vec![b'x'; 1000]);
+            receive(State(server), ConnectInfo(peer), with("Bearer t"), body)
+                .await
+                .status()
+        };
+        assert_eq!(
+            posted(1999).await,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "1000 bytes and their copy need 2000"
+        );
+        assert_eq!(posted(2000).await, StatusCode::OK);
     }
 
     /// A gzip body is inflated whole, and what it inflates to is held to the request's limit and takes its budget.
@@ -3925,6 +4006,7 @@ mod tests {
         let chunked = axum::body::Body::from_stream(futures_util::stream::iter(pieces));
         let (inflated, held) = read_body(chunked, Some("gzip"), &server).await.ok().unwrap();
         assert_eq!(inflated, b"one\ntwo\nthree\n", "it inflates as its chunks arrive");
+        assert_eq!(held.bytes(), inflated.capacity(), "it holds the room the body takes");
         drop(held);
         let cut = axum::body::Body::from(whole[..whole.len() / 2].to_vec());
         assert!(matches!(
