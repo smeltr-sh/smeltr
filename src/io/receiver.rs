@@ -1437,8 +1437,9 @@ pub(super) struct Admits {
     acknowledges: bool,
 }
 
-/// Whether one of `presented` is one of `tokens`, and if so whether a token it matches acknowledges. Every token is
-/// compared with every presented form, so the time taken says nothing about which one nearly matched.
+/// Returns `None` when no presented form is one of `tokens`, otherwise whether a token it matches acknowledges. Every
+/// token is compared with every presented form, so the time taken does not show which token matched, only whether a
+/// presented form is as long as a token.
 pub(super) fn admitted(tokens: &[Admits], presented: &[impl AsRef<[u8]>]) -> Option<bool> {
     let (found, acknowledges) = (tokens.iter())
         .flat_map(|admits| presented.iter().map(move |p| (admits, p)))
@@ -2473,8 +2474,8 @@ async fn read_body(
     read_into(body.into_data_stream(), Bytes::new(), gzip, None, deadline, server).await
 }
 
-/// Whether `encoding` names gzip. None, an empty one and `identity` name the bytes as they are; any other is refused,
-/// saying that `what` is sent as it is or as gzip.
+/// Returns whether `encoding` names gzip. No encoding, an empty value and `identity` name the bytes as they are; `gzip`
+/// in any case names gzip; any other encoding is refused, saying that `what` is sent as it is or as gzip.
 fn gzip_named(encoding: Option<&str>, what: &str) -> Result<bool, Outcome> {
     match encoding.map(str::trim) {
         None | Some("") => Ok(false),
@@ -3384,8 +3385,8 @@ mod tests {
     const BATCH: BatchId = 1;
     use crate::io::batch_wait::SMALL_BATCH_WAIT;
 
-    /// A plain HTTP receiver and a Prometheus one answer alike, but for a delivery (200 and 202) and a request sent too
-    /// slowly (408, and 503 with a `Retry-After` a Prometheus sender sends again on).
+    /// A plain HTTP receiver and a Prometheus one answer alike, except to a delivery (200 and 202) and to a request sent
+    /// too slowly (408, and 503 with a `Retry-After`, which a Prometheus sender sends again on).
     #[test]
     fn http_and_prometheus_differ_only_in_delivered_and_late() {
         let http = server(Speaks::Http(Framing::Object), &[], 1024);
@@ -3411,8 +3412,8 @@ mod tests {
         }
     }
 
-    /// Nothing, an empty value and `identity` are the bytes as they are, `gzip` in any case is gzip, and any other
-    /// encoding is refused, naming what was sent.
+    /// No encoding, an empty value and `identity`, in any case and with spaces around, are the bytes as they are; `gzip`
+    /// in any case is gzip; any other encoding is refused, naming `what` and the encoding.
     #[test]
     fn gzip_is_named_in_any_case_and_other_encodings_are_refused() {
         for plain in [None, Some(""), Some(" identity "), Some("IDENTITY")] {
@@ -3425,8 +3426,8 @@ mod tests {
         assert_eq!(why, "a gRPC message is sent as it is or as gzip, not as br");
     }
 
-    /// A presented token is admitted when it is any configured one, in any form it is presented in, and acknowledges
-    /// when a token it matches does.
+    /// A presented form is admitted when it equals any configured token, and acknowledges when a token it equals does.
+    /// A form that only begins or contains a token is not admitted.
     #[test]
     fn a_token_is_admitted_by_any_match_and_acknowledges_by_its_own() {
         let tokens = [
