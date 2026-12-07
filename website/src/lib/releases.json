@@ -271,6 +271,10 @@
           {
             "text": "Amazon S3, Google Cloud Storage, Azure Blob Storage and SFTP sources that read by listing take `readWhen`, which sets when they read what they list. `immediately` reads it at once. `unchanged` waits until two listings in a row find it the same. `settled` waits until a poll interval has passed since its last-modified time. Azure Blob Storage and SFTP sources default to `unchanged`, and remember the names of at most 10,000 new blobs or files while they wait.",
             "prs": [1350]
+          },
+          {
+            "text": "A configuration whose routes write records of different types to one Iceberg or Delta table is now refused when it is saved. The error names the destination. Before, it was saved and deployed, and each worker refused it and kept running the configuration it ran before.",
+            "prs": [1385]
           }
         ]
       },
