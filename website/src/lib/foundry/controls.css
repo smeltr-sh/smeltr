@@ -113,6 +113,10 @@
   border-color: transparent;
 }
 
+:where(button).link:disabled {
+  border: 0;
+}
+
 :where(
   input:not([type='checkbox'], [type='radio'], [type='range'], [type='color']),
   select,

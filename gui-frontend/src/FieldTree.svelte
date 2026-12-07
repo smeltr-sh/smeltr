@@ -4,6 +4,7 @@
   What a tick means is the caller's.
 -->
 <script lang="ts" module>
+  import ChevronIcon from './ChevronIcon.svelte';
   import { keySpans, pushKey } from './names';
 
   export type TreeNode = { path: string; key: string; depth: number; children: TreeNode[] };
@@ -125,7 +126,8 @@
               class="link dim"
               aria-label={`${collapsed.has(n.path) ? 'Open' : 'Close'} ${n.path}`}
               aria-expanded={!collapsed.has(n.path)}
-              onclick={() => toggleOpen(n.path)}>{collapsed.has(n.path) && !q ? '▸' : '▾'}</button
+              onclick={() => toggleOpen(n.path)}
+              ><ChevronIcon open={!collapsed.has(n.path) || !!q} /></button
             >
           {:else}
             <span></span>

@@ -1472,6 +1472,21 @@ test('the Fields menu lists the first fifty fields, and a button under them list
   await expect(more).toHaveCount(0);
 });
 
+test('a disabled link button, such as a count of no records, draws no box', async ({
+  admin,
+  leader,
+}) => {
+  await goto(admin, leader, '#/build/schemas');
+  const border = await admin.evaluate(() => {
+    const button = document.createElement('button');
+    button.className = 'link';
+    button.disabled = true;
+    document.body.append(button);
+    return getComputedStyle(button).borderTopStyle;
+  });
+  expect(border).toBe('none');
+});
+
 test("a field's documentation shows beside a name box's list and under a Fields menu row", async ({
   admin,
   leader,
