@@ -890,7 +890,7 @@ fn side(rng: &mut Rng) -> (Value, Vec<Value>) {
 fn total(counts: &[Value]) -> Option<Value> {
     let counts: Vec<f64> = (counts.iter())
         // A count may be written as text, and the destination reads text as a count.
-        .map(|c| (c.as_f64().or_else(|| c.as_str()?.parse().ok())).filter(|c| *c >= 0.0))
+        .map(|c| (c.as_f64().or_else(|| c.as_str()?.parse().ok())).filter(|c| *c >= 0.0 && c.is_finite()))
         .collect::<Option<_>>()?;
     if counts.iter().all(|c| c.fract() == 0.0 && *c <= 9_007_199_254_740_992.0) {
         return Some(json!(counts.iter().map(|c| *c as u64).sum::<u64>()));
