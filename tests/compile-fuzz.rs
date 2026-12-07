@@ -290,9 +290,8 @@ enum S {
     While(usize, i64, Vec<S>),
     /// `break` or `continue`.
     Leave(&'static str),
-    /// `switch (e) { case v: body break; ... default: body }`: each case with whether it ends in `break`, so one that
-    /// does not falls through.
-    Switch(E, Vec<(E, Vec<S>, bool)>, Option<Vec<S>>),
+    /// `switch (e) { case v: body break; ... default: body }`.
+    Switch(E, Vec<(E, Vec<S>)>, Option<Vec<S>>),
     /// `function f(params): ret { body value }`, with whether the return type is written.
     Function(usize, Vec<usize>, Vec<S>, E, bool),
     /// `let f = (params) => value`.
@@ -498,8 +497,6 @@ struct Gen {
     catches: Vec<usize>,
     /// A name no expression here reads.
     hidden: Option<String>,
-    /// Whether a local here takes a name of its own, never a field's.
-    unshadowed: bool,
     /// The fields a function or an arrow reads, which it reads where it is called: none is deleted, moved or
     /// retyped.
     pinned: BTreeSet<usize>,
@@ -517,7 +514,6 @@ impl Gen {
             switching: false,
             catches: Vec::new(),
             hidden: None,
-            unshadowed: false,
             pinned: BTreeSet::new(),
         };
         for (name, ty) in declared() {
@@ -542,7 +538,7 @@ impl Gen {
         // A local sometimes takes a field's name and shadows it from here to the end of its block, unless its block
         // has one of that name.
         let name = match self.rng.below(4) {
-            0 if !self.unshadowed => {
+            0 => {
                 let f = *self.rng.pick(&self.fields);
                 let name = &self.bindings[f].name;
                 let mine = self.scopes.last().expect("a local is bound in a block");
@@ -1099,13 +1095,7 @@ impl Gen {
                     .map(|_| {
                         let v = values.remove(self.rng.below(values.len()));
                         let k = self.rng.below(3);
-                        // A case that falls through runs the next one's body in its own block, so its locals reach
-                        // there: it shadows no name the next one reads.
-                        let brk = !self.rng.chance(3);
-                        let outer = std::mem::replace(&mut self.unshadowed, !brk);
-                        let body = self.block(depth + 1, k);
-                        self.unshadowed = outer;
-                        (E::Lit(v.to_string()), body, brk)
+                        (E::Lit(v.to_string()), self.block(depth + 1, k))
                     })
                     .collect();
                 let default = self.rng.chance(2).then(|| {
@@ -1854,12 +1844,10 @@ impl Writer<'_> {
             S::Leave(how) => out.push_str(&format!("{how}; ")),
             S::Switch(on, cases, default) => {
                 out.push_str(&format!("switch ({}) {{ ", self.expr(on)));
-                for (v, body, brk) in cases {
+                for (v, body) in cases {
                     out.push_str(&format!("case {}: ", self.expr(v)));
                     body.iter().for_each(|s| self.stmt(s, out));
-                    if *brk {
-                        out.push_str("break; ");
-                    }
+                    out.push_str("break; ");
                 }
                 if let Some(body) = default {
                     out.push_str("default: ");
@@ -2238,7 +2226,7 @@ fn each<'a>(stmts: &'a [S], f: &mut dyn FnMut(Node<'a>)) {
             S::Leave(_) | S::Throw(_) => {}
             S::Switch(on, cases, default) => {
                 expr(on, f);
-                for (v, body, _) in cases {
+                for (v, body) in cases {
                     expr(v, f);
                     each(body, f);
                 }
@@ -2339,7 +2327,6 @@ const CONSTRUCTS: &[&str] = &[
     "break",
     "continue",
     "switch",
-    "fallthrough",
     "default",
     "function",
     "typed function",
@@ -2405,10 +2392,7 @@ fn covers(p: &Program) -> BTreeSet<String> {
                 Node::S(S::For(..)) => "for".into(),
                 Node::S(S::While(..)) => "while".into(),
                 Node::S(S::Leave(how)) => how.to_string(),
-                Node::S(S::Switch(_, cases, default)) => {
-                    if cases.iter().any(|(_, _, brk)| !brk) {
-                        out.insert("fallthrough".into());
-                    }
+                Node::S(S::Switch(_, _, default)) => {
                     if default.is_some() {
                         out.insert("default".into());
                     }
@@ -2588,7 +2572,7 @@ fn visit(block: &mut Vec<S>, f: &mut dyn FnMut(&mut Vec<S>, usize) -> bool) -> b
             S::If(_, then, else_) => visit(then, f) || visit(else_, f),
             S::For(_, _, body) | S::While(_, _, body) => visit(body, f),
             S::Switch(_, cases, default) => {
-                cases.iter_mut().any(|(_, body, _)| visit(body, f)) || default.as_mut().is_some_and(|b| visit(b, f))
+                cases.iter_mut().any(|(_, body)| visit(body, f)) || default.as_mut().is_some_and(|b| visit(b, f))
             }
             S::Try(body, catch, finally) => {
                 visit(body, f)

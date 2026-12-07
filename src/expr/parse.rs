@@ -145,35 +145,30 @@ pub(crate) struct Shape {
     pub(crate) ternary_colons: Vec<u32>,
     /// Each `switch` label's `case` or `default`.
     pub(crate) case_labels: Vec<u32>,
-    /// The label of each case with statements of its own that runs on into the next case: no `break`, `return`,
-    /// `throw`, `continue` or `drop()` ends it.
-    pub(crate) fall_throughs: Vec<Span>,
     /// What ends a block before statements that therefore never run: `drop()`, `return`, `throw`, `break` or
     /// `continue`.
     pub(crate) unreachable: Vec<&'static str>,
 }
 
 impl Shape {
-    fn mark(&self) -> [usize; 7] {
+    fn mark(&self) -> [usize; 6] {
         [
             self.blocks.len(),
             self.statements.len(),
             self.types.len(),
             self.ternary_colons.len(),
             self.case_labels.len(),
-            self.fall_throughs.len(),
             self.unreachable.len(),
         ]
     }
 
     /// Forgets what a parse that was rolled back recorded.
-    fn truncate(&mut self, [b, s, t, c, l, f, u]: [usize; 7]) {
+    fn truncate(&mut self, [b, s, t, c, l, u]: [usize; 6]) {
         self.blocks.truncate(b);
         self.statements.truncate(s);
         self.types.truncate(t);
         self.ternary_colons.truncate(c);
         self.case_labels.truncate(l);
-        self.fall_throughs.truncate(f);
         self.unreachable.truncate(u);
     }
 
@@ -207,11 +202,27 @@ pub(crate) fn too_deep_message() -> String {
     format!("code nests more than {MAX_DEPTH} levels deep: flatten it")
 }
 
-/// A `switch` case as read: its labels, `None` for `default`, its statements, and whether they end in `break`.
+/// A `switch` case as read: its labels, which are `None` for `default`, and its statements.
 struct Case {
     labels: Option<Vec<Expr>>,
     body: Vec<Stmt>,
-    breaks: bool,
+}
+
+/// `subject == label` for any of `labels`, as a balanced tree of `||`s, so a case nests only as deep as the log of
+/// its number of labels.
+fn any_of(subject: &Expr, labels: &[Expr]) -> Expr {
+    match labels {
+        [label] => Expr::binary(subject.span, BinOp::Eq, subject.clone(), label.clone()),
+        _ => {
+            let (left, right) = labels.split_at(labels.len() / 2);
+            Expr::binary(subject.span, BinOp::Or, any_of(subject, left), any_of(subject, right))
+        }
+    }
+}
+
+/// The error for a case that runs on into the next.
+fn runs_on_message(label: &str) -> String {
+    format!("{label} runs on into the next case: end it with `break`, `return`, `throw`, `continue` or `drop()`")
 }
 
 struct Parser<'s> {
@@ -997,12 +1008,9 @@ impl<'s> Parser<'s> {
     }
 
     /// `switch (e) { case v: ... default: ... }`, read as TypeScript reads it and desugared to an `if`/`else if`/`else`
-    /// chain. The cases that fall into one another up to a `break` are a run, and each run is one link of the chain, so
-    /// the chain is as deep as there are runs. The labels are tested first, in order, each only on rows no label before
-    /// it took, and the number of the case a row takes goes into a temporary. A run's link takes the rows whose case is
-    /// in it, and each of its statements runs on the rows whose case is at or before its own. Each statement is
-    /// written once. `default`, at most one and last, takes the rows no label took. The `break`s are spent here: one
-    /// left in the output would end an enclosing loop.
+    /// chain: a link for each case, in order, testing its labels, and, last, `default`'s statements as the final
+    /// `else`. No case runs on into the next (`switch_cases`). The `break`s are removed here: one left in the output
+    /// would end an enclosing loop.
     fn switch_stmt(&mut self, out: &mut Vec<Stmt>) -> Result<(), ParseError> {
         self.advance(); // `switch`
         self.expect_punct(Punct::LParen, "`(` after `switch`")?;
@@ -1021,79 +1029,32 @@ impl<'s> Parser<'s> {
         let open = self.expect_punct(Punct::LBrace, "`{` to open the `switch` body")?;
         let cases = self.switch_cases()?;
         self.shape.blocks.push((open.start, self.last_span().start));
-        // Labels still waiting at the end fall through to nothing, as a row no case takes does.
-        if cases.is_empty() {
-            return Ok(());
-        }
 
-        self.temps += 1;
-        let taken = format!("#case{}", self.temps);
-        let span = subject.span;
-        let number = |n: i64| Expr::new(span, ExprKind::Literal(Value::I64(n)));
-        let binary = |op, lhs, rhs| Expr::binary(span, op, lhs, rhs);
-        let taken_is = |op, n| binary(op, Expr::new(span, ExprKind::Field(taken.clone())), number(n));
-        let when = |cond, then| Stmt::If {
-            cond,
-            then,
-            else_: Vec::new(),
-        };
-
-        if cases.iter().any(|case| case.labels.is_some()) {
-            out.push(Stmt::local(taken.clone(), number(0)));
-            let mut first = true;
-            for (n, case) in (1..).zip(&cases) {
-                let take = vec![Stmt::write(taken.clone(), number(n))];
-                let Some(labels) = &case.labels else {
-                    out.push(when(taken_is(BinOp::Eq, 0), take));
-                    continue;
-                };
-                for label in labels {
-                    let test = when(binary(BinOp::Eq, subject.clone(), label.clone()), take.clone());
-                    out.push(if first {
-                        test
-                    } else {
-                        when(taken_is(BinOp::Eq, 0), vec![test])
-                    });
-                    first = false;
-                }
-            }
-        }
-
-        let mut links: Vec<(Option<Expr>, Vec<Stmt>)> = Vec::new();
-        let mut from = 1;
-        let mut run: Vec<Stmt> = Vec::new();
-        let mut cases = cases.into_iter().peekable();
-        for n in 1.. {
-            let Some(case) = cases.next() else { break };
-            if case.breaks || cases.peek().is_none() {
-                run.extend(case.body);
-                let cond = case.labels.as_ref().map(|_| match n == from {
-                    true => taken_is(BinOp::Eq, n),
-                    false => binary(BinOp::And, taken_is(BinOp::Ge, from), taken_is(BinOp::Le, n)),
-                });
-                links.push((cond, std::mem::take(&mut run)));
-                from = n + 1;
-            } else if !case.body.is_empty() {
-                run.push(when(taken_is(BinOp::Le, n), case.body));
+        let mut default = Vec::new();
+        let mut links = Vec::new();
+        for case in cases {
+            match case.labels {
+                Some(labels) => links.push((any_of(&subject, &labels), case.body)),
+                None => default = case.body,
             }
         }
         out.extend(
             links
                 .into_iter()
                 .rev()
-                .fold(Vec::new(), |else_, (cond, then)| match cond {
-                    Some(cond) => vec![Stmt::If { cond, then, else_ }],
-                    None => then,
-                }),
+                .fold(default, |else_, (cond, then)| vec![Stmt::If { cond, then, else_ }]),
         );
         Ok(())
     }
 
-    /// The cases of a `switch`, its `{` read, up to and with its `}`. Each run of cases reads one level deeper than the
-    /// run before, as its link of the chain will stand.
+    /// The cases of a `switch`, its `{` read, up to and with its `}`. A case with statements ends in `break`, or in a
+    /// statement that leaves the case (`return`, `throw`, `continue`, `drop()`), unless it is the last. Each case reads
+    /// one level deeper than the case before, as its link of the chain will stand.
     fn switch_cases(&mut self) -> Result<Vec<Case>, ParseError> {
+        // The labels' depth is counted from zero, so `reached` holds only theirs while they are read.
+        let outer = std::mem::take(&mut self.reached);
         let mut cases: Vec<Case> = Vec::new();
-        // The first run's link and the guard inside it.
+        // The first link's statements stand one level down.
         let mut levels = 1;
         // Labels with no statements of their own, waiting for the case they share.
         let mut pending: Vec<Expr> = Vec::new();
@@ -1106,16 +1067,26 @@ impl<'s> Parser<'s> {
             }
             let label_span = self.peek_span();
             self.shape.case_labels.push(label_span.start);
-            self.shape.fall_throughs.extend(running_on.take());
             if seen_default {
                 return Err(ParseError {
                     span: label_span,
                     message: "`default` must be the last case of a `switch`".into(),
                 });
             }
+            if let Some(span) = running_on.take() {
+                return Err(ParseError {
+                    span,
+                    message: runs_on_message(span.slice(self.src).trim()),
+                });
+            }
             let label = if self.at_case_label() {
                 self.advance(); // `case`
-                Some(self.deeper_by(2, |p| p.expr_bp(0))?)
+                if pending.is_empty() {
+                    self.reached = Depth::default();
+                }
+                // A label stands one level under its link's test; the `||`s above it are counted once all the case's
+                // labels are read.
+                Some(self.deeper_by(levels + 1, |p| p.expr_bp(0))?)
             } else if self.at_default_label() {
                 self.advance(); // `default`
                 seen_default = true;
@@ -1126,6 +1097,7 @@ impl<'s> Parser<'s> {
                     self.describe()
                 )));
             };
+            let labels_reached = self.reached;
             let colon = self.expect_punct(Punct::Colon, "`:` after the case label")?;
             // A label ends like a statement does, without a `;`.
             self.shape.statements.push((colon.end, false));
@@ -1133,32 +1105,28 @@ impl<'s> Parser<'s> {
             if !body.is_empty() && !breaks && !ends_the_row(&body) {
                 running_on = Some(Span::new(label_span.start as usize, colon.start as usize));
             }
-            match label {
-                // `default` takes every row no case before it took, a waiting label's among them.
-                None => {
-                    pending.clear();
-                    cases.push(Case {
-                        labels: None,
-                        body,
-                        breaks,
-                    });
-                }
-                Some(label) if body.is_empty() && !breaks => pending.push(label),
-                Some(label) => {
-                    pending.push(label);
-                    cases.push(Case {
-                        labels: Some(std::mem::take(&mut pending)),
-                        body,
-                        breaks,
-                    });
-                }
+            let Some(label) = label else {
+                // `default` takes every row no case before it took, including those of a label waiting for it.
+                pending.clear();
+                cases.push(Case { labels: None, body });
+                continue;
+            };
+            pending.push(label);
+            if body.is_empty() && !breaks {
+                continue;
             }
-            // The link's test stands two levels below the link for a run of several cases
-            // (`#case >= from && #case <= n`) and one level for a run of one (`#case == n`); the check counts the
-            // greater.
-            self.fits(levels + 2)?;
-            levels += u32::from(breaks);
+            // The labels stand under a balanced tree of `||`s (`any_of`).
+            let ors = pending.len().next_power_of_two().trailing_zeros();
+            labels_reached
+                .deeper(ors)
+                .ok_or_else(|| self.error(too_deep_message()))?;
+            cases.push(Case {
+                labels: Some(std::mem::take(&mut pending)),
+                body,
+            });
+            levels += 1;
         }
+        self.reached = self.reached.max(outer);
         Ok(cases)
     }
 
@@ -2587,35 +2555,23 @@ mod tests {
         );
     }
 
-    /// A `switch` is an `if` chain, one link for each run of cases up to a `break`. The labels are tested first, each
-    /// on the rows no label before it took; labels with no statements share the next case's. Each statement is written
-    /// once, and `default` is the final `else`. No `break` is left behind.
+    /// A `switch` is an `if` chain, one link for each case, testing its labels in order. Labels with no statements
+    /// share the next case's, and `default`, the last case, is the final `else`. No `break` is left behind.
     #[test]
-    fn a_switch_is_an_if_chain_with_fallthrough() {
+    fn a_switch_is_an_if_chain() {
         assert_eq!(
-            block(r#"switch (k) { case "a": x = 1; case "b": y = 2; break; default: z = 3; }"#),
-            "let #case1 = 0\nif (k == \"a\")\n  #case1 = 1\nif (#case1 == 0)\n  if (k == \"b\")\n    #case1 = 2\n\
-             if (#case1 == 0)\n  #case1 = 3\nif ((#case1 >= 1) && (#case1 <= 2))\n\
-             \x20 if (#case1 <= 1)\n    x = 1\n  y = 2\nelse\n  z = 3\n"
+            block(r#"switch (k) { case "a": x = 1; break; case "b": case "c": y = 2; break; default: z = 3; }"#),
+            "if (k == \"a\")\n  x = 1\nelse\n  if ((k == \"b\") || (k == \"c\"))\n    y = 2\n  else\n    z = 3\n"
         );
-        assert_eq!(
-            block(r#"switch (k) { case "a": case "b": x = 1; break; case "c": break; }"#),
-            "let #case1 = 0\nif (k == \"a\")\n  #case1 = 1\nif (#case1 == 0)\n  if (k == \"b\")\n    #case1 = 1\n\
-             if (#case1 == 0)\n  if (k == \"c\")\n    #case1 = 2\nif (#case1 == 1)\n  x = 1\nelse\n  if (#case1 == 2)\n"
-        );
-        // The last case falls through into `default`; a case with no `break` at the end runs to the end.
-        assert_eq!(
-            block(r#"switch (k) { case 1: x = 1; default: z = 3; }"#),
-            "let #case1 = 0\nif (k == 1)\n  #case1 = 1\nif (#case1 == 0)\n  #case1 = 2\n\
-             if (#case1 <= 1)\n  x = 1\nz = 3\n"
-        );
+        // A label stacked on `default` takes the rows `default` takes: every row no case before it took.
+        assert_eq!(block("switch (k) { case 1: default: z = 3; }"), "z = 3\n");
         assert_eq!(block("switch (k) { default: z = 3; break; }"), "z = 3\n");
         assert_eq!(block("switch (k) { }"), "");
         assert_eq!(block("switch (k) { case 1: }"), "");
         // A `break` in a loop inside a case is the loop's.
         assert_eq!(
             block("switch (k) { case 1: while (c) { c = false; break; } }"),
-            "let #case1 = 0\nif (k == 1)\n  #case1 = 1\nif (#case1 == 1)\n  while c\n    c = false\n    break\n"
+            "if (k == 1)\n  while c\n    c = false\n    break\n"
         );
         assert!(
             !format!(
@@ -2626,26 +2582,14 @@ mod tests {
         );
     }
 
-    /// A `switch`'s output grows in proportion to its text: many cases falling through, or many labels on one case,
-    /// are each written once and nest no deeper. Its runs nest, and are bounded as nesting is.
+    /// A `switch`'s output grows in proportion to its text: many labels on one case are each written once and nest
+    /// only as deep as the log of their number.
     #[test]
     fn a_switch_grows_with_its_text() {
         let n = 20_000;
-        let falling: String = (0..n).map(|i| format!("case {i}: y = {i}; ")).collect();
         let shared = (0..n).map(|i| format!("case {i}: ")).collect::<String>() + "y = 1;";
-        for cases in [falling, shared] {
-            let lines = block(&format!("switch (k) {{ {cases} }}")).lines().count();
-            assert!(lines < 8 * n, "{lines} lines for {n} cases");
-        }
-        let runs = |n: usize| {
-            format!(
-                "switch (k) {{ {} }}",
-                (0..n).map(|i| format!("case {i}: y = 1; break; ")).collect::<String>()
-            )
-        };
-        assert!(parse_block(&runs(100)).is_ok());
-        let err = parse_block(&runs(MAX_DEPTH as usize)).expect_err("runs past the bound");
-        assert!(err.message.contains("nests more than"), "{:?}", err.message);
+        let lines = block(&format!("switch (k) {{ {shared} }}")).lines().count();
+        assert!(lines < 8 * n, "{lines} lines for {n} labels");
     }
 
     #[test]
@@ -2658,15 +2602,39 @@ mod tests {
             assert_eq!(block_err(src), BREAK_ENDS_A_CASE, "{src}");
         }
         assert_eq!(
-            block_err("switch (k) { default: x = 1; case 1: y = 2; }"),
+            block_err("switch (k) { default: x = 1; break; case 1: y = 2; }"),
             "`default` must be the last case of a `switch`"
         );
         assert_eq!(
-            block_err("switch (k) { default: x = 1; default: y = 2; }"),
+            block_err("switch (k) { default: x = 1; break; default: y = 2; }"),
             "`default` must be the last case of a `switch`"
         );
         assert!(block_err("switch (k) { x = 1; }").contains("expected `case` or `default`"));
         assert!(block_err("switch (k) { case 1: x = 1;").contains("unterminated"));
+    }
+
+    /// A case with statements of its own ends in `break` or in a statement after which no row runs, unless it is the
+    /// last. Labels with no statements share the next case's.
+    #[test]
+    fn a_case_running_on_is_an_error() {
+        let switch = |cases: &str| format!("switch (c) {{ {cases} }}");
+        for cases in [
+            r#"case "a": x = 1; case "b": x = 2; break; default: x = 3;"#,
+            // A branch that drops does not end the case while the other runs on.
+            r#"case "a": if (c == "z") { drop(); } default: x = 3;"#,
+            r#"case "a": x = 1; default: x = 3;"#,
+        ] {
+            let label = cases.split(':').next().unwrap();
+            assert_eq!(block_err(&switch(cases)), runs_on_message(label), "{cases}");
+        }
+        for cases in [
+            r#"case "a": case "b": x = 2; break; default: x = 3;"#,
+            r#"case "a": x = 1; break; default: x = 3;"#,
+            r#"case "a": drop(); default: x = 3;"#,
+            r#"case "a": if (c == "z") { drop(); } else { drop(); } default: x = 3;"#,
+        ] {
+            assert!(parse_block(&switch(cases)).is_ok(), "{cases}");
+        }
     }
 
     #[test]
@@ -2939,24 +2907,22 @@ mod tests {
         }
     }
 
-    /// Each run of cases up to a `break` is one link of the chain, and its test stands up to two levels below it, so a
-    /// long switch is refused as a long `else if` chain is, empty cases among them.
+    /// Each case is one link of the chain and its labels stand under it, so a long switch is refused as a long
+    /// `else if` chain is, empty cases among them, and a label's depth counts from its link.
     #[test]
-    fn a_switch_is_bounded_by_its_runs() {
+    fn a_switch_is_bounded_by_its_cases() {
         let cases = |n: usize| {
             format!(
                 "switch (k) {{ {} }}",
                 (0..n).map(|i| format!("case {i}: break; ")).collect::<String>()
             )
         };
-        assert!(parse_block(&cases(125)).is_ok());
-        let deep_label = cases(120).replace(" }", &format!("case {}1: break; }}", "- ".repeat(6)));
-        assert!(
-            parse_block(&deep_label).is_ok(),
-            "a label's depth does not grow with the runs before it"
-        );
-        let err = parse_block(&cases(126)).expect_err("a switch past the bound");
+        assert!(parse_block(&cases(100)).is_ok());
+        let err = parse_block(&cases(MAX_DEPTH as usize)).expect_err("a switch past the bound");
         assert!(err.message.contains("nests more than"), "{:?}", err.message);
+        let deep_label = |before: usize| cases(before).replace(" }", &format!("case {}1: break; }}", "- ".repeat(20)));
+        assert!(parse_block(&deep_label(0)).is_ok());
+        assert!(parse_block(&deep_label(110)).is_err());
     }
 
     #[test]
