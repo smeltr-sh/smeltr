@@ -1408,36 +1408,10 @@ fn column(rng: &mut Rng, pool: &mut BufferPool, t: &DataType, rows: usize) -> Op
     Some(column)
 }
 
-/// `s` with `URLEncoder`'s escapes undone.
-fn url_decode(s: &str) -> Option<String> {
-    let mut out = Vec::with_capacity(s.len());
-    let mut bytes = s.bytes();
-    while let Some(b) = bytes.next() {
-        match b {
-            b'+' => out.push(b' '),
-            b'%' => {
-                let hex = [bytes.next()?, bytes.next()?];
-                out.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
-            }
-            b => out.push(b),
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
-/// A URI path's escapes undone.
-fn uri_decode(s: &str) -> Option<String> {
-    let mut out = Vec::with_capacity(s.len());
-    let mut bytes = s.bytes();
-    while let Some(b) = bytes.next() {
-        if b == b'%' {
-            let hex = [bytes.next()?, bytes.next()?];
-            out.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
-        } else {
-            out.push(b);
-        }
-    }
-    String::from_utf8(out).ok()
+/// Returns `s` with its percent escapes undone, and each `+` read as a space when `plus` is true, as `URLEncoder`
+/// writes `+`. `None` when an escape is bad or the bytes are not UTF-8.
+fn decoded(s: &str, plus: bool) -> Option<String> {
+    String::from_utf8(crate::ops::webops::percent_decode(s.as_bytes(), plus, false)?).ok()
 }
 
 /// The table's state as its actions replay.
@@ -1976,9 +1950,9 @@ impl Run {
                 let value = match value {
                     NULL_PARTITION if text == NULL_PARTITION => text.clone(),
                     NULL_PARTITION => String::new(),
-                    value => url_decode(value).unwrap_or_default(),
+                    value => decoded(value, true).unwrap_or_default(),
                 };
-                if url_decode(name).as_deref() != Some(column.name.as_str()) || value != *text {
+                if decoded(name, true).as_deref() != Some(column.name.as_str()) || value != *text {
                     return Err(format!("the directory {segment} is not {}={text:?}", column.name));
                 }
             }
@@ -2728,7 +2702,7 @@ impl Run {
                         *added.entry(key.clone()).or_default() += 1;
                         if let Some(expected) = self.ours.get(&key) {
                             let add: Value = serde_json::from_str(json.get()).unwrap();
-                            if uri_decode(&key).as_deref() != Some(expected.relative.as_str()) {
+                            if decoded(&key, false).as_deref() != Some(expected.relative.as_str()) {
                                 return Err(format!("commit {version} adds {key}, not {}", expected.relative));
                             }
                             if add["partitionValues"] != expected.partition_values {
