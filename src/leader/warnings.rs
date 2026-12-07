@@ -2563,14 +2563,17 @@ pub(crate) fn derive(
     out.extend(declared_fields_drifted(series_store, now_ms));
     out.extend(streams_unrouted(series_store, now_ms, deployed));
     fold_logged_details(&mut out, &logged);
-    out.sort_by(|a, b| {
-        (a.condition, a.group.as_deref().unwrap_or(""), a.subject_id.as_str()).cmp(&(
-            b.condition,
-            b.group.as_deref().unwrap_or(""),
-            b.subject_id.as_str(),
-        ))
-    });
     out
+}
+
+/// Returns the key that places `warning` in the catalog: its condition in the catalog's order, then its group, then its
+/// subject. A warning with no group sorts first.
+pub(crate) fn order(warning: &Warning) -> (Condition, &str, &str) {
+    (
+        warning.condition,
+        warning.group.as_deref().unwrap_or(""),
+        warning.subject_id.as_str(),
+    )
 }
 
 /// The fleet held behind `main`'s head by a rollback. Raised for as long as the hold lasts, because a fleet that does
@@ -5451,26 +5454,6 @@ mod tests {
             &deployed(),
         );
         assert!(warnings.is_empty(), "revocation is deliberate, not a failure");
-    }
-
-    /// The fleet's warnings come in one order whatever raised them: the catalog's order of conditions, then group,
-    /// then subject.
-    #[test]
-    fn the_fleets_warnings_come_in_catalog_order_then_group_then_subject() {
-        let mut other = thread_health("w3", "reader-0", 0, vec![]);
-        other.smeltr_version = "2026.1.1+main.0000000".to_string();
-        let creds = [
-            credential("w2", false),
-            credential("w1", false),
-            credential("w3", false),
-        ];
-        let warnings = derive(&[other], &creds, &HashMap::new(), NOW, INTERVAL, None, &deployed());
-        let keys: Vec<_> = (warnings.iter())
-            .map(|w| (w.condition, w.group.as_deref().unwrap_or(""), w.subject_id.as_str()))
-            .collect();
-        let conditions: HashSet<_> = keys.iter().map(|k| k.0).collect();
-        assert!(conditions.len() >= 2, "{keys:?}");
-        assert!(keys.is_sorted(), "{keys:?}");
     }
 
     #[test]

@@ -1269,6 +1269,7 @@ async fn catalog(state: &AppState) -> Result<Vec<warnings::Warning>, StoreError>
             "the current issues were worked out"
         );
     }
+    out.sort_by(|a, b| warnings::order(a).cmp(&warnings::order(b)));
     let issues = warnings::issue_facts(&out, &active_facts);
     active_facts.extend(issues);
     warnings::date_by_clock(&mut out, &state.registry.observe_facts(&active_facts, now_ms));
@@ -5232,6 +5233,26 @@ mod warnings_endpoint_tests {
             )
             .unwrap();
         assert!(warnings_snapshot(&state).await.unwrap().is_empty());
+    }
+
+    /// The catalog's warnings come in one order whatever raised them: the catalog's order of conditions, then group,
+    /// then subject.
+    #[tokio::test]
+    async fn the_catalogs_warnings_come_in_catalog_order_then_group_then_subject() {
+        let state = state("catalog-order");
+        for worker in ["w2", "w1", "w3"] {
+            run_store(state.store.clone(), move |s| {
+                s.store_worker_credential(worker, &format!("hash-{worker}"))
+            })
+            .await
+            .unwrap();
+        }
+        heard_from(&state, "w3", "undeployed");
+        let warnings = catalog(&state).await.unwrap();
+        let keys: Vec<_> = warnings.iter().map(warnings::order).collect();
+        let conditions: std::collections::HashSet<_> = keys.iter().map(|k| k.0).collect();
+        assert!(conditions.len() >= 2, "{keys:?}");
+        assert!(keys.is_sorted(), "{keys:?}");
     }
 
     /// The endpoint reads the worker roster from `Store`, not only the registry -- the one entry `health_snapshot`
