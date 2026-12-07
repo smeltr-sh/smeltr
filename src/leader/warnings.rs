@@ -1007,30 +1007,35 @@ fn sender_of(subject: &str) -> Option<(String, String, Sender)> {
 /// gives the same cause, the lexicographically first `(worker, thread)` gives the reason: an arbitrary but
 /// deterministic tie-break, since the registry gives no other order to prefer.
 fn blocked_sources(snapshot: &[ThreadHealth], stale_after: i64) -> HashMap<(String, String, BlockCause), String> {
-    let mut threads: Vec<&ThreadHealth> = snapshot.iter().filter(|t| is_current(t, stale_after)).collect();
-    threads.sort_by(|a, b| (&a.worker_id, &a.report.thread_id).cmp(&(&b.worker_id, &b.report.thread_id)));
-
     let mut out = HashMap::new();
-    for t in threads {
-        for m in &t.report.metrics {
-            if m.metric != SOURCE_BLOCKED_REASON {
-                continue;
-            }
-            let Some(source_id) = label(&m.labels, "source") else {
-                continue;
-            };
-            let MetricValueDto::Text(reason) = &m.value else {
-                continue;
-            };
-            // A reader that names no cause, or one this build does not know, is blocked as it always was reported.
-            let cause = label(&m.labels, "cause")
-                .and_then(BlockCause::named)
-                .unwrap_or(BlockCause::Held);
-            out.entry((t.report.group_id.clone(), source_id.to_string(), cause))
-                .or_insert_with(|| reason.clone());
-        }
+    for (group, source_id, m, reason) in source_texts(snapshot, stale_after, SOURCE_BLOCKED_REASON) {
+        // A reader that names no cause, or one this build does not know, is blocked as it always was reported.
+        let cause = label(&m.labels, "cause")
+            .and_then(BlockCause::named)
+            .unwrap_or(BlockCause::Held);
+        out.entry((group.to_string(), source_id.to_string(), cause))
+            .or_insert_with(|| reason.clone());
     }
     out
+}
+
+/// Each current thread's text fact `metric` about a source: its group, the source id, the sample and its text, in
+/// `(worker, thread)` order, so the first of several is an arbitrary but deterministic pick.
+fn source_texts<'a>(
+    snapshot: &'a [ThreadHealth],
+    stale_after: i64,
+    metric: &'a str,
+) -> impl Iterator<Item = (&'a str, &'a str, &'a crate::heartbeat::MetricSampleDto, &'a String)> {
+    let mut threads: Vec<&ThreadHealth> = snapshot.iter().filter(|t| is_current(t, stale_after)).collect();
+    threads.sort_by(|a, b| (&a.worker_id, &a.report.thread_id).cmp(&(&b.worker_id, &b.report.thread_id)));
+    threads.into_iter().flat_map(move |t| {
+        t.report.metrics.iter().filter_map(move |m| match &m.value {
+            MetricValueDto::Text(text) if m.metric == metric => {
+                Some((t.report.group_id.as_str(), label(&m.labels, "source")?, m, text))
+            }
+            _ => None,
+        })
+    })
 }
 
 /// The workers of `expected`, in `group`, holding rows a capture of `source` or at `destination` is shown before any
@@ -1074,24 +1079,10 @@ pub fn holding_for_capture(
 /// and the tie-break: this is a present-or-absent fact, not a history, so a source that has recovered since simply
 /// stops reporting it.
 fn failing_sources(snapshot: &[ThreadHealth], stale_after: i64) -> HashMap<(String, String), String> {
-    let mut threads: Vec<&ThreadHealth> = snapshot.iter().filter(|t| is_current(t, stale_after)).collect();
-    threads.sort_by(|a, b| (&a.worker_id, &a.report.thread_id).cmp(&(&b.worker_id, &b.report.thread_id)));
-
     let mut out = HashMap::new();
-    for t in threads {
-        for m in &t.report.metrics {
-            if m.metric != SOURCE_CONNECTION_ERROR {
-                continue;
-            }
-            let Some(source_id) = label(&m.labels, "source") else {
-                continue;
-            };
-            let MetricValueDto::Text(reason) = &m.value else {
-                continue;
-            };
-            out.entry((t.report.group_id.clone(), source_id.to_string()))
-                .or_insert_with(|| reason.clone());
-        }
+    for (group, source_id, _, reason) in source_texts(snapshot, stale_after, SOURCE_CONNECTION_ERROR) {
+        out.entry((group.to_string(), source_id.to_string()))
+            .or_insert_with(|| reason.clone());
     }
     out
 }
@@ -1149,13 +1140,9 @@ fn refusing_destinations(
 
     for t in snapshot {
         for m in &t.report.metrics {
-            if m.metric != DESTINATION_LAST_REFUSAL {
-                continue;
-            }
-            let (Some(dest_id), Some(at)) = (label(&m.labels, "destination"), label(&m.labels, "at_millis")) else {
+            let (Some(dest_id), Some(at_millis)) = (label(&m.labels, "destination"), refused_at(m)) else {
                 continue;
             };
-            let Ok(at_millis) = at.parse::<i64>() else { continue };
             if now_ms - at_millis > stale_after {
                 continue;
             }
@@ -1177,54 +1164,28 @@ fn refusing_destinations(
     freshest.into_iter().map(|(key, (_, message))| (key, message)).collect()
 }
 
-/// Every worker in `group` with a thread currently reporting `metric` labeled `label_key` == `value` -- the
-/// workers a fact is true for right now. The numerator [`spread_clause`] reads.
-fn workers_reporting(
-    snapshot: &[ThreadHealth],
-    group: &str,
-    metric: &str,
-    label_key: &str,
-    value: &str,
-    stale_after: i64,
-) -> HashSet<String> {
-    snapshot
-        .iter()
-        .filter(|t| t.report.group_id == group && is_current(t, stale_after))
-        .filter(|t| {
-            t.report
-                .metrics
-                .iter()
-                .any(|m| m.metric == metric && label(&m.labels, label_key) == Some(value))
-        })
-        .map(|t| t.worker_id.clone())
-        .collect()
+/// When the refusal `m` reports happened, if it is one.
+fn refused_at(m: &crate::heartbeat::MetricSampleDto) -> Option<i64> {
+    (m.metric == DESTINATION_LAST_REFUSAL).then(|| label(&m.labels, "at_millis")?.parse().ok())?
 }
 
-/// Every worker in `group` with a thread reporting *any* metric labeled `label_key` == `value` -- what the object
-/// is running on, whether or not a fact about it currently holds. A worker a fact is true for is always included
-/// here too, since the fact's own metric carries the same label; this is the denominator [`spread_clause`] reads
-/// against. Approximate in one direction only: a reader or egress thread reports many metrics under ordinary
-/// operation (E4's own connectivity check among them), so a worker genuinely running the object and reporting
-/// nothing about it at all in one heartbeat window is not expected. A row with no thread kind runs nothing: it holds
-/// registry samples under a thread id that no thread runs (see `unreachable_destinations`).
-fn workers_running(
+/// How many workers in `group` have a current thread with a sample `shows` holds for. Asked of every sample about
+/// an object, it is how many workers run it, the denominator [`spread_clause`] reads; asked of a fact's own samples,
+/// how many it is true for. A row with no thread kind runs nothing: it holds registry samples under a thread id that
+/// no thread runs (see `unreachable_destinations`).
+fn workers_showing(
     snapshot: &[ThreadHealth],
     group: &str,
-    label_key: &str,
-    value: &str,
     stale_after: i64,
-) -> HashSet<String> {
+    shows: impl Fn(&crate::heartbeat::MetricSampleDto) -> bool,
+) -> usize {
     snapshot
         .iter()
         .filter(|t| t.report.group_id == group && is_current(t, stale_after) && t.report.kind.is_some())
-        .filter(|t| {
-            t.report
-                .metrics
-                .iter()
-                .any(|m| label(&m.labels, label_key) == Some(value))
-        })
-        .map(|t| t.worker_id.clone())
-        .collect()
+        .filter(|t| t.report.metrics.iter().any(&shows))
+        .map(|t| t.worker_id.as_str())
+        .collect::<HashSet<_>>()
+        .len()
 }
 
 /// How widespread a source or destination fact is within its group (design brief, part C): every worker running the
@@ -1587,16 +1548,11 @@ fn source_errors(snapshot: &[ThreadHealth], stale_after: i64) -> Vec<Warning> {
     let mut out: Vec<Warning> = failing_sources(snapshot, stale_after)
         .into_iter()
         .map(|((group, source_id), reason)| {
-            let reporting = workers_reporting(
-                snapshot,
-                &group,
-                SOURCE_CONNECTION_ERROR,
-                "source",
-                &source_id,
-                stale_after,
-            )
-            .len();
-            let running = workers_running(snapshot, &group, "source", &source_id, stale_after).len();
+            let about = |m: &crate::heartbeat::MetricSampleDto| label(&m.labels, "source") == Some(source_id.as_str());
+            let reporting = workers_showing(snapshot, &group, stale_after, |m| {
+                m.metric == SOURCE_CONNECTION_ERROR && about(m)
+            });
+            let running = workers_showing(snapshot, &group, stale_after, about);
             Warning::new(
                 Condition::SourceUnreachable,
                 SubjectKind::Source,
@@ -1618,33 +1574,6 @@ fn source_errors(snapshot: &[ThreadHealth], stale_after: i64) -> Vec<Warning> {
     out
 }
 
-/// Every worker in `group` whose freshest refusal of `dest_id` is still within `stale_after` -- the same freshness
-/// test [`refusing_destinations`] applies, but per worker rather than fleet-wide: `DESTINATION_LAST_REFUSAL` is a
-/// ring of history and stays present long after a refusal has stopped being current, so counting its bare presence
-/// (as [`workers_reporting`] does for the present-or-absent facts) would count a worker that recovered days ago.
-fn workers_refusing(
-    snapshot: &[ThreadHealth],
-    group: &str,
-    dest_id: &str,
-    now_ms: i64,
-    stale_after: i64,
-) -> HashSet<String> {
-    snapshot
-        .iter()
-        .filter(|t| t.report.group_id == group)
-        .filter(|t| {
-            t.report.metrics.iter().any(|m| {
-                m.metric == DESTINATION_LAST_REFUSAL
-                    && label(&m.labels, "destination") == Some(dest_id)
-                    && label(&m.labels, "at_millis")
-                        .and_then(|s| s.parse::<i64>().ok())
-                        .is_some_and(|at| now_ms - at <= stale_after)
-            })
-        })
-        .map(|t| t.worker_id.clone())
-        .collect()
-}
-
 /// A destination whose most recent refusal is still fresh -- refusing now, not merely refused at some point in its
 /// kept history (`RefusalRing`).
 fn destination_refusing(snapshot: &[ThreadHealth], now_ms: i64, heartbeat_interval: Duration) -> Vec<Warning> {
@@ -1652,8 +1581,13 @@ fn destination_refusing(snapshot: &[ThreadHealth], now_ms: i64, heartbeat_interv
     let mut out: Vec<Warning> = refusing_destinations(snapshot, now_ms, heartbeat_interval)
         .into_iter()
         .map(|((group, dest_id), cluster_message)| {
-            let reporting = workers_refusing(snapshot, &group, &dest_id, now_ms, stale_after).len();
-            let running = workers_running(snapshot, &group, "destination", &dest_id, stale_after).len();
+            let about =
+                |m: &crate::heartbeat::MetricSampleDto| label(&m.labels, "destination") == Some(dest_id.as_str());
+            // A refusal stays in its ring after it stops, so only a fresh one counts, as in [`refusing_destinations`].
+            let reporting = workers_showing(snapshot, &group, stale_after, |m| {
+                about(m) && refused_at(m).is_some_and(|at| now_ms - at <= stale_after)
+            });
+            let running = workers_showing(snapshot, &group, stale_after, about);
             Warning::new(
                 Condition::DestinationRefusing,
                 SubjectKind::Destination,
@@ -1676,33 +1610,6 @@ fn destination_refusing(snapshot: &[ThreadHealth], now_ms: i64, heartbeat_interv
     out
 }
 
-/// Every worker in `group` whose freshest report of `dest_id`'s `DESTINATION_HEALTHY` gauge is 0 -- unlike
-/// [`workers_refusing`], this reads the gauge's value rather than a ring's freshness, since a healthy egress thread
-/// keeps reporting the same metric at 1.0 rather than falling silent. `stale_after` and the `Egress` check exclude
-/// a thread's row the same two ways [`unreachable_destinations`] does: a frozen row, or a leftover carried forward
-/// under a thread id nothing currently runs, is not this worker's current say.
-fn workers_destination_unhealthy(
-    snapshot: &[ThreadHealth],
-    group: &str,
-    dest_id: &str,
-    stale_after: i64,
-) -> HashSet<String> {
-    snapshot
-        .iter()
-        .filter(|t| {
-            t.report.group_id == group && is_current(t, stale_after) && t.report.kind == Some(ThreadKind::Egress)
-        })
-        .filter(|t| {
-            t.report.metrics.iter().any(|m| {
-                m.metric == DESTINATION_HEALTHY
-                    && label(&m.labels, "destination") == Some(dest_id)
-                    && matches!(m.value, MetricValueDto::Gauge(v) if v == 0.0)
-            })
-        })
-        .map(|t| t.worker_id.clone())
-        .collect()
-}
-
 /// A destination no worker running it can currently reach at all: distinct from [`destination_refusing`], which is
 /// the destination examining a record and rejecting it -- this is failing the connection before any record is sent,
 /// `egress`'s own mirror of `SourceUnreachable`. `Failed`, the same standing `DestinationRefusing` gets: a
@@ -1716,8 +1623,13 @@ fn destination_unreachable(snapshot: &[ThreadHealth], heartbeat_interval: Durati
     let mut out: Vec<Warning> = unreachable_destinations(snapshot, heartbeat_interval)
         .into_iter()
         .map(|(group, dest_id)| {
-            let reporting = workers_destination_unhealthy(snapshot, &group, &dest_id, stale_after).len();
-            let running = workers_running(snapshot, &group, "destination", &dest_id, stale_after).len();
+            let about =
+                |m: &crate::heartbeat::MetricSampleDto| label(&m.labels, "destination") == Some(dest_id.as_str());
+            let unhealthy = |m: &crate::heartbeat::MetricSampleDto| {
+                about(m) && m.metric == DESTINATION_HEALTHY && matches!(m.value, MetricValueDto::Gauge(v) if v == 0.0)
+            };
+            let reporting = workers_showing(snapshot, &group, stale_after, unhealthy);
+            let running = workers_showing(snapshot, &group, stale_after, about);
             Warning::new(
                 Condition::DestinationUnreachable,
                 SubjectKind::Destination,
@@ -3622,7 +3534,7 @@ mod tests {
     }
 
     /// Like [`thread_health`], but tagged as the egress thread it needs to be to count toward `DESTINATION_HEALTHY`
-    /// ([`unreachable_destinations`], [`workers_destination_unhealthy`] both require it).
+    /// ([`unreachable_destinations`] requires it).
     fn egress_thread_health(
         worker_id: &str,
         thread_id: &str,
@@ -6862,6 +6774,40 @@ mod tests {
             .find(|w| w.condition == Condition::DestinationRefusing)
             .unwrap();
         assert!(w.message.contains("all 2 workers"), "{}", w.message);
+    }
+
+    #[test]
+    fn a_worker_whose_refusal_is_no_longer_fresh_is_not_counted_as_refusing() {
+        let snapshot = vec![
+            thread_health("w1", "egress-2", 0, vec![refusal_metric("2", NOW - 100, "429")]),
+            thread_health("w2", "egress-2", 0, vec![refusal_metric("2", NOW - 600_000, "429")]),
+        ];
+        let warnings = derive(&snapshot, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed());
+        let w = of(&warnings, Condition::DestinationRefusing)[0];
+        assert!(w.message.contains("1 of 2 workers"), "{}", w.message);
+    }
+
+    #[test]
+    fn of_several_workers_blocked_the_first_by_worker_gives_the_reason() {
+        let snapshot = vec![
+            thread_health(
+                "w2",
+                "reader-7",
+                0,
+                vec![blocked_metric("7", "the second worker's reason")],
+            ),
+            thread_health(
+                "w1",
+                "reader-7",
+                0,
+                vec![blocked_metric("7", "the first worker's reason")],
+            ),
+        ];
+        let warnings = derive(&snapshot, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed());
+        assert_eq!(
+            of(&warnings, Condition::SourceBlocked)[0].message,
+            "the first worker's reason"
+        );
     }
 
     /// The constraint that keeps a capture out of the fleet's alarms. A cold capture opens a throwaway consumer
