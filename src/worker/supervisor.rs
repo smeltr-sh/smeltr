@@ -576,11 +576,6 @@ impl Supervisor {
     }
 
     /// Takes the authority the leader is serving now, for a worker running inside that leader's own process.
-    ///
-    /// Everything that means trusting a leader moves together: the client that verifies a heartbeat, the file git
-    /// verifies through, and the date the leader warns on. Nothing counts as taken until all of it is, so a write
-    /// that fails is tried again on the next beat rather than leaving git behind under an authority this worker
-    /// has already reported adopting.
     fn follow_replaced_authority(&self, dir: &Path) {
         // Asked as one answer. The disk moving while the socket has not followed describes a leader this worker
         // cannot reach, and adopting it would replace trust that works with trust that does not, over a change no
@@ -599,67 +594,39 @@ impl Supervisor {
                 return;
             }
         };
-        if self.trusting.lock().as_deref() == Some(materials.ca_pem.as_slice()) {
-            return;
-        }
-
-        let rebuilt = match HeartbeatClient::new(
-            &self.config.leader_url,
-            &self.token,
-            Some(&materials.ca_pem),
-            self.config.leader_trust_public,
-        ) {
-            Ok(rebuilt) => rebuilt,
-            Err(e) => {
-                tracing::warn!(
-                    name: "authority_unusable", target: "enrollment",
-                    error = %e,
-                    "the leader's authority changed and this worker cannot use what replaced it"
-                );
-                return;
-            }
-        };
-        // Git's copy first, because it is the half that cannot be held in memory. Taking the rest without it
-        // would leave this worker heartbeating under the new authority and fetching under the old one, which is
-        // the failure with nothing to show for it. Beside and renamed rather than in place, because `git fetch`
-        // reads this file from another thread and a truncating write is a window holding no usable authority.
-        // Nothing is kept here: what replaced the authority is already on disk, and a start reads it back.
-        if let Err(e) = write_git_roots(
-            &self.git_roots,
-            Some(&materials.ca_pem),
-            self.config.leader_trust_public,
-        ) {
-            tracing::warn!(
-                name: "authority_not_written", target: "enrollment",
-                error = %e,
-                path = %self.git_roots.display(),
-                "the leader replaced its authority and git's copy could not be written, so the old one is kept \
-                 until it can be"
+        // Nothing is kept: what replaced the authority is already on disk, and a start reads it back.
+        if self.adopt_authority(materials.ca_pem, None) {
+            tracing::info!(
+                name: "authority_replaced", target: "enrollment",
+                "the leader replaced its certificate authority, and this worker took the new one"
             );
-            return;
         }
-        // Together, so no beat reports one authority's expiry while sending under another's.
-        let mut expires_millis = self.authority_expires_millis.lock();
-        let mut trusting = self.trusting.lock();
-        let mut client = self.client.lock();
-        *expires_millis = expires(&materials.ca_pem);
-        *trusting = Some(materials.ca_pem);
-        *client = Arc::new(rebuilt);
-        tracing::info!(
-            name: "authority_replaced", target: "enrollment",
-            "the leader replaced its certificate authority, and this worker took the new one"
-        );
     }
 
     /// Takes `pem` as the authority this worker verifies its leader by, having been handed it on a beat.
     ///
-    /// The leader is rotating its own and this worker does not hold what it is rotating to. Everything that means
-    /// trusting a leader moves together, as in [`Self::follow_replaced_authority`], and one thing more: the copy a
-    /// restart reads back. Without it this worker verifies the new authority until it stops and the old one
-    /// afterward, against a leader that has by then signed under the new one.
+    /// The leader is rotating its own and this worker does not hold what it is rotating to. It is kept too: without
+    /// that copy this worker verifies the new authority until it stops and the old one afterward, against a leader
+    /// that has by then signed under the new one.
     fn take_authority(&self, pem: Vec<u8>) {
+        if self.adopt_authority(pem, Some(&pinned_path(&self.config.state_dir))) {
+            tracing::info!(
+                name: "authority_taken", target: "enrollment",
+                "this worker took the certificate authority its leader is rotating to"
+            );
+        }
+    }
+
+    /// Takes `pem` as the authority this worker verifies its leader by, first keeping it at `keep` where given.
+    /// Returns whether it took it: not when it already holds it, nor when a step fails, which is logged.
+    ///
+    /// Everything that means trusting a leader moves together: the client that verifies a heartbeat, the file git
+    /// verifies through, the date the leader warns on, and the kept copy. Nothing counts as taken until all of it
+    /// is, so a write that fails is tried again on the next beat rather than leaving git behind under an authority
+    /// this worker has already reported adopting.
+    fn adopt_authority(&self, pem: Vec<u8>, keep: Option<&Path>) -> bool {
         if self.trusting.lock().as_deref() == Some(pem.as_slice()) {
-            return;
+            return false;
         }
         let rebuilt = match HeartbeatClient::new(
             &self.config.leader_url,
@@ -672,16 +639,17 @@ impl Supervisor {
                 tracing::warn!(
                     name: "authority_unusable", target: "enrollment",
                     error = %e,
-                    "the leader is rotating its authority and this worker cannot use what it was handed"
+                    "the leader's authority is changing and this worker cannot use the new one"
                 );
-                return;
+                return false;
             }
         };
         // The kept copy first. It is the one a restart resolves from, and git's is rebuilt from it at every
         // start -- so a crash between the two loses git's copy and nothing else, while the other order leaves the
         // restart resolving the old authority and writing it back over the new one.
-        let kept = pinned_path(&self.config.state_dir);
-        if let Err(e) = crate::disk::write_whole(&kept, &pem, crate::disk::Readers::Owner) {
+        if let Some(kept) = keep
+            && let Err(e) = crate::disk::write_whole(kept, &pem, crate::disk::Readers::Owner)
+        {
             tracing::warn!(
                 name: "authority_not_kept", target: "enrollment",
                 error = %e,
@@ -689,31 +657,29 @@ impl Supervisor {
                 "the leader is rotating its authority and this worker could not keep the new one, so it is not \
                  taken"
             );
-            return;
+            return false;
         }
-        // Written beside and renamed over, never in place: the discovery thread runs `git fetch` against this
-        // same file, and a truncating write hands it an empty or half-written trust store that refuses a leader
-        // it should accept.
+        // Git's copy before the rest, because it is the half that cannot be held in memory. Taking the rest without
+        // it would leave this worker heartbeating under the new authority and fetching under the old one. Beside
+        // and renamed rather than in place, because `git fetch` reads this file from another thread and a
+        // truncating write is a window holding no usable authority.
         if let Err(e) = write_git_roots(&self.git_roots, Some(&pem), self.config.leader_trust_public) {
             tracing::warn!(
                 name: "authority_not_written", target: "enrollment",
                 error = %e,
                 path = %self.git_roots.display(),
-                "the leader is rotating its authority and git's copy could not be written. The next start writes \
-                 it from the copy this worker kept"
+                "git's copy of the leader's new authority could not be written, so the old one is kept until it can be"
             );
-            return;
+            return false;
         }
+        // Together, so no beat reports one authority's expiry while sending under another's.
         let mut expires_millis = self.authority_expires_millis.lock();
         let mut trusting = self.trusting.lock();
         let mut client = self.client.lock();
         *expires_millis = expires(&pem);
         *trusting = Some(pem);
         *client = Arc::new(rebuilt);
-        tracing::info!(
-            name: "authority_taken", target: "enrollment",
-            "this worker took the certificate authority its leader is rotating to"
-        );
+        true
     }
 
     // -- the heartbeat schedule ------------------------------------------------
@@ -4939,6 +4905,58 @@ mod tests {
             frames[1]
         );
         assert_eq!(fetches.load(Ordering::SeqCst), 2, "the regrant fetched no ledger");
+    }
+
+    /// A supervisor whose git copy of the leader's roots is written at `git_roots`.
+    fn trusting_nothing_yet(name: &str, git_roots: impl FnOnce(&Path) -> PathBuf) -> Supervisor {
+        install_crypto_provider();
+        let dir = temp_dir(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut supervisor = supervisor_for(dir.clone());
+        supervisor.git_roots = git_roots(&dir);
+        supervisor
+    }
+
+    fn authority_pem() -> Vec<u8> {
+        let rcgen::CertifiedKey { cert, .. } =
+            rcgen::generate_simple_self_signed(vec!["leader.test".to_string()]).expect("a self-signed certificate");
+        cert.pem().into_bytes()
+    }
+
+    /// A handed authority is kept, written for git and trusted, and handing it again changes nothing.
+    #[test]
+    fn a_handed_authority_is_kept_written_for_git_and_trusted() {
+        let supervisor = trusting_nothing_yet("adopt", |dir| dir.join("roots.pem"));
+        let pem = authority_pem();
+        let kept = pinned_path(&supervisor.config.state_dir);
+        assert!(supervisor.adopt_authority(pem.clone(), Some(&kept)));
+        assert_eq!(std::fs::read(&kept).unwrap(), pem);
+        assert!(supervisor.git_roots.exists());
+        assert_eq!(supervisor.trusting.lock().as_deref(), Some(pem.as_slice()));
+        assert!(supervisor.authority_expires_millis.lock().is_some());
+        assert!(
+            !supervisor.adopt_authority(pem, Some(&kept)),
+            "the authority it already trusts was taken again"
+        );
+    }
+
+    /// An authority no client can be built from is neither kept nor trusted, so a restart does not read it back.
+    #[test]
+    fn an_unusable_authority_is_not_kept() {
+        let supervisor = trusting_nothing_yet("unusable", |dir| dir.join("roots.pem"));
+        let kept = pinned_path(&supervisor.config.state_dir);
+        assert!(!supervisor.adopt_authority(b"not a certificate".to_vec(), Some(&kept)));
+        assert!(!kept.exists());
+        assert!(supervisor.trusting.lock().is_none());
+    }
+
+    /// Where git's copy cannot be written, nothing else is taken either, so the next beat tries the whole again.
+    #[test]
+    fn an_authority_git_cannot_follow_is_not_trusted() {
+        let supervisor = trusting_nothing_yet("git-unwritable", |dir| dir.join("missing").join("roots.pem"));
+        assert!(!supervisor.adopt_authority(authority_pem(), None));
+        assert!(supervisor.trusting.lock().is_none());
+        assert!(supervisor.authority_expires_millis.lock().is_none());
     }
 
     fn supervisor_for(state_dir: PathBuf) -> Supervisor {
