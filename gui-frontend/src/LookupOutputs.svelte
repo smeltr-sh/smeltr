@@ -70,9 +70,8 @@
     {@const name = sources.get(n.path)}
     <span class="trail">
       {#if name !== undefined && step.outputs.includes(name)}
-        <span class="mono ellipsis" title={declaredPath(step, name)}
-          >→ {declaredPath(step, name)}</span
-        >
+        {@const to = declaredPath(step, name)}
+        <span class="mono ellipsis" title={to}>→ {to}</span>
       {:else}
         <span></span>
       {/if}
