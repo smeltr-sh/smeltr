@@ -296,11 +296,34 @@ impl FileRow {
     }
 }
 
+/// Why a format does not take a row.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Refused {
+    /// The row cannot be written: it is refused.
+    Row(String),
+    /// Another writer changed the table, so no row can be written until the table is read again: the batch is sent
+    /// again.
+    Unfit(String),
+}
+
+impl From<String> for Refused {
+    fn from(why: String) -> Refused {
+        Refused::Row(why)
+    }
+}
+
+impl From<Refused> for String {
+    fn from(refused: Refused) -> String {
+        let (Refused::Row(why) | Refused::Unfit(why)) = refused;
+        why
+    }
+}
+
 /// How rows become a destination's files.
 pub trait FileFormat: Send + Sync + 'static {
-    /// `row`, whose partition is `partition`, as its file takes it; `Err` is why it is refused.
+    /// `row`, whose partition is `partition`, as its file takes it; `Err` is why it is not.
     /// The format may move the row to another of its parts, as a widening does (`other_keys::Parts`).
-    fn admit(&self, row: &OwnedRecord, partition: &mut Partition) -> Result<FileRow, String>;
+    fn admit(&self, row: &OwnedRecord, partition: &mut Partition) -> Result<FileRow, Refused>;
     /// A new file's encoder for `partition`.
     fn open(&self, partition: &Partition) -> Box<dyn FileEncoder>;
     /// What its codecs hold besides the bytes they encode.
@@ -363,7 +386,7 @@ pub struct ParquetFormat {
 }
 
 /// Builds the schema of a record type, by its index, widened to the record given.
-type Widen = Box<dyn Fn(usize, &DataType) -> Result<Schema, String> + Send + Sync>;
+type Widen = Box<dyn Fn(usize, &DataType) -> Result<Schema, Refused> + Send + Sync>;
 
 impl ParquetFormat {
     /// The format of `schemas`, one for each record type, which never widen.
@@ -391,7 +414,7 @@ impl ParquetFormat {
                 codec_bytes.fetch_max(super::parquet::codec_bytes(s, &options), Ordering::Relaxed);
             });
             at += 1;
-            built
+            built.map_err(String::from)
         });
         ParquetFormat {
             parts,
@@ -425,9 +448,9 @@ pub(crate) fn admit_line(
 impl FileFormat for ParquetFormat {
     /// `row`'s columns, cut to its record type's schema; under `each`, written to its record type's newest part, once
     /// that part has widened by the row's keys.
-    fn admit(&self, row: &OwnedRecord, partition: &mut Partition) -> Result<FileRow, String> {
+    fn admit(&self, row: &OwnedRecord, partition: &mut Partition) -> Result<FileRow, Refused> {
         let Some(columns) = &row.columns else {
-            return Err("the row has no columns".into());
+            return Err("the row has no columns".to_string().into());
         };
         let record = partition.part;
         let (part, schema) = match &self.widen {
@@ -442,17 +465,17 @@ impl FileFormat for ParquetFormat {
             }
         };
         if !schema.matches(columns) {
-            return Err("the row's record is not its part's schema".into());
+            return Err("the row's record is not its part's schema".to_string().into());
         }
         if schema.writes_nothing() {
-            return Err(super::other_keys::NOTHING.into());
+            return Err(super::other_keys::NOTHING.to_string().into());
         }
         if let Some(why) = schema.unfit(columns) {
-            return Err(why);
+            return Err(why.into());
         }
         // Egress made the row in this destination's form; a row the cut could not fit is marked in its chunk.
         if let Some(why) = columns.chunk.unfit(columns.row) {
-            return Err(why.to_string());
+            return Err(why.to_string().into());
         }
         // Last, as a computed column may set a value aside for each row it admits.
         schema.admit(columns)?;
@@ -563,6 +586,8 @@ struct Job {
     generation: u64,
     /// The layout its rows were admitted in.
     layout: Arc<Layout>,
+    /// Why the format took none of its rows: another writer changed the table, which the writer reads again.
+    unfit: Option<String>,
 }
 
 pub struct FileDestination {
@@ -683,6 +708,7 @@ impl Destination for FileDestination {
         let bytes = super::held_bytes(rows) + encoded(rows);
         let layout = self.layout.read().clone();
         let Layout { format, partitioner } = &*layout;
+        let mut unfit = None;
         for (i, row) in rows.iter().enumerate() {
             if let Some(why) = &row.unfit {
                 refused.push(Rejection::of(rows, i, why.clone()));
@@ -698,9 +724,14 @@ impl Destination for FileDestination {
             let mut partition = partition;
             let admitted = match format.admit(row, &mut partition) {
                 Ok(r) => r,
-                Err(why) => {
+                Err(Refused::Row(why)) => {
                     refused.push(Rejection::of(rows, i, why));
                     continue;
+                }
+                Err(Refused::Unfit(why)) => {
+                    // The whole batch is sent again, its refusals with it.
+                    (groups, refused, unfit) = (Vec::new(), Vec::new(), Some(why));
+                    break;
                 }
             };
             let group = match at.get(&partition) {
@@ -714,7 +745,7 @@ impl Destination for FileDestination {
             groups[group].1.push(admitted);
         }
         // Nothing for the table, so nothing to wait for: the refusals go back now.
-        if groups.is_empty() {
+        if groups.is_empty() && unfit.is_none() {
             self.ready.lock().push(BatchCompletion::answered(batch, Vec::new()));
             return Ok(refused);
         }
@@ -726,6 +757,7 @@ impl Destination for FileDestination {
             bytes,
             generation,
             layout,
+            unfit,
         })
         .map_err(|_| self.stopped())?;
         Ok(refused)
@@ -980,6 +1012,9 @@ impl Writer {
                 "the table was read again after this batch's rows were prepared, so the batch is sent again".into(),
             );
         }
+        if let Some(why) = job.unfit {
+            return Err(self.reopen(why));
+        }
         self.seen = self.seen.max(job.generation);
         for (partition, rows) in job.groups {
             self.dispatch(partition, rows)?;
@@ -1158,14 +1193,7 @@ impl Writer {
                         CommitError::Transient(why) | CommitError::Unknown(why) => {
                             format!("commit did not land within {:?}: {why}", config.stall_after)
                         }
-                        CommitError::Unfit(why) => match self.shared.config.reopen.as_ref().map(|reopen| reopen()) {
-                            Some(Ok(layout)) => {
-                                *self.shared.layout.write() = Arc::new(layout);
-                                why
-                            }
-                            Some(Err(e)) => format!("{why}; the table could not be read again: {e}"),
-                            None => why,
-                        },
+                        CommitError::Unfit(why) => self.reopen(why),
                     };
                     // Only this line can say the rows may land twice: the stall that follows says the commit failed.
                     tracing::error!(
@@ -1186,6 +1214,19 @@ impl Writer {
                     return Err(why);
                 }
             }
+        }
+    }
+
+    /// Reads the table again after another writer changed it (`why`), so the rows sent again take the layout it gives.
+    /// Gives `why`, with what kept the table from being read.
+    fn reopen(&self, why: String) -> String {
+        match self.shared.config.reopen.as_ref().map(|reopen| reopen()) {
+            Some(Ok(layout)) => {
+                *self.shared.layout.write() = Arc::new(layout);
+                why
+            }
+            Some(Err(e)) => format!("{why}; the table could not be read again: {e}"),
+            None => why,
         }
     }
 

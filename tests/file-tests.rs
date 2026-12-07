@@ -22,7 +22,7 @@ use parquet::file::metadata::ParquetMetaData;
 use smeltr::core::column::DataType;
 use smeltr::io::files::{
     BACKOFF_MIN, CodecBytes, CommitError, Committer, DataFile, FileConfig, FileDestination, FileEncoder, FileFormat,
-    FileRow, Layout, ParquetFormat, Partition, Partitioner, TAKE_BYTES, Unpartitioned,
+    FileRow, Layout, ParquetFormat, Partition, Partitioner, Refused, TAKE_BYTES, Unpartitioned,
 };
 use smeltr::io::parquet::{Chunk, Columns, Schema};
 use smeltr::io::settings::Compression;
@@ -799,6 +799,34 @@ fn files_unfit_for_the_table_fail_the_destination_at_once_and_the_rows_again_are
     );
 }
 
+#[test]
+fn a_batch_the_table_no_longer_fits_is_refused_nothing_and_sent_again_in_the_layout_reading_it_again_gives() {
+    let schema = raw_schema();
+    let mut c = config(&schema, Arc::new(Unpartitioned));
+    c.format = Arc::new(UnfitLines);
+    c.reopen = Some(Box::new(|| {
+        Ok(Layout {
+            format: Arc::new(Lines),
+            partitioner: Arc::new(Unpartitioned),
+        })
+    }));
+    let mut t = table(c, &[Answer::Ok]);
+    let rows = rows(&schema, &["a", "b"]);
+
+    assert!(t.deliver(1, &rows).is_empty(), "no row is refused");
+    let error = t.error_within(DEADLINE).expect("the destination fails");
+    assert!(
+        error.message.contains("another writer changed the table"),
+        "{}",
+        error.message
+    );
+    assert!(t.commits().is_empty());
+
+    assert!(t.deliver(2, &rows).is_empty());
+    assert_eq!(t.completed(1), [2]);
+    assert_eq!(t.commits().len(), 1);
+}
+
 /// Partitions as `Unpartitioned`, but once armed, holds each row until `open` says to go on.
 struct Gated {
     armed: AtomicBool,
@@ -1085,6 +1113,23 @@ fn the_configured_attributes_reach_every_uploaded_file() {
     assert_eq!(got, attributes);
 }
 
+/// Takes no row: another writer changed its table.
+struct UnfitLines;
+
+impl FileFormat for UnfitLines {
+    fn admit(&self, _row: &OwnedRecord, _partition: &mut Partition) -> Result<FileRow, Refused> {
+        Err(Refused::Unfit("another writer changed the table".into()))
+    }
+
+    fn open(&self, _partition: &Partition) -> Box<dyn FileEncoder> {
+        Box::new(LineEncoder::default())
+    }
+
+    fn codec_bytes(&self) -> CodecBytes {
+        CodecBytes::default()
+    }
+}
+
 /// Each row's value as a line, buffered whole until taken.
 struct Lines;
 
@@ -1114,7 +1159,7 @@ struct LineEncoder {
 }
 
 impl FileFormat for HeavyCodecLines {
-    fn admit(&self, row: &OwnedRecord, partition: &mut Partition) -> Result<FileRow, String> {
+    fn admit(&self, row: &OwnedRecord, partition: &mut Partition) -> Result<FileRow, Refused> {
         Lines.admit(row, partition)
     }
 
@@ -1134,7 +1179,7 @@ impl FileFormat for HeavyCodecLines {
 }
 
 impl FileFormat for SlowHeavyCodecLines {
-    fn admit(&self, row: &OwnedRecord, partition: &mut Partition) -> Result<FileRow, String> {
+    fn admit(&self, row: &OwnedRecord, partition: &mut Partition) -> Result<FileRow, Refused> {
         Lines.admit(row, partition)
     }
 
@@ -1155,7 +1200,7 @@ impl FileFormat for SlowHeavyCodecLines {
 }
 
 impl FileFormat for Lines {
-    fn admit(&self, row: &OwnedRecord, _partition: &mut Partition) -> Result<FileRow, String> {
+    fn admit(&self, row: &OwnedRecord, _partition: &mut Partition) -> Result<FileRow, Refused> {
         Ok(FileRow::Line(row.value.clone()))
     }
 
@@ -1169,7 +1214,7 @@ impl FileFormat for Lines {
 }
 
 impl FileFormat for SlowLines {
-    fn admit(&self, row: &OwnedRecord, partition: &mut Partition) -> Result<FileRow, String> {
+    fn admit(&self, row: &OwnedRecord, partition: &mut Partition) -> Result<FileRow, Refused> {
         Lines.admit(row, partition)
     }
 

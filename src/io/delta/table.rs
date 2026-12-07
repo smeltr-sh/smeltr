@@ -36,7 +36,7 @@ use super::unity::UnityCatalog;
 use crate::core::column::DataType;
 use crate::io::files::{
     CommitError, Committer, DataFile, FileConfig, FileDestination, FileFormat, Layout, Lost, MAX_CONFLICT_RETRIES,
-    ParquetFormat, Partition, Partitioner,
+    ParquetFormat, Partition, Partitioner, Refused,
 };
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{DeltaDestinationConfig, DestinationConfig, Records, UnityCatalogTable};
@@ -577,20 +577,24 @@ impl DeltaCommitter {
 
     /// The schema that files of the record widened by its keys (`OtherKeys::Each`) are written with, once the table
     /// holds a column for each key. Err when the table no longer fits the files, or cannot take a key's column.
-    fn widen(&mut self, widened: &DataType) -> Result<parquet::Schema, String> {
+    fn widen(&mut self, widened: &DataType) -> Result<parquet::Schema, Refused> {
         let arrow = written(&self.record, widened, &self.other_keys)?.named().clone();
         self.advance()?;
         if let Some(why) = &self.unfit {
-            return Err(why.clone());
+            return Err(Refused::Unfit(why.clone()));
         }
         let evolved = evolved(&self.log, &mut self.snapshot, widened, &self.other_keys, &arrow, None)?;
         if evolved.identities != self.identities {
-            return Err("another writer changed the table's identity columns".to_string());
+            return Err(Refused::Unfit(
+                "another writer changed the table's identity columns".to_string(),
+            ));
         }
         let generating = generated(&self.identities, &self.arrow, &self.snapshot.metadata.partition_columns)?;
         if evolved.generated != generating {
             return Err(
-                "a key has the name of an identity column, which the table generates: rename the key".to_string(),
+                "a key has the name of an identity column, which the table generates: rename the key"
+                    .to_string()
+                    .into(),
             );
         }
         self.defaulted = schema::defaulted(&arrow, &evolved.schema);
@@ -598,7 +602,7 @@ impl DeltaCommitter {
         self.arrow = arrow;
         self.schema = evolved.schema;
         self.widened = widened.clone();
-        self.file_schema()
+        Ok(self.file_schema()?)
     }
 
     /// Checkpoints the table at this version, on the newest checkpoint before it, unless another writer has one at it
@@ -1742,7 +1746,7 @@ mod tests {
         let route = DataType::Struct(vec![("a".into(), DataType::Str)], true);
         let mut committer = table.open_with(&route, &[], &OtherKeys::Each).unwrap();
         let widened = DataType::Struct(vec![("a".into(), DataType::Str), ("k".into(), DataType::Variant)], true);
-        let why = committer.widen(&widened).unwrap_err();
+        let why = String::from(committer.widen(&widened).unwrap_err());
         assert!(why.contains('k'), "{why}");
         assert!(table.commit(1).is_none());
     }
@@ -2317,6 +2321,31 @@ mod tests {
         assert_eq!(value.value(0), 2);
         committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
         assert_eq!(adds(&table.commit(2).unwrap()).len(), 1);
+    }
+
+    #[test]
+    fn a_key_after_another_writer_changed_the_table_waits_for_it_to_be_read_again() {
+        let route = DataType::Struct(vec![("host".into(), DataType::Str)], true);
+        let table = defaults_table(&route, &[], &[defaulted("n", "long", true, "1")]);
+        let mut committer = table.open_with(&route, &[], &OtherKeys::Each).unwrap();
+        let mut meta = action(&table.commit(0).unwrap(), "metaData").clone();
+        let schema = meta["schemaString"]
+            .as_str()
+            .unwrap()
+            .replace("\"CURRENT_DEFAULT\":\"1\"", "\"CURRENT_DEFAULT\":\"2\"");
+        meta["schemaString"] = json!(schema);
+        table.put(1, &[json!({"metaData": meta})]);
+        let widened = DataType::Struct(
+            vec![("host".into(), DataType::Str), ("k".into(), DataType::Variant)],
+            true,
+        );
+
+        let refused = committer.widen(&widened);
+
+        assert!(
+            matches!(&refused, Err(Refused::Unfit(why)) if why.contains("changed the default of a column")),
+            "{refused:?}"
+        );
     }
 
     #[test]

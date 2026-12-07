@@ -134,7 +134,7 @@ fn assemble(
     let format = match config.other_keys {
         OtherKeys::Each => {
             let (table, config, route) = (committer.clone(), config.clone(), record.clone());
-            let widen = move |_: usize, widened: &DataType| table.lock().widen(&config, &route, widened);
+            let widen = move |_: usize, widened: &DataType| Ok(table.lock().widen(&config, &route, widened)?);
             ParquetFormat::widening(&[record], Box::new(widen), settings.options)
         }
         _ => {

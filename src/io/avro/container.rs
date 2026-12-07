@@ -429,10 +429,10 @@ impl AvroFormat {
 }
 
 impl FileFormat for AvroFormat {
-    fn admit(&self, row: &OwnedRecord, partition: &mut Partition) -> Result<FileRow, String> {
+    fn admit(&self, row: &OwnedRecord, partition: &mut Partition) -> Result<FileRow, crate::io::files::Refused> {
         let build = |widened: &DataType| RowSchema::of(widened, &OtherKeys::Each);
         let write = |schema: &RowSchema, value: RowValue<'_>| schema.write(value, DateTime::now().as_micros());
-        self.parts.admit(row, partition, build, write)
+        Ok(self.parts.admit(row, partition, build, write)?)
     }
 
     fn open(&self, partition: &Partition) -> Box<dyn FileEncoder> {
