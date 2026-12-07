@@ -192,7 +192,7 @@ impl Driver for MySqlDriver {
         let sql = statement.sql.clone();
         let values = values.to_vec();
         self.shell.call(move |conn| {
-            let (sql, values, held) = (sql.clone(), values.clone(), held.clone());
+            let (sql, values, held) = (sql.clone(), values.clone(), held.share());
             Box::pin(read_only(conn, async move |conn: &mut Conn| {
                 // A prepared statement is exactly one statement: a second one smuggled into the query is refused
                 // here, before anything runs.
