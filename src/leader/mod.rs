@@ -2405,10 +2405,11 @@ struct VerifySecretResponse {
     matches: bool,
 }
 
-/// How often one secret may be asked "is this the value" in a minute.
+/// How many times one secret may be asked "is this the value" at once. Past that, one more attempt is allowed every
+/// `throttle::WINDOW` / `VERIFY_ATTEMPTS`.
 const VERIFY_ATTEMPTS: u32 = 5;
 
-/// What bounds how often each secret may be asked about.
+/// Bounds how often each secret may be asked about.
 ///
 /// Verify is an oracle: it answers a question about a value. Bounding the rate is what keeps it from being a way to
 /// guess a value one try at a time. Per secret rather than per caller, so more accounts do not buy more guesses.
@@ -4879,8 +4880,8 @@ mod secrets_delivery_tests {
         assert_eq!(versions_to_forget(&[1, 2], usize::MAX, &[]), Vec::<i64>::new());
     }
 
-    /// The oracle's bound. A refused attempt still counts, so a caller who keeps asking keeps themselves locked out,
-    /// and one who stops gets the secret's attempts back.
+    /// The oracle's bound. A refused attempt still counts, so asking again while refused keeps the secret refused, and
+    /// stopping gives its attempts back.
     #[test]
     fn a_secret_can_only_be_asked_about_so_often() {
         let limiter = VerifyLimiter::default().0;

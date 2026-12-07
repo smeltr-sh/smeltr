@@ -18,7 +18,7 @@ use std::hash::{BuildHasher, RandomState};
 use std::net::{IpAddr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
-/// The window every bucket counts over.
+/// The window over which every bucket counts.
 pub(crate) const WINDOW: Duration = Duration::from_secs(60);
 
 /// Attempts per minute against one username. Enough for a person mistyping a password manager's paste; far too
