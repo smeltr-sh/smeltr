@@ -539,8 +539,7 @@ impl FileEncoder for ParquetEncoder {
 
 pub struct FileConfig {
     /// How rows become files, until the table changes under them (`reopen`).
-    pub format: Arc<dyn FileFormat>,
-    pub partitioner: Arc<dyn Partitioner>,
+    pub layout: Layout,
     /// Reads the table again after another writer changed it (`CommitError::Unfit`) and returns how rows become files
     /// of it now; None for a destination with no Delta table to read.
     pub reopen: Option<Reopen>,
@@ -621,10 +620,7 @@ impl FileDestination {
         committer: Box<dyn Committer>,
         account: Arc<MemoryAccount>,
     ) -> FileDestination {
-        let layout = Arc::new(RwLock::new(Arc::new(Layout {
-            format: config.format.clone(),
-            partitioner: config.partitioner.clone(),
-        })));
+        let layout = Arc::new(RwLock::new(Arc::new(config.layout.clone())));
         let writing = layout.clone();
         let (jobs, inbox) = channel();
         let (reports, results) = channel();

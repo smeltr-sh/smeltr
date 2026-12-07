@@ -40,7 +40,7 @@ use super::transform::{TablePartitioner, literal_of, partition_name, partition_t
 use crate::core::column::DataType;
 use crate::io::IoError;
 use crate::io::files::{
-    CommitError, Committer, DataFile, FileConfig, FileDestination, Lost, MAX_CONFLICT_RETRIES, ParquetFormat,
+    CommitError, Committer, DataFile, FileConfig, FileDestination, Layout, Lost, MAX_CONFLICT_RETRIES, ParquetFormat,
     Partition, wait,
 };
 use crate::io::objects::{self, RENEW_BEFORE, Signing};
@@ -144,8 +144,10 @@ fn assemble(
         }
     };
     let files = FileConfig {
-        format: Arc::new(format),
-        partitioner: Arc::new(partitioner),
+        layout: Layout {
+            format: Arc::new(format),
+            partitioner: Arc::new(partitioner),
+        },
         reopen: None,
         commit_interval: config.file_interval,
         max_file_bytes: settings.file_bytes,

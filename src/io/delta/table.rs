@@ -135,10 +135,8 @@ pub(crate) fn destination(
         .and_then(size_bytes)
         .unwrap_or(config.max_object_bytes);
     let committer = Arc::new(Mutex::new(committer));
-    let Layout { format, partitioner } = layout(&committer, record, config).map_err(refused)?;
     let files = FileConfig {
-        format,
-        partitioner,
+        layout: layout(&committer, record, config).map_err(refused)?,
         reopen: Some(Box::new({
             let (table, record, config) = (committer.clone(), record.clone(), config.clone());
             move || {

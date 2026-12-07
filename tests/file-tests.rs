@@ -292,8 +292,10 @@ struct Table {
 
 fn config(schema: &Schema, partitioner: Arc<dyn Partitioner>) -> FileConfig {
     FileConfig {
-        format: Arc::new(ParquetFormat::new(vec![schema.clone()], Compression::None.into())),
-        partitioner,
+        layout: Layout {
+            format: Arc::new(ParquetFormat::new(vec![schema.clone()], Compression::None.into())),
+            partitioner,
+        },
         reopen: None,
         commit_interval: INTERVAL,
         max_file_bytes: 64 * 1024 * 1024,
@@ -601,7 +603,7 @@ fn a_commit_forced_by_the_records_held_is_logged() {
 #[test]
 fn codecs_larger_than_the_share_leave_the_commit_at_the_share() {
     let mut c = config(&raw_schema(), Arc::new(Unpartitioned));
-    c.format = Arc::new(HeavyCodecLines(10 * three_first_batches()));
+    c.layout.format = Arc::new(HeavyCodecLines(10 * three_first_batches()));
     the_second_batch_forces_the_commit(c);
 }
 
@@ -770,7 +772,7 @@ fn a_commit_transient_past_stall_after_fails_the_destination_and_leaves_no_finis
 fn files_unfit_for_the_table_fail_the_destination_at_once_and_the_rows_again_are_written_as_reopening_gives() {
     let schema = raw_schema();
     let mut c = config(&schema, Arc::new(Unpartitioned));
-    let format = c.format.clone();
+    let format = c.layout.format.clone();
     c.reopen = Some(Box::new(move || {
         let partitioner: Arc<dyn Partitioner> = Arc::new(ByFirstChar);
         Ok(Layout {
@@ -803,7 +805,7 @@ fn files_unfit_for_the_table_fail_the_destination_at_once_and_the_rows_again_are
 fn a_batch_the_table_no_longer_fits_is_refused_nothing_and_sent_again_in_the_layout_reading_it_again_gives() {
     let schema = raw_schema();
     let mut c = config(&schema, Arc::new(Unpartitioned));
-    c.format = Arc::new(UnfitLines);
+    c.layout.format = Arc::new(UnfitLines);
     c.reopen = Some(Box::new(|| {
         Ok(Layout {
             format: Arc::new(Lines),
@@ -851,7 +853,7 @@ fn rows_admitted_before_the_table_is_reopened_are_not_written_in_its_new_layout(
         open: Mutex::new(open),
     });
     let mut c = config(&schema, gated.clone());
-    let format = c.format.clone();
+    let format = c.layout.format.clone();
     c.reopen = Some(Box::new(move || {
         let partitioner: Arc<dyn Partitioner> = Arc::new(ByFirstChar);
         Ok(Layout {
@@ -1030,7 +1032,7 @@ fn each_part_is_written_on_its_own_schema() {
     let raw = raw_schema();
     let text = text_schema();
     let mut c = config(&raw, Arc::new(ByPartDigit));
-    c.format = Arc::new(ParquetFormat::new(
+    c.layout.format = Arc::new(ParquetFormat::new(
         vec![raw.clone(), text.clone()],
         Compression::None.into(),
     ));
@@ -1063,7 +1065,7 @@ fn a_row_not_of_its_parts_schema_or_of_a_part_with_no_schema_is_refused_at_deliv
     let raw = raw_schema();
     let text = text_schema();
     let mut c = config(&raw, Arc::new(ByPartDigit));
-    c.format = Arc::new(ParquetFormat::new(
+    c.layout.format = Arc::new(ParquetFormat::new(
         vec![raw.clone(), text.clone()],
         Compression::None.into(),
     ));
@@ -1273,7 +1275,7 @@ impl FileEncoder for LineEncoder {
 fn a_format_other_than_parquet_writes_its_own_bytes() {
     let schema = raw_schema();
     let mut c = config(&schema, Arc::new(Unpartitioned));
-    c.format = Arc::new(Lines);
+    c.layout.format = Arc::new(Lines);
     c.commit_interval = LONG;
     let mut t = table(c, &[]);
     assert!(t.deliver(1, &rows(&schema, &["one", "two"])).is_empty());
@@ -1303,7 +1305,7 @@ fn a_format_other_than_parquet_writes_its_own_bytes() {
 fn an_open_files_codec_filling_the_room_closes_it_before_another_partition_is_written() {
     let schema = raw_schema();
     let mut c = config(&schema, Arc::new(ByFirstChar));
-    c.format = Arc::new(HeavyCodecLines(SHARE / 2));
+    c.layout.format = Arc::new(HeavyCodecLines(SHARE / 2));
     c.commit_interval = LONG;
     let mut t = table(c, &[]);
     for (batch, text) in [(1, "a-one"), (2, "b-one"), (3, "a-two")] {
@@ -1324,7 +1326,7 @@ fn an_open_files_codec_filling_the_room_closes_it_before_another_partition_is_wr
 fn the_codec_of_the_file_being_written_counts_against_the_room() {
     let schema = raw_schema();
     let mut c = config(&schema, Arc::new(ByFirstChar));
-    c.format = Arc::new(HeavyCodecLines(SHARE * 3 / 10));
+    c.layout.format = Arc::new(HeavyCodecLines(SHARE * 3 / 10));
     c.commit_interval = LONG;
     let mut t = table(c, &[]);
     let texts = ["a-1", "b-1", "c-1", "d-1", "a-2", "b-2", "c-2", "d-2"];
@@ -1342,7 +1344,7 @@ fn the_codec_of_the_file_being_written_counts_against_the_room() {
 fn a_room_under_its_codecs_grows_to_hold_them() {
     let schema = raw_schema();
     let mut c = config(&schema, Arc::new(Unpartitioned));
-    c.format = Arc::new(HeavyCodecLines(SHARE / 2 + 1));
+    c.layout.format = Arc::new(HeavyCodecLines(SHARE / 2 + 1));
     let mut t = table(c, &[]);
     assert!(t.deliver(1, &partitioned_rows(&schema, &["a-1"])).is_empty());
     t.d.finish();
@@ -1357,7 +1359,7 @@ fn an_encoder_starts_only_while_its_share_holds_a_files_codec() {
     let schema = raw_schema();
     let mut c = config(&schema, Arc::new(Unpartitioned));
     let share = 1024 * 1024 * 1024;
-    c.format = Arc::new(SlowHeavyCodecLines(share * 2 / 5));
+    c.layout.format = Arc::new(SlowHeavyCodecLines(share * 2 / 5));
     c.commit_interval = LONG;
     // So one encoder's rows make one file.
     c.max_file_bytes = share;
@@ -1384,7 +1386,7 @@ fn an_encoder_starts_only_while_its_share_holds_a_files_codec() {
 fn a_file_larger_than_one_part_reads_back_whole() {
     let schema = raw_schema();
     let mut c = config(&schema, Arc::new(Unpartitioned));
-    c.format = Arc::new(Lines);
+    c.layout.format = Arc::new(Lines);
     let mut t = table(c, &[]);
     // Forty mebibytes of lines: one take of the encoder's output fills several parts.
     let texts: Vec<String> = (0..40u8)
@@ -1422,7 +1424,7 @@ fn a_file_larger_than_one_part_reads_back_whole() {
 fn a_compressed_file_is_finished_by_its_written_size() {
     let schema = raw_schema();
     let mut c = config(&schema, Arc::new(Unpartitioned));
-    c.format = Arc::new(smeltr::io::lines::LineFormat::new(
+    c.layout.format = Arc::new(smeltr::io::lines::LineFormat::new(
         smeltr::io::settings::ObjectFormat::Ndjson,
         smeltr::io::settings::Compression::Gzip(smeltr::io::settings::GzipLevel::Igzip(
             smeltr::io::settings::IgzipLevel::DEFAULT,
@@ -1447,7 +1449,7 @@ fn a_compressed_file_is_finished_by_its_written_size() {
 fn an_encoder_behind_starts_another_and_the_commit_carries_every_file() {
     let schema = raw_schema();
     let mut c = config(&schema, Arc::new(Unpartitioned));
-    c.format = Arc::new(SlowLines);
+    c.layout.format = Arc::new(SlowLines);
     c.commit_interval = LONG;
     c.encoders = 3;
     let mut t = sharing(c, &[], 1024 * 1024 * 1024);
@@ -1494,7 +1496,7 @@ fn an_encoder_behind_starts_another_and_the_commit_carries_every_file() {
 fn one_put_of_three_goes_wrong(put: Put, encoders: usize) {
     let schema = raw_schema();
     let mut c = config(&schema, Arc::new(ByFirstChar));
-    c.format = Arc::new(SlowLines);
+    c.layout.format = Arc::new(SlowLines);
     c.commit_interval = LONG;
     c.stall_after = Duration::from_secs(1);
     c.encoders = encoders;
