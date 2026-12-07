@@ -1412,10 +1412,8 @@ mod tests {
             Some("beef"),
             "a restored worker forgot the commit it was told to deploy"
         );
-        let active =
-            warnings::currently_active_facts(&snapshot, started_at, Duration::from_millis(1500), &HashSet::new());
         assert!(
-            active.contains(&warnings::not_deploying_key("w1", "beef")),
+            warnings::not_deploying_facts(&snapshot).any(|k| k == warnings::not_deploying_key("w1", "beef")),
             "a worker behind its target read as caught up after the restart"
         );
         cleanup_registry_db(&path);
