@@ -2930,8 +2930,8 @@ mod tests {
         assert!(is_snappy(Some("snappy")) && !is_snappy(Some("gzip")) && !is_snappy(None));
     }
 
-    /// A field reads through protobuf's own decoder: a length-delimited field's contents, a varint's bytes, and a
-    /// refusal of field 0, a group, and a field past the body's end.
+    /// The decoder reads a length-delimited field's contents and a varint's bytes, and refuses field 0, a group, and a
+    /// field that runs past the body's end.
     #[test]
     fn a_field_is_read_by_protobufs_own_decoder() {
         let message = [0x0a, 2, b'a', b'b', 0x10, 0xac, 0x02];
