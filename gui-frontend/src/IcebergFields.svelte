@@ -6,6 +6,7 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import Advanced from './Advanced.svelte';
+  import TableChanges from './TableChanges.svelte';
   import TableDelivery from './TableDelivery.svelte';
   import Field from './Field.svelte';
   import OtherKeysField from './OtherKeysField.svelte';
@@ -207,6 +208,7 @@
     errors={{ region: regionRefusal(d) }}
   />
 </Advanced>
+<TableChanges value={d} />
 <TableDelivery value={d} calls="the store or the catalog" commit="a snapshot" />
 
 <style>

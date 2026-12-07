@@ -8,6 +8,7 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import Advanced from './Advanced.svelte';
+  import TableChanges from './TableChanges.svelte';
   import TableDelivery from './TableDelivery.svelte';
   import Field from './Field.svelte';
   import OtherKeysField from './OtherKeysField.svelte';
@@ -185,6 +186,7 @@
     />
   {/if}
 </Advanced>
+<TableChanges value={d} creates={!d.unityCatalog} />
 <TableDelivery value={d} calls="the store" commit="a version to the table's log" />
 
 <style>
