@@ -1008,9 +1008,9 @@ impl<'s> Parser<'s> {
     }
 
     /// `switch (e) { case v: ... default: ... }`, read as TypeScript reads it and desugared to an `if`/`else if`/`else`
-    /// chain: a link for each case, in order, testing its labels, and `default`'s statements, wherever it stands, as
-    /// the final `else`. No case runs on into the next (`switch_cases`). The `break`s are removed here: one left in the
-    /// output would end an enclosing loop.
+    /// chain: a link for each case, in order, testing its labels, and, last, `default`'s statements as the final
+    /// `else`. No case runs on into the next (`switch_cases`). The `break`s are removed here: one left in the output
+    /// would end an enclosing loop.
     fn switch_stmt(&mut self, out: &mut Vec<Stmt>) -> Result<(), ParseError> {
         self.advance(); // `switch`
         self.expect_punct(Punct::LParen, "`(` after `switch`")?;
@@ -1059,8 +1059,6 @@ impl<'s> Parser<'s> {
         // Labels with no statements of their own, waiting for the case they share.
         let mut pending: Vec<Expr> = Vec::new();
         let mut seen_default = false;
-        // Whether `default`, with no statements of its own, waits for the case it shares.
-        let mut default_waits = false;
         // The label of the case before, where it runs on into the one being read.
         let mut running_on: Option<Span> = None;
         while !self.eat_punct(Punct::RBrace) {
@@ -1075,6 +1073,12 @@ impl<'s> Parser<'s> {
             }
             let label_span = self.peek_span();
             self.shape.case_labels.push(label_span.start);
+            if seen_default {
+                return Err(ParseError {
+                    span: label_span,
+                    message: "`default` must be the last case of a `switch`".into(),
+                });
+            }
             let label = if self.at_case_label() {
                 self.advance(); // `case`
                 if pending.is_empty() {
@@ -1084,12 +1088,6 @@ impl<'s> Parser<'s> {
                 // labels are read.
                 Some(self.deeper_by(levels + 1, |p| p.expr_bp(0))?)
             } else if self.at_default_label() {
-                if seen_default {
-                    return Err(ParseError {
-                        span: label_span,
-                        message: "this `switch` already has a `default`; remove this one".into(),
-                    });
-                }
                 self.advance(); // `default`
                 seen_default = true;
                 None
@@ -1107,41 +1105,26 @@ impl<'s> Parser<'s> {
             if !body.is_empty() && !breaks && !ends_the_row(&body) {
                 running_on = Some(Span::new(label_span.start as usize, colon.start as usize));
             }
-            let is_default = label.is_none();
-            pending.extend(label);
+            let Some(label) = label else {
+                // `default` takes every row no case before it took, including those of a label waiting for it.
+                pending.clear();
+                cases.push(Case { labels: None, body });
+                continue;
+            };
+            pending.push(label);
             if body.is_empty() && !breaks {
-                default_waits |= is_default;
                 continue;
             }
-            let labels = std::mem::take(&mut pending);
             // The labels stand under a balanced tree of `||`s (`any_of`).
-            let ors = labels.len().next_power_of_two().trailing_zeros();
+            let ors = pending.len().next_power_of_two().trailing_zeros();
             labels_reached
                 .deeper(ors)
                 .ok_or_else(|| self.error(too_deep_message()))?;
-            if is_default | std::mem::take(&mut default_waits) {
-                // A label stacked on `default` matches in its own place in the chain; `default` stays the final `else`.
-                if !labels.is_empty() {
-                    cases.push(Case {
-                        labels: Some(labels),
-                        body: body.clone(),
-                    });
-                }
-                cases.push(Case { labels: None, body });
-            } else {
-                cases.push(Case {
-                    labels: Some(labels),
-                    body,
-                });
-            }
-            levels += 1;
-        }
-        // Labels at the end with no statements match their rows and run nothing, so `default` does not get them.
-        if seen_default && !pending.is_empty() {
             cases.push(Case {
-                labels: Some(pending),
-                body: Vec::new(),
+                labels: Some(std::mem::take(&mut pending)),
+                body,
             });
+            levels += 1;
         }
         self.reached = self.reached.max(outer);
         Ok(cases)
@@ -2573,28 +2556,15 @@ mod tests {
     }
 
     /// A `switch` is an `if` chain, one link for each case, testing its labels in order. Labels with no statements
-    /// share the next case's, and `default` is the final `else` wherever it stands. No `break` is left behind.
+    /// share the next case's, and `default`, the last case, is the final `else`. No `break` is left behind.
     #[test]
     fn a_switch_is_an_if_chain() {
         assert_eq!(
             block(r#"switch (k) { case "a": x = 1; break; case "b": case "c": y = 2; break; default: z = 3; }"#),
             "if (k == \"a\")\n  x = 1\nelse\n  if ((k == \"b\") || (k == \"c\"))\n    y = 2\n  else\n    z = 3\n"
         );
-        assert_eq!(
-            block(r#"switch (k) { default: z = 3; break; case 1: drop(); }"#),
-            "if (k == 1)\n  drop()\nelse\n  z = 3\n"
-        );
-        // A label stacked on `default` matches in its own place in the chain; `default` stays the final `else`. Labels
-        // at the end with no statements match their rows and run nothing, so `default` does not get them.
-        assert_eq!(
-            block("switch (k) { case 1: default: z = 3; break; case 2: }"),
-            "if (k == 1)\n  z = 3\nelse\n  if (k == 2)\n  else\n    z = 3\n"
-        );
-        // `default` with no statements shares the next case's statements, as a label does.
-        assert_eq!(
-            block("switch (k) { default: case 1: z = 3; break; case 2: y = 1; }"),
-            "if (k == 1)\n  z = 3\nelse\n  if (k == 2)\n    y = 1\n  else\n    z = 3\n"
-        );
+        // A label stacked on `default` takes the rows `default` takes: every row no case before it took.
+        assert_eq!(block("switch (k) { case 1: default: z = 3; }"), "z = 3\n");
         assert_eq!(block("switch (k) { default: z = 3; break; }"), "z = 3\n");
         assert_eq!(block("switch (k) { }"), "");
         assert_eq!(block("switch (k) { case 1: }"), "");
@@ -2623,7 +2593,7 @@ mod tests {
     }
 
     #[test]
-    fn a_switch_refuses_a_misplaced_break_or_a_second_default() {
+    fn a_switch_refuses_a_misplaced_break_or_default() {
         for src in [
             "switch (k) { case 1: break; x = 1; }",
             "switch (k) { case 1: if (c) { break; } x = 1; }",
@@ -2632,8 +2602,12 @@ mod tests {
             assert_eq!(block_err(src), BREAK_ENDS_A_CASE, "{src}");
         }
         assert_eq!(
+            block_err("switch (k) { default: x = 1; break; case 1: y = 2; }"),
+            "`default` must be the last case of a `switch`"
+        );
+        assert_eq!(
             block_err("switch (k) { default: x = 1; break; default: y = 2; }"),
-            "this `switch` already has a `default`; remove this one"
+            "`default` must be the last case of a `switch`"
         );
         assert!(block_err("switch (k) { x = 1; }").contains("expected `case` or `default`"));
         assert!(block_err("switch (k) { case 1: x = 1;").contains("unterminated"));
@@ -2648,7 +2622,7 @@ mod tests {
             r#"case "a": x = 1; case "b": x = 2; break; default: x = 3;"#,
             // A branch that drops does not end the case while the other runs on.
             r#"case "a": if (c == "z") { drop(); } default: x = 3;"#,
-            r#"default: x = 3; case "a": x = 1;"#,
+            r#"case "a": x = 1; default: x = 3;"#,
         ] {
             let label = cases.split(':').next().unwrap();
             assert_eq!(block_err(&switch(cases)), runs_on_message(label), "{cases}");

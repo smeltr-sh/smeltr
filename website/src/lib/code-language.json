@@ -30,7 +30,7 @@
     },
     {
       "form": "switch (e) { case v: … default: … }",
-      "rule": "Compares `e` with each `case` value, in order, with `==`, and runs the first case that matches, or `default` when none does. A case with statements ends in `break`, `return`, `throw`, `continue` or `drop()`, unless it is the last. A case with none shares the next case's. `default` may stand anywhere."
+      "rule": "Compares `e` with each `case` value, in order, with `==`, and runs the first case that matches, or `default` when none does. A case with statements ends in `break`, `return`, `throw`, `continue` or `drop()`, unless it is the last. A case with none shares the next case's. `default` comes last."
     },
     {
       "form": "for (let x of a) { … }",

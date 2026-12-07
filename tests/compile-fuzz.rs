@@ -290,9 +290,8 @@ enum S {
     While(usize, i64, Vec<S>),
     /// `break` or `continue`.
     Leave(&'static str),
-    /// `switch (e) { case v: body break; ... default: body break; ... }`: the cases, and `default` with how many cases
-    /// are written before it.
-    Switch(E, Vec<(E, Vec<S>)>, Option<(usize, Vec<S>)>),
+    /// `switch (e) { case v: body break; ... default: body }`.
+    Switch(E, Vec<(E, Vec<S>)>, Option<Vec<S>>),
     /// `function f(params): ret { body value }`, with whether the return type is written.
     Function(usize, Vec<usize>, Vec<S>, E, bool),
     /// `let f = (params) => value`.
@@ -1101,7 +1100,7 @@ impl Gen {
                     .collect();
                 let default = self.rng.chance(2).then(|| {
                     let k = 1 + self.rng.below(2);
-                    (self.rng.below(n + 1), self.block(depth + 1, k))
+                    self.block(depth + 1, k)
                 });
                 self.switching = outer;
                 S::Switch(on, cases, default)
@@ -1845,21 +1844,14 @@ impl Writer<'_> {
             S::Leave(how) => out.push_str(&format!("{how}; ")),
             S::Switch(on, cases, default) => {
                 out.push_str(&format!("switch ({}) {{ ", self.expr(on)));
-                let mut labeled: Vec<(String, &Vec<S>)> = cases
-                    .iter()
-                    .map(|(v, body)| (format!("case {}", self.expr(v)), body))
-                    .collect();
-                if let Some((at, body)) = default {
-                    labeled.insert(*at, ("default".to_string(), body));
-                }
-                // Every case but the last ends in `break`; the last needs none.
-                let last = labeled.len().saturating_sub(1);
-                for (i, (label, body)) in labeled.into_iter().enumerate() {
-                    out.push_str(&format!("{label}: "));
+                for (v, body) in cases {
+                    out.push_str(&format!("case {}: ", self.expr(v)));
                     body.iter().for_each(|s| self.stmt(s, out));
-                    if i < last {
-                        out.push_str("break; ");
-                    }
+                    out.push_str("break; ");
+                }
+                if let Some(body) = default {
+                    out.push_str("default: ");
+                    body.iter().for_each(|s| self.stmt(s, out));
                 }
                 out.push_str("} ");
             }
@@ -2238,7 +2230,7 @@ fn each<'a>(stmts: &'a [S], f: &mut dyn FnMut(Node<'a>)) {
                     expr(v, f);
                     each(body, f);
                 }
-                default.iter().for_each(|(_, body)| each(body, f));
+                default.iter().for_each(|body| each(body, f));
             }
             S::Function(_, _, body, value, _) => {
                 each(body, f);
@@ -2335,7 +2327,6 @@ const CONSTRUCTS: &[&str] = &[
     "break",
     "continue",
     "switch",
-    "default before a case",
     "default",
     "function",
     "typed function",
@@ -2401,16 +2392,9 @@ fn covers(p: &Program) -> BTreeSet<String> {
                 Node::S(S::For(..)) => "for".into(),
                 Node::S(S::While(..)) => "while".into(),
                 Node::S(S::Leave(how)) => how.to_string(),
-                Node::S(S::Switch(_, cases, default)) => {
-                    if let Some((at, _)) = default {
-                        out.insert(
-                            if *at < cases.len() {
-                                "default before a case"
-                            } else {
-                                "default"
-                            }
-                            .into(),
-                        );
+                Node::S(S::Switch(_, _, default)) => {
+                    if default.is_some() {
+                        out.insert("default".into());
                     }
                     "switch".into()
                 }
@@ -2588,7 +2572,7 @@ fn visit(block: &mut Vec<S>, f: &mut dyn FnMut(&mut Vec<S>, usize) -> bool) -> b
             S::If(_, then, else_) => visit(then, f) || visit(else_, f),
             S::For(_, _, body) | S::While(_, _, body) => visit(body, f),
             S::Switch(_, cases, default) => {
-                cases.iter_mut().any(|(_, body)| visit(body, f)) || default.as_mut().is_some_and(|(_, b)| visit(b, f))
+                cases.iter_mut().any(|(_, body)| visit(body, f)) || default.as_mut().is_some_and(|b| visit(b, f))
             }
             S::Try(body, catch, finally) => {
                 visit(body, f)
