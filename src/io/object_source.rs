@@ -333,17 +333,17 @@ struct Held {
     until: Instant,
     /// Its objects not yet read to the end and committed. At none, the message is finished: it is recorded, and then waits for its delete if the queue deletes it.
     open: usize,
-    /// The wait after its delete failed, before it is tried again.
+    /// The backoff of its failed delete: when it is tried again.
     delete: Backoff,
 }
 
 impl Held {
-    /// Read and committed: it waits only for its delete.
+    /// Whether it is read and committed, so it waits only for its delete.
     fn finished(&self) -> bool {
         self.open == 0
     }
 
-    /// Finished, and not waiting out a delete that failed.
+    /// Whether it is finished and not waiting out a failed delete.
     fn due(&self) -> bool {
         self.finished() && !self.delete.retrying()
     }
@@ -515,7 +515,8 @@ impl ObjectSource {
     }
 
     /// Takes what the delete under way answered, then, if none is under way, starts a delete of every finished
-    /// message not waiting out its backoff. A delete whose thread cannot start is tried again on the next tend.
+    /// message not waiting out its backoff. A delete whose thread cannot start backs off each message it would have
+    /// deleted.
     fn delete_finished(&mut self) {
         if let Some(deleting) = &self.deleting {
             let Ok(deleted) = deleting.1.try_recv() else {
@@ -779,8 +780,8 @@ impl Drop for ObjectSource {
 }
 
 /// Deletes each message in `held` that `which` picks, and drops each one deleted from `held` at once, so the keeper never
-/// extends a message already deleted; one that failed waits its backoff. Answers how many it deleted, and the ones it
-/// failed on.
+/// extends a message already deleted; one that failed waits its backoff. Returns how many it deleted, and which ones
+/// failed.
 fn delete(queue: &dyn Queue, held: &Mutex<HashMap<u64, Held>>, which: fn(&Held) -> bool) -> Deleted {
     let (ids, handles): (Vec<u64>, Vec<String>) = (held.lock().iter().filter(|(_, h)| which(h)))
         .map(|(id, h)| (*id, h.handle.clone()))

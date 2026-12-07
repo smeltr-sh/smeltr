@@ -814,7 +814,7 @@ fn a_message_whose_delete_keeps_failing_holds_back_no_other() {
     assert_eq!(s.deleted_once(&mut source, 2), ["m", "n"]);
     assert!(
         started.elapsed() < WITHIN_BACKOFF,
-        "deleted without waiting out the failing one's backoff"
+        "a message finished later waited out the failing one's backoff"
     );
 }
 
