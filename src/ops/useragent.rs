@@ -293,3 +293,28 @@ fn substitute<'a>(template: &str, group: &dyn Fn(usize) -> Option<&'a str>) -> S
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A header that names a browser, its version, and an operating system and its version has a value at every leaf
+    /// `USER_AGENT` names, so `UserAgent::get` matches each of their paths.
+    #[test]
+    fn a_full_header_has_a_value_at_every_leaf() {
+        let ua = rules().read(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 \
+             Safari/537.36",
+        );
+        let mut paths = Vec::new();
+        for (name, field) in USER_AGENT {
+            match field {
+                Field::Leaf(_) => paths.push(vec![*name]),
+                Field::Object(inner) => paths.extend(inner.iter().map(|(leaf, _)| vec![*name, *leaf])),
+            }
+        }
+        for path in paths {
+            assert!(ua.get(&path).is_some(), "{path:?}");
+        }
+    }
+}
