@@ -8,6 +8,7 @@
   Nothing is asked of the leader while there are no problems.
 -->
 <script lang="ts">
+  import Ticked from './Ticked.svelte';
   import Button, { BUSY } from './Button.svelte';
   import { reported } from './errors.svelte';
   import type { Snippet } from 'svelte';
@@ -89,7 +90,7 @@
         <li>
           <div class="file">
             <span class="mono path">{f.path}</span>
-            <span class="why">{f.why}</span>
+            <span class="why"><Ticked text={f.why} /></span>
           </div>
           <div class="actions">
             <a class="btn compact" href={fileHash(f.path, location.hash)}>Edit</a>
@@ -112,7 +113,9 @@
   {#if rest}
     {@render rest(left)}
   {:else}
-    <p class="warning">the config bundle has an unrelated problem: {left.join('; ')}</p>
+    <p class="warning">
+      the config bundle has an unrelated problem: <Ticked text={left.join('; ')} />
+    </p>
   {/if}
 {/if}
 

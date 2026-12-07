@@ -30,7 +30,9 @@ fn kafka_metrics() -> smeltr::metrics::MetricsHandle {
 }
 
 mod certs;
+#[allow(dead_code)]
 mod harness;
+#[allow(dead_code)]
 mod live;
 
 fn live_brokers(test_name: &str) -> Option<String> {

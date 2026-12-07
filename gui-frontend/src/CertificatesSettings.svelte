@@ -9,6 +9,7 @@
   listing two rows of hex and leaving it to be worked out.
 -->
 <script lang="ts">
+  import Ticked from './Ticked.svelte';
   import Button, { BUSY, INCOMPLETE } from './Button.svelte';
   import StateMark from './StateMark.svelte';
   import { reported, unreported } from './errors.svelte';
@@ -883,7 +884,8 @@
         <div class="setting">
           {#if acme.lastError && !formError && !ordering}
             <InlineError>
-              The order of {on(acme.lastAttemptMillis ?? Date.now())} failed: {acme.lastError}
+              The order of {on(acme.lastAttemptMillis ?? Date.now())} failed:
+              <Ticked text={acme.lastError} />
               {#if inForce === 'acme'}Tried again every hour.{/if}
             </InlineError>
           {/if}

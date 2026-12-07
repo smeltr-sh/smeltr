@@ -7,12 +7,20 @@
         "title": "Before you upgrade",
         "items": [
           {
+            "text": "Parquet, Avro and CSV destinations, and Iceberg and Delta tables, that write a variant as text: a variant that is a string is now written as the string itself, `us` rather than `\"us\"`. A table partitioned by such a column puts new rows under `region=us`, while rows written before the upgrade keep `region=%22us%22`. Any other value is still written as its JSON, so the string `\"5\"` and the number `5` both read `5`. Update queries and partition filters that match the quoted value.",
+            "prs": [1325]
+          },
+          {
             "text": "Avro decimals of precision over 1,000: 1.4.0 refuses a schema that has one. A Kafka source's record framed with that schema gets an `Unparsable` exception, and an object source does not read a file whose header holds it. Give the decimal a precision of 1,000 or less.",
             "prs": [1278]
           },
           {
             "text": "Lookup tables whose path was written by hand: if the path names a file outside the configuration's `lookups/` folder, or contains `./`, `//`, a trailing `/` or a `\\`, the table loses its file when the configuration loads, and each pipeline that uses the table reports that no file is uploaded for it. Before you upgrade, upload the table's file again.",
             "prs": [1272]
+          },
+          {
+            "text": "Log filters on the `source_unreachable` or `source_reachable` type: a source's error is now logged as `source_error`, and its end as `source_error_cleared`. Update filters and searches that match the old types. Lines logged before the upgrade keep the old types, so a filter that spans the upgrade needs both.",
+            "prs": [1352]
           },
           {
             "text": "Pipelines that read or write `__live`: writing it no longer drops rows, and reading it before writing it no longer compiles. It is now a field like any other. Like every field whose name starts with `__`, it is left out of the records smeltr sends. To drop rows, use a Drop step.",
@@ -117,6 +125,14 @@
           {
             "text": "An Unroll step with `keepParentFields` off: a later step that reads one of the parent's fields no longer compiles, because the field has left the record. Before, it read null. Turn `keepParentFields` on, or remove the read.",
             "prs": [1192]
+          },
+          {
+            "text": "Lookup steps: a step saved before this release becomes a Code step that does what it did. Its outputs are text unless it gave them a type. In a Code step, a `lookup` output whose column the table gives no type is now a `variant`. Before, it was text. Convert it where your code needs text.",
+            "prs": [1333]
+          },
+          {
+            "text": "Code steps with a `switch` case whose statements run on into the next case: 1.4.0 refuses the step. After the upgrade the leader starts, but the configuration raises the \"Deployed config does not load\" warning and the pipeline editor marks the step. Running workers keep what they run, and a restarted worker stops processing. End each case with `break`. Where a case relied on running on, copy the next case's statements into it.",
+            "prs": [1369]
           }
         ]
       },
@@ -158,6 +174,10 @@
           {
             "text": "A lookup step on an MMDB table lets you pick each output's path from a list of the paths the file holds. Before, you typed it.",
             "prs": [1182]
+          },
+          {
+            "text": "Lookup steps: tick the values to write in a tree of the table's fields, and choose the object they are written into. Each lookup table gives its columns their types, in a type row on Rows, or on an MMDB table's Fields. To rename an output, or give it a value on a miss, follow the step with a Rename or Eval step.",
+            "prs": [1333]
           }
         ]
       },
@@ -225,6 +245,10 @@
             "prs": [1296]
           },
           {
+            "text": "S3, SQS/S3, Iceberg and Delta sources and destinations can sign in to AWS through IAM Roles Anywhere, with a certificate from Admin → Certificates. A worker with no AWS credentials of its own, such as one on premises, needs no access key.",
+            "prs": [1314]
+          },
+          {
             "text": "A source's or destination's client certificate and trusted authorities are now under Advanced TLS. The framing of an S3 listing, GCS listing, Azure Blob listing, SFTP, S3 via SQS, GCS via Pub/Sub or Azure Blob via Storage queue source is now under Advanced.",
             "prs": [1296]
           },
@@ -243,12 +267,24 @@
           {
             "text": "Amazon S3, Google Cloud Storage, Azure Blob Storage and SFTP sources that read by listing can set `start` to `new` whatever `afterCommit` is. `new` reads only what arrives or changes after the source first starts. A source that already started from `new` keeps reading from where it is.",
             "prs": [1326]
+          },
+          {
+            "text": "Amazon S3, Google Cloud Storage, Azure Blob Storage and SFTP sources that read by listing take `readWhen`, which sets when they read what they list. `immediately` reads it at once. `unchanged` waits until two listings in a row find it the same. `settled` waits until a poll interval has passed since its last-modified time. Azure Blob Storage and SFTP sources default to `unchanged`, and remember the names of at most 10,000 new blobs or files while they wait.",
+            "prs": [1350]
           }
         ]
       },
       {
         "title": "Run a fleet",
         "items": [
+          {
+            "text": "Messages from the leader and workers now show the names they quote, such as a setting's, as code instead of between backticks. This covers the Issues and Status pages, the error bar, errors shown beside a control, and the map's side panel.",
+            "prs": [1351]
+          },
+          {
+            "text": "Errors and warnings name a setting by its label on the form, shown as code, such as `move prefix` rather than `movePrefix`.",
+            "prs": [1355]
+          },
           {
             "text": "The release extras include the Windows binary's SBOM and CVE report.",
             "prs": [983]
@@ -318,7 +354,7 @@
             "prs": [1319]
           },
           {
-            "text": "A \"Source blocked\" or \"Source unreachable\" warning clears within three heartbeats, 4.5 seconds by default, after no worker runs that source, such as after a deploy removes it or its worker moves to another group. Before, the warning stayed until the worker stopped or the leader forgot the worker.",
+            "text": "A \"Source blocked\" or \"Source error\" warning clears within three heartbeats, 4.5 seconds by default, after no worker runs that source, such as after a deploy removes it or its worker moves to another group. Before, the warning stayed until the worker stopped or the leader forgot the worker.",
             "prs": [1318]
           },
           {
@@ -346,12 +382,16 @@
             "prs": [1109]
           },
           {
-            "text": "In Admin › System › Leader certificate, Cut over now, Abandon rotation, Abandon switch and a new Cut over by time act only on the rotation the page shows. Before, they acted on whichever rotation was open. Pressing Cut over now on a page that still showed a replaced rotation could put in force an authority no worker held yet. Every worker then had to be enrolled again.",
+            "text": "In Admin → System → Leader certificate, Cut over now, Abandon rotation, Abandon switch and a new Cut over by time act only on the rotation the page shows. Before, they acted on whichever rotation was open. Pressing Cut over now on a page that still showed a replaced rotation could put in force an authority no worker held yet. Every worker then had to be enrolled again.",
             "prs": [1216]
           },
           {
             "text": "On the Secrets page, New value now points every reference at the new value. Before, it stored the value and pointed nothing at it when a group held a syslog receiver saved by 1.2 or earlier, or an HTTP receiver or HTTP API source saved by 1.3 or earlier with `records` or `recordsAt` set. It showed “Stored, but nothing was pointed at it” and that the file does not load.",
             "prs": [1324]
+          },
+          {
+            "text": "A source's error on the Issues page and in alerts is now named “Source error” and quotes the source's own reason. Before, every source error was named “Source unreachable” and told you to check a broker's address, even for an SQL source whose query failed.",
+            "prs": [1352]
           }
         ]
       },
@@ -359,7 +399,7 @@
         "title": "Sources and destinations",
         "items": [
           {
-            "text": "A Kafka source or object source reading Avro holds each decimal field to its schema's [precision](https://avro.apache.org/docs/1.12.0/specification/#decimal). A decimal with more digits gets an `UnparsableField` exception, and Routes → Exceptions → `UnparsableField` decides what happens to it. Before, it was read, and a decimal of 100 KB took 80 s.",
+            "text": "A Kafka source or object source reading Avro holds each decimal field to its schema's precision. A decimal with more digits gets an `UnparsableField` exception, and Routes → Exceptions → `UnparsableField` decides what happens to it. Before, it was read, and a decimal of 100 KB took 80 s.",
             "prs": [1278]
           },
           {
@@ -481,6 +521,10 @@
           {
             "text": "A Prometheus remote_write destination refuses a histogram with no time. Routes → Exceptions → `Refused` decides what happens to it. Before, it sent only the histogram's metadata and dropped its counts.",
             "prs": [1186]
+          },
+          {
+            "text": "An SQL source with mode “By comparing values” now counts the keys it keeps between polls in the shared memory for sources. Before, it kept the key and a hash of up to 1,000,000 rows outside it, and a large table could take a worker past its memory limit. A table whose keys could never fit fails its poll with an error that says they do not fit.",
+            "prs": [1304]
           }
         ]
       },
@@ -616,7 +660,7 @@
             "text": "Choosing a source's warning preset, or marking a span Normal or Outage, asks first and says what changes."
           },
           {
-            "text": "Admin › System › General has Check now, which looks for a newer release at once."
+            "text": "Admin → System → General has Check now, which looks for a newer release at once."
           }
         ]
       },
@@ -683,7 +727,7 @@
       },
       {
         "title": "Every test on one tab",
-        "text": "Build › Resources › Tests lists every test in the area, failing first, each failing one with why. Open shows a test where it is locked, with the fields and rows it checks.",
+        "text": "Build → Resources → Tests lists every test in the area, failing first, each failing one with why. Open shows a test where it is locked, with the fields and rows it checks.",
         "href": "/docs/steps#verify"
       },
       {
@@ -908,7 +952,7 @@
       },
       {
         "title": "Chart any metric",
-        "text": "Status › Metrics charts any stored metric, narrowed by its labels and split by one of them, over any span. The agent can draw the same charts in its answers.",
+        "text": "Status → Metrics charts any stored metric, narrowed by its labels and split by one of them, over any span. The agent can draw the same charts in its answers.",
         "href": "/docs/logs-metrics#metrics"
       },
       {
@@ -1149,7 +1193,7 @@
             "text": "A deployment that stops or is replaced first delivers what it holds, waiting up to 30 seconds. Each destination writes its open files at once instead of at its interval. Each receiver stops taking new data and passes on the records it already took. The receivers that take requests (HTTP, HEC, OTLP, Prometheus, Elasticsearch) answer 503, so their senders try again; S2S and Syslog over TCP stop reading; Syslog over UDP drops what arrives and counts it."
           },
           {
-            "text": "Set log levels for the whole fleet in Admin › System › Logging: a default level, and overrides for a class, a class and one type, or a service. Each worker takes a change at its next heartbeat, with no restart. `SMELTR_LOG_LEVEL` is now the level a process starts at, until the leader's levels reach it."
+            "text": "Set log levels for the whole fleet in Admin → System → Logging: a default level, and overrides for a class, a class and one type, or a service. Each worker takes a change at its next heartbeat, with no restart. `SMELTR_LOG_LEVEL` is now the level a process starts at, until the leader's levels reach it."
           },
           {
             "text": "Each log line has a class, a type and a service, and Status → Logs filters by each."

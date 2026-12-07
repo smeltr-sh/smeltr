@@ -31,8 +31,8 @@ use smeltr::ops::stdfuncs::{Arg, Param, ROWS, StdFunc};
 use smeltr::ops::{BinOp, UnOp};
 use smeltr::plan::compile::{Plan, compile};
 use smeltr::plan::config::{
-    CsvConfig, DeclaredField, FunctionConfig, FunctionKind, GrokConfig, KvConfig, LookupOutput, LookupSource,
-    MatchKind, Multiplicity, ParserKind, PipelineConfig, Step,
+    CsvConfig, DeclaredField, FunctionConfig, FunctionKind, GrokConfig, KvConfig, LookupSource, LookupStep,
+    LookupTable, MatchKind, Multiplicity, ParserKind, PipelineConfig, Step,
 };
 use smeltr::plan::fields::SourceMeta;
 use smeltr::plan::output::run_to_json;
@@ -290,9 +290,8 @@ enum S {
     While(usize, i64, Vec<S>),
     /// `break` or `continue`.
     Leave(&'static str),
-    /// `switch (e) { case v: body break; ... default: body }`: each case with whether it ends in `break`, so one that
-    /// does not falls through.
-    Switch(E, Vec<(E, Vec<S>, bool)>, Option<Vec<S>>),
+    /// `switch (e) { case v: body break; ... default: body }`.
+    Switch(E, Vec<(E, Vec<S>)>, Option<Vec<S>>),
     /// `function f(params): ret { body value }`, with whether the return type is written.
     Function(usize, Vec<usize>, Vec<S>, E, bool),
     /// `let f = (params) => value`.
@@ -390,8 +389,8 @@ impl Parser {
     }
 }
 
-/// A lookup step: `input` matched exactly against `TABLE`'s `code` column, its `message` written to `out`, which
-/// `fresh` says this writes first.
+/// A lookup: `input` matched exactly against `TABLE`'s `code` column, its `message` written to `out`, which `fresh`
+/// says this writes first. With `into`, `out` is `message` under it and no default: a lookup step's shape.
 #[derive(Clone)]
 struct Lookup {
     input: usize,
@@ -399,6 +398,17 @@ struct Lookup {
     fresh: bool,
     multiplicity: Multiplicity,
     default: Option<&'static str>,
+    into: Option<String>,
+}
+
+impl Lookup {
+    /// A lookup step where it has a step's shape, else code.
+    fn form(&self) -> Form {
+        match self.into {
+            Some(_) => Form::Lookup,
+            None => Form::Code,
+        }
+    }
 }
 
 /// The table every lookup reads: a `code` column and a `message` one.
@@ -487,8 +497,6 @@ struct Gen {
     catches: Vec<usize>,
     /// A name no expression here reads.
     hidden: Option<String>,
-    /// Whether a local here takes a name of its own, never a field's.
-    unshadowed: bool,
     /// The fields a function or an arrow reads, which it reads where it is called: none is deleted, moved or
     /// retyped.
     pinned: BTreeSet<usize>,
@@ -506,7 +514,6 @@ impl Gen {
             switching: false,
             catches: Vec::new(),
             hidden: None,
-            unshadowed: false,
             pinned: BTreeSet::new(),
         };
         for (name, ty) in declared() {
@@ -531,7 +538,7 @@ impl Gen {
         // A local sometimes takes a field's name and shadows it from here to the end of its block, unless its block
         // has one of that name.
         let name = match self.rng.below(4) {
-            0 if !self.unshadowed => {
+            0 => {
                 let f = *self.rng.pick(&self.fields);
                 let name = &self.bindings[f].name;
                 let mine = self.scopes.last().expect("a local is bound in a block");
@@ -664,15 +671,20 @@ impl Gen {
         }
     }
 
+    /// Whether a step has bound `name` or a field under it. A delete leaves it bound, as it leaves the compiler's.
+    fn bound(&self, name: &str) -> bool {
+        (self.bindings.iter()).any(|b| {
+            b.name
+                .strip_prefix(name)
+                .is_some_and(|r| r.is_empty() || r.starts_with('.'))
+        })
+    }
+
     /// A read the record's open objects answer only by row: a variant. `$.zz` is one only until a step binds `zz`.
     fn variant(&mut self, depth: usize) -> E {
-        let zz_bound = self
-            .bindings
-            .iter()
-            .any(|b| b.name == "zz" || b.name.starts_with("zz."));
         match self.rng.below(4) {
             0 => E::Lit("o.r".into()),
-            1 if !zz_bound => E::Lit("$.zz".into()),
+            1 if !self.bound("zz") => E::Lit("$.zz".into()),
             2 => E::Index(
                 Box::new(E::Lit("o".into())),
                 Box::new(self.expr(&DataType::Str, depth + 1)),
@@ -1088,13 +1100,7 @@ impl Gen {
                     .map(|_| {
                         let v = values.remove(self.rng.below(values.len()));
                         let k = self.rng.below(3);
-                        // A case that falls through runs the next one's body in its own block, so its locals reach
-                        // there: it shadows no name the next one reads.
-                        let brk = !self.rng.chance(3);
-                        let outer = std::mem::replace(&mut self.unshadowed, !brk);
-                        let body = self.block(depth + 1, k);
-                        self.unshadowed = outer;
-                        (E::Lit(v.to_string()), body, brk)
+                        (E::Lit(v.to_string()), self.block(depth + 1, k))
                     })
                     .collect();
                 let default = self.rng.chance(2).then(|| {
@@ -1499,7 +1505,7 @@ impl Gen {
                 let len = |v: Vec<(Form, Vec<S>)>| v.into_iter().map(|(f, s)| (f, s.len())).collect();
                 Some(vec![(Form::If(len(then), len(else_)), vec![S::If(c, then_s, else_s)])])
             }
-            _ => self.lookup(true).map(|l| vec![(Form::Lookup, vec![l])]),
+            _ => self.lookup(true).map(|l| vec![(l.form(), vec![S::Lookup(l)])]),
         };
         let out = out.unwrap_or_else(|| vec![(Form::Drop, vec![self.drop_stmt()])]);
         self.scopes.pop();
@@ -1515,7 +1521,7 @@ impl Gen {
     fn guarded(&mut self) -> (Form, Vec<S>) {
         let (form, stmts) = match self.rng.below(4) {
             0 => self.eval(false).map(|s| (Form::Eval, s)),
-            1 => self.lookup(false).map(|l| (Form::Lookup, vec![l])),
+            1 => self.lookup(false).map(|l| (l.form(), vec![S::Lookup(l)])),
             2 => self.parse_steps(false).and_then(|mut v| v.pop()),
             _ => None,
         }
@@ -1564,8 +1570,9 @@ impl Gen {
         }
     }
 
-    /// A lookup of a text field, its message written to a field.
-    fn lookup(&mut self, top: bool) -> Option<S> {
+    /// A lookup of a text field, its message written to a field: half the time as a step writes it, `message` under
+    /// an object, at the top level a new one.
+    fn lookup(&mut self, top: bool) -> Option<Lookup> {
         let input = self.var(&DataType::Str)?;
         let multiplicity = *self
             .rng
@@ -1574,15 +1581,35 @@ impl Gen {
             Multiplicity::All => arr(DataType::Str),
             _ => DataType::Str,
         };
+        if self.rng.chance(2) {
+            let held = self
+                .target(&ty)
+                .filter(|&id| self.bindings[id].name.ends_with(".message"));
+            let (out, fresh) = match held {
+                Some(id) => (id, false),
+                None if top => (self.field(format!("l{}.message", self.bindings.len()), ty), true),
+                None => return None,
+            };
+            let into = self.bindings[out].name.strip_suffix(".message").map(str::to_string);
+            return Some(Lookup {
+                input,
+                out,
+                fresh,
+                multiplicity,
+                default: None,
+                into,
+            });
+        }
         let (out, fresh) = self.out_field(ty, top)?;
         let default = *self.rng.pick(&[None, Some("-")]);
-        Some(S::Lookup(Lookup {
+        Some(Lookup {
             input,
             out,
             fresh,
             multiplicity,
             default,
-        }))
+            into: None,
+        })
     }
 
     /// A parse of a text field, with the eval step that writes the text first at the top level. Under a guard the
@@ -1597,7 +1624,8 @@ impl Gen {
             1 => "zz".to_string(),
             _ => format!("p{}", self.bindings.len()),
         });
-        let into_bound = into.as_deref() == Some("o");
+        // As `plan::lower` sees it: an object a step has bound needs no conversion first.
+        let into_bound = into.as_deref().is_some_and(|i| self.bound(i));
         let mut declared = Vec::new();
         for _ in 0..1 + self.rng.below(3) {
             let ty = self
@@ -1822,12 +1850,10 @@ impl Writer<'_> {
             S::Leave(how) => out.push_str(&format!("{how}; ")),
             S::Switch(on, cases, default) => {
                 out.push_str(&format!("switch ({}) {{ ", self.expr(on)));
-                for (v, body, brk) in cases {
+                for (v, body) in cases {
                     out.push_str(&format!("case {}: ", self.expr(v)));
                     body.iter().for_each(|s| self.stmt(s, out));
-                    if *brk {
-                        out.push_str("break; ");
-                    }
+                    out.push_str("break; ");
                 }
                 if let Some(body) = default {
                     out.push_str("default: ");
@@ -1973,11 +1999,14 @@ impl Writer<'_> {
                     Multiplicity::All => "all: true, ",
                 };
                 let default = l.default.map_or("null".to_string(), |d| format!("\"{d}\""));
+                let (into, key) = match &l.into {
+                    Some(into) => (into.clone(), "message".to_string()),
+                    None => ("$".to_string(), self.name(l.out)),
+                };
                 out.push_str(&format!(
-                    "Object.assign($, lookup(\"{}\", {}, {{match: \"exact\", column: \"code\", {pick}fields: {{{}: [\"message\", {default}]}}}})); ",
+                    "Object.assign({into}, lookup(\"{}\", {}, {{match: \"exact\", column: \"code\", {pick}fields: {{{key}: [\"message\", {default}]}}}})); ",
                     TABLE.0,
                     self.name(l.input),
-                    self.name(l.out)
                 ));
             }
         }
@@ -2099,25 +2128,19 @@ impl Writer<'_> {
                         .collect(),
                 })
             }
-            (Form::Lookup, [S::Lookup(l)]) => {
-                let ty = match &self.p.bindings[l.out].ty {
-                    DataType::Array(elem) => (**elem).clone(),
-                    ty => ty.clone(),
-                };
-                func(FunctionKind::Lookup {
-                    input: self.name(l.input),
-                    table: TABLE.0.to_string(),
-                    match_kind: MatchKind::Exact,
-                    multiplicity: l.multiplicity,
-                    key_column: "code".to_string(),
-                    outputs: vec![LookupOutput {
-                        source: "message".to_string(),
-                        field: self.name(l.out),
-                        default: l.default.map(str::to_string),
-                        ty,
-                        time_source: None,
-                    }],
-                })
+            (Form::Lookup, [S::Lookup(l)]) => func(FunctionKind::Lookup(LookupStep {
+                input: self.name(l.input),
+                into: l.into.clone().expect("a lookup step has its object"),
+                table: TABLE.0.to_string(),
+                match_kind: MatchKind::Exact,
+                multiplicity: l.multiplicity,
+                key_column: "code".to_string(),
+                outputs: vec!["message".to_string()],
+            })),
+            (Form::Code, _) => {
+                let mut body = String::new();
+                stmts.iter().for_each(|s| self.stmt(s, &mut body));
+                func(FunctionKind::Code { body })
             }
             (Form::Filter(inner), [S::If(c, body, _)]) => {
                 *id -= 1;
@@ -2209,7 +2232,7 @@ fn each<'a>(stmts: &'a [S], f: &mut dyn FnMut(Node<'a>)) {
             S::Leave(_) | S::Throw(_) => {}
             S::Switch(on, cases, default) => {
                 expr(on, f);
-                for (v, body, _) in cases {
+                for (v, body) in cases {
                     expr(v, f);
                     each(body, f);
                 }
@@ -2310,7 +2333,6 @@ const CONSTRUCTS: &[&str] = &[
     "break",
     "continue",
     "switch",
-    "fallthrough",
     "default",
     "function",
     "typed function",
@@ -2376,10 +2398,7 @@ fn covers(p: &Program) -> BTreeSet<String> {
                 Node::S(S::For(..)) => "for".into(),
                 Node::S(S::While(..)) => "while".into(),
                 Node::S(S::Leave(how)) => how.to_string(),
-                Node::S(S::Switch(_, cases, default)) => {
-                    if cases.iter().any(|(_, _, brk)| !brk) {
-                        out.insert("fallthrough".into());
-                    }
+                Node::S(S::Switch(_, _, default)) => {
                     if default.is_some() {
                         out.insert("default".into());
                     }
@@ -2559,7 +2578,7 @@ fn visit(block: &mut Vec<S>, f: &mut dyn FnMut(&mut Vec<S>, usize) -> bool) -> b
             S::If(_, then, else_) => visit(then, f) || visit(else_, f),
             S::For(_, _, body) | S::While(_, _, body) => visit(body, f),
             S::Switch(_, cases, default) => {
-                cases.iter_mut().any(|(_, body, _)| visit(body, f)) || default.as_mut().is_some_and(|b| visit(b, f))
+                cases.iter_mut().any(|(_, body)| visit(body, f)) || default.as_mut().is_some_and(|b| visit(b, f))
             }
             S::Try(body, catch, finally) => {
                 visit(body, f)
@@ -2689,6 +2708,14 @@ fn with_table(steps: Vec<Step>) -> PipelineConfig {
             .iter()
             .map(|(c, m)| vec![c.to_string(), m.to_string()])
             .collect(),
+    };
+    let table = LookupTable {
+        source: table,
+        fields: vec![DeclaredField {
+            name: "message".to_string(),
+            ty: DataType::Str,
+            time_source: None,
+        }],
     };
     p.lookup_tables.insert(TABLE.0.into(), Ok(table));
     p.grok_patterns.insert(SHARED_PATTERN.0.into(), SHARED_PATTERN.1.into());

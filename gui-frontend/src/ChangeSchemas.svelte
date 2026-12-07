@@ -41,7 +41,7 @@
 </script>
 
 {#if error}
-  <p class="problem">{error}</p>
+  <p class="problem"><Ticked text={error} /></p>
 {:else if loading}
   <p class="dim">Loading&hellip;</p>
 {:else if findings.length === 0}
