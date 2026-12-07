@@ -1938,14 +1938,11 @@ pub(super) fn check_storage_class(id: &str, cloud: &CloudSettingsDto, classes: &
         &format!("destination {id:?}"),
         errors,
     );
-    match class {
-        Some(class) if !class.trim().is_empty() && !classes.contains(&class) => {
-            errors.at("storageClass").push(format!(
-                "destination {id:?} has the storage class {class:?}, which is none of {}",
-                classes.join(", ")
-            ))
-        }
-        _ => {}
+    if let Some(class) = class.filter(|c| !blank(c) && !classes.contains(c)) {
+        errors.at("storageClass").push(format!(
+            "destination {id:?} has the storage class {class:?}, which is none of {}",
+            classes.join(", ")
+        ));
     }
 }
 
