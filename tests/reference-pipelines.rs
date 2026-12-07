@@ -4,8 +4,11 @@
 //! mapping checks run with the ordinary tests.
 
 mod certs;
+#[allow(dead_code)]
 mod harness;
+#[allow(dead_code)]
 mod panos;
+#[allow(dead_code)]
 mod reference;
 
 use reference::Pipeline;

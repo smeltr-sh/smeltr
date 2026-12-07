@@ -109,6 +109,7 @@ impl Links {
                 StepDto::Lookup { table, .. } => {
                     tables.insert(table.clone());
                 }
+                StepDto::Code { body, .. } => tables.extend(lookup_tables(body)),
                 _ => {}
             });
             for called in &calls {
@@ -276,6 +277,21 @@ pub(super) fn delivered_to(layer: &Option<OnExceptionDto>) -> impl Iterator<Item
         })
 }
 
+/// Every table a `lookup("<id>", …)` in `code` names.
+pub(super) fn lookup_tables(code: &str) -> impl Iterator<Item = String> + '_ {
+    lookup_table_spans(code).map(|span| code[span].to_string())
+}
+
+/// Where each table a `lookup("<id>", …)` in `code` names sits, as a byte range. A lookup names its table as a string
+/// literal, so a search of the text finds it, including a call in a comment or a string.
+pub(super) fn lookup_table_spans(code: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    code.match_indices("lookup(").filter_map(|(i, call)| {
+        let id = code[i + call.len()..].trim_start().strip_prefix('"')?;
+        let start = code.len() - id.len();
+        Some(start..start + id.find('"')?)
+    })
+}
+
 /// Every `NAME` in a `%{NAME}` or `%{NAME:field}` in `text`.
 fn pattern_names(text: &str) -> BTreeSet<String> {
     pattern_name_spans(text).map(|span| text[span].to_string()).collect()
@@ -341,7 +357,8 @@ mod tests {
                      "multiplicity": "first", "keyColumn": "ip", "outputs": []},
                     {"id": "line", "type": "parser", "input": "_raw",
                      "kind": {"type": "grok", "patterns": ["%{FW_LINE}"]}}]},
-                {"id": "web-normalize", "name": "web", "steps": []}
+                {"id": "web-normalize", "name": "web", "steps": [{"type": "code", "id": "u",
+                    "body": "Object.assign($, lookup( \"users\", ip, {column: \"ip\", fields: {u: \"u\"}}));"}]}
             ],
             "routes": [route("r-a", "fw-a", "fw-normalize", "es-net"), route("r-b", "fw-b", "fw-normalize", "es-net-b"),
                        route("r-web", "web", "web-normalize", "es-web")],
@@ -428,6 +445,19 @@ mod tests {
         through_fw_line.insert(Object::new(GrokPattern, "FW_LINE"));
         assert_eq!(ip.downstream, through_fw_line);
         assert!(ip.upstream.is_empty());
+    }
+
+    /// A Code step's `lookup` reads its table as a Lookup step does: the table's downstream is the step's pipeline, its
+    /// route and its destinations.
+    #[test]
+    fn a_code_lookup_reads_its_table() {
+        let readers = objects(&[
+            (Pipeline, "web-normalize"),
+            (Route, "r-web"),
+            (Destination, "es-web"),
+            (Destination, "leftovers"),
+        ]);
+        assert_eq!(connections(LookupTable, "users").downstream, readers);
     }
 
     /// Something nothing links to answers empty.

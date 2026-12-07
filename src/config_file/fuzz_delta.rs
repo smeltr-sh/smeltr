@@ -15,10 +15,12 @@ use std::collections::BTreeSet;
 use serde_json::{Value, json};
 
 use super::dto::{ObjectBytes, StallAfter};
-use super::fuzz_loader::{self, Fuzzed, Pool, Verdict, garbage_value, parse, random_text, random_value};
+use super::fuzz_loader::{
+    self, Fuzzed, Pool, ROLES_ANYWHERE, Verdict, garbage_value, parse, random_text, random_value,
+};
 use super::test_fixtures::example_json;
 use crate::fuzz::Rng;
-use crate::io::settings::{DestinationKind, MAX_SENDERS};
+use crate::io::settings::{AwsSignIn, DestinationKind, MAX_SENDERS};
 
 /// The destination's id in every generated file.
 const LAKE: &str = "lake";
@@ -365,6 +367,14 @@ fn known(rng: &mut Rng) -> Case {
     {
         refused.insert("authEndpoint");
     }
+    let drawn = credentials > 0 && rng.chance(credentials);
+    let beside = [
+        ("accessKeyId", key_id.is_some()),
+        ("secretAccessKey", secret_key.is_some()),
+        ("externalId", external_id.is_some()),
+    ];
+    let roles_anywhere =
+        fuzz_loader::draw_roles_anywhere(rng, drawn, clean, uc_only, role.is_some(), &beside, &mut refused);
 
     let storage = [
         ("region", region.map(|(v, _)| v)),
@@ -380,6 +390,9 @@ fn known(rng: &mut Rng) -> Case {
         if let Some(v) = value {
             fields.insert(key.into(), v);
         }
+    }
+    for (key, value) in roles_anywhere {
+        fields.insert(key.into(), value);
     }
 
     if rng.chance(2) {
@@ -479,7 +492,7 @@ fn garbage(rng: &mut Rng) -> Case {
     let address: Pool = &[(r#""https://s3.us-west-2.amazonaws.com""#, false)];
     let declared: Pool = &[(r#""lake-client""#, false), (r#"" ""#, true)];
     let density = 1 + rng.below(6);
-    for (key, pool) in [
+    let rows = [
         ("location", LOCATIONS),
         ("region", REGIONS),
         ("endpoint", address),
@@ -488,13 +501,18 @@ fn garbage(rng: &mut Rng) -> Case {
         ("secretAccessKey", SECRETS),
         ("roleArn", ROLES),
         ("externalId", EXTERNAL_IDS),
+    ]
+    .into_iter()
+    .chain(ROLES_ANYWHERE)
+    .chain([
         ("certificate", declared),
         ("compression", COMPRESSIONS),
         ("inFlight", IN_FLIGHTS),
         ("maxObjectBytes", OBJECT_BYTES),
         ("stallAfterSecs", STALL_AFTERS),
         ("fileIntervalSecs", FILE_INTERVALS),
-    ] {
+    ]);
+    for (key, pool) in rows {
         if rng.chance(2) {
             fields.insert(key.into(), garbage_value(rng, PIECES, pool, density));
         }
@@ -566,7 +584,7 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
             if c.storage.region.as_deref().is_none_or(|r| r.trim().is_empty()) {
                 return Err("built a Unity Catalog table with no region".to_string());
             }
-            if c.storage.access_key.is_some() || c.storage.role.is_some() || c.storage.auth_endpoint.is_some() {
+            if !matches!(c.storage.sign_in, AwsSignIn::Host) || c.storage.auth_endpoint.is_some() {
                 return Err(format!(
                     "built storage credentials beside Unity Catalog: {:?}",
                     c.storage
@@ -604,7 +622,7 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
 }
 
 /// Every option of a Delta destination, by its name in the file.
-const OPTIONS: [&str; 20] = [
+const OPTIONS: [&str; 23] = [
     "location",
     "unityCatalog",
     "unityCatalog.workspace",
@@ -619,6 +637,9 @@ const OPTIONS: [&str; 20] = [
     "secretAccessKey",
     "roleArn",
     "externalId",
+    "rolesAnywhereCertificate",
+    "trustAnchorArn",
+    "profileArn",
     "certificate",
     "compression",
     "inFlight",

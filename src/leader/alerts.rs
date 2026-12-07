@@ -1336,7 +1336,7 @@ mod tests {
             &[],
         )
         .raised;
-        let line = "Source unreachable: orders in worker group payments. orders: connection refused for row 42";
+        let line = "Source error: orders in worker group payments. orders: connection refused for row 42";
         assert_eq!(
             webhook_body(Format::Slack, Status::Raised, &told[0], None),
             serde_json::json!({ "text": line })
@@ -1367,7 +1367,7 @@ mod tests {
         assert_eq!(open["dedup_key"], close["dedup_key"]);
         assert_eq!(open["dedup_key"].as_str().unwrap().len(), 64);
         assert_eq!(open["payload"]["severity"], "critical");
-        assert_eq!(open["payload"]["summary"], "Source unreachable: orders");
+        assert_eq!(open["payload"]["summary"], "Source error: orders");
     }
 
     /// Info is ticked like any issue, and PagerDuty is told it is one rather than paged for it.
@@ -1394,10 +1394,10 @@ mod tests {
         assert_eq!(subject, "Smeltr: 2 raised, 0 cleared");
         assert_eq!(
             body,
-            "Source unreachable: orders in worker group payments\nSource unreachable: clicks\n"
+            "Source error: orders in worker group payments\nSource error: clicks\n"
         );
         let one = changes(&c, 6, &ws[..1], &both.raised);
-        assert_eq!(email(&one).0, "Smeltr: Cleared: Source unreachable: clicks");
+        assert_eq!(email(&one).0, "Smeltr: Cleared: Source error: clicks");
     }
 
     #[test]

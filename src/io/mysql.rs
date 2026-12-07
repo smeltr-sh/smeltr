@@ -18,17 +18,15 @@ use mysql_async::{ClientIdentity, Column, Conn, Opts, OptsBuilder, Params, SslOp
 use super::IoError;
 use super::sql::{Dialect, Statement, quote};
 use super::sql_source::{
-    CALL_TIMEOUT, CONNECT_TIMEOUT, Connection, Described, Driver, Encrypted, Failure, Rows, STATEMENT_MARGIN, Shell,
-    Verdict, hold_row, text_at,
+    CALL_TIMEOUT, CONNECT_TIMEOUT, Connection, Described, Driver, DriverGrant, Encrypted, Failure, Rows,
+    STATEMENT_MARGIN, Shell, Verdict, text_at,
 };
 use super::values::Value;
 use crate::core::column::DataType;
 use crate::core::variant::{self, Encoded};
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{SecretRef, Tls};
-use crate::memory_bank::{MemoryAccount, MemoryGrant};
 use crate::ops::civil::{MICROS_PER_DAY, civil_from_days, days_from_civil};
-use std::sync::Arc;
 
 const MICROS_PER_SECOND: i64 = 1_000_000;
 
@@ -190,16 +188,11 @@ impl Driver for MySqlDriver {
         Dialect::MySql
     }
 
-    fn run(
-        &mut self,
-        statement: &Statement,
-        values: &[Value],
-        account: &Arc<MemoryAccount>,
-    ) -> Result<(Rows, MemoryGrant), String> {
+    fn run(&mut self, statement: &Statement, values: &[Value], held: &DriverGrant) -> Result<Rows, String> {
         let sql = statement.sql.clone();
         let values = values.to_vec();
         self.shell.call(move |conn| {
-            let (sql, values, account) = (sql.clone(), values.clone(), account.clone());
+            let (sql, values, held) = (sql.clone(), values.clone(), held.share());
             Box::pin(read_only(conn, async move |conn: &mut Conn| {
                 // A prepared statement is exactly one statement: a second one smuggled into the query is refused
                 // here, before anything runs.
@@ -212,10 +205,10 @@ impl Driver for MySqlDriver {
                 let mut found = conn.exec_iter(&prepared, params(&values)?).await.map_err(failed)?;
                 let columns = found.columns().unwrap_or_else(|| prepared.columns());
                 let mut rows = Vec::new();
-                let mut held = account.grant();
+                let mut held = held.attempt();
                 while let Some(row) = found.next().await.map_err(failed)? {
                     let row = read_row(&columns, row.unwrap())?;
-                    if let Err(text) = hold_row(&mut held, &row).await {
+                    if let Err(text) = held.hold(&row).await {
                         // The rest of the result is still coming; a new connection is quicker than reading it.
                         return Err(Failure {
                             text,
@@ -230,7 +223,8 @@ impl Driver for MySqlDriver {
                     rows,
                     as_text: cast.into_iter().flatten().collect(),
                 };
-                Ok((rows, held))
+                held.answered();
+                Ok(rows)
             }))
         })
     }

@@ -19,6 +19,10 @@
             "prs": [1272]
           },
           {
+            "text": "Log filters on the `source_unreachable` or `source_reachable` type: a source's error is now logged as `source_error`, and its end as `source_error_cleared`. Update filters and searches that match the old types. Lines logged before the upgrade keep the old types, so a filter that spans the upgrade needs both.",
+            "prs": [1352]
+          },
+          {
             "text": "Pipelines that read or write `__live`: writing it no longer drops rows, and reading it before writing it no longer compiles. It is now a field like any other. Like every field whose name starts with `__`, it is left out of the records smeltr sends. To drop rows, use a Drop step.",
             "prs": [1279]
           },
@@ -121,6 +125,10 @@
           {
             "text": "An Unroll step with `keepParentFields` off: a later step that reads one of the parent's fields no longer compiles, because the field has left the record. Before, it read null. Turn `keepParentFields` on, or remove the read.",
             "prs": [1192]
+          },
+          {
+            "text": "Lookup steps: a step saved before this release becomes a Code step that does what it did. Its outputs are text unless it gave them a type. In a Code step, a `lookup` output whose column the table gives no type is now a `variant`. Before, it was text. Convert it where your code needs text.",
+            "prs": [1333]
           }
         ]
       },
@@ -162,6 +170,10 @@
           {
             "text": "A lookup step on an MMDB table lets you pick each output's path from a list of the paths the file holds. Before, you typed it.",
             "prs": [1182]
+          },
+          {
+            "text": "Lookup steps: tick the values to write in a tree of the table's fields, and choose the object they are written into. Each lookup table gives its columns their types, in a type row on Rows, or on an MMDB table's Fields. To rename an output, or give it a value on a miss, follow the step with a Rename or Eval step.",
+            "prs": [1333]
           }
         ]
       },
@@ -229,6 +241,10 @@
             "prs": [1296]
           },
           {
+            "text": "S3, SQS/S3, Iceberg and Delta sources and destinations can sign in to AWS through IAM Roles Anywhere, with a certificate from Admin → Certificates. A worker with no AWS credentials of its own, such as one on premises, needs no access key.",
+            "prs": [1314]
+          },
+          {
             "text": "A source's or destination's client certificate and trusted authorities are now under Advanced TLS. The framing of an S3 listing, GCS listing, Azure Blob listing, SFTP, S3 via SQS, GCS via Pub/Sub or Azure Blob via Storage queue source is now under Advanced.",
             "prs": [1296]
           },
@@ -247,6 +263,10 @@
           {
             "text": "Amazon S3, Google Cloud Storage, Azure Blob Storage and SFTP sources that read by listing can set `start` to `new` whatever `afterCommit` is. `new` reads only what arrives or changes after the source first starts. A source that already started from `new` keeps reading from where it is.",
             "prs": [1326]
+          },
+          {
+            "text": "Amazon S3, Google Cloud Storage, Azure Blob Storage and SFTP sources that read by listing take `readWhen`, which sets when they read what they list. `immediately` reads it at once. `unchanged` waits until two listings in a row find it the same. `settled` waits until a poll interval has passed since its last-modified time. Azure Blob Storage and SFTP sources default to `unchanged`, and remember the names of at most 10,000 new blobs or files while they wait.",
+            "prs": [1350]
           }
         ]
       },
@@ -256,6 +276,10 @@
           {
             "text": "Messages from the leader and workers now show the names they quote, such as a setting's, as code instead of between backticks. This covers the Issues and Status pages, the error bar, errors shown beside a control, and the map's side panel.",
             "prs": [1351]
+          },
+          {
+            "text": "Errors and warnings name a setting by its label on the form, shown as code, such as `move prefix` rather than `movePrefix`.",
+            "prs": [1355]
           },
           {
             "text": "The release extras include the Windows binary's SBOM and CVE report.",
@@ -326,7 +350,7 @@
             "prs": [1319]
           },
           {
-            "text": "A \"Source blocked\" or \"Source unreachable\" warning clears within three heartbeats, 4.5 seconds by default, after no worker runs that source, such as after a deploy removes it or its worker moves to another group. Before, the warning stayed until the worker stopped or the leader forgot the worker.",
+            "text": "A \"Source blocked\" or \"Source error\" warning clears within three heartbeats, 4.5 seconds by default, after no worker runs that source, such as after a deploy removes it or its worker moves to another group. Before, the warning stayed until the worker stopped or the leader forgot the worker.",
             "prs": [1318]
           },
           {
@@ -360,6 +384,10 @@
           {
             "text": "On the Secrets page, New value now points every reference at the new value. Before, it stored the value and pointed nothing at it when a group held a syslog receiver saved by 1.2 or earlier, or an HTTP receiver or HTTP API source saved by 1.3 or earlier with `records` or `recordsAt` set. It showed “Stored, but nothing was pointed at it” and that the file does not load.",
             "prs": [1324]
+          },
+          {
+            "text": "A source's error on the Issues page and in alerts is now named “Source error” and quotes the source's own reason. Before, every source error was named “Source unreachable” and told you to check a broker's address, even for an SQL source whose query failed.",
+            "prs": [1352]
           }
         ]
       },
@@ -489,6 +517,10 @@
           {
             "text": "A Prometheus remote_write destination refuses a histogram with no time. Routes → Exceptions → `Refused` decides what happens to it. Before, it sent only the histogram's metadata and dropped its counts.",
             "prs": [1186]
+          },
+          {
+            "text": "An SQL source with mode “By comparing values” now counts the keys it keeps between polls in the shared memory for sources. Before, it kept the key and a hash of up to 1,000,000 rows outside it, and a large table could take a worker past its memory limit. A table whose keys could never fit fails its poll with an error that says they do not fit.",
+            "prs": [1304]
           }
         ]
       },

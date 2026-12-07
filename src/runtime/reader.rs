@@ -128,14 +128,14 @@ impl Reader {
             Some(reason) => reason,
             None => {
                 if self.unreachable.clear() {
-                    tracing::info!(name: "source_reachable", target: "pipelines", subject = %self.subject, "a source reaches the system it reads from again");
+                    tracing::info!(name: "source_error_cleared", target: "pipelines", subject = %self.subject, "source error cleared");
                 }
                 return None;
             }
         };
         // One line for every source kind that knows its client's health, said once per change and on the interval.
         if let Some(error) = self.unreachable.fail_due(reason.clone()) {
-            tracing::warn!(name: "source_unreachable", target: "pipelines", subject = %self.subject, error, "a source cannot reach the system it reads from");
+            tracing::warn!(name: "source_error", target: "pipelines", subject = %self.subject, error, "source error");
         }
         Some(crate::heartbeat::MetricSampleDto {
             metric: "smeltr_source_connection_error".to_string(),
@@ -761,6 +761,63 @@ mod tests {
 
         reader.apply(vec![Report::Release]);
         assert!(reader.blocked_fact().is_none(), "cleared once the source resumed");
+    }
+
+    /// A source whose error a test changes between calls.
+    struct ToggledSource {
+        error: Arc<std::sync::Mutex<Option<String>>>,
+    }
+    impl Source for ToggledSource {
+        fn poll_batch(
+            &mut self,
+            _batch: BatchId,
+            _: usize,
+            _: usize,
+            _: Duration,
+        ) -> Result<Vec<SourceRecord>, IoError> {
+            Ok(Vec::new())
+        }
+        fn commit(&mut self, _: &[BatchId]) -> Result<(), IoError> {
+            Ok(())
+        }
+        fn connection_error(&self) -> Option<String> {
+            self.error.lock().expect("a test's lock").clone()
+        }
+    }
+
+    /// A source error logs one line, "source error", with the source's own reason in `error`. When it clears, a
+    /// second line, "source error cleared", is logged.
+    #[test]
+    fn a_source_error_logs_the_sources_reason_and_when_it_clears() {
+        let error = Arc::new(std::sync::Mutex::new(Some("Connection refused".to_string())));
+        let mut reader = Reader::new(
+            SourceId::new(7),
+            Box::new(ToggledSource { error: error.clone() }),
+            MAX_IN_FLIGHT,
+            MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "reader-7"),
+        );
+        let events = crate::logs::handed(|| {
+            reader.connection_error_fact();
+            *error.lock().expect("a test's lock") = None;
+            reader.connection_error_fact();
+        });
+        let said: Vec<(&str, &str)> = events
+            .iter()
+            .filter(|e| e.r#type.starts_with("source_"))
+            .map(|e| (e.r#type.as_ref(), e.message.as_str()))
+            .collect();
+        assert_eq!(
+            said,
+            vec![
+                ("source_error", "source error"),
+                ("source_error_cleared", "source error cleared")
+            ]
+        );
+        assert!(events.iter().any(|e| {
+            e.fields
+                .iter()
+                .any(|(name, value)| name == "error" && *value == crate::logs::Value::Str("Connection refused".into()))
+        }));
     }
 
     /// A source's own connectivity error (E4) reaches a heartbeat fact under its own metric name, distinct from

@@ -22,8 +22,8 @@ use crate::format::grok_pattern::Holds;
 use crate::ops::BinOp;
 use crate::plan::binding::{self, Source};
 use crate::plan::config::{
-    CompileError, DeclaredField, FunctionKind, GrokPatterns, LookupOutput, LookupSource, MatchKind, Multiplicity,
-    ParserKind, PipelineConfig, Step, TimeSource,
+    CompileError, DeclaredField, FunctionKind, GrokPatterns, LookupOutput, LookupSource, LookupTable, MatchKind,
+    Multiplicity, ParserKind, PipelineConfig, Step, TimeSource,
 };
 use crate::plan::fields::{Placement, SourceMeta};
 use crate::plan::lower;
@@ -451,7 +451,7 @@ struct Here {
 #[derive(Clone)]
 struct Compiler<'p> {
     /// The bundle's lookup tables, by id (`PipelineConfig::lookup_tables`).
-    tables: &'p HashMap<String, Result<LookupSource, String>>,
+    tables: &'p HashMap<String, Result<LookupTable, String>>,
     /// The bundle's grok patterns (`PipelineConfig::grok_patterns`).
     grok_patterns: &'p GrokPatterns,
     /// The schemas the pipeline produces (`PipelineConfig::produces`).
@@ -3318,7 +3318,7 @@ impl Compiler<'_> {
     }
 
     /// `lookup(table, key, {…})` into `dest`, as `parse_call` writes a parse: each output a field of the target, at its
-    /// declared type or the type the field holds, else `str`.
+    /// declared type or the type the field holds, else the type its table gives the column, else `variant`.
     fn lookup_call(&mut self, call: &ParseCall, in_slot: SlotId, dest: Dest, here: Here) {
         let Here { id, .. } = here;
         let Dest { target, ty, merge } = dest;
@@ -3327,8 +3327,8 @@ impl Compiler<'_> {
             Err(message) => return self.err(Some(id), message),
         };
         let tables = self.tables;
-        let source = match tables.get(&args.table) {
-            Some(Ok(source)) => source,
+        let table = match tables.get(&args.table) {
+            Some(Ok(table)) => table,
             Some(Err(e)) => return self.err(Some(id), format!("lookup table `{}`: {e}", args.table)),
             None => {
                 let mut names: Vec<&str> = tables.keys().map(String::as_str).collect();
@@ -3351,16 +3351,18 @@ impl Compiler<'_> {
             .into_iter()
             .map(|(out, column, default)| {
                 let field = tree::join(target, &out);
-                let ty = match self.held_type(target, &field, ty) {
-                    Some(DataType::Array(t)) => *t,
-                    Some(DataType::Null | DataType::Variant) | None => DataType::Str,
-                    Some(t) => t,
+                let declared = table.fields.iter().find(|f| f.name == column);
+                let (ty, time_source) = match (self.held_type(target, &field, ty), declared) {
+                    (Some(DataType::Array(t)), _) => (*t, None),
+                    (Some(DataType::Null) | None, Some(d)) => (d.ty.clone(), d.time_source.clone()),
+                    (Some(DataType::Null) | None, None) => (DataType::Variant, None),
+                    (Some(t), _) => (t, None),
                 };
                 LookupOutput {
                     source: column,
                     field,
                     default,
-                    time_source: auto_time(&ty),
+                    time_source: time_source.or_else(|| auto_time(&ty)),
                     ty,
                 }
             })
@@ -3372,7 +3374,7 @@ impl Compiler<'_> {
             return self.err(Some(id), message);
         }
         let spec = LookupSpec {
-            source,
+            source: &table.source,
             match_kind: args.match_kind,
             multiplicity: args.multiplicity,
             key_column: &args.key_column,
@@ -3604,13 +3606,13 @@ impl Compiler<'_> {
         for o in spec.outputs.iter() {
             let scalar = matches!(
                 o.ty,
-                DataType::Str | DataType::I64 | DataType::F64 | DataType::Bool | DataType::DateTime
+                DataType::Str | DataType::I64 | DataType::F64 | DataType::Bool | DataType::DateTime | DataType::Variant
             );
             if !scalar || (o.time_source.is_some() != (o.ty == DataType::DateTime)) {
                 self.err(
                     Some(id),
                     format!(
-                        "lookup output `{}` is {}, but an output is one value: str, i64, f64, bool or datetime",
+                        "lookup output `{}` is {}, but an output is one value: str, i64, f64, bool, datetime or variant",
                         o.field, o.ty
                     ),
                 );
@@ -4622,16 +4624,31 @@ impl Compiler<'_> {
                 }
                 lower::parser(input, into, kind, declared, |n| self.held(n))
             }
-            FunctionKind::Lookup {
-                input,
-                table,
-                match_kind,
-                multiplicity,
-                key_column,
-                outputs,
-            } => lower::lookup(table, input, *match_kind, *multiplicity, key_column, outputs, |n| {
-                self.held(n)
-            }),
+            FunctionKind::Lookup(step) => {
+                // A Lookup step declares its outputs, and the object they go in, before the lookup runs, as a parser
+                // does, so this arm types them. `lookup_call` then takes each output's type from the declaration this
+                // arm made, as the type its name holds, so the two agree.
+                let fields = match self.tables.get(&step.table) {
+                    Some(Ok(t)) => t.fields.as_slice(),
+                    _ => &[],
+                };
+                let mut typed = Vec::with_capacity(step.outputs.len());
+                for path in &step.outputs {
+                    let field = match tree::parse_name(path) {
+                        Ok(field) => field,
+                        Err(message) => return self.err(Some(id), message),
+                    };
+                    let declared = fields.iter().find(|f| f.name == *path);
+                    typed.push(LookupOutput {
+                        source: path.clone(),
+                        field,
+                        default: None,
+                        ty: declared.map_or(DataType::Variant, |d| d.ty.clone()),
+                        time_source: declared.and_then(|d| d.time_source.clone()),
+                    });
+                }
+                lower::lookup(step, &typed, |n| self.held(n))
+            }
             FunctionKind::Unroll {
                 field,
                 keep_parent_fields,

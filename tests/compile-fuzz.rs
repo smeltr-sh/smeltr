@@ -31,8 +31,8 @@ use smeltr::ops::stdfuncs::{Arg, Param, ROWS, StdFunc};
 use smeltr::ops::{BinOp, UnOp};
 use smeltr::plan::compile::{Plan, compile};
 use smeltr::plan::config::{
-    CsvConfig, DeclaredField, FunctionConfig, FunctionKind, GrokConfig, KvConfig, LookupOutput, LookupSource,
-    MatchKind, Multiplicity, ParserKind, PipelineConfig, Step,
+    CsvConfig, DeclaredField, FunctionConfig, FunctionKind, GrokConfig, KvConfig, LookupSource, LookupStep,
+    LookupTable, MatchKind, Multiplicity, ParserKind, PipelineConfig, Step,
 };
 use smeltr::plan::fields::SourceMeta;
 use smeltr::plan::output::run_to_json;
@@ -390,8 +390,8 @@ impl Parser {
     }
 }
 
-/// A lookup step: `input` matched exactly against `TABLE`'s `code` column, its `message` written to `out`, which
-/// `fresh` says this writes first.
+/// A lookup: `input` matched exactly against `TABLE`'s `code` column, its `message` written to `out`, which `fresh`
+/// says this writes first. With `into`, `out` is `message` under it and no default: a lookup step's shape.
 #[derive(Clone)]
 struct Lookup {
     input: usize,
@@ -399,6 +399,17 @@ struct Lookup {
     fresh: bool,
     multiplicity: Multiplicity,
     default: Option<&'static str>,
+    into: Option<String>,
+}
+
+impl Lookup {
+    /// A lookup step where it has a step's shape, else code.
+    fn form(&self) -> Form {
+        match self.into {
+            Some(_) => Form::Lookup,
+            None => Form::Code,
+        }
+    }
 }
 
 /// The table every lookup reads: a `code` column and a `message` one.
@@ -1490,7 +1501,7 @@ impl Gen {
                 let len = |v: Vec<(Form, Vec<S>)>| v.into_iter().map(|(f, s)| (f, s.len())).collect();
                 Some(vec![(Form::If(len(then), len(else_)), vec![S::If(c, then_s, else_s)])])
             }
-            _ => self.lookup(true).map(|l| vec![(Form::Lookup, vec![l])]),
+            _ => self.lookup(true).map(|l| vec![(l.form(), vec![S::Lookup(l)])]),
         };
         let out = out.unwrap_or_else(|| vec![(Form::Drop, vec![self.drop_stmt()])]);
         self.scopes.pop();
@@ -1506,7 +1517,7 @@ impl Gen {
     fn guarded(&mut self) -> (Form, Vec<S>) {
         let (form, stmts) = match self.rng.below(4) {
             0 => self.eval(false).map(|s| (Form::Eval, s)),
-            1 => self.lookup(false).map(|l| (Form::Lookup, vec![l])),
+            1 => self.lookup(false).map(|l| (l.form(), vec![S::Lookup(l)])),
             2 => self.parse_steps(false).and_then(|mut v| v.pop()),
             _ => None,
         }
@@ -1555,8 +1566,9 @@ impl Gen {
         }
     }
 
-    /// A lookup of a text field, its message written to a field.
-    fn lookup(&mut self, top: bool) -> Option<S> {
+    /// A lookup of a text field, its message written to a field: half the time as a step writes it, `message` under
+    /// an object, at the top level a new one.
+    fn lookup(&mut self, top: bool) -> Option<Lookup> {
         let input = self.var(&DataType::Str)?;
         let multiplicity = *self
             .rng
@@ -1565,15 +1577,35 @@ impl Gen {
             Multiplicity::All => arr(DataType::Str),
             _ => DataType::Str,
         };
+        if self.rng.chance(2) {
+            let held = self
+                .target(&ty)
+                .filter(|&id| self.bindings[id].name.ends_with(".message"));
+            let (out, fresh) = match held {
+                Some(id) => (id, false),
+                None if top => (self.field(format!("l{}.message", self.bindings.len()), ty), true),
+                None => return None,
+            };
+            let into = self.bindings[out].name.strip_suffix(".message").map(str::to_string);
+            return Some(Lookup {
+                input,
+                out,
+                fresh,
+                multiplicity,
+                default: None,
+                into,
+            });
+        }
         let (out, fresh) = self.out_field(ty, top)?;
         let default = *self.rng.pick(&[None, Some("-")]);
-        Some(S::Lookup(Lookup {
+        Some(Lookup {
             input,
             out,
             fresh,
             multiplicity,
             default,
-        }))
+            into: None,
+        })
     }
 
     /// A parse of a text field, with the eval step that writes the text first at the top level. Under a guard the
@@ -1969,11 +2001,14 @@ impl Writer<'_> {
                     Multiplicity::All => "all: true, ",
                 };
                 let default = l.default.map_or("null".to_string(), |d| format!("\"{d}\""));
+                let (into, key) = match &l.into {
+                    Some(into) => (into.clone(), "message".to_string()),
+                    None => ("$".to_string(), self.name(l.out)),
+                };
                 out.push_str(&format!(
-                    "Object.assign($, lookup(\"{}\", {}, {{match: \"exact\", column: \"code\", {pick}fields: {{{}: [\"message\", {default}]}}}})); ",
+                    "Object.assign({into}, lookup(\"{}\", {}, {{match: \"exact\", column: \"code\", {pick}fields: {{{key}: [\"message\", {default}]}}}})); ",
                     TABLE.0,
                     self.name(l.input),
-                    self.name(l.out)
                 ));
             }
         }
@@ -2095,25 +2130,19 @@ impl Writer<'_> {
                         .collect(),
                 })
             }
-            (Form::Lookup, [S::Lookup(l)]) => {
-                let ty = match &self.p.bindings[l.out].ty {
-                    DataType::Array(elem) => (**elem).clone(),
-                    ty => ty.clone(),
-                };
-                func(FunctionKind::Lookup {
-                    input: self.name(l.input),
-                    table: TABLE.0.to_string(),
-                    match_kind: MatchKind::Exact,
-                    multiplicity: l.multiplicity,
-                    key_column: "code".to_string(),
-                    outputs: vec![LookupOutput {
-                        source: "message".to_string(),
-                        field: self.name(l.out),
-                        default: l.default.map(str::to_string),
-                        ty,
-                        time_source: None,
-                    }],
-                })
+            (Form::Lookup, [S::Lookup(l)]) => func(FunctionKind::Lookup(LookupStep {
+                input: self.name(l.input),
+                into: l.into.clone().expect("a lookup step has its object"),
+                table: TABLE.0.to_string(),
+                match_kind: MatchKind::Exact,
+                multiplicity: l.multiplicity,
+                key_column: "code".to_string(),
+                outputs: vec!["message".to_string()],
+            })),
+            (Form::Code, _) => {
+                let mut body = String::new();
+                stmts.iter().for_each(|s| self.stmt(s, &mut body));
+                func(FunctionKind::Code { body })
             }
             (Form::Filter(inner), [S::If(c, body, _)]) => {
                 *id -= 1;
@@ -2689,6 +2718,14 @@ fn with_table(steps: Vec<Step>) -> PipelineConfig {
             .iter()
             .map(|(c, m)| vec![c.to_string(), m.to_string()])
             .collect(),
+    };
+    let table = LookupTable {
+        source: table,
+        fields: vec![DeclaredField {
+            name: "message".to_string(),
+            ty: DataType::Str,
+            time_source: None,
+        }],
     };
     p.lookup_tables.insert(TABLE.0.into(), Ok(table));
     p.grok_patterns.insert(SHARED_PATTERN.0.into(), SHARED_PATTERN.1.into());
