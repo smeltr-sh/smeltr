@@ -12,11 +12,11 @@
 //!
 //! The objects the one asked for needs, followed until nothing more breaks, are the least a move takes.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use super::SHARED_DIR;
 use super::import::{Listed, Objects, Part, Standing, describe};
-use super::links::{Links, delivered_to};
+use super::links::{Links, delivered_to, linked};
 
 type Id = (Part, String);
 
@@ -263,11 +263,6 @@ fn capitalized(word: &str) -> String {
         .next()
         .map(|c| c.to_uppercase().chain(chars).collect())
         .unwrap_or_default()
-}
-
-/// Returns the ids `map` links `id` to.
-fn linked<'m>(map: &'m BTreeMap<String, BTreeSet<String>>, id: &str) -> impl Iterator<Item = &'m String> {
-    map.get(id).into_iter().flatten()
 }
 
 #[cfg(test)]

@@ -141,21 +141,17 @@ impl Links {
 
     /// `from`, and every destination down each one's chain of refusals.
     pub(super) fn refusal_chain(&self, from: impl IntoIterator<Item = String>) -> BTreeSet<String> {
-        closure(from, |d| self.refusals.get(d).into_iter().flatten().cloned().collect())
+        closure(from, |d| linked(&self.refusals, d).cloned().collect())
     }
 
     /// `id`, and every pipeline that splices it in, however far up.
     fn with_callers(&self, id: &str) -> BTreeSet<String> {
-        closure([id.to_string()], |p| {
-            self.callers.get(p).into_iter().flatten().cloned().collect()
-        })
+        closure([id.to_string()], |p| linked(&self.callers, p).cloned().collect())
     }
 
     /// `id`, and every pipeline it splices in, however far down.
     pub(super) fn with_callees(&self, id: &str) -> BTreeSet<String> {
-        closure([id.to_string()], |p| {
-            self.calls.get(p).into_iter().flatten().cloned().collect()
-        })
+        closure([id.to_string()], |p| linked(&self.calls, p).cloned().collect())
     }
 
     /// `patterns`, and every shared pattern that names one of them, directly or through another, however deep.
@@ -265,6 +261,11 @@ pub(super) fn closure(start: impl IntoIterator<Item = String>, next: impl Fn(&st
 
 fn destinations(ids: &BTreeSet<String>) -> impl Iterator<Item = Object> + '_ {
     ids.iter().map(|d| Object::new(Kind::Destination, d))
+}
+
+/// Returns the ids `map` links `id` to.
+pub(super) fn linked<'m>(map: &'m BTreeMap<String, BTreeSet<String>>, id: &str) -> impl Iterator<Item = &'m String> {
+    map.get(id).into_iter().flatten()
 }
 
 /// Every destination a `deliver` answer in `layer` names.
