@@ -675,15 +675,20 @@ impl Gen {
         }
     }
 
+    /// Whether a step has bound `name` or a field under it. A delete leaves it bound, as it leaves the compiler's.
+    fn bound(&self, name: &str) -> bool {
+        (self.bindings.iter()).any(|b| {
+            b.name
+                .strip_prefix(name)
+                .is_some_and(|r| r.is_empty() || r.starts_with('.'))
+        })
+    }
+
     /// A read the record's open objects answer only by row: a variant. `$.zz` is one only until a step binds `zz`.
     fn variant(&mut self, depth: usize) -> E {
-        let zz_bound = self
-            .bindings
-            .iter()
-            .any(|b| b.name == "zz" || b.name.starts_with("zz."));
         match self.rng.below(4) {
             0 => E::Lit("o.r".into()),
-            1 if !zz_bound => E::Lit("$.zz".into()),
+            1 if !self.bound("zz") => E::Lit("$.zz".into()),
             2 => E::Index(
                 Box::new(E::Lit("o".into())),
                 Box::new(self.expr(&DataType::Str, depth + 1)),
@@ -1629,9 +1634,8 @@ impl Gen {
             1 => "zz".to_string(),
             _ => format!("p{}", self.bindings.len()),
         });
-        // `o` holds fields from the start, and `zz` once a parse before this one wrote into it.
-        let into_bound = (into.as_ref())
-            .is_some_and(|i| i == "o" || self.bindings.iter().any(|b| b.name.starts_with(&format!("{i}."))));
+        // As `plan::lower` sees it: an object a step has bound needs no conversion first.
+        let into_bound = into.as_deref().is_some_and(|i| self.bound(i));
         let mut declared = Vec::new();
         for _ in 0..1 + self.rng.below(3) {
             let ty = self
