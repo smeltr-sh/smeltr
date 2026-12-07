@@ -976,7 +976,7 @@ impl Writer {
             return Ok(());
         }
         if !Arc::ptr_eq(&job.layout, &self.shared.layout.read()) {
-            return Err("the table was read again after this batch's rows were admitted".into());
+            return Err("the table was read again after this batch's rows were prepared, so the batch is sent again".into());
         }
         self.seen = self.seen.max(job.generation);
         for (partition, rows) in job.groups {
