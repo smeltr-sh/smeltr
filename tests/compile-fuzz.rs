@@ -1629,7 +1629,9 @@ impl Gen {
             1 => "zz".to_string(),
             _ => format!("p{}", self.bindings.len()),
         });
-        let into_bound = into.as_deref() == Some("o");
+        // `o` holds fields from the start, and `zz` once a parse before this one wrote into it.
+        let into_bound = (into.as_ref())
+            .is_some_and(|i| i == "o" || self.bindings.iter().any(|b| b.name.starts_with(&format!("{i}."))));
         let mut declared = Vec::new();
         for _ in 0..1 + self.rng.below(3) {
             let ty = self
