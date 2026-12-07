@@ -2819,9 +2819,10 @@ impl Held {
 
     /// Holds only `bytes`, what the connection has allocated while it waits to read, and lets go of the reserve's turn
     /// and the bank's turn it holds, so an idle connection does not keep another connection from growing.
-    pub(super) fn waits(&mut self, bytes: usize) {
-        drop(self.grant.split(self.grant.bytes().saturating_sub(bytes)));
+    pub(super) async fn waits(&mut self, bytes: usize) -> Result<(), Closed> {
+        self.hold(bytes).await?;
         self.grant.done_growing();
+        Ok(())
     }
 
     /// `bytes` of what it holds, which pass to the records it admits.
@@ -3772,7 +3773,7 @@ mod tests {
         };
         let mut idle = inlet.held();
         idle.hold(30).await.unwrap();
-        idle.waits(10);
+        idle.waits(10).await.unwrap();
         assert_eq!(shared.account.held(), 10);
         let mut next = inlet.held();
         next.hold(30).await.unwrap();

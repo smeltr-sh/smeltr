@@ -447,7 +447,8 @@ impl Handler {
                     tokio::task::yield_now().await;
                     continue;
                 }
-                held.waits(read.len() + v4.memory() + channels.memory() + v4.inflater_bytes());
+                held.waits(read.len() + v4.memory() + channels.memory() + v4.inflater_bytes())
+                    .await?;
                 let quiet = answers.as_ref().and(channels.next_quiet());
                 let n = tokio::select! {
                     n = wire.reader.read(&mut read) => n,

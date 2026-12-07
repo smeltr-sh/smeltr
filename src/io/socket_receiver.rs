@@ -166,7 +166,9 @@ impl Handler {
         let mut framer = Framer::new(self.framing.clone(), self.max_message_bytes);
         let mut buf = vec![0; READ_STEP];
         loop {
-            held.waits(buf.len() + framer.capacity());
+            if let Err(closed) = held.waits(buf.len() + framer.capacity()).await {
+                return closed.into();
+            }
             let reading = reader.read(&mut buf);
             let read = match framer.waits() {
                 true => tokio::time::timeout(self.quiet, reading).await.ok(),
@@ -398,6 +400,17 @@ mod tests {
         let mut half = framer;
         half.push(b"<13>a\n<13>half");
         assert_eq!(held.part(usize::MAX).bytes(), READ_STEP + half.capacity());
+        drop(sender);
+    }
+
+    /// A sender that connects and sends nothing still has its connection's read buffer held.
+    #[tokio::test]
+    async fn a_silent_connection_holds_its_read_buffer() {
+        let (sender, receiver) = tokio::io::duplex(1024);
+        let (handler, mut held) = (handler(), Held::alone());
+        let reading = handler.read(receiver, "127.0.0.1", |_, _| async { Ok(()) }, &mut held);
+        assert!(tokio::time::timeout(Duration::from_millis(100), reading).await.is_err());
+        assert_eq!(held.part(usize::MAX).bytes(), READ_STEP);
         drop(sender);
     }
 
