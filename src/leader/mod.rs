@@ -66,6 +66,7 @@ pub mod stats;
 pub mod steps;
 pub mod store;
 pub mod throttle;
+pub use throttle::VerifyLimiter;
 pub mod throughput;
 pub mod tls;
 pub mod tree;
@@ -2405,22 +2406,6 @@ struct VerifySecretResponse {
     matches: bool,
 }
 
-/// How many times one secret may be asked "is this the value" at once. Past that, one more attempt is allowed every
-/// `throttle::WINDOW / VERIFY_ATTEMPTS`.
-const VERIFY_ATTEMPTS: u32 = 5;
-
-/// Bounds how often each secret may be asked about.
-///
-/// Verify is an oracle: it answers a question about a value. Bounding the rate is what keeps it from being a way to
-/// guess a value one try at a time. Per secret rather than per caller, so more accounts do not buy more guesses.
-pub struct VerifyLimiter(throttle::Bucket);
-
-impl Default for VerifyLimiter {
-    fn default() -> VerifyLimiter {
-        VerifyLimiter(throttle::Bucket::new(VERIFY_ATTEMPTS, std::time::Instant::now()))
-    }
-}
-
 async fn list_secrets(State(state): State<AppState>) -> Result<Envelope<SecretList>, Refusal> {
     let data_dir = state.data_dir.clone();
     let entitlements = state.entitlements.clone();
@@ -3122,7 +3107,7 @@ async fn verify_secret(
     Path(name): Path<String>,
     Json(req): Json<VerifySecretRequest>,
 ) -> Result<Envelope<VerifySecretResponse>, Refusal> {
-    if !state.verify_limiter.0.allow(&name, std::time::Instant::now()) {
+    if !state.verify_limiter.allow(&name, std::time::Instant::now()) {
         tracing::warn!(
             name: "verify_refused", target: "secrets",
             subject = %name,
@@ -3131,7 +3116,8 @@ async fn verify_secret(
         return Err(Refusal::new(
             StatusCode::TOO_MANY_REQUESTS,
             format!(
-                "{name:?} has been asked about {VERIFY_ATTEMPTS} times in the last {} seconds",
+                "{name:?} has been asked about {} times in the last {} seconds",
+                throttle::PER_SECRET_VERIFY,
                 throttle::WINDOW.as_secs()
             ),
         ));
@@ -4878,42 +4864,6 @@ mod secrets_delivery_tests {
         assert_eq!(versions_to_forget(&[5, 1, 3, 2, 4], 2, &[]), vec![1, 2, 3]);
         // `-1` in the setting, which keeps every version.
         assert_eq!(versions_to_forget(&[1, 2], usize::MAX, &[]), Vec::<i64>::new());
-    }
-
-    /// The oracle's bound. A refused attempt still counts, so asking again while refused keeps the secret refused, and
-    /// stopping gives its attempts back.
-    #[test]
-    fn a_secret_can_only_be_asked_about_so_often() {
-        let limiter = VerifyLimiter::default().0;
-        let t0 = std::time::Instant::now();
-
-        for i in 0..VERIFY_ATTEMPTS {
-            assert!(limiter.allow("es-auth", t0), "attempt {i} should be allowed");
-        }
-        assert!(!limiter.allow("es-auth", t0), "the bound holds");
-        assert!(limiter.allow("kafka-west-sasl", t0), "another secret has its own bound");
-        for second in 1..=throttle::WINDOW.as_secs() {
-            assert!(
-                !limiter.allow("es-auth", t0 + Duration::from_secs(second)),
-                "asked again at {second}s"
-            );
-        }
-
-        // The last refusal was a window after the first attempt. One attempt's share of the window later, an attempt is
-        // allowed again.
-        let share = throttle::WINDOW / VERIFY_ATTEMPTS;
-        assert!(
-            limiter.allow("es-auth", t0 + throttle::WINDOW + share),
-            "not back after its share of the window"
-        );
-
-        let stopped = t0 + throttle::WINDOW * 3;
-        for i in 0..VERIFY_ATTEMPTS {
-            assert!(
-                limiter.allow("es-auth", stopped),
-                "attempt {i} after stopping should be allowed"
-            );
-        }
     }
 
     /// A deployed bundle naming the secret is the one delete that cannot be undone, so it is the one refused.

@@ -1,4 +1,4 @@
-//! What bounds the rate passwords may be guessed at.
+//! What bounds the rate passwords and secret values may be guessed at.
 //!
 //! Two buckets, because the two attacks have different shapes: many passwords against one account, and one
 //! password against many accounts. A per-username bucket stops the first; a per-address bucket stops the second,
@@ -37,6 +37,10 @@ const PER_ADDRESS: u32 = 30;
 /// somebody walked away from could otherwise guess the password at the full rate the hash permits.
 const PER_PASSWORD_CHECK: u32 = 10;
 
+/// How many times one secret may be asked "is this the value" at once. Past that, one more attempt is allowed every
+/// `WINDOW / PER_SECRET_VERIFY`.
+pub(crate) const PER_SECRET_VERIFY: u32 = 5;
+
 /// Counters in each bucket, a power of two so a hash's bits pick one. Each costs eight bytes. A flood lands on any
 /// one key's two counters by chance only, so this sets how many attempts a minute a flood needs before it
 /// throttles a key it did not name.
@@ -47,7 +51,7 @@ const SLOTS: usize = 1 << 18;
 /// A counter holds the moment its attempts are paid off, each attempt costing the window over the limit. A key
 /// may try while the earlier of its two counters is no further than a window, less one attempt's cost, from
 /// now: its limit at once, then one more each time an attempt's cost has passed.
-pub(crate) struct Bucket {
+struct Bucket {
     /// What one attempt costs: the window over the limit.
     cost: Duration,
     /// Keyed at random when the bucket is made, so which keys share counters cannot be worked out from outside.
@@ -58,7 +62,7 @@ pub(crate) struct Bucket {
 }
 
 impl Bucket {
-    pub(crate) fn new(limit: u32, epoch: Instant) -> Bucket {
+    fn new(limit: u32, epoch: Instant) -> Bucket {
         Bucket {
             cost: WINDOW / limit,
             hasher: RandomState::new(),
@@ -82,7 +86,7 @@ impl Bucket {
     }
 
     /// Whether `key` may try again, counting the attempt either way.
-    pub(crate) fn allow(&self, key: &str, now: Instant) -> bool {
+    fn allow(&self, key: &str, now: Instant) -> bool {
         let (slots, now) = self.at(key, now);
         let mut paid_off = self.paid_off_ms.lock();
         let key_paid_off = paid_off[slots[0]].min(paid_off[slots[1]]);
@@ -182,6 +186,25 @@ impl LoginThrottle {
             .password_check
             .retry_after(user_id, now)
             .max(Duration::from_secs(1)))
+    }
+}
+
+/// Bounds how often each secret may be asked about.
+///
+/// Verify is an oracle: it answers a question about a value. Bounding the rate is what keeps it from being a way to
+/// guess a value one try at a time. Per secret rather than per caller, so more accounts do not buy more guesses.
+pub struct VerifyLimiter(Bucket);
+
+impl Default for VerifyLimiter {
+    fn default() -> VerifyLimiter {
+        VerifyLimiter(Bucket::new(PER_SECRET_VERIFY, Instant::now()))
+    }
+}
+
+impl VerifyLimiter {
+    /// Whether secret `name` may be asked about again, counting the attempt either way.
+    pub(crate) fn allow(&self, name: &str, now: Instant) -> bool {
+        self.0.allow(name, now)
     }
 }
 
@@ -466,5 +489,41 @@ mod tests {
             t.allow("user-fresh", Some(ip("::ffff:10.0.0.2")), now).is_ok(),
             "10.0.0.2 was counted with 10.0.0.1"
         );
+    }
+
+    /// The oracle's bound. A refused attempt still counts, so asking again while refused keeps the secret refused, and
+    /// stopping gives its attempts back.
+    #[test]
+    fn a_secret_can_only_be_asked_about_so_often() {
+        let limiter = VerifyLimiter::default();
+        let t0 = Instant::now();
+
+        for i in 0..PER_SECRET_VERIFY {
+            assert!(limiter.allow("es-auth", t0), "attempt {i} should be allowed");
+        }
+        assert!(!limiter.allow("es-auth", t0), "the bound holds");
+        assert!(limiter.allow("kafka-west-sasl", t0), "another secret has its own bound");
+        for second in 1..=WINDOW.as_secs() {
+            assert!(
+                !limiter.allow("es-auth", t0 + Duration::from_secs(second)),
+                "asked again at {second}s"
+            );
+        }
+
+        // The last refusal was a window after the first attempt. One attempt's share of the window later, an attempt is
+        // allowed again.
+        let share = WINDOW / PER_SECRET_VERIFY;
+        assert!(
+            limiter.allow("es-auth", t0 + WINDOW + share),
+            "not back after its share of the window"
+        );
+
+        let stopped = t0 + WINDOW * 3;
+        for i in 0..PER_SECRET_VERIFY {
+            assert!(
+                limiter.allow("es-auth", stopped),
+                "attempt {i} after stopping should be allowed"
+            );
+        }
     }
 }
