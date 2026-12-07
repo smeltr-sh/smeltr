@@ -578,6 +578,8 @@ pub(crate) struct Since {
     /// The actions were more than [`MAX_HELD_BYTES`], or more than the destination's memory could hold, so they were
     /// let go; the next checkpoint reads them from the commits again.
     pub(crate) spilled: bool,
+    /// Whether this writer made each commit since the last checkpoint, in commit order; kept when `actions` spill.
+    ours: Vec<bool>,
 }
 
 /// A file action since the last checkpoint.
@@ -595,12 +597,14 @@ impl Since {
             actions: Vec::new(),
             held: log.grant(),
             spilled: false,
+            ours: Vec::new(),
         }
     }
 
     /// Takes one commit's file actions. `ours` when this writer made the commit: then each adds a file of its own, new
     /// to the table, and no earlier action is touched.
     fn take(&mut self, actions: Vec<FileAction>, ours: bool) {
+        self.ours.push(ours);
         if self.spilled {
             return;
         }
@@ -631,21 +635,18 @@ pub(crate) fn each_since(
     if !snapshot.since.spilled {
         return snapshot.since.actions.iter().try_for_each(|a| each(&a.action, a.ours));
     }
-    for version in snapshot.checkpoint.as_ref().map_or(0, |c| c.version + 1)..=snapshot.version {
-        let (mut state, mut actions, mut held) = (State::default(), Vec::new(), log.grant());
-        // A commit's actions are kept until it is read whole, since the line that says whether it is ours may come
-        // last; each is counted on `held`.
-        let apply = |line: &str| {
-            held.add(line.len() + size_of::<FileAction>())?;
-            state.apply(Action::parse(line)?, &mut actions, &snapshot.app_id)
-        };
-        if !log.lines(&commit_name(version), apply)? {
+    let first = snapshot.checkpoint.as_ref().map_or(0, |c| c.version + 1);
+    for (version, &ours) in (first..).zip(&snapshot.since.ours) {
+        let found = log.lines(&commit_name(version), |line| match Action::parse(line)? {
+            Action::File(f) => each(&f, ours),
+            _ => Ok(()),
+        })?;
+        if !found {
             return Err(format!(
                 "commit {version} is gone, and the checkpoint at {} needs it",
                 snapshot.version
             ));
         }
-        actions.iter().try_for_each(|f| each(f, state.ours))?;
     }
     Ok(())
 }
@@ -842,6 +843,7 @@ impl Snapshot {
         self.checkpoint = Some(checkpoint);
         self.since.let_go();
         self.since.spilled = false;
+        self.since.ours.clear();
     }
 
     /// Reads the table again from the newest checkpoint in the log before this version, when another writer wrote

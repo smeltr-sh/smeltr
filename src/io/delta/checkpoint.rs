@@ -1292,7 +1292,7 @@ mod tests {
     }
 
     #[test]
-    fn a_commit_read_again_is_held_on_the_destinations_account_while_it_is_read() {
+    fn a_commit_read_again_is_streamed_not_held_whole() {
         let (store, log) = table();
         create(&log, &[], &[]);
         let lines: Vec<Value> = (0..1000).map(|i| add(&format!("p{i}"))).collect();
@@ -1303,10 +1303,15 @@ mod tests {
         // Room to read the commit, but not to hold its actions as well: twice the commit's size.
         let room = 2 * lines.iter().map(|l| l.to_string().len() + 1).sum::<usize>();
         let log = on(&store, crate::memory_bank::MemoryBank::new(room).open(room));
+        let mut read = 0;
 
-        let refused = each_since(&log, &spilled, |_, _| Ok(())).unwrap_err();
+        each_since(&log, &spilled, |_, _| {
+            read += 1;
+            Ok(())
+        })
+        .unwrap();
 
-        assert!(refused.contains("this worker"), "{refused}");
+        assert_eq!(read, 1000);
     }
 
     #[test]
