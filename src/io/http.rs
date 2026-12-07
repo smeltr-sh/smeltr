@@ -1120,14 +1120,14 @@ mod tests {
     use super::*;
     use crate::io::api::{Answer, Authorize};
 
-    /// A destination's builder takes its name, its id for the throttled time, and its stall time from the destination.
     #[test]
     fn said_quotes_the_start_of_a_body_on_one_line() {
-        assert_eq!(super::said(b" not\r\nfound\n"), "not  found");
-        let long = vec![b'a'; super::QUOTED + 1];
-        assert_eq!(super::said(&long), format!("{}...", "a".repeat(super::QUOTED)));
+        assert_eq!(said(b" not\r\nfound\n"), "not  found");
+        let long = vec![b'a'; QUOTED + 1];
+        assert_eq!(said(&long), format!("{}...", "a".repeat(QUOTED)));
     }
 
+    /// A destination's builder takes its name, its id for the throttled time, and its stall time from the destination.
     #[test]
     fn a_destinations_builder_takes_what_the_destination_says() {
         use crate::io::settings::{Address, DestinationKind, HttpDestinationConfig, Newlines, RequestBody};
