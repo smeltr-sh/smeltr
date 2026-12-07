@@ -638,6 +638,16 @@ test('a webhook added under System → Alerts takes a test, the issues ticked fo
     await dialog.getByRole('button', { name: 'Add' }).click();
     await expect(dialog).toBeHidden();
 
+    // The issues down the side name rows; only the heads across the top read as labels.
+    const ticks = admin.getByRole('form', { name: 'What each channel gets' });
+    await expect(ticks.getByRole('columnheader', { name: 'Issue' })).toHaveCSS(
+      'text-transform',
+      'uppercase',
+    );
+    await expect(ticks.getByRole('rowheader', { name: 'Worker silent' })).toHaveCSS(
+      'text-transform',
+      'none',
+    );
     await admin.getByRole('checkbox', { name: 'Paging: Worker silent' }).check();
     await expect(admin.getByRole('checkbox', { name: 'Paging: Workers' })).toHaveJSProperty(
       'indeterminate',

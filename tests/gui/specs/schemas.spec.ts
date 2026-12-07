@@ -301,6 +301,11 @@ test("a field's requirement is chosen on the Schemas page, and shared/'s schemas
 
   await admin.getByRole('button', { name: 'Shared configuration', exact: true }).click();
   await admin.getByRole('button', { name: /^default/ }).click();
+  // shared/'s schemas sit under a band that reads like the table's own heads.
+  await expect(admin.getByRole('cell', { name: /^from shared\// })).toHaveCSS(
+    'text-transform',
+    'uppercase',
+  );
   await admin.getByRole('button', { name: '▸ login' }).click();
   await expect(admin.getByRole('combobox', { name: /^Requirement of / })).toHaveCount(0);
   await expect(admin.getByRole('link', { name: 'Edit in shared/', exact: true })).toBeVisible();

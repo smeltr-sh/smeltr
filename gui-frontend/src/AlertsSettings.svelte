@@ -499,7 +499,7 @@
   {#if settings.channels.length > 0}
     <Panel title="What each channel gets" onsubmit={saveTicks}>
       <div class="table-wrap">
-        <table>
+        <table class="readings">
           <thead>
             <tr>
               <th scope="col">Issue</th>
@@ -771,25 +771,6 @@
 
   .warn {
     color: var(--warn);
-  }
-
-  .table-wrap {
-    overflow-x: auto;
-  }
-
-  table {
-    border-collapse: collapse;
-    width: 100%;
-  }
-
-  th,
-  td {
-    padding: 0.35rem 0.6rem;
-    text-align: left;
-  }
-
-  tbody tr {
-    border-top: 1px solid var(--border);
   }
 
   tbody th {

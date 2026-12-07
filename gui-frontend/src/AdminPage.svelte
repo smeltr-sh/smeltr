@@ -676,7 +676,7 @@
         <p>No worker has ever enrolled.</p>
       {:else}
         <div class="table-wrap">
-          <table>
+          <table class="readings">
             <thead>
               <tr>
                 <th aria-sort={workerSort.aria('worker')}
@@ -889,7 +889,7 @@
         <p>No enrollment code is waiting to be used, and none has brought a worker in.</p>
       {:else}
         <div class="table-wrap">
-          <table>
+          <table class="readings">
             <thead>
               <tr>
                 <th aria-sort={codeSort.aria('group')}
@@ -1032,7 +1032,7 @@
         <p>Loading…</p>
       {:else}
         <div class="table-wrap">
-          <table>
+          <table class="readings">
             <thead>
               <tr>
                 <th aria-sort={groupSort.aria('name')}
@@ -1341,39 +1341,8 @@
     flex-grow: 1;
   }
 
-  .table-wrap {
-    overflow-x: auto;
-  }
-
-  table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: var(--text-body);
-  }
-
-  th {
-    text-align: left;
-    font-size: var(--text-micro);
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
-    color: var(--dim);
-    border-bottom: 1px solid var(--border);
-    padding: 0.4rem 0.6rem;
-  }
-
-  td {
-    padding: 0.5rem 0.6rem;
-    border-bottom: 1px solid var(--border);
-  }
-
   tbody tr:last-child td {
     border-bottom: none;
-  }
-
-  .num {
-    text-align: right;
-    font-variant-numeric: tabular-nums;
   }
 
   .right {

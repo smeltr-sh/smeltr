@@ -1062,7 +1062,7 @@
                   <span>limit <b>{formatMemoryLimit(selectedWorker.resources)}</b></span>
                 </span>
               </summary>
-              <table class="part-table">
+              <table class="readings part-table">
                 <thead><tr><th>Part</th><th class="num">Now</th><th class="num">Max</th></tr></thead
                 >
                 <tbody>
@@ -1188,7 +1188,7 @@
       </div>
       {#if tableRows.length > 0}
         <div class="table-wrap">
-          <table>
+          <table class="readings">
             <thead
               ><tr
                 ><th aria-sort={totalsSort.aria('name')}
@@ -1274,7 +1274,7 @@
         <p class="empty">Not enough history yet to say what any of these usually do.</p>
       {:else}
         <div class="table-wrap">
-          <table>
+          <table class="readings">
             <thead
               ><tr
                 ><th aria-sort={rankedSort.aria('name')}
@@ -1340,7 +1340,7 @@
         {:else}<p class="empty">Loading…</p>{/if}
         {#if exceptionRows.length > 0}
           <div class="table-wrap">
-            <table>
+            <table class="readings">
               <thead
                 ><tr
                   ><th aria-sort={exceptionSort.aria('pipeline')}
@@ -1936,28 +1936,11 @@
   }
   .table-wrap {
     margin-top: 0.8rem;
-    overflow-x: auto;
     border: 1px solid var(--border);
     border-radius: var(--radius-card);
   }
-  table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: var(--text-body);
-  }
-  th,
   td {
-    padding: 0.55rem 0.7rem;
-    border-bottom: 1px solid var(--border);
-    text-align: left;
     white-space: nowrap;
-  }
-  th {
-    color: var(--dim);
-    font-size: var(--text-micro);
-    font-weight: 700;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
   }
   tbody tr:last-child td {
     border-bottom: 0;
@@ -2003,10 +1986,6 @@
     all: unset;
     cursor: pointer;
     padding: 0 0.3rem;
-  }
-  .num {
-    text-align: right;
-    font-variant-numeric: tabular-nums;
   }
   .away.mid {
     color: var(--warn);
