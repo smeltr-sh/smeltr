@@ -44,7 +44,8 @@ struct UserAgent {
 }
 
 impl UserAgent {
-    /// The field at `path`, as `USER_AGENT` names it.
+    /// Returns the value of the field at `path`, as `USER_AGENT` names the field, or `None` when the user agent shows no
+    /// value there.
     fn get(&self, path: &[&str]) -> Option<Value<'_>> {
         fn s(v: &str) -> Option<Value<'_>> {
             Some(Value::Str(v.into()))

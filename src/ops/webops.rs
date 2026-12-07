@@ -314,7 +314,7 @@ fn named_reference(name: &str) -> Option<char> {
 // Objects
 // ---------------------------------------------------------------------------
 
-/// An object's fields, each built as its `Field` says, filled a row at a time.
+/// Builds an object column from a table of fields, one row at a time: each field is built as its `Field` says.
 pub(super) struct ObjectBuilder {
     fields: &'static [(&'static str, Field)],
     builders: Vec<FieldBuilder>,
@@ -340,7 +340,8 @@ impl ObjectBuilder {
         ObjectBuilder { fields, builders, len }
     }
 
-    /// Write the row, each leaf taking what `value` gives its path of names from the top object.
+    /// Writes one row: each leaf takes the value `value` returns for the leaf's path of names from the top object, such
+    /// as `["os", "name"]`, and is null when `value` returns `None`.
     pub(super) fn push<'v>(&mut self, ctx: &mut Ctx, value: &impl Fn(&[&str]) -> Option<Value<'v>>) {
         self.push_at(ctx, &mut Vec::new(), value);
     }
@@ -696,8 +697,8 @@ mod tests {
     const INNER: &[(&str, Field)] = &[("port", Field::Leaf(DataType::I64))];
     const OUTER: &[(&str, Field)] = &[("name", Field::Leaf(DataType::Str)), ("inner", Field::Object(INNER))];
 
-    /// A nested object's leaves are asked for by their path from the top object, and a row given no values is null in
-    /// every leaf.
+    /// Each leaf of a nested object gets the value for its path from the top object, and a row given no values is null
+    /// in every leaf.
     #[test]
     fn a_nested_leaf_is_asked_for_by_its_path() {
         let mut pool = BufferPool::new();
