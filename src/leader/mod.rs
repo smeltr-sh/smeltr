@@ -4899,7 +4899,8 @@ mod secrets_delivery_tests {
             );
         }
 
-        // The last refusal was a window after the first attempt; one attempt's share of the window later, one is back.
+        // The last refusal was a window after the first attempt. One attempt's share of the window later, an attempt is
+        // allowed again.
         let share = throttle::WINDOW / VERIFY_ATTEMPTS;
         assert!(
             limiter.allow("es-auth", t0 + throttle::WINDOW + share),
