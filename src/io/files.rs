@@ -920,8 +920,8 @@ struct Writer {
     /// one is a batch egress has already taken back.
     seen: u64,
     ended: Option<u64>,
-    /// Why the table must be read again: another writer changed it, and no read since has succeeded. The writer reads it
-    /// when it next fails, and each batch fails until a read succeeds.
+    /// Why the table must be read again: another writer changed it, and no read since has succeeded. The writer reads
+    /// it when it next fails, and each batch fails until a read succeeds.
     unread: Option<String>,
     /// See `FileDestination::finishing`.
     finishing: Arc<AtomicBool>,
@@ -1240,8 +1240,8 @@ impl Writer {
     fn fail(&mut self, why: String) -> IoError {
         let open = self.shared.open_files.load(Ordering::Relaxed);
         self.abort_encoders();
-        // Only now, once every encoder has stopped: one still writing rows of the old layout would open its files in the
-        // new one.
+        // Only now, once every encoder has stopped: one still writing rows of the old layout would open its files in
+        // the new one.
         let why = match self.unread.take() {
             Some(unfit) => self.reopen(unfit),
             None => why,
