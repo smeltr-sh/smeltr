@@ -732,7 +732,7 @@ fn client(config: &IcebergDestinationConfig, d: &DestinationConfig, secrets: &He
 }
 
 /// Under `each`, partitions rows of `record` by `lacked_str`, a string column of `table` that `record` lacks. A row's
-/// partition is its key named `lacked_str`, as JSON text, or the column's write default where the row has no such key
+/// partition is its key named `lacked_str`, as a string, or the column's write default where the row has no such key
 /// or holds null for it. Its rows are the same on every seed, one for each case; the seed draws only whether `table`
 /// holds `lacked_str` and whether that column has a write default.
 fn partition_by_key(table: &Schema, record: &DataType, reached: &mut Vec<String>) -> Result<(), String> {
@@ -760,7 +760,7 @@ fn partition_by_key(table: &Schema, record: &DataType, reached: &mut Vec<String>
         (None, &lacked),
         (Some("{}"), &lacked),
         (Some(r#"{"lacked_str":null}"#), &lacked),
-        (Some(r#"{"lacked_str":"us"}"#), "lacked_str=%22us%22"),
+        (Some(r#"{"lacked_str":"us"}"#), "lacked_str=us"),
         (Some(r#"{"lacked_str":5}"#), "lacked_str=5"),
     ];
     let schema = parquet::Schema::route(record)?;
@@ -865,7 +865,7 @@ fn read_cell(columns: &StructArray, path: &str, kind: &str, row: usize) -> Resul
     }
     Ok(match kind {
         "str" => Val::Str(array.as_string::<i32>().value(row).to_string()),
-        // As `spec_text`, where the table holds a variant; else its JSON text.
+        // As `spec_text`, where the table holds a variant; else as a string.
         "variant" => match array.as_struct_opt() {
             Some(v) => {
                 let (metadata, value) = (v.column(0).as_binary::<i32>(), v.column(1).as_binary::<i32>());
@@ -1088,7 +1088,7 @@ fn check_table(
                             reached.push("variant written as text".into());
                             let mut doc = Vec::new();
                             match json::write_variant(variant::Encoded::check(b), &mut doc) {
-                                true => Val::Str(String::from_utf8(doc).unwrap()),
+                                true => Val::Str(json::as_string(&doc).into_owned()),
                                 false => Val::Null,
                             }
                         }
@@ -1569,7 +1569,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
                 // Refused for what was drawn, and not for anything else that went wrong.
                 let (why, named) = match evolution_refused {
                     Some(column) => ("evolution refused", e.message.contains(column)),
-                    None => ("partitioning refused", e.message.contains("partitionBy")),
+                    None => ("partitioning refused", e.message.contains("`partition by`")),
                 };
                 if !named {
                     return Err(format!("expected {why}, and the writer was refused for: {e:?}"));

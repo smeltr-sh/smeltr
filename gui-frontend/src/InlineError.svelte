@@ -4,6 +4,7 @@
   bar's (`ErrorBar.svelte`).
 -->
 <script lang="ts">
+  import Ticked from './Ticked.svelte';
   import type { Snippet } from 'svelte';
 
   let {
@@ -25,7 +26,7 @@
 
 {#if children || message}
   <svelte:element this={inline ? 'span' : 'p'} class="error" class:callout role="alert">
-    {#if children}{@render children()}{:else}{message}{/if}
+    {#if children}{@render children()}{:else}<Ticked text={message} />{/if}
   </svelte:element>
 {/if}
 

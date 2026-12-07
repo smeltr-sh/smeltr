@@ -4,8 +4,11 @@
 //! `cargo test --profile optimized --test record-cost -- --ignored --nocapture`.
 
 mod certs;
+#[allow(dead_code)]
 mod harness;
+#[allow(dead_code)]
 mod panos;
+#[allow(dead_code)]
 mod reference;
 
 use smeltr::sync::Mutex;

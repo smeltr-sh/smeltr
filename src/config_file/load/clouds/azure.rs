@@ -37,7 +37,7 @@ impl AccessDto for AzureAccessDto {
 
     fn check(&self, what: &str, errors: &mut ItemErrors<'_>) {
         if blank(&self.account) {
-            errors.at("account").push(format!("{what} names no account"));
+            errors.at("account").push(format!("{what} names no `account`"));
         }
         let others: Vec<&'static str> = [
             (self.access_key.is_some(), "accessKey"),
@@ -46,11 +46,11 @@ impl AccessDto for AzureAccessDto {
         .into_iter()
         .filter_map(|(named, field)| named.then_some(field))
         .collect();
-        check_entra_sign_in(&self.entra(), &others, &["accessKey", "sasToken"], what, errors);
+        check_entra_sign_in(&self.entra(), &others, &["account key", "SAS token"], what, errors);
         if self.endpoint.as_deref().is_some_and(blank) {
             errors
                 .at("endpoint")
-                .push(format!("{what} has an empty endpoint; name one, or leave it out"));
+                .push(format!("{what} has an empty `endpoint`; name one, or leave it out"));
         }
     }
 
@@ -120,7 +120,7 @@ impl QueueDto<AnnouncedDto, AzureAccessDto> for StorageQueueDto {
         }
         if !(MaxDeliveries::MIN..=MaxDeliveries::MAX).contains(&self.max_deliveries.0) {
             errors.at("maxDeliveries").push(format!(
-                "{what} moves a message to the poison queue after {} deliveries; maxDeliveries must be \
+                "{what} moves a message to the poison queue after {} deliveries; `max deliveries` must be \
                      between {} and {}",
                 self.max_deliveries.0,
                 MaxDeliveries::MIN,

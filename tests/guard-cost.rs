@@ -7,6 +7,7 @@
 // The harness mints certificates for the fuzzers it serves; this binary only sizes guards.
 #[allow(dead_code)]
 mod certs;
+#[allow(dead_code)]
 mod harness;
 
 use std::time::{Duration, Instant};
