@@ -270,7 +270,7 @@
           },
           {
             "text": "Amazon S3, Google Cloud Storage, Azure Blob Storage and SFTP sources that read by listing, with `afterCommit` set to `keep`, count their record of the objects they have read against the shared memory for sources. One whose record cannot fit there reads what its last listing found, then lists no more and shows a Source error on the Issues page. Before, the record was not counted and grew without limit.",
-            "prs": []
+            "prs": [1372]
           }
         ]
       },
