@@ -138,7 +138,7 @@ pub(crate) fn sign_in_refused(url: &str, status: u16, why: &str) -> IoError {
 pub(crate) fn why_refused(body: &[u8], answer: &Value) -> String {
     let text = |field: &str| answer.get(field).and_then(|v| v.as_str()).unwrap_or_default();
     match text("error") {
-        "" => String::from_utf8_lossy(&body[..body.len().min(200)]).trim().to_string(),
+        "" => crate::io::http::said(body),
         error => format!("{error}: {}", text("error_description")),
     }
 }

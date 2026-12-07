@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 use smeltr::leader::access::ByAgent;
 use smeltr::leader::agent::{self, Answer, ApiCall, Ended, Host};
 use smeltr::leader::blocking;
+use smeltr::leader::docs::snippet;
 use smeltr::leader::envelope::Envelope;
 use smeltr::leader::model::{self, Effort, Fresh, Said, Settings, Turn};
 use smeltr::leader::store::{Actor, ConversationRecord, StoreError};
@@ -51,8 +52,8 @@ const NO_CONVERSATION: &str = "there is no such conversation";
 /// What the agent calls the conversation it works in, in place of its id.
 const THIS: &str = "this";
 
-/// The bytes of an item a search hit shows around what it found.
-const SNIPPET: usize = 300;
+/// The most bytes of an item a search hit quotes on each side of the first word it matched.
+const SNIPPET: usize = 150;
 /// The most hits one search answers with.
 pub const SEARCH_HITS: usize = 20;
 
@@ -812,32 +813,14 @@ fn read_items(turns: &[String], from: usize, reading: &Reading) -> (Vec<Value>, 
             if !words.iter().all(|w| lower.contains(w.as_str())) {
                 return None;
             }
-            // Lowercasing can change a text's length; then the snippet starts at its start.
-            let at = match lower.len() == text.len() {
-                true => words.first().and_then(|w| lower.find(w.as_str())).unwrap_or(0),
-                false => 0,
-            };
-            Some(json!({"kind": item["kind"], "turn": item["turn"], "snippet": snippet(&text, at)}))
+            let first = words.first().map_or("", String::as_str);
+            let snippet = snippet(&text, &lower, first, SNIPPET);
+            Some(json!({"kind": item["kind"], "turn": item["turn"], "snippet": snippet}))
         })
         .collect();
     let end = hits.len().saturating_sub(reading.skip.unwrap_or(0));
     let page = hits[end.saturating_sub(SEARCH_HITS)..end].to_vec();
     (page, Some(hits.len()))
-}
-
-/// About [`SNIPPET`] bytes of `text` around byte `at`, marked with `…` where it was cut.
-fn snippet(text: &str, at: usize) -> String {
-    let mut start = at.saturating_sub(SNIPPET / 2);
-    while !text.is_char_boundary(start) {
-        start -= 1;
-    }
-    let mut end = (start + SNIPPET).min(text.len());
-    while !text.is_char_boundary(end) {
-        end += 1;
-    }
-    let before = if start > 0 { "…" } else { "" };
-    let after = if end < text.len() { "…" } else { "" };
-    format!("{before}{}{after}", &text[start..end])
 }
 
 /// The words of an item a search looks in: what was said, answered, asked for and returned.
@@ -1011,17 +994,6 @@ mod tests {
         let run = hold(&slot);
         assert_eq!(run.as_ref().unwrap().error.as_deref(), Some("the endpoint failed"));
         assert!(!run.as_ref().unwrap().running);
-    }
-
-    /// A snippet keeps to whole characters around what was found, and says where it was cut.
-    #[test]
-    fn a_snippet_is_cut_around_what_was_found() {
-        let text = format!("{}needle{}", "é".repeat(SNIPPET), "x".repeat(SNIPPET));
-        let at = text.find("needle").unwrap();
-        let cut = snippet(&text, at);
-        assert!(cut.starts_with('…') && cut.ends_with('…'), "{cut}");
-        assert!(cut.contains("needle"), "{cut}");
-        assert_eq!(snippet("short", 0), "short");
     }
 
     /// A search answers with its newest hits and how many there are, and `skip` reads the ones before them.

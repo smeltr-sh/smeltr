@@ -215,7 +215,7 @@ fn depth(answer: &Value) -> Result<i64, String> {
 /// The objects an S3 event notification announces as created, as S3 sends it, wrapped by SNS in a `Message`, or as
 /// EventBridge's `Object Created` event. Any other event, and S3's test event, announce none.
 pub fn notification(body: &str) -> Result<Vec<ObjectRef>, String> {
-    let start: String = body.chars().take(200).collect();
+    let start = crate::io::http::said(body.as_bytes());
     let event: Value =
         serde_json::from_str(body).map_err(|_| format!("the message is no S3 event notification: {start}"))?;
     if event["Type"] == "Notification"

@@ -21,6 +21,24 @@ use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{DestinationConfig, IgzipLevel, Tls};
 use crate::metrics::MetricsHandle;
 
+/// The most bytes of a service's answer that an error quotes.
+const QUOTED: usize = 200;
+
+/// The start of what a service sent, as one line of text for an error an operator reads: at most [`QUOTED`] bytes,
+/// marked with `...` where it was cut.
+pub(crate) fn said(body: &[u8]) -> String {
+    let line: String = String::from_utf8_lossy(&body[..body.len().min(QUOTED)])
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let line = line.trim();
+    if body.len() > QUOTED {
+        format!("{line}...")
+    } else {
+        line.to_string()
+    }
+}
+
 /// Total time one request's round may spend, retries included.
 const DEFAULT_STALL_AFTER: Duration = Duration::from_secs(30);
 
@@ -139,8 +157,7 @@ impl Response {
 
     /// The status and the start of the body, for an error an operator reads.
     pub(crate) fn describe(&self) -> String {
-        let start: String = String::from_utf8_lossy(&self.body).chars().take(400).collect();
-        format!("HTTP {}: {start}", self.status)
+        format!("HTTP {}: {}", self.status, said(&self.body))
     }
 
     /// The error for an answer a protocol reads nothing more from, `who` naming the service that gave it.
@@ -1104,6 +1121,13 @@ mod tests {
     use crate::io::api::{Answer, Authorize};
 
     /// A destination's builder takes its name, its id for the throttled time, and its stall time from the destination.
+    #[test]
+    fn said_quotes_the_start_of_a_body_on_one_line() {
+        assert_eq!(super::said(b" not\r\nfound\n"), "not  found");
+        let long = vec![b'a'; super::QUOTED + 1];
+        assert_eq!(super::said(&long), format!("{}...", "a".repeat(super::QUOTED)));
+    }
+
     #[test]
     fn a_destinations_builder_takes_what_the_destination_says() {
         use crate::io::settings::{Address, DestinationKind, HttpDestinationConfig, Newlines, RequestBody};

@@ -645,14 +645,9 @@ fn refused(what: &str, reply: &Reply) -> IoError {
     let why = match (error["type"].as_str(), error["message"].as_str()) {
         (Some(kind), Some(message)) => format!("{kind}: {message}"),
         (None, Some(message)) => message.to_string(),
-        _ => start(&reply.body),
+        _ => crate::io::http::said(&reply.body),
     };
     IoError::transient(format!("the catalog refused {what} ({}): {why}", reply.status))
-}
-
-/// The start of an answer, for an error an operator reads.
-fn start(body: &[u8]) -> String {
-    String::from_utf8_lossy(&body[..body.len().min(200)]).trim().to_string()
 }
 
 /// The base `from` moves to when the catalog overrides its `uri` with `to`. Held to what a redirect is held to: a
