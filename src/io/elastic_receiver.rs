@@ -92,9 +92,13 @@ pub(crate) struct Filter(Option<Vec<Vec<String>>>);
 
 impl Filter {
     pub(crate) fn of(filter_path: Option<&str>) -> Filter {
-        let paths = filter_path.map(|paths| paths.split(',').map(|p| p.split('.').map(str::to_string).collect()));
+        let paths = filter_path.map(|paths| {
+            let paths = paths.split(',').map(str::trim).filter(|p| !p.is_empty());
+            paths.map(|p| p.split('.').map(str::to_string).collect())
+        });
         let read = |paths: &Vec<Vec<String>>| {
-            (paths.iter().flatten()).all(|key| !key.starts_with('-') && (key == "*" || !key.contains('*')))
+            !paths.is_empty()
+                && (paths.iter().flatten()).all(|key| !key.starts_with('-') && (key == "*" || !key.contains('*')))
         };
         Filter(paths.map(Iterator::collect).filter(read))
     }
@@ -138,7 +142,8 @@ pub(crate) fn read<E: From<Invalid>>(
     filter: &Filter,
     mut hold: impl FnMut(usize) -> Result<(), E>,
 ) -> Result<(Documents, Answer), E> {
-    let (mut lines, mut items, mut actions, mut errors) = (Lines::default(), Vec::new(), 0, false);
+    hold(ITEM_BYTES)?;
+    let (mut lines, mut items, mut actions, mut errors) = (Lines::default(), Vec::with_capacity(ITEM_BYTES), 0, false);
     let keeps = filter.keeps(&["items"]);
     while let Some(action) = next_action(&body, &mut lines, &defaults)? {
         let id = action.id.as_deref().map_or(0, json_string_len);
@@ -588,6 +593,7 @@ mod tests {
             filtered(body, "items.*.error.type"),
             serde_json::json!({"items": errors})
         );
+        assert_eq!(filtered(body, " errors , items.*.status,,items.*.error "), filebeat);
         assert_eq!(filtered(body, "took"), serde_json::json!({"took": 0}));
         assert_eq!(
             filtered(body, "errors,took"),
@@ -601,7 +607,7 @@ mod tests {
         let body = "{\"create\":{\"_index\":\"logs\",\"_id\":\"a\"}}\n{}\n";
         let (_, whole) = read(body.as_bytes().to_vec(), defaults()).unwrap();
         let whole: serde_json::Value = serde_json::from_slice(&whole.json(Duration::ZERO)).unwrap();
-        for filter_path in ["-took", "items.*.err*", "**.status", "errors,-items"] {
+        for filter_path in ["-took", "items.*.err*", "**.status", "errors,-items", "", " , "] {
             assert_eq!(filtered(body, filter_path), whole, "{filter_path}");
         }
     }
@@ -644,6 +650,23 @@ mod tests {
             answer.json(Duration::MAX).capacity(),
             held,
             "and no further once it is written whole"
+        );
+        let mut held = 0;
+        let hold = |room| {
+            held = room;
+            Ok::<_, Invalid>(())
+        };
+        let (_, head) = super::read(
+            body.clone().into_bytes(),
+            defaults(),
+            &Filter::of(Some("took,errors")),
+            hold,
+        )
+        .unwrap();
+        assert_eq!(
+            head.json(Duration::MAX).capacity(),
+            held,
+            "an answer that keeps no item has room for the rest"
         );
         let refused = Invalid::validation("no room");
         let none = |_| Err(Invalid::validation("no room"));
