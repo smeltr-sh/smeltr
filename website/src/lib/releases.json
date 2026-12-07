@@ -133,6 +133,10 @@
           {
             "text": "Code steps with a `switch` case whose statements run on into the next case: 1.4.0 refuses the step. After the upgrade the leader starts, but the configuration raises the \"Deployed config does not load\" warning and the pipeline editor marks the step. Running workers keep what they run, and a restarted worker stops processing. End each case with `break`. Where a case relied on running on, copy the next case's statements into it.",
             "prs": [1369]
+          },
+          {
+            "text": "Iceberg and Delta destinations whose table already exists, with a `partitionBy` their records do not fit: 1.4.0 refuses the configuration. After the upgrade the leader starts, but the configuration raises the \"Deployed config does not load\" warning. Running workers keep what they run, and a restarted worker stops processing. A table that exists keeps its own partitioning. Before you upgrade, make `partitionBy` name fields the records hold, or clear it.",
+            "prs": [1388]
           }
         ]
       },
@@ -275,6 +279,10 @@
           {
             "text": "A configuration whose routes write records of different types to one Iceberg or Delta table is now refused when it is saved. The error names the destination. Before, it was saved and deployed, and each worker refused it and kept running the configuration it ran before.",
             "prs": [1385]
+          },
+          {
+            "text": "An Iceberg or Delta destination's `partitionBy` is now checked when the configuration is saved. A save is refused when it names a field the records lack, or a field that is an array or holds nested fields. For Iceberg, a save is also refused when a transform does not fit the field's type. For Delta, it is also refused when the field is `bytes`. The error shows on the destination's `partitionBy`. Before, this was refused only when the destination created its table.",
+            "prs": [1388]
           }
         ]
       },
