@@ -181,7 +181,7 @@
           },
           {
             "text": "Uploading a lookup table's file gives each of its columns, or each field an MMDB file holds, the type of the values in it, unless the table already gives it one. A column with an empty cell gets `str`. You can change any of these types. Before, each was a `variant` until you chose a type.",
-            "prs": []
+            "prs": [1387]
           }
         ]
       },
