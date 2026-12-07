@@ -12,12 +12,11 @@
 //!
 //! The objects the one asked for needs, followed until nothing more breaks, are the least a move takes.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::SHARED_DIR;
-use super::dto::StepDto;
 use super::import::{Listed, Objects, Part, Standing, describe};
-use super::links::{delivered_to, lookup_tables, pattern_name_spans, walk};
+use super::links::{Links, delivered_to};
 
 type Id = (Part, String);
 
@@ -89,13 +88,7 @@ impl<'a> Moving<'a> {
                 how,
             })
         };
-        let patterns: BTreeSet<&str> = f.grok_patterns.iter().map(|g| g.id.as_str()).collect();
-        let named_patterns = |text: &str| -> BTreeSet<String> {
-            (pattern_name_spans(text).map(|span| &text[span]))
-                .filter(|n| patterns.contains(n))
-                .map(str::to_string)
-                .collect()
-        };
+        let links = Links::of(f);
         for r in &f.routes {
             let by = || (Part::Route, r.id.clone());
             add(by(), Part::Source, &r.source, "reads");
@@ -107,36 +100,18 @@ impl<'a> Moving<'a> {
         }
         for p in &f.pipelines {
             let by = || (Part::Pipeline, p.id.clone());
-            let (mut calls, mut tables) = (BTreeSet::new(), BTreeSet::new());
-            walk(&p.steps, &mut |step| match step {
-                StepDto::Call { pipeline, .. } => {
-                    calls.insert(pipeline.clone());
-                }
-                StepDto::Lookup { table, .. } => {
-                    tables.insert(table.clone());
-                }
-                StepDto::Code { body, .. } => tables.extend(lookup_tables(body)),
-                _ => {}
-            });
-            calls.iter().for_each(|c| add(by(), Part::Pipeline, c, "calls"));
-            tables.iter().for_each(|t| add(by(), Part::LookupTable, t, "looks up"));
-            let text = serde_json::to_string(&p.steps).unwrap_or_default();
-            named_patterns(&text)
-                .iter()
-                .for_each(|g| add(by(), Part::GrokPattern, g, "uses"));
+            linked(&links.calls, &p.id).for_each(|c| add(by(), Part::Pipeline, c, "calls"));
+            linked(&links.tables, &p.id).for_each(|t| add(by(), Part::LookupTable, t, "looks up"));
+            linked(&links.patterns, &p.id).for_each(|g| add(by(), Part::GrokPattern, g, "uses"));
             p.produces.iter().for_each(|s| add(by(), Part::Schema, s, "produces"));
         }
         for d in &f.destinations {
             let by = || (Part::Destination, d.id.clone());
-            let refused: BTreeSet<String> = delivered_to(&d.on_exception).collect();
-            refused
-                .iter()
-                .for_each(|r| add(by(), Part::Destination, r, "delivers to"));
+            linked(&links.refusals, &d.id).for_each(|r| add(by(), Part::Destination, r, "delivers to"));
             d.accepts.iter().for_each(|s| add(by(), Part::Schema, s, "accepts"));
         }
         for g in &f.grok_patterns {
-            (named_patterns(&g.pattern).iter())
-                .filter(|n| **n != g.id)
+            linked(&links.pattern_names, &g.id)
                 .for_each(|n| add((Part::GrokPattern, g.id.clone()), Part::GrokPattern, n, "uses"));
         }
         for t in &self.here.tests {
@@ -288,6 +263,11 @@ fn capitalized(word: &str) -> String {
         .next()
         .map(|c| c.to_uppercase().chain(chars).collect())
         .unwrap_or_default()
+}
+
+/// What `map` links `id` to.
+fn linked<'m>(map: &'m BTreeMap<String, BTreeSet<String>>, id: &str) -> impl Iterator<Item = &'m String> {
+    map.get(id).into_iter().flatten()
 }
 
 #[cfg(test)]
@@ -468,5 +448,18 @@ mod tests {
             assert!(ticked.iter().any(|(_, t)| *t == id), "{id} goes: {ticked:?}");
         }
         assert!(broken.is_empty(), "{broken:?}");
+    }
+
+    /// A grok pattern another names cannot leave without it: `FW_LINE` names `FW_IP`. `WORD`, which nothing declares,
+    /// asks for nothing.
+    #[test]
+    fn a_grok_pattern_another_names_is_needed_by_it() {
+        let (here, there) = (objects(), empty());
+        let moving = Moving::new(&here, &there, (Part::GrokPattern, "FW_IP".into()), "west", "east");
+        let only = BTreeSet::from([(Part::GrokPattern, "FW_IP".to_string())]);
+        let (rows, broken) = moving.list(Some(&only));
+        assert_eq!(broken.len(), 1, "{broken:?}");
+        assert!(broken[0].contains("FW_LINE stays in west and uses"), "{}", broken[0]);
+        assert!(ids(&rows, |r| r.needed).contains(&(Part::GrokPattern, "FW_LINE")));
     }
 }

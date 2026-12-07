@@ -73,7 +73,7 @@ pub(crate) struct RouteLinks {
 pub struct Links {
     pub(crate) routes: Vec<RouteLinks>,
     /// Pipeline id -> the pipelines it calls, directly.
-    calls: BTreeMap<String, BTreeSet<String>>,
+    pub(super) calls: BTreeMap<String, BTreeSet<String>>,
     /// Pipeline id -> the pipelines that call it, directly.
     pub callers: BTreeMap<String, BTreeSet<String>>,
     /// Pipeline id -> the lookup tables its steps read, however deep.
@@ -84,7 +84,7 @@ pub struct Links {
     /// Shared grok pattern id -> every `%{NAME}` its own pattern holds.
     pub(crate) pattern_names: BTreeMap<String, BTreeSet<String>>,
     /// Destination id -> where its refusals go, directly.
-    refusals: BTreeMap<String, BTreeSet<String>>,
+    pub(super) refusals: BTreeMap<String, BTreeSet<String>>,
     /// Where the group's own exception answers deliver: a row any source reads can end there.
     group_deliveries: BTreeSet<String>,
 }
