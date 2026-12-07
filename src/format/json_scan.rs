@@ -607,7 +607,8 @@ fn scan_number<'d>(s: &mut Scanner<'d>) -> Result<Tag<'d>, ()> {
     }
 }
 
-/// `text` read as one JSON number with nothing around it, not even whitespace.
+/// Returns the tag of `text` when the whole of `text` is one JSON number, with nothing around it, not even whitespace;
+/// otherwise `None`.
 pub(crate) fn number(text: &str) -> Option<Tag<'_>> {
     let mut s = Scanner::of(text);
     scan_number(&mut s).ok().filter(|_| s.i == text.len())
