@@ -10,6 +10,7 @@
   from under the cursor.
 -->
 <script lang="ts" module>
+  import SearchBox from './SearchBox.svelte';
   import type { SortValue } from './sort.svelte';
 
   export type ObjectColumn<T> = {
@@ -187,15 +188,11 @@
 <OnlyNotice {narrowing} ids={all.map(idOf)} />
 <div class="toolbar">
   {#if !readOnly}{@render toolbar()}{/if}
-  <label class="search">
-    <span aria-hidden="true">⌕</span>
-    <input
-      type="search"
-      bind:value={query}
-      placeholder="Search {all.length} {noun}{all.length === 1 ? '' : 's'}"
-      aria-label="Search {noun}s"
-    />
-  </label>
+  <SearchBox
+    bind:query
+    placeholder="Search {all.length} {noun}{all.length === 1 ? '' : 's'}"
+    label="Search {noun}s"
+  />
   {#if showType}
     <Chips
       items={types.map(([type, n]) => ({ key: type, label: label(type), count: n }))}
@@ -288,24 +285,6 @@
 
   .gap {
     flex: 1;
-  }
-
-  .search {
-    position: relative;
-  }
-
-  .search span {
-    position: absolute;
-    left: 0.5rem;
-    top: 50%;
-    transform: translateY(-50%);
-    color: var(--dim);
-    pointer-events: none;
-  }
-
-  .search input {
-    width: 16rem;
-    padding-left: 1.5rem;
   }
 
   .list {

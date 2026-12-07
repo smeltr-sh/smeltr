@@ -9,6 +9,7 @@
   them, is changed. The administrator role holds everything.
 -->
 <script lang="ts">
+  import SearchBox from './SearchBox.svelte';
   import Button, { BUSY, INCOMPLETE } from './Button.svelte';
   import { reported, unreported } from './errors.svelte';
   import InlineError from './InlineError.svelte';
@@ -672,14 +673,11 @@
           items={standings}
           bind:value={standing}
         />
-        <label class="search"
-          ><span aria-hidden="true">⌕</span><input
-            type="search"
-            bind:value={query}
-            placeholder="Search by name, username or login"
-            aria-label="Search accounts"
-          /></label
-        >
+        <SearchBox
+          bind:query
+          placeholder="Search by name, username or login"
+          label="Search accounts"
+        />
       </div>
       {#if sortedAccounts.length === 0}
         <p class="dim">No account matches.</p>
@@ -941,29 +939,6 @@
     align-items: center;
     gap: 0.75rem;
     margin-bottom: 0.5rem;
-  }
-
-  .search {
-    display: flex;
-    align-items: center;
-    gap: 0.5rem;
-    flex: 1;
-    min-width: 14rem;
-    max-width: 28rem;
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 0 0.7rem;
-    color: var(--dim);
-  }
-
-  .search input {
-    width: 100%;
-    border: 0;
-    outline: 0;
-    background: transparent;
-    color: var(--ink);
-    font: inherit;
-    padding: 1px 2px;
   }
 
   /* Only as wide as its choices, not the dialog. */

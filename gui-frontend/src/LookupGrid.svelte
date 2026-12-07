@@ -5,6 +5,7 @@
   Buttons, inputs and the bar take the page's styles.
 -->
 <script lang="ts">
+  import SearchBox from './SearchBox.svelte';
   import Button, { FIRST_PAGE, LAST_PAGE } from './Button.svelte';
   import InlineError from './InlineError.svelte';
   import { count } from './time';
@@ -93,11 +94,10 @@
 </script>
 
 <div class="bar">
-  <input
-    type="search"
+  <SearchBox
+    bind:query={() => q, (typed) => ((q = typed), (page = 0))}
     placeholder="Search {count(rows.length, 'row')}"
-    bind:value={q}
-    oninput={() => (page = 0)}
+    label="Search {count(rows.length, 'row')}"
   />
   {#if q}<span class="dim">{matches.length} match</span>{/if}
   <span class="grow"></span>

@@ -9,6 +9,7 @@
   `shared/`; and the built-ins every grok may name, which no one changes.
 -->
 <script lang="ts">
+  import SearchBox from './SearchBox.svelte';
   import RowMenu from './RowMenu.svelte';
   import MoveDialog, { type MoveTarget } from './MoveDialog.svelte';
   import type { Area } from './areas';
@@ -166,11 +167,10 @@
       <OnlyNotice {narrowing} ids={[...patterns, ...sharedPatterns].map((p) => p.id)} />
 
       <div class="toolbar">
-        <input
-          type="search"
+        <SearchBox
+          bind:query={q}
           placeholder="Search {count(total, 'pattern')}"
-          aria-label="Search patterns"
-          bind:value={q}
+          label="Search patterns"
         />
         <span class="grow"></span>
         {#if !readOnly}
@@ -377,10 +377,6 @@
     gap: 0.6rem;
     align-items: center;
     margin: 1.2rem 0;
-  }
-
-  .toolbar input {
-    width: 16rem;
   }
 
   .grow {

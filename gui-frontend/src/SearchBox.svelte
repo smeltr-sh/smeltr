@@ -1,7 +1,8 @@
 <!--
   A search box that, focused, folds open to what it offers for the text as typed. Arrow keys move
   through the list, Enter picks, Escape folds it. The map's search and the workspace's find box
-  are both one.
+  are both one. Given nothing to offer, it is the search above a list: it draws no suggestions, and
+  the caller narrows its list by the text as typed.
 -->
 <script lang="ts" generics="T extends { section?: string }">
   import type { Snippet } from 'svelte';
@@ -24,15 +25,15 @@
   }: {
     query: string;
     /** What the box offers, in order, grouped by `section`. */
-    items: T[];
+    items?: T[];
     /** One that cannot be picked is a note in the list. */
     pickable?: (item: T) => boolean;
     /** An item was picked. True folds the list; otherwise it stays open for another pick. */
-    onpick: (item: T) => boolean | void;
+    onpick?: (item: T) => boolean | void;
     /** Focus left the box: whatever is typed is what was meant. */
     onleave?: () => void;
     /** Unique on the page: the list's options are named from it. */
-    id: string;
+    id?: string;
     label: string;
     placeholder: string;
     /** The text is code. */
@@ -42,7 +43,7 @@
     /** Inside the box, after the text. */
     after?: Snippet;
     /** An item's row in the list. */
-    option: Snippet<[T]>;
+    option?: Snippet<[T]>;
   } = $props();
 
   let input: HTMLInputElement | undefined = $state();
@@ -50,12 +51,12 @@
   let open = $state(false);
   let active = $state(0);
 
-  let picks = $derived(items.filter(pickable));
-  let shown = $derived(open && items.length > 0);
+  let picks = $derived((items ?? []).filter(pickable));
+  let shown = $derived(open && (items?.length ?? 0) > 0);
 
   function pick(item: T) {
     active = 0;
-    if (onpick(item) === true) open = false;
+    if (onpick?.(item) === true) open = false;
     else input?.focus();
   }
 
@@ -82,18 +83,19 @@
   });
 </script>
 
-<div class="search-wrap">
+<div class="search-wrap" class:list={!items}>
   <label class="field" bind:this={field}>
+    <span aria-hidden="true">⌕</span>
     {@render before?.()}
     <input
       bind:this={input}
       bind:value={query}
       class:mono
       type="text"
-      role="combobox"
-      aria-expanded={shown}
-      aria-controls="{id}-list"
-      aria-autocomplete="list"
+      role={items ? 'combobox' : 'searchbox'}
+      aria-expanded={items ? shown : undefined}
+      aria-controls={items ? `${id}-list` : undefined}
+      aria-autocomplete={items ? 'list' : undefined}
       aria-activedescendant={shown && picks[active] ? `${id}-${active}` : undefined}
       aria-label={label}
       {placeholder}
@@ -121,7 +123,7 @@
       />
     {/if}
   </label>
-  {#if shown}
+  {#if items && shown}
     <!-- Pressing anywhere in the list, its scrollbar included, keeps focus in the box. -->
     <ul
       class="suggestions"
@@ -137,7 +139,7 @@
           <li class="section" role="presentation">{item.section}</li>
         {/if}
         {#if !pickable(item)}
-          <li class="none" role="presentation">{@render option(item)}</li>
+          <li class="none" role="presentation">{@render option?.(item)}</li>
         {:else}
           {@const index = picks.indexOf(item)}
           <li
@@ -149,7 +151,7 @@
             onkeydown={(e) => e.key === 'Enter' && pick(item)}
             onmouseenter={() => (active = index)}
           >
-            {@render option(item)}
+            {@render option?.(item)}
           </li>
         {/if}
       {/each}
@@ -161,6 +163,10 @@
   .search-wrap {
     flex: 1;
     min-width: 0;
+  }
+
+  .search-wrap.list {
+    max-width: 28rem;
   }
 
   /* The box is the label, so what sits in it beside the text reads as part of it. */
