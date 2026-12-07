@@ -99,9 +99,9 @@ fn fits_all(fit: u32, ty: &DataType) -> bool {
     FITS.iter().any(|(bit, t)| t == ty && fit & bit != 0)
 }
 
-/// The type a lookup file's column or path is guessed to have, from every value it holds: the one they suggest, as a
-/// preview suggests one (`tag::Suggestion`), where each reads as it, so a compile never refuses a guess. Anything else
-/// is `str`. A guess is never a datetime, whose fit depends on the format a lookup reads it with.
+/// A column's or path's guessed type, built from every value it holds: the type the values suggest, as a preview
+/// suggests one (`tag::Suggestion`), when every value reads as it, so a compile never refuses a guess; otherwise `str`.
+/// A guess is never a datetime, whose fit depends on the format a lookup reads it with.
 pub(crate) struct Guess {
     seen: Suggestion,
     fit: u32,
@@ -117,17 +117,18 @@ impl Default for Guess {
 }
 
 impl Guess {
-    /// A CSV cell, which suggests the type its text reads as.
+    /// Adds a CSV cell, whose text suggests the type it reads as.
     fn saw_text(&mut self, cell: &str) {
         narrow(&mut self.fit, cell);
         self.seen.saw(&sniff_scalar(cell.trim().as_bytes()));
     }
 
-    /// An MMDB value, which has a type of its own.
+    /// Adds an MMDB value, which has a type of its own.
     pub(crate) fn saw(&mut self, value: &Tag<'_>) {
         self.seen.saw(value);
     }
 
+    /// The guessed type.
     pub(crate) fn ty(&self) -> DataType {
         match self.seen.suggest() {
             ty if fits_all(self.fit, &ty) => ty,
@@ -1244,8 +1245,8 @@ mod tests {
         assert_eq!(err.0, "lookup file `t.csv` line 6: malformed quoting");
     }
 
-    /// A column is guessed the type all its cells read as, and `str` where any cell does not read as it, a blank one
-    /// included, or where none suggests a type.
+    /// A column is guessed the type all its cells read as, and `str` when any cell, a blank one included, does not
+    /// read as it, or when no cell suggests a type.
     #[test]
     fn a_csv_column_is_guessed_the_type_every_cell_reads_as() {
         let text = b"s,i,f,b,zip,gap,mixed\na,1,1.5,true,00501,1,1\nb,-2,2,false,12345,,x\n";

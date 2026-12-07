@@ -299,7 +299,7 @@
         delete t.contents;
         grids.delete(t);
       }
-      // A guess the file cannot be read for leaves those types unset, and Rows or Fields says why.
+      // When the file cannot be read, nothing is guessed and the types stay unset; the Rows or Fields tab says why.
       const columns = await getLookupColumns(t);
       if (columns.ok && columns.guessed) t.fields = withGuesses(t.fields, columns.guessed);
     } catch (e) {

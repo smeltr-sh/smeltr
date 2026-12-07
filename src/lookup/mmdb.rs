@@ -100,7 +100,7 @@ pub struct Survey {
 
 /// Every path found in the records a survey has decoded, each once, in the order found, the guess at each one's type,
 /// and the path to the value being walked. A record the decoder rejects drops the paths first found in it, but the
-/// values it gave paths found before stay in their guesses: they are still values the file holds there.
+/// values it gave to paths found before stay in those paths' guesses, since the file holds them.
 #[derive(Default)]
 struct Surveyed {
     at: String,
@@ -712,8 +712,8 @@ mod tests {
         assert_eq!(names, want);
     }
 
-    /// A path is guessed the type its values have in the file: a whole number past `i64` a float, since an `i64`
-    /// output could not hold it.
+    /// A path is guessed the type its values have in the file: a whole number past `i64` is guessed a float, since an
+    /// `i64` output could not hold it.
     #[test]
     fn a_survey_guesses_each_path_the_type_of_its_values() {
         let survey = fixture("every-type.mmdb").survey().unwrap();
