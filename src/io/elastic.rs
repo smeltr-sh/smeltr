@@ -412,11 +412,8 @@ fn sending<T: Transport + 'static>(
     metrics: MetricsHandle,
 ) -> Box<dyn Destination> {
     Box::new(
-        http::HttpDestinationBuilder::new(protocol)
-            .with_subject(&d.name)
-            .with_metrics(metrics, d.id)
+        http::HttpDestinationBuilder::for_destination(protocol, d, metrics)
             .with_max_request_bytes(c.max_bulk_bytes)
-            .with_stall_after(d.stall_after)
             .with_senders_from(make, c.in_flight, account),
     )
 }
