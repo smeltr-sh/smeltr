@@ -1065,18 +1065,18 @@ impl<'s> Parser<'s> {
             if self.at_eof() {
                 return Err(self.error("unterminated `switch`, expected `}`"));
             }
-            if let Some(span) = running_on.take() {
-                return Err(ParseError {
-                    span,
-                    message: runs_on_message(span.slice(self.src).trim()),
-                });
-            }
             let label_span = self.peek_span();
             self.shape.case_labels.push(label_span.start);
             if seen_default {
                 return Err(ParseError {
                     span: label_span,
                     message: "`default` must be the last case of a `switch`".into(),
+                });
+            }
+            if let Some(span) = running_on.take() {
+                return Err(ParseError {
+                    span,
+                    message: runs_on_message(span.slice(self.src).trim()),
                 });
             }
             let label = if self.at_case_label() {
