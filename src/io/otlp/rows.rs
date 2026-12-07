@@ -124,7 +124,7 @@ pub(super) fn int<T: TryFrom<i128>>(v: RowValue, name: &str) -> Result<T, String
     integer(v).ok_or_else(|| format!("`{name}` is not an integer in range"))
 }
 
-/// An integer in `T`'s range: an int, a duration's microseconds, or decimal text.
+/// Reads an integer in `T`'s range from an int, a duration's microseconds or decimal text.
 pub(crate) fn integer<T: TryFrom<i128>>(v: RowValue) -> Option<T> {
     let n: i128 = match v.read() {
         Read::I64(i) | Read::Duration(i) => i.into(),
@@ -139,8 +139,8 @@ pub(super) fn double(v: RowValue, name: &str) -> Result<f64, String> {
     number(v).ok_or_else(|| format!("`{name}` is not a number"))
 }
 
-/// A number: a double, an int, a duration's microseconds, or text, as NaN and the infinities are written. A double
-/// keeps its bits, so a NaN that marks a series stale stays one.
+/// Reads a number from a double, an int, a duration's microseconds, or text, including the text forms of NaN and the
+/// infinities. A double keeps its bits, so a NaN that marks a series stale stays one.
 pub(crate) fn number(v: RowValue) -> Option<f64> {
     match v.read() {
         Read::F64(d) => Some(d),
@@ -178,7 +178,7 @@ fn enum_number(v: RowValue, values: &[&str]) -> Option<i32> {
     }
 }
 
-/// `aggregationTemporality`'s number, read as [`enumerated`] reads it.
+/// Reads `aggregationTemporality` as [`enumerated`] reads an enum, by number or by name.
 pub(crate) fn temporality(v: RowValue) -> Option<i32> {
     enum_number(v, super::metrics::TEMPORALITIES)
 }
@@ -190,7 +190,7 @@ pub(super) fn time(v: RowValue, name: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("`{name}` is not a datetime after 1970"))
 }
 
-/// A datetime, as microseconds since the epoch: a time, or text in a form a datetime is written in.
+/// Reads a datetime as microseconds since the epoch, from a time or from text in a form a datetime is written in.
 pub(crate) fn micros(v: RowValue) -> Option<i64> {
     match v.read() {
         Read::DateTime(micros) => Some(micros),
@@ -330,7 +330,8 @@ mod tests {
         ));
     }
 
-    /// A duration's microseconds are a number and an integer, as the record's JSON shows them.
+    /// A duration reads as its microseconds both as a number and as an integer, as the record's JSON shows the
+    /// duration.
     #[test]
     fn a_duration_reads_as_its_microseconds() {
         let duration = Scalar::Duration(1_500);

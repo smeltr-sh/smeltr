@@ -287,7 +287,7 @@ fn string(v: RowValue<'_>) -> Option<Cow<'_, str>> {
     v.read().text()
 }
 
-/// A datetime in milliseconds since the epoch.
+/// Reads a datetime as milliseconds since the epoch.
 fn datetime(v: RowValue) -> Option<i64> {
     Some(micros(v)?.div_euclid(1000))
 }
@@ -2215,7 +2215,8 @@ mod tests {
         );
     }
 
-    /// A row reads as the OTLP destination reads it: a number as text, an enum by its name, an integer as text.
+    /// The Prometheus destination reads a row as the OTLP destination does: a number as text, an enum by its name, an
+    /// integer as text.
     #[test]
     fn a_row_reads_as_the_otlp_destination_reads_it() {
         let sample = read(&format!(r#"{{{T},"name":"x","value":"Infinity"}}"#)).unwrap();
