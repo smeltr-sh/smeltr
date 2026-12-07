@@ -227,10 +227,8 @@ pub(crate) fn decode_each<'r>(
         }
         payload.resize(rows.rows(), at as u32);
     }
-    let mut chunk = crate::io::RecordChunk::new(rows.finish(pool), Vec::new());
-    if files {
-        chunk = chunk.filed_each(filed);
-    }
+    let chunk = crate::io::RecordChunk::new(rows.finish(pool), Vec::new());
+    let chunk = crate::io::hec::with_filed(chunk, &filed);
     Decoded { chunk, payload, unread }
 }
 

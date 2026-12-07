@@ -134,7 +134,12 @@ fn each_message_is_a_record_however_it_is_framed() {
             "<13>Oct 11 22:14:16 web-1 app: ready"
         ]
     );
-    assert!(records.iter().all(|r| &*r.topic == "127.0.0.1"), "named by the sender");
+    assert!(
+        records
+            .iter()
+            .all(|r| &*r.text("__source.remote").unwrap() == "127.0.0.1"),
+        "named by the sender"
+    );
     // What a sender wrote before it hung up mid-line is a message.
     sender.write_all(b"<13>Oct 11 22:14:17 web-1 app: bye").unwrap();
     drop(sender);
@@ -806,7 +811,12 @@ fn each_datagram_is_a_record() {
             "<13>Oct 11 22:14:16 web-1 app: ready"
         ]
     );
-    assert!(records.iter().all(|r| &*r.topic == "127.0.0.1"), "named by the sender");
+    assert!(
+        records
+            .iter()
+            .all(|r| &*r.text("__source.remote").unwrap() == "127.0.0.1"),
+        "named by the sender"
+    );
 }
 
 /// A receiver reads a datagram of every size RFC 5426 (3.2) asks of it: 480 octets over IPv4 and 1180 over IPv6,

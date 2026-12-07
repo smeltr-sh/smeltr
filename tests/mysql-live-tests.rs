@@ -863,7 +863,7 @@ fn a_mysql_source_from_a_bundle_reads_its_record_and_resumes() {
         let rows: Vec<RecordObject> = got.iter().map(|r| meta.record_object(r)).collect();
         assert_eq!(rows.iter().map(|o| o["who"].clone()).collect::<Vec<_>>(), ["ana", "li"]);
         assert_eq!(
-            &*got[0].topic,
+            &*got[0].text("__source.topic").unwrap(),
             format!("{}:{}/{DATABASE}", server.host, server.port),
             "__source.database"
         );

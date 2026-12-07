@@ -78,6 +78,16 @@ impl std::fmt::Display for DataType {
 }
 
 impl DataType {
+    /// How a value of this type is laid out when it is variable-length, or `None` when it is not.
+    pub(crate) fn var_type(&self) -> Option<VarType> {
+        match self {
+            DataType::Str => Some(VarType::Str),
+            DataType::Bytes => Some(VarType::Bytes),
+            DataType::Variant => Some(VarType::Variant),
+            _ => None,
+        }
+    }
+
     pub(crate) fn is_numeric(&self) -> bool {
         matches!(self, DataType::I64 | DataType::F64)
     }

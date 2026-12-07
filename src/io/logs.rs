@@ -35,9 +35,8 @@ pub struct LogsSource(Arc<Logs>);
 struct Logs {
     tap: Tap,
     min_level: tracing::Level,
-    /// Held while a batch is taken, so offsets follow the order the logs were said in.
-    next_offset: Mutex<i64>,
-    topic: Arc<str>,
+    /// Held while a batch is taken, so batches take the logs in the order the logs were written.
+    taking: Mutex<()>,
     fillers: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
@@ -60,8 +59,7 @@ impl LogsSource {
         LogsSource(Arc::new(Logs {
             tap,
             min_level,
-            next_offset: Mutex::new(0),
-            topic: Arc::from(LOGS_TOPIC),
+            taking: Mutex::new(()),
             fillers: OnceLock::new(),
         }))
     }
@@ -73,8 +71,8 @@ impl Logs {
         // Everything this thread says while reading is console-only. Without it, a read that reports a problem
         // hands itself that report to carry, and carrying it is what produces the next one.
         crate::logs::while_delivering(|| {
-            let mut next_offset = self.next_offset.lock();
-            let mut out = crate::io::RecordChunkBuilder::new();
+            let _taking = self.taking.lock();
+            let mut out = crate::io::RecordChunkBuilder::new(&[], 0);
             let mut bytes = 0usize;
             let mut taken = self.tap.drain(max_rows).into_iter();
             for event in taken.by_ref() {
@@ -90,10 +88,10 @@ impl Logs {
                     break;
                 }
                 bytes += raw.len();
-                out.push(&raw, *next_offset, 0, self.topic.clone(), None);
-                *next_offset += 1;
+                out.push(&[&raw], &[]);
             }
-            out.finish()
+            let topic = crate::io::Meta::Str(LOGS_TOPIC.as_bytes());
+            out.into_chunk().with_constant("__source.topic", topic).into_records()
         })
     }
 }

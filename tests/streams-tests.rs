@@ -85,14 +85,7 @@ fn transform_with(
 }
 
 fn record(offset: i64, value: &[u8]) -> SourceRecord {
-    SourceRecord {
-        chunk: smeltr::io::RecordChunk::of_bytes(value),
-        row: 0,
-        offset,
-        partition: 0,
-        topic: "orders".into(),
-        headers: None,
-    }
+    SourceRecord::of_topic(value, "orders", 0, offset)
 }
 
 fn push(lane: &Lane, batch: u64, records: Vec<SourceRecord>) {

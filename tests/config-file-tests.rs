@@ -1958,14 +1958,7 @@ fn two_route_config_json() -> &'static str {
 
 fn sample_records(rows: &[(&str, &str)]) -> Vec<smeltr::io::SourceRecord> {
     rows.iter()
-        .map(|(topic, raw)| smeltr::io::SourceRecord {
-            headers: None,
-            chunk: smeltr::io::RecordChunk::of_bytes(raw.as_bytes()),
-            row: 0,
-            offset: 0,
-            partition: 0,
-            topic: std::sync::Arc::from(*topic),
-        })
+        .map(|(topic, raw)| smeltr::io::SourceRecord::of_topic(raw.as_bytes(), topic, 0, 0))
         .collect()
 }
 

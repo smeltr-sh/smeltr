@@ -419,8 +419,6 @@ pub struct MetricsSource(Arc<Drain>);
 struct Drain {
     metrics: std::sync::Arc<Metrics>,
     bucket: Duration,
-    /// A fixed synthetic `__source.topic`, so a route can select metrics rows like any other source's.
-    topic: std::sync::Arc<str>,
     /// Held while a batch is taken: one batch at a time moves the cursors.
     state: Mutex<Drained>,
     fillers: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
@@ -438,7 +436,6 @@ struct Drained {
     /// Its deployment is stopping: what it counted since its last poll is owed now, and dies with the runtime unless
     /// a poll carries it ([`Source::stop_taking`]).
     stopping: bool,
-    next_offset: i64,
     /// What a record's labels name its subjects by.
     subjects: Arc<Subjects>,
 }
@@ -520,13 +517,11 @@ impl MetricsSource {
         MetricsSource(Arc::new(Drain {
             metrics,
             bucket: config.bucket,
-            topic: std::sync::Arc::from(METRICS_TOPIC),
             state: Mutex::new(Drained {
                 cursor: Cursor::default(),
                 mirrored: Cursor::default(),
                 last_drain: None,
                 stopping: false,
-                next_offset: 0,
                 subjects: Arc::default(),
             }),
             fillers: std::sync::OnceLock::new(),
@@ -561,7 +556,7 @@ impl Drain {
         let ts_millis = SystemTime::now().duration_since(UNIX_EPOCH).map(millis).unwrap_or(0);
 
         // Samples past `max_rows`/`max_bytes` stay owed: a cursor moves past only what a batch carries.
-        let mut out = crate::io::RecordChunkBuilder::new();
+        let mut out = crate::io::RecordChunkBuilder::new(&[], 0);
         let mut bytes = 0usize;
         // What this process recorded, then what the worker's other process did: one worker, one stream.
         let own = delta(&self.metrics.read(), Some(&state.cursor));
@@ -588,8 +583,7 @@ impl Drain {
                 break;
             }
             bytes += raw.len();
-            out.push(&raw, state.next_offset, 0, self.topic.clone(), None);
-            state.next_offset += 1;
+            out.push(&[&raw], &[]);
             if is_mirrored {
                 sent_mirrored.push(sample)
             } else {
@@ -603,7 +597,8 @@ impl Drain {
         }
         advance(&mut state.cursor, &sent);
         advance(&mut state.mirrored, &sent_mirrored);
-        out.finish()
+        let topic = crate::io::Meta::Str(METRICS_TOPIC.as_bytes());
+        out.into_chunk().with_constant("__source.topic", topic).into_records()
     }
 }
 
@@ -1138,14 +1133,18 @@ mod tests {
     }
 
     #[test]
-    fn metrics_source_offsets_are_distinct_and_increasing() {
+    fn a_metrics_record_is_read_from_its_topic() {
         let m = std::sync::Arc::new(Metrics::new());
         m.incr("a", &[], 1);
         m.incr("b", &[], 1);
         let mut src = MetricsSource::new(m, MetricsSourceConfig { bucket: Duration::ZERO });
         let records = crate::fake::poll(&mut src, 100, 1 << 20, Duration::ZERO).unwrap();
         assert_eq!(records.len(), 2);
-        assert_ne!(records[0].offset, records[1].offset);
+        assert!(
+            records
+                .iter()
+                .all(|r| r.text("__source.topic").as_deref() == Some(METRICS_TOPIC))
+        );
     }
 
     /// A thread the new deployment has no counterpart for goes; one it still runs stays. Without the second half

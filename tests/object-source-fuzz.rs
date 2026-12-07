@@ -1477,10 +1477,10 @@ fn commit(source: &mut dyn Source, done: &[BatchId]) -> Result<(), String> {
     source.commit(done).map_err(|e| format!("commit: {e:?}"))
 }
 
-/// Checks `records` are `objects`' records, each object's in order under its own topic and offsets, and nothing more.
+/// Checks `records` are `objects`' records, each object's in order at its own offsets, and nothing more.
 /// An Avro record is its record object as JSON, whose keys `serde_json` writes in order.
 fn check_records(c: &ObjectSourceConfig, records: &[SourceRecord], objects: &[Object]) -> Result<(), String> {
-    let mut got: BTreeMap<String, Vec<(i32, i64, Vec<u8>)>> = BTreeMap::new();
+    let mut got: BTreeMap<String, Vec<(i64, Vec<u8>)>> = BTreeMap::new();
     // Decoded as transform decodes them.
     let mut pool = smeltr::core::buffer::BufferPool::new();
     let decoded = (c.avro.as_ref()).map(|avro| {
@@ -1500,9 +1500,9 @@ fn check_records(c: &ObjectSourceConfig, records: &[SourceRecord], objects: &[Ob
             }
             None => r.bytes().ok_or("a record with no bytes")?.to_vec(),
         };
-        got.entry(r.topic.to_string())
+        got.entry(crate::harness::object_of(r))
             .or_default()
-            .push((r.partition, r.offset, bytes));
+            .push((crate::harness::offset(r), bytes));
     }
     let mut want: BTreeMap<String, &Vec<Vec<u8>>> = BTreeMap::new();
     for o in objects.iter().filter(|o| !o.records.is_empty()) {
@@ -1514,15 +1514,11 @@ fn check_records(c: &ObjectSourceConfig, records: &[SourceRecord], objects: &[Ob
         return Err(format!("read the objects {got_topics:?}, wanted {want_topics:?}"));
     }
     for (topic, rows) in &got {
-        let partitions: BTreeSet<i32> = rows.iter().map(|r| r.0).collect();
-        if partitions.len() != 1 {
-            return Err(format!("{topic} came on the partitions {partitions:?}"));
-        }
-        let offsets: Vec<i64> = rows.iter().map(|r| r.1).collect();
+        let offsets: Vec<i64> = rows.iter().map(|r| r.0).collect();
         if offsets != (0..rows.len() as i64).collect::<Vec<_>>() {
             return Err(format!("{topic} came at the offsets {offsets:?}"));
         }
-        let bytes: Vec<&Vec<u8>> = rows.iter().map(|r| &r.2).collect();
+        let bytes: Vec<&Vec<u8>> = rows.iter().map(|r| &r.1).collect();
         let wanted: Vec<&Vec<u8>> = want[topic].iter().collect();
         if bytes != wanted {
             let show = |b: &[&Vec<u8>]| -> Vec<String> {

@@ -51,14 +51,7 @@ fn deliver_to(destinations: &[DestId]) -> Vec<DeliverRule> {
 }
 
 fn record(raw: &str, offset: i64) -> SourceRecord {
-    SourceRecord {
-        chunk: smeltr::io::RecordChunk::of_bytes(raw.as_bytes()),
-        row: 0,
-        offset,
-        partition: 0,
-        topic: Arc::from(TEST_TOPIC),
-        headers: None,
-    }
+    SourceRecord::of_topic(raw.as_bytes(), TEST_TOPIC, 0, offset)
 }
 
 fn target(id: DestId, dest: &FakeDestination) -> Target {

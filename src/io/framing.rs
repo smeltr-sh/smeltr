@@ -19,10 +19,9 @@
 
 use super::line_breaker::{BREAK_SLACK, LineBreaker, Searched};
 use super::lines::unescape_line;
-use std::sync::Arc;
 
-use super::RecordChunkBuilder;
 use super::receiver::INBOX_BYTES;
+use super::{RecordChunk, RecordChunkBuilder};
 
 /// Where one frame of a stream ends and the next starts.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -101,17 +100,12 @@ impl LengthPrefix {
 /// The payloads framed from a stream, held in the chunk the reader takes them in.
 pub(super) struct Framed {
     records: RecordChunkBuilder,
-    /// The topic each payload is read from: none.
-    nowhere: Arc<str>,
 }
 
 impl Default for Framed {
     fn default() -> Self {
-        /// One empty topic shared by every `Framed`, where a socket receiver makes one for each read.
-        static NOWHERE: std::sync::LazyLock<Arc<str>> = std::sync::LazyLock::new(|| Arc::from(""));
         Framed {
-            records: RecordChunkBuilder::new(),
-            nowhere: NOWHERE.clone(),
+            records: RecordChunkBuilder::new(&[], 0),
         }
     }
 }
@@ -125,12 +119,12 @@ impl Framed {
     }
 
     pub(super) fn push(&mut self, frame: &[u8]) {
-        self.records.push(frame, 0, 0, self.nowhere.clone(), None);
+        self.records.push(&[frame], &[]);
     }
 
     /// A payload of `parts` written one after another.
     pub(super) fn push_parts(&mut self, parts: &[&[u8]]) {
-        self.records.push_parts(parts, self.nowhere.clone());
+        self.records.push(parts, &[]);
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -142,19 +136,13 @@ impl Framed {
         self.records.len()
     }
 
-    /// What its payloads hold, as the inbox counts them.
-    pub(super) fn size(&self) -> usize {
-        self.records.size()
+    /// The bytes of its payloads.
+    pub(super) fn payload_bytes(&self) -> usize {
+        self.records.payload_bytes()
     }
 
-    /// What its payloads hold in memory, as a receiver charges them: their column's allocations. A payload carries no
-    /// headers and no time.
-    pub(super) fn held(&self) -> usize {
-        self.records.raw.charged()
-    }
-
-    pub(super) fn into_records(self) -> RecordChunkBuilder {
-        self.records
+    pub(super) fn into_chunk(self) -> RecordChunk {
+        self.records.into_chunk()
     }
 }
 
@@ -164,7 +152,7 @@ impl Framed {
     pub(super) fn payloads(self) -> Vec<Vec<u8>> {
         let mut records = self.records;
         let mut payloads = Vec::new();
-        while let Some((raw, _)) = records.pop() {
+        while let Some(raw) = records.pop() {
             payloads.push(raw);
         }
         payloads.reverse();
@@ -244,12 +232,12 @@ impl Body {
             let mut one = Framed::default();
             // The same bytes framed the same way to their end already, so this framing cannot fail.
             if self.framer.cut_one(&mut one).expect("a body framed whole once") {
-                return one.records.pop().map(|(payload, _)| payload);
+                return one.records.pop();
             }
             self.ended = true;
             // The end can frame several: a line breaker's match held back until more arrives, then what follows it.
             self.framer.finish(&mut one).expect("a body framed whole once");
-            while let Some((payload, _)) = one.records.pop() {
+            while let Some(payload) = one.records.pop() {
                 self.last.push(payload);
             }
         }

@@ -53,7 +53,7 @@ use regex::Regex;
 
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{KafkaSourceConfig, StartPosition, StopPosition, Tls};
-use crate::io::{BatchId, Filled, IoError, PartitionLag, TopicPartition};
+use crate::io::{BatchId, Filled, IoError, Meta, PartitionLag, TopicPartition};
 
 use super::{
     CLIENT_ID, ClientSizing, DECOMPRESS_SLACK_QUARTERS, FETCHED_RECORD_BYTES, LAG_QUERY_TIMEOUT, LAG_SAMPLE_INTERVAL,
@@ -1142,6 +1142,8 @@ impl View {
 /// What one fill has put in its batch, across the fill queues it took from.
 struct Batch {
     records: crate::io::RecordChunkBuilder,
+    /// The headers of the record being pushed, as one variant object.
+    headers: Vec<u8>,
     rows: usize,
     bytes: usize,
     /// Records remain past the batch's size.
@@ -1193,9 +1195,9 @@ fn fill_from(
                 continue;
             }
             let payload = msg.payload().unwrap_or(&[]);
-            let headers = headers_of(msg, view.keep_headers);
+            let headers = headers_of(msg, view.keep_headers, &mut out.headers);
             // Headers kept are copied into the batch, so they count toward its bytes as the payload does.
-            let size = payload.len() + crate::io::headers_size(&headers);
+            let size = payload.len() + out.headers.len();
             // The first always goes in, however large, as a fresh batch would; the rest only while they fit.
             if out.rows >= max_rows || out.rows > 0 && out.bytes + size > max_bytes {
                 out.more = true;
@@ -1233,13 +1235,16 @@ fn fill_from(
                 _ => view.name(topic),
             };
             last = Some(Arc::clone(&name));
-            out.records.push_stamped(
-                payload,
-                msg.offset(),
-                partition,
-                Arc::clone(&name),
-                headers,
-                timestamp.and_then(|millis| millis.checked_mul(1000)),
+            let time = timestamp.and_then(|millis| millis.checked_mul(1000));
+            out.records.push(
+                &[payload],
+                &[
+                    Meta::Str(name.as_bytes()),
+                    Meta::I64(i64::from(partition)),
+                    Meta::I64(msg.offset()),
+                    time.map_or(Meta::Null, Meta::Time),
+                    headers.map_or(Meta::Null, |repaired| Meta::Variant(&out.headers, repaired)),
+                ],
             );
             out.rows += 1;
             out.bytes += size;
@@ -1439,7 +1444,8 @@ impl Routes {
             return Filled::default();
         };
         let mut out = Batch {
-            records: crate::io::RecordChunkBuilder::new(),
+            records: crate::io::RecordChunkBuilder::new(super::FIELDS, 0),
+            headers: Vec::new(),
             rows: 0,
             bytes: 0,
             more: false,
@@ -3035,7 +3041,7 @@ mod tests {
     }
 
     fn offsets(records: &[SourceRecord]) -> Vec<i64> {
-        records.iter().map(|r| r.offset).collect()
+        records.iter().map(|r| r.int("__source.offset").unwrap()).collect()
     }
 
     /// An assigned partition forwards its records to its source's fill queue; that wakes the source's fillers, and a
@@ -3325,7 +3331,8 @@ mod tests {
         let view = slot.view().expect("a view");
         slot.lock().unplaced.clear();
         let mut out = Batch {
-            records: crate::io::RecordChunkBuilder::new(),
+            records: crate::io::RecordChunkBuilder::new(crate::io::kafka::FIELDS, 0),
+            headers: Vec::new(),
             rows: 0,
             bytes: 0,
             more: false,
@@ -3412,10 +3419,18 @@ mod tests {
         let slot = Arc::new(Slot::new(&config(&["a"]), 0, 1));
         let (_mock, routes, _consumer) = client_on(&["a"], 2, 1, std::slice::from_ref(&slot));
         let first = fill_n(&routes, &slot, 1, 1);
-        assert_eq!(first[0].headers, None);
+        assert!(!first[0].has("__source.headers"));
         slot.lock().keep_headers = true;
         let second = fill_n(&routes, &slot, 2, 1);
-        assert_eq!(second[0].headers, Some(vec![("h".to_string(), b"v".to_vec())]));
+        let mut headers = Vec::new();
+        crate::io::chunk::text_object(&mut headers, [("h", &b"v"[..])].into_iter());
+        let kept = second[0].chunk.source_column("__source.headers").unwrap();
+        assert_eq!(
+            kept.column.constant_value(),
+            Some(&crate::core::column::Scalar::Variant(
+                crate::core::variant::EncodedBuf::check(headers)
+            ))
+        );
         routes.close_queues();
     }
 
@@ -3611,13 +3626,21 @@ mod tests {
         while handed.is_empty() {
             assert!(Instant::now() < deadline, "never read");
             produce_to(&mock, topic, 0, 1);
-            handed.extend(poll(&mut source, &mut polled).into_iter().map(|r| r.offset));
+            handed.extend(
+                poll(&mut source, &mut polled)
+                    .into_iter()
+                    .map(|r| r.int("__source.offset").unwrap()),
+            );
         }
         let first = handed[0];
         produce_to(&mock, topic, 0, 4);
         while handed.len() < 5 {
             assert!(Instant::now() < deadline, "handed over {} of 5", handed.len());
-            handed.extend(poll(&mut source, &mut polled).into_iter().map(|r| r.offset));
+            handed.extend(
+                poll(&mut source, &mut polled)
+                    .into_iter()
+                    .map(|r| r.int("__source.offset").unwrap()),
+            );
         }
 
         let old = Arc::downgrade(&client.consumer());
@@ -3656,9 +3679,9 @@ mod tests {
                 "handed over {handed:?} to {high}, and {other:?}"
             );
             for r in poll(&mut source, &mut polled) {
-                match r.partition {
-                    0 => handed.push(r.offset),
-                    _ => other.push(r.offset),
+                match r.int("__source.partition").unwrap() {
+                    0 => handed.push(r.int("__source.offset").unwrap()),
+                    _ => other.push(r.int("__source.offset").unwrap()),
                 }
             }
         }

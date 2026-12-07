@@ -169,7 +169,7 @@ struct Event {
 const TEXTS: &[&str] = &["", "plain", "été 🎉", "say \"hi\"", "tab\there", "{\"x\":[1,2]}"];
 
 /// One page the service answered with 200, and what each of its records must be.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Page {
     /// The source holder that asked it.
     holder: usize,
@@ -183,8 +183,16 @@ struct Page {
 /// Each record a page must be cut into, and the events it carries.
 type Cut = Vec<(Vec<u8>, Vec<u64>)>;
 
-/// What a sender of the source's records holds of one page: its records by offset.
-type Delivered = BTreeMap<(usize, i32), Vec<(i64, Vec<u8>)>>;
+/// The records each page handed out. A key is a holder and the page's place among the pages that holder read. Its
+/// entry is the page's records, in the order they were handed out.
+type Delivered = BTreeMap<(usize, i32), Vec<Vec<u8>>>;
+
+/// A holder of the source, which polls it. `at` is its number, and `pages` returns every page the service has answered
+/// so far.
+struct Holder<'a> {
+    at: usize,
+    pages: &'a dyn Fn() -> Vec<Page>,
+}
 
 /// What a sender of the source's records has done with the batches it holds.
 #[derive(Default)]
@@ -208,13 +216,13 @@ impl Committed {
 }
 
 /// Polls `source`, built from `config`, once. It checks that each record the poll hands out decodes as `config`'s
-/// encoding reads it, takes them into `delivered` under `holder`, and marks all, some or none of the batches it holds
-/// done, in any order, as `rng` draws.
+/// encoding reads it, takes them into `delivered` under `holder`, each under the page it was read from, and marks all,
+/// some or none of the batches it holds done, in any order, as `rng` draws.
 fn poll(
     rng: &mut Rng,
     source: &mut Box<dyn Source>,
     config: &SourceConfig,
-    holder: usize,
+    Holder { at: holder, pages }: Holder<'_>,
     delivered: &mut Delivered,
     committed: &mut Committed,
     cov: &mut Coverage,
@@ -231,17 +239,34 @@ fn poll(
         ));
     }
     check_decoded(&batch, &config.meta(), config.encoding)?;
+    let read: Vec<Page> = pages()
+        .into_iter()
+        .filter(|p| p.holder == holder && p.readable)
+        .collect();
+    let mut at = (delivered.range((holder, 0)..(holder + 1, 0)).next_back()).map_or(0, |((_, p), _)| *p as usize);
+    let mut held = Vec::with_capacity(batch.len());
     for record in batch.iter() {
-        let at = (holder, record.partition);
+        let url = record.text("__source.url").ok_or("a record with no `__source.url`")?;
+        // The page it was read from: the one being handed out, or the next with its address, which a service may
+        // note as its path alone. A page with no records between two others hands out no record.
+        while (read.get(at)).is_some_and(|page| {
+            !url.ends_with(&page.url) || delivered.get(&(holder, at as i32)).map_or(0, Vec::len) == page.records.len()
+        }) {
+            at += 1;
+        }
+        if at == read.len() {
+            return Err(format!(
+                "holder {holder} handed a record of {url}, a page it never read"
+            ));
+        }
         delivered
-            .entry(at)
+            .entry((holder, at as i32))
             .or_default()
-            .push((record.offset, record.bytes().unwrap().to_vec()));
+            .push(record.bytes().unwrap().to_vec());
+        held.push((holder, at as i32));
     }
     if let Some(&id) = batch.ids.first() {
-        committed
-            .held
-            .push((id, batch.iter().map(|r| (holder, r.partition)).collect()));
+        committed.held.push((id, held));
     }
     let done: Vec<(BatchId, Vec<(usize, i32)>)> = match (rng.below(4), rng.index(committed.held.len())) {
         // A sender that has not delivered them yet.
@@ -309,7 +334,7 @@ fn open(
 }
 
 /// Why what `delivered` holds is not what the service answered in `pages`, or `Ok`: each page of each holder, in the
-/// order the holder asked, handed out as its records, once each, by offset. A holder's last page may be cut short
+/// order the holder asked, handed out as its records, once each, in order. A holder's last page may be cut short
 /// where it failed over.
 fn check_pages(pages: &[Page], delivered: &Delivered, holders: usize) -> Result<(), String> {
     for holder in 0..holders {
@@ -320,12 +345,7 @@ fn check_pages(pages: &[Page], delivered: &Delivered, holders: usize) -> Result<
                 .map(Vec::as_slice)
                 .unwrap_or_default();
             let last = partition + 1 == read.len();
-            for (i, (offset, bytes)) in got.iter().enumerate() {
-                if *offset != i as i64 {
-                    return Err(format!(
-                        "holder {holder}'s page {partition} handed offset {offset} as its {i}th"
-                    ));
-                }
+            for (i, bytes) in got.iter().enumerate() {
                 let Some((record, _)) = page.records.get(i) else {
                     return Err(format!(
                         "holder {holder}'s page {partition} at {} handed more than it holds",
@@ -1079,7 +1099,10 @@ fn every_http_api_setting_delivers_each_page_once_and_every_event_in_the_end() {
                     &mut rng,
                     &mut source,
                     &config,
-                    holder,
+                    Holder {
+                        at: holder,
+                        pages: &|| state.lock().pages.clone(),
+                    },
                     &mut delivered,
                     &mut committed,
                     &mut cov,
@@ -1129,7 +1152,10 @@ fn every_http_api_setting_delivers_each_page_once_and_every_event_in_the_end() {
                 &mut rng,
                 &mut source,
                 &config,
-                holder,
+                Holder {
+                    at: holder,
+                    pages: &|| state.lock().pages.clone(),
+                },
                 &mut delivered,
                 &mut committed,
                 &mut cov,
@@ -1736,7 +1762,19 @@ fn every_okta_setting_delivers_each_event_in_order_and_resumes_after_what_it_del
                     stored: &mut Option<smeltr::io::Progress>,
                     cov: &mut Coverage|
          -> Result<(), String> {
-            poll(rng, source, &config, holder, delivered, committed, cov)?;
+            let pages = || state.lock().pages.clone();
+            poll(
+                rng,
+                source,
+                &config,
+                Holder {
+                    at: holder,
+                    pages: &pages,
+                },
+                delivered,
+                committed,
+                cov,
+            )?;
             *stored = source.take_progress().or(stored.take());
             if let Some(shown) = source.connection_error()
                 && shown.contains("(403)")

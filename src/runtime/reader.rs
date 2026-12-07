@@ -878,14 +878,7 @@ mod tests {
     /// The lane's gauge counts what its queue holds and the batch the queue refused, which waits on the reader.
     #[test]
     fn a_lane_reports_its_queue_and_the_batch_it_refused() {
-        let record = |offset: i64| SourceRecord {
-            chunk: crate::io::RecordChunk::of_bytes(b"{\"a\":1}"),
-            row: 0,
-            offset,
-            partition: 0,
-            topic: Arc::from("orders"),
-            headers: None,
-        };
+        let record = |offset: i64| SourceRecord::of_topic(b"{\"a\":1}", "orders", 0, offset);
         let size = record(0).size();
         let registry = Arc::new(crate::metrics::Metrics::new());
         let mut reader = Reader::new(

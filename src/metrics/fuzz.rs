@@ -39,7 +39,6 @@ struct Reader {
     subjects: Option<Arc<Subjects>>,
     /// When it last read, as late as it could have been.
     last_drain: Option<Instant>,
-    next_offset: i64,
     /// Told its deployment is stopping.
     stopping: bool,
 }
@@ -280,7 +279,6 @@ fn every_poll_carries_what_its_source_owes_moved_samples_first_within_its_batch(
                     bucket,
                     subjects: named,
                     last_drain: None,
-                    next_offset: 0,
                     stopping: false,
                 });
                 if readers.len() > 1 {
@@ -623,16 +621,10 @@ fn every_poll_carries_what_its_source_owes_moved_samples_first_within_its_batch(
                         } else if seen_idle {
                             return Err(format!("{what}: {carried:?} after an idle counter"));
                         }
-                        if record.offset != reader.next_offset
-                            || &*record.topic != METRICS_TOPIC
-                            || record.partition != 0
-                        {
-                            return Err(format!(
-                                "{what}: a record at {}/{}/{}",
-                                record.topic, record.partition, record.offset
-                            ));
+                        let topic = record.text("__source.topic");
+                        if topic.as_deref() != Some(METRICS_TOPIC) {
+                            return Err(format!("{what}: a record of the topic {topic:?}"));
                         }
-                        reader.next_offset += 1;
                         size += raw.len();
                     }
                     if batch.len() > 1 && size > max_bytes {

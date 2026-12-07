@@ -260,9 +260,12 @@ fn lines_become_records_whatever_their_compression() {
         assert!(
             records
                 .iter()
-                .all(|r| *r.topic == format!("logs/{key}") && r.headers.is_none())
+                .all(|r| crate::harness::object_of(r) == format!("logs/{key}"))
         );
-        assert_eq!(records.iter().map(|r| r.offset).collect::<Vec<_>>(), [0, 1, 2, 3]);
+        assert_eq!(
+            records.iter().map(crate::harness::offset).collect::<Vec<_>>(),
+            [0, 1, 2, 3]
+        );
     }
     s.announce("empty", &["empty.log"]);
     let mut source = s.source(Framing::Lines, HOUR);
@@ -403,7 +406,11 @@ fn an_object_streams_across_polls_under_a_byte_cap() {
         all.extend(records);
     }
     assert_eq!(raw(&all), lines.iter().map(String::as_str).collect::<Vec<_>>());
-    assert!(all.iter().enumerate().all(|(i, r)| r.offset == i as i64));
+    assert!(
+        all.iter()
+            .enumerate()
+            .all(|(i, r)| crate::harness::offset(r) == i as i64)
+    );
     assert_eq!(s.deleted_once(&mut source, 1), ["m"]);
 }
 
@@ -414,9 +421,12 @@ fn a_source_holds_the_record_a_batch_had_no_room_for() {
     s.announce("m", &["small"]);
     let mut source = s.source(Framing::Lines, HOUR);
     assert_eq!(source.held_bytes(), Some(0));
-    assert_eq!(raw(&fake::poll(&mut source, 1000, 1, WAIT).unwrap()), ["a"]);
-    // Its fetch gives back its chunk and the rest once it has sent the object's end.
-    crate::harness::wait_until("the fetch to end", WAIT, || source.held_bytes() == Some(4));
+    let first = fake::poll(&mut source, 1000, 1, WAIT).unwrap();
+    assert_eq!(raw(&first), ["a"]);
+    // Its fetch gives back its chunk and the rest once it has sent the object's end, and holds the record left, whose
+    // payload `bbbb` is three bytes longer than the first's `a`.
+    let left = (first[0].size() + 3) as u64;
+    crate::harness::wait_until("the fetch to end", WAIT, || source.held_bytes() == Some(left));
     assert_eq!(raw(&poll(&mut source)), ["bbbb"]);
     assert_eq!(source.held_bytes(), Some(0));
 }
@@ -431,8 +441,12 @@ fn a_message_is_deleted_once_every_record_of_every_object_is_committed() {
     let batches = poll_each(&mut source, 6);
     let records: Vec<SourceRecord> = batches.iter().flat_map(|b| b.records.clone()).collect();
     assert_eq!(raw(&records), ["1", "2", "3", "4", "1", "2"]);
-    let partitions: std::collections::HashSet<i32> = records.iter().map(|r| r.partition).collect();
-    assert_eq!(partitions.len(), 3, "each read of an object is its own partition");
+    let offsets: Vec<i64> = records.iter().map(crate::harness::offset).collect();
+    assert_eq!(
+        offsets,
+        [0, 1, 0, 1, 0, 1],
+        "each read of an object counts its records from its start"
+    );
     // The poll after the last record sees its object end.
     assert!(poll_briefly(&mut source).is_empty());
     for batch in &batches[..5] {
