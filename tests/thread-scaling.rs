@@ -4,8 +4,11 @@
 //! whose siblings fight moves fewer.
 
 mod certs;
+#[allow(dead_code)]
 mod harness;
+#[allow(dead_code)]
 mod panos;
+#[allow(dead_code)]
 mod reference;
 
 use std::time::Duration;

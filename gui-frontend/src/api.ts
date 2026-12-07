@@ -893,14 +893,21 @@ export interface S3Access {
   region?: string;
   /** An S3-compatible service's address. Absent is AWS. */
   endpoint?: string;
-  /** Where credentials for assuming `roleArn` are obtained. Absent is the region's own. */
+  /** Where `roleArn` is assumed: STS, or IAM Roles Anywhere. Absent means the region's STS, or Roles Anywhere in
+   * the trust anchor's region. */
   authEndpoint?: string;
   /** Both or neither. Neither takes the host's credentials. */
   accessKeyId?: SecretRef;
   secretAccessKey?: SecretRef;
   /** A role to assume, for a bucket in another account. */
   roleArn?: string;
+  /** What the role's trust policy asks the caller to quote. Only STS reads it. */
   externalId?: string;
+  /** All three or none: the certificate, from Admin -> Certificates, that signs in to assume `roleArn` through IAM
+   * Roles Anywhere in place of an access key, and the trust anchor and the profile that admit it. */
+  rolesAnywhereCertificate?: string;
+  trustAnchorArn?: string;
+  profileArn?: string;
 }
 
 /** Where an SFTP server is reached, which server it must be, and how this side signs in, as the SFTP source and
@@ -928,6 +935,10 @@ export const SFTP_MIN_STALL_AFTER = 15;
 /** What a listing source reads first: every object its first listing finds, or only what arrives after it. `new`
  * needs `afterCommit` `keep`, whose ledger records the first listing as read. */
 export type ListStart = 'everything' | 'new';
+
+/** When a listing source reads an object it lists: as soon as a listing shows it, once two listings in a row find it
+ * unchanged, or once the poll interval has passed since its last write. */
+export type ReadWhen = 'immediately' | 'unchanged' | 'settled';
 
 /** What a listing source does with an object once every record of it is committed: leaves it and records it in
  * its ledger, deletes it, or moves it under `movePrefix`. */
@@ -993,6 +1004,8 @@ export interface ListingSettings extends ReadFormat, FramingSettings {
   afterCommit?: AfterCommit;
   /** Where `move` puts an object, in place of `prefix`. Named with `move` and only then. */
   movePrefix?: string;
+  /** Absent is the kind's default, `LISTED`'s `readWhen`. */
+  readWhen?: ReadWhen;
 }
 
 /** What a row written as one line does when it holds a line break. */
@@ -3009,7 +3022,7 @@ export function conditionLabel(condition: WarningCondition): string {
     case 'sourceWaiting':
       return 'Waiting on destination';
     case 'sourceUnreachable':
-      return 'Source unreachable';
+      return 'Source error';
     case 'destinationRefusing':
       return 'Refusing writes';
     case 'destinationUnreachable':
@@ -4138,6 +4151,8 @@ export type CertificateDto = {
   forServers: boolean;
   /** Whether the newest version can be presented by a connector connecting out. */
   forClients: boolean;
+  /** Whether the newest version's key may sign, which IAM Roles Anywhere requires. */
+  forSigning: boolean;
   /** How this leader keeps it up to date, where it renews it. */
   kept?: 'issued' | 'acme';
 };

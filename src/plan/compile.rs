@@ -4591,10 +4591,6 @@ impl Compiler<'_> {
                         for ender in shape.unreachable {
                             self.warn(id, format!("nothing after `{ender}` in this block runs"));
                         }
-                        for label in shape.fall_throughs {
-                            let label = label.slice(body).trim();
-                            self.warn(id, format!("{label} has no `break`, so the next case runs too"));
-                        }
                         self.code(&stmts, here)
                     }
                     Err(e) => (self.errors).push(
@@ -5196,29 +5192,6 @@ mod tests {
             ["the local `x` hides the field `x`"]
         );
         assert_eq!(warnings("let x = 2; y = x + 1"), Vec::<String>::new());
-    }
-
-    /// A case with statements of its own and no `break` runs the next case too; labels that share a body do not.
-    #[test]
-    fn a_case_running_on_is_a_warning() {
-        let body = |cases: &str| format!("let c = _raw; switch (c) {{ {cases} }}");
-        assert_eq!(
-            warnings(&body(r#"case "a": x = 1; case "b": x = 2; break; default: x = 3;"#)),
-            [r#"case "a" has no `break`, so the next case runs too"#]
-        );
-        // A branch that drops does not end the case while the other runs on.
-        assert_eq!(
-            warnings(&body(r#"case "a": if (c == "z") { drop(); } default: x = 3;"#)),
-            [r#"case "a" has no `break`, so the next case runs too"#]
-        );
-        for cases in [
-            r#"case "a": case "b": x = 2; break; default: x = 3;"#,
-            r#"case "a": x = 1; break; default: x = 3;"#,
-            r#"case "a": drop(); default: x = 3;"#,
-            r#"case "a": if (c == "z") { drop(); } else { drop(); } default: x = 3;"#,
-        ] {
-            assert_eq!(warnings(&body(cases)), Vec::<String>::new(), "{cases}");
-        }
     }
 
     /// An unroll copies what it keeps to every row it makes, so a local nothing reads after it is released, not

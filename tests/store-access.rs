@@ -7,7 +7,9 @@
 
 use serde_json::{Map, Value, json};
 use smeltr::io::secrets::HeldSecrets;
-use smeltr::io::settings::{AzureAccess, AzureCredential, GcsAccess, S3Access, SecretRef, SftpAccess, SftpCredential};
+use smeltr::io::settings::{
+    AssumedBy, AzureAccess, AzureCredential, GcsAccess, S3Access, SecretRef, SftpAccess, SftpCredential,
+};
 
 pub use crate::harness::destination::{Broken, Reached, check_save, connector_secrets, refusals};
 use crate::harness::fuzz::Rng;
@@ -49,6 +51,7 @@ pub const ACCESS_OPTIONS: &[&str] = &[
     "s3.roleArn",
     "s3.externalId",
     "s3.authEndpoint",
+    "s3.rolesAnywhere",
     "gcs.endpoint",
     "gcs.serviceAccountKey",
     "azure.endpoint",
@@ -182,9 +185,18 @@ fn draw_s3(rng: &mut Rng, cov: &mut Reached, target: Target, d: &mut Map<String,
     if rng.chance(3) {
         cov.reach("s3.roleArn");
         d.insert("roleArn".into(), json!("arn:aws:iam::123456789012:role/writer"));
+        // Roles Anywhere replaces the key and quotes no external ID. So when no key is drawn, a Roles Anywhere
+        // sign-in is drawn in place of an external ID.
         if rng.chance(2) {
-            cov.reach("s3.externalId");
-            d.insert("externalId".into(), json!("ext-1"));
+            if d.contains_key("accessKeyId") {
+                cov.reach("s3.externalId");
+                d.insert("externalId".into(), json!("ext-1"));
+            } else {
+                cov.reach("s3.rolesAnywhere");
+                for (k, v) in roles_anywhere() {
+                    d.insert(k.into(), v);
+                }
+            }
         }
         if rng.chance(2) {
             cov.reach("s3.authEndpoint");
@@ -454,8 +466,26 @@ pub fn authority_pem() -> &'static str {
     PEM.get_or_init(|| crate::certs::Authority::new("smeltr fuzz").pem)
 }
 
+/// The certificate a Roles Anywhere sign-in names.
+const ROLES_ANYWHERE_CERTIFICATE: &str = "worker-1";
+
+/// A whole Roles Anywhere sign-in, its trust anchor in another region than any bucket's.
+fn roles_anywhere() -> [(&'static str, Value); 3] {
+    [
+        ("rolesAnywhereCertificate", json!(ROLES_ANYWHERE_CERTIFICATE)),
+        (
+            "trustAnchorArn",
+            json!("arn:aws:rolesanywhere:ap-south-1:123456789012:trust-anchor/ta"),
+        ),
+        (
+            "profileArn",
+            json!("arn:aws:rolesanywhere:ap-south-1:123456789012:profile/p"),
+        ),
+    ]
+}
+
 /// What the worker holds of the credentials `d` names, and whether it names one it does not hold: it holds every one
-/// the leader stores, and never a worker-local one.
+/// the leader stores, never a worker-local one, and the certificate a Roles Anywhere sign-in names.
 pub fn held(d: &Map<String, Value>) -> (HeldSecrets, bool) {
     let mut stored = Vec::new();
     let mut unheld = false;
@@ -471,6 +501,16 @@ pub fn held(d: &Map<String, Value>) -> (HeldSecrets, bool) {
     }
     let mut secrets = HeldSecrets::default();
     secrets.set_stored(stored);
+    if d.contains_key("rolesAnywhereCertificate") {
+        static ISSUED: std::sync::OnceLock<crate::certs::Issued> = std::sync::OnceLock::new();
+        let issued = ISSUED.get_or_init(|| crate::certs::Authority::new("smeltr fuzz").issue("worker-1", Vec::new()));
+        secrets.take([smeltr::heartbeat::SecretDelivery {
+            name: ROLES_ANYWHERE_CERTIFICATE.to_string(),
+            version: 1,
+            value: issued.key.clone(),
+            chain: Some(issued.certificate.clone()),
+        }]);
+    }
     (secrets, unheld)
 }
 
@@ -509,12 +549,29 @@ pub fn compare_s3(c: &mut Compare, d: &Map<String, Value>, a: &S3Access) {
     c.expect("region", text(d, "region"), &a.region);
     c.expect("endpoint", text(d, "endpoint"), &a.endpoint);
     c.expect("authEndpoint", text(d, "authEndpoint"), &a.auth_endpoint);
-    c.expect("accessKey", d.contains_key("accessKeyId"), a.access_key.is_some());
-    c.expect("roleArn", text(d, "roleArn"), a.role.as_ref().map(|r| r.arn.clone()));
+    c.expect("accessKey", d.contains_key("accessKeyId"), a.access_key().is_some());
+    c.expect("roleArn", text(d, "roleArn"), a.role().map(|r| r.arn.clone()));
     c.expect(
         "externalId",
         text(d, "externalId"),
-        a.role.as_ref().and_then(|r| r.external_id.clone()),
+        a.role().and_then(|r| r.external_id().map(str::to_string)),
+    );
+    let roles_anywhere = a.role().and_then(|r| match &r.by {
+        AssumedBy::RolesAnywhere {
+            certificate,
+            trust_anchor_arn,
+            profile_arn,
+        } => Some([certificate, trust_anchor_arn, profile_arn].map(String::clone)),
+        AssumedBy::Sts { .. } => None,
+    });
+    let drawn = ["rolesAnywhereCertificate", "trustAnchorArn", "profileArn"].map(|k| text(d, k));
+    c.expect(
+        "rolesAnywhere",
+        drawn
+            .iter()
+            .all(Option::is_some)
+            .then(|| drawn.map(Option::unwrap_or_default)),
+        roles_anywhere,
     );
 }
 

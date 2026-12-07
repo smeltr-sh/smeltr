@@ -2605,7 +2605,7 @@ fn server_tls(tls: &crate::io::settings::Tls, secrets: &HeldSecrets) -> Result<r
         .ok_or_else(|| IoError::transient(named("it names no certificate for a receiver to serve")))?;
     let authorities = match tls.authorities.as_deref() {
         None => None,
-        Some(pem) => Some(super::trust::certificates(tls, pem, "what it trusts")?),
+        Some(pem) => Some(super::trust::certificates(&tls.of, pem, "what it trusts")?),
     };
     serving_tls(chain, key, authorities, &tls.senders).map_err(|refused| {
         IoError::transient(match refused {

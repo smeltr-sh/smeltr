@@ -381,21 +381,21 @@ fn named_by(file: &FileConfig) -> (Vec<NamedSecret>, Vec<NamedCertificate>) {
     let sources = file
         .sources
         .iter()
-        .map(|s| (format!("source {:?}", s.id), s.secrets(), s.tls()));
+        .map(|s| (format!("source {:?}", s.id), s.secrets(), s.certificates()));
     let destinations = file
         .destinations
         .iter()
-        .map(|d| (format!("destination {:?}", d.id), d.secrets(), d.tls()));
+        .map(|d| (format!("destination {:?}", d.id), d.secrets(), d.certificates()));
     let mut named = Vec::new();
     let mut certificates = Vec::new();
-    for (owner, secrets, tls) in sources.chain(destinations) {
+    for (owner, secrets, named_certificates) in sources.chain(destinations) {
         for (field, reference) in secrets {
             named.push(NamedSecret {
                 reference: to_secret_ref(reference),
                 what: format!("{owner}: {field}"),
             });
         }
-        if let Some(name) = tls.as_ref().and_then(|t| t.certificate.as_deref()) {
+        for (_, name) in named_certificates {
             certificates.push(NamedCertificate {
                 name: name.trim().to_string(),
                 what: owner.clone(),
@@ -3391,7 +3391,7 @@ mod tests {
         assert_eq!(c.location, "s3://lake/tables/web");
         assert!(c.partition_by.is_empty() && dest.tls.is_none());
         assert!(c.storage.region.is_none() && c.storage.endpoint.is_none());
-        assert!(c.storage.access_key.is_none() && c.storage.role.is_none());
+        assert!(matches!(c.storage.sign_in, AwsSignIn::Host));
         assert_eq!(c.compression, crate::io::settings::Compression::Zstd(3));
         assert_eq!(c.in_flight, InFlight::default().0);
         assert_eq!(c.max_object_bytes, ObjectBytes::default().0);
@@ -3550,6 +3550,17 @@ mod tests {
             ("secretAccessKey", "AWS_SECRET_ACCESS_KEY", "secret access key"),
             ("roleArn", "arn:aws:iam::111122223333:role/smeltr", "role ARN"),
             ("authEndpoint", "https://sts.us-west-2.amazonaws.com", "auth endpoint"),
+            ("rolesAnywhereCertificate", "worker-1", "certificate"),
+            (
+                "trustAnchorArn",
+                "arn:aws:rolesanywhere:us-west-2:111122223333:trust-anchor/ta",
+                "trust anchor ARN",
+            ),
+            (
+                "profileArn",
+                "arn:aws:rolesanywhere:us-west-2:111122223333:profile/p",
+                "profile ARN",
+            ),
         ] {
             let refused = delta_refusals(serde_json::json!({ "unityCatalog": uc, field: value }), field);
             assert!(

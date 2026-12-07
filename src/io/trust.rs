@@ -17,6 +17,7 @@ use std::sync::{Arc, OnceLock};
 
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use x509_parser::certificate::X509Certificate;
 
 use super::IoError;
 use crate::io::secrets::HeldSecrets;
@@ -47,7 +48,7 @@ pub(crate) fn roots(tls: Option<&Tls>) -> Result<Vec<CertificateDer<'static>>, I
         return Ok(public().to_vec());
     };
     let authorities = match &tls.authorities {
-        Some(pem) => certificates(tls, pem, "what it trusts")?,
+        Some(pem) => certificates(&tls.of, pem, "what it trusts")?,
         None => Vec::new(),
     };
     Ok(trusting(authorities, tls.trust_public))
@@ -130,32 +131,38 @@ pub(crate) struct Presented {
 /// What `tls` presents, or `None` when it names no certificate. A certificate this worker cannot obtain is an
 /// error here, never a connection that silently falls back to presenting nothing.
 pub(crate) fn presented(tls: &Tls, secrets: &HeldSecrets) -> Result<Option<Presented>, IoError> {
-    let Some(name) = &tls.certificate else {
-        return Ok(None);
-    };
-    let named = |what: &str| IoError::transient(format!("{}: {what}", tls.of));
+    tls.certificate
+        .as_deref()
+        .map(|name| held_certificate(&tls.of, name, secrets))
+        .transpose()
+}
+
+/// The certificate `name` from Admin -> Certificates, as this worker holds it. `of` names the connector presenting
+/// it, as `source "in"`, for an operator reading the failure.
+pub(crate) fn held_certificate(of: &str, name: &str, secrets: &HeldSecrets) -> Result<Presented, IoError> {
+    let named = |what: &str| IoError::transient(format!("{of}: {what}"));
     let (chain_pem, key_pem) = secrets.certificate(name).ok_or_else(|| {
         named(&format!(
             "it presents the certificate {name:?}, which this worker does not have"
         ))
     })?;
-    let chain = certificates(tls, &chain_pem, "its certificate")?;
+    let chain = certificates(of, &chain_pem, "its certificate")?;
     // Every accepted key format is unencrypted PEM: an encrypted one reaches here as a parse failure, and saying so
     // is the difference between a fixable message and a handshake nobody can explain.
     let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
         .map_err(|e| named(&format!("its private key is not an unencrypted PEM private key: {e}")))?;
-    Ok(Some(Presented {
+    Ok(Presented {
         chain,
         key,
         chain_pem,
         key_pem,
-    }))
+    })
 }
 
-/// Every certificate in `pem`, one of `tls`'s fields, in the order it was written. `what` names the field for an
-/// operator reading the failure.
-pub(crate) fn certificates(tls: &Tls, pem: &str, what: &str) -> Result<Vec<CertificateDer<'static>>, IoError> {
-    let named = |why: String| IoError::transient(format!("{}: {what} {why}", tls.of));
+/// Every certificate in `pem`, one of the certificate fields of the connector `of` names, in the order it was written.
+/// `what` names the field for an operator reading the failure.
+pub(crate) fn certificates(of: &str, pem: &str, what: &str) -> Result<Vec<CertificateDer<'static>>, IoError> {
+    let named = |why: String| IoError::transient(format!("{of}: {what} {why}"));
     let all = CertificateDer::pem_slice_iter(pem.as_bytes())
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| named(format!("is not a certificate: {e}")))?;
@@ -202,12 +209,8 @@ pub(crate) enum Unusable {
 /// absent entirely rules nothing out -- RFC 5280's own default -- so only one naming purposes or permissions and
 /// excluding what this needs is refused.
 pub(crate) fn usable(pem: &str, side: Side) -> Result<(), Unusable> {
-    let leaf = CertificateDer::pem_slice_iter(pem.as_bytes())
-        .next()
-        .ok_or_else(|| Unusable::Unreadable("it holds no certificate".to_string()))?
-        .map_err(|e| Unusable::Unreadable(format!("{e}")))?;
-    let (_, cert) = x509_parser::parse_x509_certificate(leaf.as_ref())
-        .map_err(|e| Unusable::Unreadable(format!("that is not a certificate this can read: {e}")))?;
+    let leaf = leaf(pem)?;
+    let cert = parsed(&leaf)?;
     match (cert.extended_key_usage(), side) {
         (Ok(Some(eku)), Side::Client) if !eku.value.client_auth => return Err(Unusable::NotFor(side)),
         (Ok(Some(eku)), Side::Server) if !eku.value.server_auth => return Err(Unusable::NotFor(side)),
@@ -222,11 +225,53 @@ pub(crate) fn usable(pem: &str, side: Side) -> Result<(), Unusable> {
     // ephemeral key exchange, so no end encrypts with its certificate's key. Present but false is a certificate
     // meant for key exchange, not signing -- the Extended Key Usage names the purpose, this the means, and a far
     // end enforcing KeyUsage checks both.
-    match cert.key_usage() {
-        Ok(Some(usage)) if !usage.value.digital_signature() => Err(Unusable::NoSignature),
-        Ok(_) => Ok(()),
-        Err(e) => Err(Unusable::Unreadable(format!("whose Key Usage could not be read: {e}"))),
+    Ok(may_sign(&cert)?)
+}
+
+/// Whether the first certificate in `pem` may sign, as [`may_sign`] decides.
+pub(crate) fn signs(pem: &str) -> Result<(), Unusable> {
+    Ok(may_sign(&parsed(&leaf(pem)?)?)?)
+}
+
+/// Why a certificate's key may not sign.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Unsigned {
+    /// Its Key Usage leaves out a digital signature.
+    NotPermitted,
+    /// Its Key Usage could not be read; this says why.
+    Unreadable(String),
+}
+
+impl From<Unsigned> for Unusable {
+    fn from(why: Unsigned) -> Unusable {
+        match why {
+            Unsigned::NotPermitted => Unusable::NoSignature,
+            Unsigned::Unreadable(e) => Unusable::Unreadable(format!("whose Key Usage could not be read: {e}")),
+        }
     }
+}
+
+/// Whether `cert`'s Key Usage permits a digital signature. A certificate with no Key Usage permits it.
+pub(crate) fn may_sign(cert: &X509Certificate<'_>) -> Result<(), Unsigned> {
+    match cert.key_usage() {
+        Ok(Some(usage)) if !usage.value.digital_signature() => Err(Unsigned::NotPermitted),
+        Ok(_) => Ok(()),
+        Err(e) => Err(Unsigned::Unreadable(e.to_string())),
+    }
+}
+
+/// The first certificate in `pem`, which is the end-entity certificate.
+fn leaf(pem: &str) -> Result<CertificateDer<'static>, Unusable> {
+    CertificateDer::pem_slice_iter(pem.as_bytes())
+        .next()
+        .ok_or_else(|| Unusable::Unreadable("it holds no certificate".to_string()))?
+        .map_err(|e| Unusable::Unreadable(format!("{e}")))
+}
+
+fn parsed<'a>(leaf: &'a CertificateDer<'_>) -> Result<X509Certificate<'a>, Unusable> {
+    let (_, cert) = x509_parser::parse_x509_certificate(leaf.as_ref())
+        .map_err(|e| Unusable::Unreadable(format!("that is not a certificate this can read: {e}")))?;
+    Ok(cert)
 }
 
 /// Refuses a presented certificate that cannot authenticate from `side` ([`usable`]), saying why as the clause
@@ -311,6 +356,26 @@ mod tests {
         write_pem_file(public(), &path).unwrap();
         assert_eq!(certificates_file(&path).unwrap(), public());
         std::fs::remove_file(&path).ok();
+    }
+
+    /// A certificate whose Key Usage leaves out a digital signature cannot sign, whatever it is used for; one with
+    /// no Key Usage at all can.
+    #[test]
+    fn a_certificate_signs_only_where_its_key_usage_permits() {
+        use rcgen::KeyUsagePurpose::{DigitalSignature, KeyEncipherment};
+        let with = |usages| {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let mut params = rcgen::CertificateParams::new(vec!["worker-1".to_string()]).unwrap();
+            params.key_usages = usages;
+            params.self_signed(&key).unwrap().pem()
+        };
+        assert_eq!(signs(&with(vec![DigitalSignature])), Ok(()));
+        assert_eq!(signs(&with(Vec::new())), Ok(()));
+        assert_eq!(signs(&with(vec![KeyEncipherment])), Err(Unusable::NoSignature));
+        assert_eq!(
+            usable(&with(vec![KeyEncipherment]), Side::Client),
+            Err(Unusable::NoSignature)
+        );
     }
 
     #[test]

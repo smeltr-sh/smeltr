@@ -3,13 +3,16 @@
 //!
 //! Each `tests/*.rs` file is its own crate, so this is shared the way
 //! `panos` and `live` already are -- `mod harness;` at the top of the file.
-
-#![allow(dead_code)]
+//! The integration binary uses all of `harness` and `live`, so an item no test
+//! calls is reported as dead code; a binary that uses only some of them allows
+//! dead code on its `mod` line.
 
 #[path = "../../src/fake.rs"]
 pub mod fake;
 #[path = "../../src/fuzz.rs"]
 pub mod fuzz;
+// The crate's unit tests use items of this file that the integration tests do not.
+#[allow(dead_code)]
 #[path = "../../src/iceberg_read_back.rs"]
 pub mod iceberg_read_back;
 
@@ -18,6 +21,8 @@ pub mod docker;
 pub mod http;
 pub mod leader_tls;
 pub mod receiver;
+// The crate's unit tests use items of this file that the integration tests do not.
+#[allow(dead_code)]
 pub mod registry;
 pub mod remote_write;
 pub mod routes;
