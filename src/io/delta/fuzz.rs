@@ -39,6 +39,7 @@ use super::tests::{Fault, Table, str_col};
 use super::*;
 use crate::core::buffer::BufferPool;
 use crate::core::column::Column;
+use crate::format::bytes_text::BytesForm;
 use crate::format::record::RecordView;
 use crate::fuzz::{self, Coverage, Rng};
 use crate::io::delta::log::{FileAction, Name, file_key};
@@ -949,7 +950,7 @@ impl Defaulting {
                 }
                 Kind::Binary => {
                     let v: &[u8] = rng.pick(&[&[][..], &[0, 255][..], &[0xab][..]]);
-                    let hex: String = v.iter().map(|b| format!("{b:02x}")).collect();
+                    let hex = BytesForm::Hex.text(v);
                     (format!("X'{hex}'"), Arc::new(BinaryArray::from(vec![v])))
                 }
             }

@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 
+use crate::format::bytes_text::BytesForm;
 use crate::format::row_value::{Read, RowValue};
 
 use super::{Any, AnyValue, ArrayValue, InstrumentationScope, KeyValue, KeyValueList, MAX_DEPTH, Resource};
@@ -193,7 +194,9 @@ pub(super) fn span_id(v: RowValue, name: &str) -> Result<Vec<u8>, String> {
 fn id(v: RowValue, name: &str) -> Result<Vec<u8>, String> {
     match v.read() {
         Read::Bytes(bytes) => Ok(bytes.to_vec()),
-        Read::Str(text) => super::json::unhex(&text).ok_or_else(|| format!("`{name}` is not hex")),
+        Read::Str(text) => BytesForm::Hex
+            .bytes(text.as_bytes())
+            .ok_or_else(|| format!("`{name}` is not hex")),
         _ => Err(format!("`{name}` is not a string")),
     }
 }

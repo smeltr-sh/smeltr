@@ -2695,7 +2695,7 @@ impl SqlRead<'_> {
         // The query and the columns its mode remembers by decide what the stored progress means, so either changing
         // starts afresh. A digest keeps the place short whatever the query's length.
         let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, format!("{by}\n{}", self.query).as_bytes());
-        let digest: String = digest.as_ref()[..8].iter().map(|b| format!("{b:02x}")).collect();
+        let digest = crate::format::bytes_text::BytesForm::Hex.text(&digest.as_ref()[..8]);
         let meta = SqlFieldDto::meta(kind, self.fields)
             .unwrap_or_else(|why| unreachable!("validation refuses fields that declare no record: {why}"));
         crate::io::settings::SqlConfig {

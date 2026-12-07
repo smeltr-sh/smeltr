@@ -6,6 +6,7 @@
 //! (`alerts_told` in the store). A row is written only once the channel took the send, so a send that failed is
 //! made again on the next look, and a restarted leader neither repeats nor drops one.
 
+use crate::format::bytes_text::BytesForm;
 use crate::sync::Mutex;
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
@@ -367,7 +368,7 @@ fn webhook_body(format: Format, status: Status, told: &AlertTold, routing_key: O
         }),
         Format::PagerDuty => {
             let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, told.warning.as_bytes());
-            let dedup_key = super::auth::hex_encode(digest.as_ref());
+            let dedup_key = BytesForm::Hex.text(digest.as_ref());
             let severity = match value["severity"].as_str() {
                 Some("failed") => "critical",
                 Some("info") => "info",

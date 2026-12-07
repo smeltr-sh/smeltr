@@ -12,6 +12,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use super::LookupError;
+use crate::format::bytes_text::BytesForm;
 
 /// The store's folder inside a repository's git directory. Git leaves a folder it does not know alone, and neither
 /// clones nor fetches carry it.
@@ -175,7 +176,7 @@ impl Incoming {
             &mut self.digest,
             aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256),
         );
-        let oid: String = digest.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        let oid = BytesForm::Hex.text(digest.finish().as_ref());
         let pointer = Pointer { oid, size: self.size };
         if let Some(expected) = expected
             && expected != &pointer
@@ -320,7 +321,7 @@ fn hash_of(path: &Path) -> std::io::Result<String> {
             n => digest.update(&buf[..n]),
         }
     }
-    Ok(digest.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect())
+    Ok(BytesForm::Hex.text(digest.finish().as_ref()))
 }
 
 /// Whether `name` in `repo`'s store is derived from a stored file that is gone.

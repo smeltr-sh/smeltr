@@ -1888,7 +1888,7 @@ mod tests {
     fn commit_cities(host: &Host, extra: &[(&str, &[u8])]) -> (String, String) {
         let oid = {
             let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, CITIES);
-            digest.as_ref().iter().map(|b| format!("{b:02x}")).collect::<String>()
+            BytesForm::Hex.text(digest.as_ref())
         };
         let pointer = Pointer {
             oid: oid.clone(),
@@ -2814,7 +2814,7 @@ mod tests {
         let repo = following(&host, "upload");
         // The leader holds the file, uploaded through Smeltr.
         let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, CITIES);
-        let oid: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        let oid = BytesForm::Hex.text(digest.as_ref());
         let path = store::path_of(&repo, &oid);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, CITIES).unwrap();

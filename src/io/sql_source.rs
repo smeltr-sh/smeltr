@@ -35,6 +35,7 @@ use super::values::{Value, column, spell, stored, unbuilt};
 use super::{BatchId, IoError, Progress, RecordChunk, Source, SourceRecord};
 use crate::core::column::DataType;
 use crate::core::variant;
+use crate::format::bytes_text::BytesForm;
 use crate::heartbeat::{LedgerEntry, MAX_CURSOR, MAX_LEDGER_ENTRY, MAX_LEDGER_ITEM};
 use crate::memory_bank::{MemoryAccount, MemoryBank, MemoryGrant, TooLarge};
 
@@ -1226,13 +1227,9 @@ fn stored_row<'v>(values: impl IntoIterator<Item = &'v Value>) -> Vec<u8> {
 
 /// A row's values, hashed: SHA-256 of their JSON, which is canonical for one order of fields.
 fn hash(row: &[&Value]) -> String {
-    use std::fmt::Write;
     let text = stored_row(row.iter().copied());
     let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &text);
-    digest.as_ref().iter().fold(String::with_capacity(64), |mut out, b| {
-        let _ = write!(out, "{b:02x}");
-        out
-    })
+    BytesForm::Hex.text(digest.as_ref())
 }
 
 /// `rows` as a chunk with a column per field the record declares, each read from result column `columns[i]`: a field

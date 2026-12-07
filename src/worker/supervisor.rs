@@ -2,6 +2,7 @@ use super::slot::{Exited, Slot, Vacant};
 use super::{capture, child, held, memory, slot};
 use crate::config_file::LoadedSystem;
 use crate::core::time::millis;
+use crate::format::bytes_text::BytesForm;
 use crate::heartbeat::{self, HeartbeatClient, HeartbeatRequest};
 use crate::leader::git::{ContentId, content_id};
 use crate::metrics::Metrics;
@@ -2542,7 +2543,7 @@ fn fetch_ledger(
 fn ledger_file_name(key: &heartbeat::SourceKey, epoch: u64) -> String {
     let named = format!("{}\0{}", key.source, key.place);
     let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, named.as_bytes());
-    let hex: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    let hex = BytesForm::Hex.text(digest.as_ref());
     format!("{hex}-{epoch}.ndjson")
 }
 
