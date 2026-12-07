@@ -310,8 +310,8 @@ div_like!(div_dur_f64, duration, f64, DataType::Duration, 0.0, |x: i64, y: f64| 
     micros(x as f64 / y)
 });
 
-/// Builds a kernel whose row is null only where an operand is: `$f` over the two operands, into a `DataType::$out`
-/// column.
+/// Builds a kernel that is null in a row only when an operand is null in it: `$f` over the two operands, into a
+/// `DataType::$out` column.
 macro_rules! arith {
     ($name:ident, $la:ident, $ra:ident, $out:ident, $out_mut:ident, $f:expr) => {
         pub(crate) fn $name(ctx: &mut Ctx, ins: &[&Column]) -> Column {
