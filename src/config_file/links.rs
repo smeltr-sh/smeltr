@@ -96,9 +96,8 @@ impl Links {
             ..Links::default()
         };
         for d in &file.destinations {
-            links
-                .refusals
-                .insert(d.id.clone(), delivered_to(&d.on_exception).collect());
+            // A bundle not yet validated can hold one id twice, and the links of both count.
+            (links.refusals.entry(d.id.clone()).or_default()).extend(delivered_to(&d.on_exception));
         }
         for p in &file.pipelines {
             let (mut calls, mut tables) = (BTreeSet::new(), BTreeSet::new());
@@ -121,7 +120,7 @@ impl Links {
             links.patterns.insert(p.id.clone(), pattern_names(&text));
         }
         for g in &file.grok_patterns {
-            links.pattern_names.insert(g.id.clone(), pattern_names(&g.pattern));
+            (links.pattern_names.entry(g.id.clone()).or_default()).extend(pattern_names(&g.pattern));
         }
         for r in &file.routes {
             let first: Vec<String> = (r.deliver.iter().flat_map(|rule| rule.to.iter().cloned()))
@@ -466,5 +465,17 @@ mod tests {
     fn an_unlinked_object_answers_empty() {
         assert!(connections(LookupTable, "unused").is_empty());
         assert!(connections(Route, "gone").is_empty());
+    }
+
+    /// A bundle not yet validated, such as one a move reads, can declare a destination twice. The refusals of both
+    /// count.
+    #[test]
+    fn a_destination_declared_twice_keeps_the_refusals_of_both() {
+        let mut file = bundle();
+        let mut twice = file.destinations[1].clone();
+        twice.id = "es-net".to_string();
+        file.destinations.push(twice);
+        let links = Links::of(&file);
+        assert!(links.refusal_chain(["es-net".to_string()]).contains("dlq"));
     }
 }
