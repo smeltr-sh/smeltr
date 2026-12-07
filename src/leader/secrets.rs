@@ -1,4 +1,5 @@
-//! The secrets encryption key, which seals a leader-stored secret's value, and the sealing itself.
+//! The secrets a leader stores: the routes that list, store, verify, repoint and delete them and forget a version of
+//! one, the encryption key that seals each value, and the route that regenerates the key.
 //!
 //! One key, generated when a leader starts with nothing sealed and kept in its own file outside the leader's data
 //! directory: a backup of that directory must not carry the key that opens it. A value is sealed under the key with

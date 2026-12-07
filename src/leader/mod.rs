@@ -1379,7 +1379,7 @@ mod streamed_tests {
     }
 }
 
-// -- worker authentication --------------------------------------------------
+// -- shared by the leader's modules -----------------------------------------
 
 /// A fault a request path meets on every request while it lasts, said once per change and on the interval
 /// (`logs::Relog`): what is due its log now, with the fault under way as `why`.

@@ -10,6 +10,10 @@
 //! from a heartbeat has no memory of when it began, so [`FactKey`] and [`Registry::observe_facts`] are the leader's
 //! only record of that. Not a warning table -- a key and a millisecond, forgotten the instant its fact is, and now
 //! durable for the same reason `latest_state` is: a fact that began before a restart must keep its true start.
+//!
+//! An authority rotation waits on what the registry holds: [`rotation_workers`] says which workers have the incoming
+//! root, [`cut_over_if_due`] signs under it once they all do or the deadline passes, and [`authority_to_hand`] is the
+//! trust store a heartbeat hands a worker that holds a different one.
 
 use crate::core::time::{millis, now_millis};
 use crate::sync::{Mutex, MutexGuard};

@@ -1,4 +1,5 @@
-//! Forgetting an ephemeral worker once it is gone.
+//! Taking a worker out of the fleet: revoking or removing one an operator names, and forgetting an ephemeral one
+//! once it is gone.
 //!
 //! An ephemeral worker's identity lives and dies with the pod or process holding it, so once it is gone it does not
 //! come back as itself: whatever replaces it enrolls as a new worker. Kept, it would grow the roster by every pod an
