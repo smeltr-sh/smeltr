@@ -1722,118 +1722,6 @@ static SECRETS_NOT_DELIVERED: Mutex<crate::logs::Relog> = relogged();
 static LEDGER_UNREADABLE: Mutex<crate::logs::Relog> = relogged();
 static ROTATION_UNREADABLE: Mutex<crate::logs::Relog> = relogged();
 
-/// Asks a heartbeating worker to end its deployment and start it again, on its next heartbeat.
-async fn restart_worker(
-    State(state): State<AppState>,
-    actor: Option<axum::Extension<store::Actor>>,
-    Path(worker_id): Path<String>,
-) -> Envelope {
-    ask_worker(
-        &state,
-        &asked_by(actor),
-        &worker_id,
-        crate::heartbeat::DirectiveAction::Restart,
-        "worker-restart",
-    )
-    .await
-}
-
-/// Asks a heartbeating worker to end its deployment and exit, as a SIGTERM would, on its next heartbeat.
-async fn shutdown_worker(
-    State(state): State<AppState>,
-    actor: Option<axum::Extension<store::Actor>>,
-    Path(worker_id): Path<String>,
-) -> Envelope {
-    ask_worker(
-        &state,
-        &asked_by(actor),
-        &worker_id,
-        crate::heartbeat::DirectiveAction::Shutdown,
-        "worker-shutdown",
-    )
-    .await
-}
-
-/// Asks `worker_id` to act, on its next heartbeat. The ask is in memory and the worker's to carry out, so the
-/// security event says who asked, logged once the ask is taken.
-async fn ask_worker(
-    state: &AppState,
-    actor: &store::Actor,
-    worker_id: &str,
-    action: crate::heartbeat::DirectiveAction,
-    what: &'static str,
-) -> Envelope {
-    let id = worker_id.to_string();
-    let revoked = run_store(state.store.clone(), move |s| {
-        Ok(s.list_worker_credentials()?
-            .into_iter()
-            .find(|c| c.worker_id == id)
-            .map(|c| c.revoked))
-    })
-    .await;
-    // A worker gone without a word would take the request whenever it came back.
-    if !state.registry.heartbeating(worker_id, heartbeat_window()) {
-        return Envelope::refused(Refusal::conflict(
-            "this worker is not heartbeating, so it cannot be asked anything",
-        ));
-    }
-    match revoked {
-        Ok(Some(false)) => match state.directives.ask(worker_id, action) {
-            Ok(()) => {
-                accounts::record_async(state.store.clone(), actor, what, worker_id, "ok").await;
-                Envelope::done()
-            }
-            Err(e) => Envelope::refused(Refusal::conflict(e)),
-        },
-        Ok(Some(true)) => Envelope::refused(Refusal::conflict(
-            "this worker is revoked, so it hears nothing from this leader",
-        )),
-        Ok(None) => Envelope::refused(Refusal::not_found("no such worker has ever enrolled")),
-        Err(e) => Envelope::refused(e),
-    }
-}
-
-/// Removes a worker that is not heartbeating, or is revoked, for good: revoked, and gone from every list. Its id
-/// stays refused, so the enrollment code that brought it in cannot bring it back. A heartbeating worker is refused,
-/// since removing it would leave a process nobody can see still moving data. A revoked one is not: this leader
-/// already refuses its heartbeats, so the beats still inside the window are from before the revocation, and it can
-/// no longer be asked to shut down.
-async fn remove_worker(
-    State(state): State<AppState>,
-    actor: Option<axum::Extension<store::Actor>>,
-    Path(worker_id): Path<String>,
-) -> Envelope {
-    let event = accounts::event_for(&asked_by(actor), "worker-remove", &worker_id, "ok");
-    let id = worker_id.clone();
-    let revoked = run_store(state.store.clone(), move |s| {
-        Ok(s.list_worker_credentials()?
-            .into_iter()
-            .any(|c| c.worker_id == id && c.revoked))
-    })
-    .await;
-    match revoked {
-        Ok(true) => {}
-        Ok(false) if state.registry.heartbeating(&worker_id, heartbeat_window()) => {
-            return Envelope::refused(Refusal::conflict("this worker is heartbeating; shut it down first"));
-        }
-        Ok(false) => {}
-        Err(e) => return Envelope::refused(e),
-    }
-    let id = worker_id.clone();
-    let now_ms = now_millis();
-    match run_store(state.store.clone(), move |s| s.remove_worker(&id, now_ms, Some(&event))).await {
-        Ok(true) => {
-            tracing::info!(name: "removed", target: "enrollment", subject = %worker_id, "a worker was removed");
-            state.registry.forget_worker(&worker_id);
-            state.directives.forget(&worker_id);
-            forget::free_holds(&state, &worker_id).await;
-            Envelope::done()
-        }
-        Ok(false) => Envelope::refused(Refusal::not_found("no such worker has ever enrolled")),
-        Err(e) => Envelope::refused(e),
-    }
-}
-
 /// How recently a worker must have beaten to count as heartbeating: the window past which what it said stops
 /// counting as current.
 fn heartbeat_window() -> Duration {
@@ -1843,30 +1731,6 @@ fn heartbeat_window() -> Duration {
 /// Who the gate let in, or the leader itself where a router is composed without the gate.
 fn asked_by(actor: Option<axum::Extension<store::Actor>>) -> store::Actor {
     actor.map_or_else(store::Actor::system, |a| a.0)
-}
-
-/// Soft revocation: blocks the worker's future heartbeats and fetches. The single-worker sources it held go to
-/// another worker on that one's next beat, since this one will never report their progress again.
-async fn revoke_worker(
-    State(state): State<AppState>,
-    actor: Option<axum::Extension<store::Actor>>,
-    Path(worker_id): Path<String>,
-) -> Envelope {
-    let id = worker_id.clone();
-    let event = accounts::event_for(&asked_by(actor), "worker-revoke", &worker_id, "ok");
-    let result = run_store(state.store.clone(), move |s| {
-        s.revoke_worker_credential(&id, Some(&event))
-    })
-    .await;
-    match result {
-        Ok(true) => {
-            tracing::info!(name: "revoked", target: "enrollment", subject = %worker_id, "a worker was revoked");
-            forget::free_holds(&state, &worker_id).await;
-            Envelope::done()
-        }
-        Ok(false) => Envelope::refused(Refusal::not_found("no such worker has ever enrolled")),
-        Err(e) => Envelope::refused(e),
-    }
 }
 
 // -- the secret catalog -------------------------------------------------
@@ -3403,10 +3267,10 @@ pub fn admin_router() -> Router<AppState> {
             axum::routing::delete(enrollment_codes::withdraw),
         )
         .route("/api/workers", get(list_workers))
-        .route("/api/workers/:worker_id/revoke", post(revoke_worker))
-        .route("/api/workers/:worker_id/restart", post(restart_worker))
-        .route("/api/workers/:worker_id/shutdown", post(shutdown_worker))
-        .route("/api/workers/:worker_id", delete(remove_worker))
+        .route("/api/workers/:worker_id/revoke", post(forget::revoke_worker))
+        .route("/api/workers/:worker_id/restart", post(directives::restart_worker))
+        .route("/api/workers/:worker_id/shutdown", post(directives::shutdown_worker))
+        .route("/api/workers/:worker_id", delete(forget::remove_worker))
         .route(
             "/api/settings/workers",
             get(forget::get_settings).put(forget::put_settings),
@@ -5059,6 +4923,8 @@ mod worker_lifecycle_tests {
     use super::secrets_delivery_tests::{answer, beat, state};
     use super::*;
     use crate::heartbeat::DirectiveAction;
+    use crate::leader::directives::{restart_worker, shutdown_worker};
+    use crate::leader::forget::{remove_worker, revoke_worker};
 
     fn heard(state: &AppState) {
         state.store.store_worker_credential("w1", "hash-w1").unwrap();
@@ -5171,6 +5037,7 @@ mod single_worker_tests {
     use super::secrets_delivery_tests::{beat, state};
     use super::*;
     use crate::heartbeat::{LedgerEntry, SourceKey, SourceProgress};
+    use crate::leader::forget::revoke_worker;
 
     fn key() -> SourceKey {
         SourceKey {
