@@ -1315,6 +1315,29 @@ mod tests {
     }
 
     #[test]
+    fn a_commit_the_actions_held_since_the_checkpoint_leave_no_memory_for_is_read_once_they_are_let_go() {
+        let (store, log) = table();
+        create(&log, &[], &[]);
+        let held: Vec<Value> = (0..1000).map(|i| add(&format!("a{i}"))).collect();
+        commit(&log, 1, &held);
+        let room = 4 * held.iter().map(|l| l.to_string().len() + 1).sum::<usize>();
+        let account = crate::memory_bank::MemoryBank::new(room).open(room);
+        let small = on(&store, account.clone());
+        let mut snapshot = Snapshot::load(&small, "w").unwrap().unwrap();
+        assert!(!snapshot.since.spilled);
+        // Larger than the room the held actions leave, smaller than the room.
+        let line = add("b0000").to_string().len() + 1;
+        let next: Vec<Value> = (0..(room - account.held()) / line + 100)
+            .map(|i| add(&format!("b{i:04}")))
+            .collect();
+        assert!(next.len() * line < room);
+        commit(&log, 2, &next);
+
+        assert_eq!(snapshot.advance(&small), Ok(1));
+        assert!(snapshot.since.spilled);
+    }
+
+    #[test]
     fn the_next_checkpoint_carries_the_last_ones_files_then_the_commits_since() {
         let (_, log) = table();
         create(&log, &[], &["a0"]);

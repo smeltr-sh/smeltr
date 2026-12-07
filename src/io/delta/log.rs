@@ -613,13 +613,13 @@ impl Since {
         self.actions
             .extend(actions.into_iter().map(|action| SinceAction { action, ours }));
         if self.held.bytes() + bytes > MAX_HELD_BYTES || self.held.add(bytes).is_err() {
-            self.spilled = true;
             self.let_go();
         }
     }
 
-    /// Lets go of the actions and their bytes.
+    /// Lets go of the actions and their bytes and sets `spilled`, so the next checkpoint reads them from the commits again.
     fn let_go(&mut self) {
+        self.spilled = true;
         self.actions = Vec::new();
         drop(self.held.split(self.held.bytes()));
     }
@@ -759,8 +759,21 @@ impl Snapshot {
         Ok(read)
     }
 
-    /// Reads the commit after this version; false when there is none yet.
+    /// Reads the commit after this version; false when there is none yet. When the read fails while actions since the
+    /// checkpoint are held, it lets them go and reads once more.
     fn read_next(&mut self, log: &Log) -> Result<bool, String> {
+        match self.read_commit(log) {
+            // The actions held since the checkpoint may be what leaves the commit no memory to be read in.
+            Err(_) if !self.since.actions.is_empty() => {
+                self.since.let_go();
+                self.read_commit(log)
+            }
+            read => read,
+        }
+    }
+
+    /// Reads the commit after this version once; false when there is none yet.
+    fn read_commit(&mut self, log: &Log) -> Result<bool, String> {
         let version = self.version + 1;
         let mut state = State {
             txns: std::mem::take(&mut self.txns),
