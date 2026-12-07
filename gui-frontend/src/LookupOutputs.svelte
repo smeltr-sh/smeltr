@@ -70,7 +70,10 @@
     {@const name = sources.get(n.path)}
     <span class="trail">
       {#if name !== undefined && step.outputs.includes(name)}
-        <span class="mono">→ {declaredPath(step, name)}</span>
+        {@const to = declaredPath(step, name)}
+        <span class="mono ellipsis" title={to}>→ {to}</span>
+      {:else}
+        <span></span>
       {/if}
       {#if !n.children.length}<span class="mono">{typeOf(table?.fields, name ?? n.path)}</span>{/if}
     </span>
@@ -85,7 +88,8 @@
   }
 
   .trail {
-    display: flex;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
     gap: 1rem;
   }
 
