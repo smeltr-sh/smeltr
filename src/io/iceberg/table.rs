@@ -387,6 +387,13 @@ fn create(
     Ok(created)
 }
 
+/// Why a table created for `record` could not take `partitionBy` as its spec. Compile asks it, so a save is refused
+/// that a creation would be. `None` where the record makes no table at all, which compile reports on its own.
+pub(crate) fn partition_refusal(config: &IcebergDestinationConfig, record: &DataType) -> Option<String> {
+    let fresh = table_schema(record, &config.other_keys, None, 0, FORMAT_VERSION).ok()?;
+    spec_of(&config.partition_by, &fresh.schema).err()
+}
+
 /// The partition spec `terms` make over `schema`, its fields numbered from [`FIRST_PARTITION_ID`]. Err when a term
 /// names no primitive column of `schema`, or its transform cannot be applied to that column.
 fn spec_of(terms: &[String], schema: &Schema) -> Result<PartitionSpec, String> {

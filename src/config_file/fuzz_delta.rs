@@ -16,9 +16,8 @@ use serde_json::{Value, json};
 
 use super::dto::{ObjectBytes, StallAfter};
 use super::fuzz_loader::{
-    self, Fuzzed, Pool, ROLES_ANYWHERE, Verdict, garbage_value, parse, random_text, random_value,
+    self, Fuzzed, Pool, ROLES_ANYWHERE, Verdict, garbage_value, parse, random_text, random_value, table_bundle,
 };
-use super::test_fixtures::example_json;
 use crate::fuzz::Rng;
 use crate::io::settings::{AwsSignIn, DestinationKind, MAX_SENDERS};
 
@@ -552,18 +551,7 @@ fn garbage(rng: &mut Rng) -> Case {
 
 /// The example bundle with `case`'s destination in it and, when it is routed, a route delivering to it.
 fn bundle(case: &Case) -> String {
-    let mut file = parse(example_json());
-    file["destinations"].as_array_mut().unwrap().push(case.dest.clone());
-    if case.routed {
-        let catch_all = file["routes"]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .find(|r| r["id"] == "catch-all")
-            .unwrap();
-        catch_all["deliver"][0]["to"].as_array_mut().unwrap().push(LAKE.into());
-    }
-    file.to_string()
+    table_bundle(&case.dest, case.routed)
 }
 
 /// What a worker's egress is handed for the accepted destination, held to the rules it was accepted under.
