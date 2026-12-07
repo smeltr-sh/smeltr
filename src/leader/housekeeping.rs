@@ -1,7 +1,8 @@
 //! The leader's own periodic work, due whether or not a worker heartbeats or a person reads anything.
 
 use super::{
-    AppState, PRUNE_PROGRESS_EVERY, capture, forget, pack_repo, prune_source_progress, registry::cut_over_if_due, warnings::catalog,
+    AppState, PRUNE_PROGRESS_EVERY, capture, forget, pack_repo, prune_source_progress, registry::cut_over_if_due,
+    warnings::catalog,
 };
 use crate::core::time::now_millis;
 

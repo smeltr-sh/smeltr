@@ -21,7 +21,6 @@ use super::{
     git, marks, newest_chain, run_store, tls, tree,
 };
 use crate::core::time::now_millis;
-use crate::leader::store::StoreError;
 use crate::heartbeat::{MetricValueDto, ThreadKind};
 use crate::leader::access::{Access, Level};
 use crate::leader::alerts::{self, Channel};
@@ -30,6 +29,7 @@ use crate::leader::marks::{Mark, Marks, Was};
 use crate::leader::registry::{FactKey, ThreadHealth, WorkerStatus};
 use crate::leader::senders::Sender;
 use crate::leader::series::{DRIFT_WINDOW, DeclaredField, FactSpan, LoggedType, RegistryStore, Tier};
+use crate::leader::store::StoreError;
 use crate::leader::store::{KeyStanding, Unopenable, WorkerCredentialRecord};
 use crate::leader::throughput;
 
@@ -3328,8 +3328,7 @@ pub(crate) async fn catalog(state: &AppState) -> Result<Vec<Warning>, StoreError
         );
     }
     let key_warnings = encryption_key_warnings(&key, &channels, &kept, &starts);
-    let mut normal_warnings =
-        outside_normal_warnings(&readings, &snapshot, &starts, &marks, heartbeat_interval);
+    let mut normal_warnings = outside_normal_warnings(&readings, &snapshot, &starts, &marks, heartbeat_interval);
     if let Some(series) = state.registry.series() {
         // A crossing the clock has not stamped yet reads as this look's now. A look beside this one reads it as its
         // own, so it is told from the next look on, once stamped, and is named by one time.
@@ -3413,15 +3412,8 @@ pub(crate) async fn catalog(state: &AppState) -> Result<Vec<Warning>, StoreError
     out.extend(normal_warnings);
     out.extend(key_warnings);
     out.extend(super::issued_certificates_not_renewed(state, now_ms).await?);
-    out.extend(
-        serving
-            .map(|s| leader_certificate(&s, now_ms))
-            .unwrap_or_default(),
-    );
-    for w in out
-        .iter_mut()
-        .filter(|w| w.subject_kind == SubjectKind::Pipeline)
-    {
+    out.extend(serving.map(|s| leader_certificate(&s, now_ms)).unwrap_or_default());
+    for w in out.iter_mut().filter(|w| w.subject_kind == SubjectKind::Pipeline) {
         w.area = match shared_pipelines.contains(&w.subject_id) {
             true => Some(crate::config_file::SHARED_DIR.to_string()),
             false => w.group.clone(),
@@ -3548,8 +3540,8 @@ fn deployed_certificates(
 /// PEM the connector would refuse is passed over: a bundle holding one never validated, and the save that refused
 /// it is where that is said.
 fn tls_of(topology: &crate::topology::TopologyConfig) -> Vec<DeployedTls> {
-    let sources = (topology.sources.iter())
-        .filter_map(|s| Some((SubjectKind::Source, s.name.as_str(), s.tls.as_ref()?)));
+    let sources =
+        (topology.sources.iter()).filter_map(|s| Some((SubjectKind::Source, s.name.as_str(), s.tls.as_ref()?)));
     let destinations = (topology.destinations.iter())
         .filter_map(|d| Some((SubjectKind::Destination, d.name.as_str(), d.tls.as_ref()?)));
     sources
@@ -3571,7 +3563,6 @@ fn tls_of(topology: &crate::topology::TopologyConfig) -> Vec<DeployedTls> {
 /// mid-rollout has workers on two commits at once, and each needs its own answer.
 #[derive(Default)]
 pub struct Expiries(crate::sync::Mutex<std::collections::HashMap<(String, String), Vec<DeployedTls>>>);
-
 
 /// One deployed connector's TLS as its bundle says it: the list entry it presents, by name, and the authorities it
 /// trusts, described. The chain the entry holds is read when it is asked for, since it changes without the bundle.
@@ -7681,7 +7672,13 @@ pub(super) mod deployed_certificate_tests {
 
     /// A group's own commit on `main`, with a Kafka source presenting the certificate `acme` and trusting
     /// `authorities`.
-    pub(in crate::leader) fn commit_group(repo: &std::path::Path, parent: &str, group: &str, authorities: &str, message: &str) -> String {
+    pub(in crate::leader) fn commit_group(
+        repo: &std::path::Path,
+        parent: &str,
+        group: &str,
+        authorities: &str,
+        message: &str,
+    ) -> String {
         let source = format!(
             r#"[{{"id":"s","type":"kafka","brokers":"b:9092","topics":["t"],"groupId":"g","properties":{{"security.protocol":"SSL"}},"certificate":"acme","trustedAuthorities":{}}}]"#,
             serde_json::to_string(authorities).unwrap()
@@ -7828,5 +7825,4 @@ pub(super) mod deployed_certificate_tests {
         let found = deployed_certificates(&data, &Expiries::default(), std::collections::HashSet::new(), &|_| None);
         assert!(found.is_empty(), "{found:?}");
     }
-
 }

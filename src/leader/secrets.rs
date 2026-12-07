@@ -22,8 +22,8 @@ use std::time::Duration;
 use super::envelope::{Empty, Envelope, Refusal};
 use super::store::StoreError;
 use super::{
-    AppState, RENEW_NOW, SecretAt, accounts, alerts, asked_by, auth, certificate_versions, deployed_versions, git,
-    kept_versions, run_store, running_deployments, served_entries, served_names, store, tls, tree, warnings,
+    AppState, RENEW_NOW, SecretAt, accounts, alerts, asked_by, auth, blocking, certificate_versions, deployed_versions,
+    git, kept_versions, run_store, running_deployments, served_entries, served_names, store, tls, tree, warnings,
 };
 use crate::disk::{self, Readers, write_whole};
 use crate::format::bytes_text::BytesForm;
@@ -344,8 +344,8 @@ pub(crate) struct VerifySecretResponse {
 }
 
 /// How often one secret may be asked "is this the value", and over how long.
-pub(crate) const VERIFY_ATTEMPTS: usize = 5;
-pub(crate) const VERIFY_WINDOW: Duration = Duration::from_secs(60);
+const VERIFY_ATTEMPTS: usize = 5;
+const VERIFY_WINDOW: Duration = Duration::from_secs(60);
 
 /// Recent verify attempts per secret.
 ///
@@ -357,7 +357,7 @@ pub struct VerifyLimiter(crate::sync::Mutex<std::collections::HashMap<String, Ve
 impl VerifyLimiter {
     /// Whether `name` may be asked again, counting the attempt when it may. An attempt refused still counts as
     /// asking, so a caller cannot spend the window and then wait out only the refusals.
-    pub(crate) fn allow(&self, name: &str, now: std::time::Instant) -> bool {
+    fn allow(&self, name: &str, now: std::time::Instant) -> bool {
         let fresh = |t: &std::time::Instant| now.duration_since(*t) < VERIFY_WINDOW;
         let mut attempts = self.0.lock();
         // A name is whatever the URL carried, including secrets that do not exist, so an entry that has aged out
@@ -536,7 +536,7 @@ pub(crate) async fn store_secret_value(
 
 /// Refuses a secret route that means nothing for a certificate's key: its value is set with its chain, and nothing
 /// verifies it as a secret.
-pub(crate) async fn not_a_certificate(state: &AppState, name: &str) -> Result<(), Refusal> {
+async fn not_a_certificate(state: &AppState, name: &str) -> Result<(), Refusal> {
     match is_certificate(state, name).await {
         Ok(false) => Ok(()),
         Ok(true) => Err(Refusal::conflict(format!(
@@ -584,11 +584,12 @@ pub(crate) async fn store_value(
     }
 
     // The versions the leader serves are kept, as the versions the fleet runs are.
+    let tls_dir = tls::dir_of(&state.data_dir);
+    let served = blocking(move || served_entries(&tls_dir)).await;
     let pinned = users_of(&state, &name).await.and_then(|users| {
-        let served = served_entries(&tls::dir_of(&state.data_dir))?;
         Ok((users.into_iter().map(|(_, version)| version))
             .chain(
-                served
+                served?
                     .into_iter()
                     .filter(|entry| entry.name == name)
                     .map(|entry| entry.version),
@@ -1001,10 +1002,10 @@ pub(crate) async fn forget_secret_version(
         Err(e) => return Envelope::refused(Refusal::internal(e)),
     }
     let users = match users_of(&state, &name).await {
-        Ok(users) => users.into_iter().filter(|(_, v)| *v == version).collect::<Vec<_>>(),
+        Ok(users) => users,
         Err(e) => return Envelope::refused(Refusal::internal(e)),
     };
-    if !users.is_empty() {
+    if users.iter().any(|(_, v)| *v == version) {
         return Envelope::refused(Refusal::conflict(format!(
             "{name:?} v{version} is named by the deployed bundle or by main's head; point it at another version first"
         )));
@@ -1022,7 +1023,7 @@ pub(crate) async fn forget_secret_version(
 
 /// Returns the groups that name secret `name` at the deployed commit or at `main`'s head, each with the version it
 /// names: the versions [`kept_versions`] keeps for `name`. Err says why the groups' names could not be read.
-pub(crate) async fn users_of(state: &AppState, name: &str) -> Result<Vec<SecretAt>, String> {
+async fn users_of(state: &AppState, name: &str) -> Result<Vec<SecretAt>, String> {
     let data_dir = state.data_dir.clone();
     let entitlements = state.entitlements.clone();
     let running = running_deployments(state).await;
@@ -1542,9 +1543,10 @@ mod catalog_tests {
         let repo = git::repo_path(&state.data_dir);
         let first = git::log(&repo, git::MAIN_BRANCH, 10).unwrap()[1].commit.clone();
         git::deploy_commit(&state.data_dir, &first, &store::Actor::system()).unwrap();
-        let mut users = users_of(&state, "es-auth").await.unwrap();
-        users.sort();
-        assert_eq!(users, vec![("g".to_string(), 1), ("g".to_string(), 2)]);
+        assert_eq!(
+            users_of(&state, "es-auth").await.unwrap(),
+            vec![("g".to_string(), 1), ("g".to_string(), 2)]
+        );
     }
 
     /// A rollback holds the fleet on an older bundle, and releasing it deploys `main`'s head again, so the version
