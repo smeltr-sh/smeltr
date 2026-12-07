@@ -260,30 +260,6 @@
         }
       ]
     },
-    "fallThrough": {
-      "code": "let actions: array<str> = [];\nswitch (level) {\n  case 3:\n    actions = actions.push(\"page\");\n  case 2:\n    actions = actions.push(\"ticket\");\n  default:\n    actions = actions.push(\"log\");\n}\nnotify = actions;",
-      "declared": {
-        "level": "i64"
-      },
-      "input": [
-        {
-          "level": 3
-        },
-        {
-          "level": 1
-        }
-      ],
-      "output": [
-        {
-          "level": 3,
-          "notify": ["page", "ticket", "log"]
-        },
-        {
-          "level": 1,
-          "notify": ["log"]
-        }
-      ]
-    },
     "leaveLoop": {
       "code": "let skipped = 0;\nfor (let code of codes) {\n  if (code < 400) {\n    skipped = skipped + 1;\n    continue;\n  }\n  first_error = code;\n  break;\n}\nskipped_before = skipped;",
       "declared": {
