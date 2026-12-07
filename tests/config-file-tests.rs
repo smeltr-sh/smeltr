@@ -2686,7 +2686,7 @@ fn an_iceberg_destination_loads_with_every_field() {
     }
     let storage = c.storage.as_ref().expect("storage of its own");
     assert_eq!(storage.region.as_deref(), Some("eu-west-1"));
-    let key = storage.access_key.as_ref().expect("an access key");
+    let key = storage.access_key().expect("an access key");
     assert_eq!(key.id, SecretRef::WorkerLocal("AWS_KEY".into()));
     assert_eq!(c.compression, Compression::Snappy);
     assert_eq!(c.in_flight, 2);
@@ -2902,7 +2902,7 @@ fn a_minimal_s3_destination_loads_with_the_defaults() {
     assert_eq!(c.compression, Compression::Gzip(GzipLevel::Igzip(IgzipLevel::DEFAULT)));
     let s3 = s3(&system);
     assert_eq!(s3.bucket, "logs");
-    assert!(s3.access.access_key.is_none() && s3.access.role.is_none());
+    assert!(s3.access.access_key().is_none() && s3.access.role().is_none());
     assert!(system.topology.named_secrets.is_empty());
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
 }
@@ -2918,8 +2918,12 @@ fn an_s3_access_key_is_two_secrets_and_a_role_is_assumed_with_it() {
     );
     let system = load_str(&json).expect("must load");
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
-    let role = s3(&system).access.role.as_ref().unwrap();
-    assert_eq!(role.external_id.as_deref(), Some("x-1"));
+    let role = s3(&system).access.role().unwrap();
+    assert_eq!(role.external_id(), Some("x-1"));
+    assert!(
+        matches!(&role.by, smeltr::io::settings::AssumedBy::Sts { key: Some(_), .. }),
+        "the key assumes the role: {role:?}"
+    );
     assert_eq!(
         objects(&system).format,
         smeltr::io::settings::ObjectFormat::Text {
@@ -2968,6 +2972,100 @@ fn a_bytes_destination_writes_a_bytes_field_its_sources_declare() {
         e.contains("reaches destination `dlq`, which writes the bytes of `payload`"),
         "{e}"
     );
+}
+
+/// A role assumed through Roles Anywhere signs in with a certificate from Admin -> Certificates, so the worker is
+/// sent that certificate as it is sent a TLS one.
+#[test]
+fn an_s3_role_is_assumed_through_roles_anywhere_with_a_certificate() {
+    use smeltr::io::settings::AssumedBy;
+    let json = s3_config(
+        r#","roleArn":"arn:aws:iam::123456789012:role/writer","rolesAnywhereCertificate":" worker-1 ",
+           "trustAnchorArn":"arn:aws:rolesanywhere:eu-west-2:123456789012:trust-anchor/ta",
+           "profileArn":"arn:aws:rolesanywhere:eu-west-2:123456789012:profile/p","certificate":"acme""#,
+    );
+    assert!(refusal(&json).is_empty(), "{}", refusal(&json));
+    let system = load_str(&json).expect("must load");
+    let role = s3(&system).access.role().unwrap();
+    let AssumedBy::RolesAnywhere {
+        certificate,
+        trust_anchor_arn,
+        profile_arn,
+    } = &role.by
+    else {
+        panic!("{role:?}");
+    };
+    assert_eq!(certificate, "worker-1");
+    assert!(trust_anchor_arn.ends_with("trust-anchor/ta") && profile_arn.ends_with("profile/p"));
+    assert_eq!(role.external_id(), None);
+    let named: Vec<&str> = (system.topology.named_certificates.iter())
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(named, ["acme", "worker-1"]);
+}
+
+#[test]
+fn an_s3_roles_anywhere_sign_in_is_whole_and_alone() {
+    let anchor = r#""trustAnchorArn":"arn:aws:rolesanywhere:eu-west-2:1:trust-anchor/ta""#;
+    let profile = r#""profileArn":"arn:aws:rolesanywhere:eu-west-2:1:profile/p""#;
+    let whole =
+        format!(r#","roleArn":"arn:aws:iam::1:role/w","rolesAnywhereCertificate":"worker-1",{profile},{anchor}"#);
+    assert!(
+        refusal(&s3_config(&whole)).is_empty(),
+        "{}",
+        refusal(&s3_config(&whole))
+    );
+    let part = format!(r#","roleArn":"arn:aws:iam::1:role/w",{anchor}"#);
+    for field in ["rolesAnywhereCertificate", "profileArn"] {
+        assert!(
+            refused_at(
+                &s3_config(&part),
+                field,
+                "name `certificate`, `trust anchor ARN` and `profile ARN` together"
+            ),
+            "{field}"
+        );
+    }
+    let roleless = whole.replace(r#""roleArn":"arn:aws:iam::1:role/w","#, "");
+    assert!(refused_at(
+        &s3_config(&roleless),
+        "roleArn",
+        "names no `role ARN` to assume"
+    ));
+    for (beside, field) in [
+        (r#","accessKeyId":"K","secretAccessKey":"S""#, "accessKeyId"),
+        (r#","accessKeyId":"K","secretAccessKey":"S""#, "secretAccessKey"),
+        (r#","externalId":"x""#, "externalId"),
+    ] {
+        let json = s3_config(&format!("{whole}{beside}"));
+        assert!(refused_at(&json, field, "Roles Anywhere, which takes no"), "{field}");
+    }
+    let profile_as_anchor = whole.replace(
+        anchor,
+        r#""trustAnchorArn":"arn:aws:rolesanywhere:eu-west-2:1:profile/p""#,
+    );
+    assert!(refused_at(
+        &s3_config(&profile_as_anchor),
+        "trustAnchorArn",
+        "has the `trust anchor ARN` \"arn:aws:rolesanywhere:eu-west-2:1:profile/p\", which is not a trust anchor's ARN"
+    ));
+    let e = refusal(&s3_config(&profile_as_anchor));
+    assert!(!e.contains("arn:aws:rolesanywhere:region"), "{e}");
+    let anchor_as_profile = whole.replace(
+        profile,
+        r#""profileArn":"arn:aws:rolesanywhere:eu-west-2:1:trust-anchor/ta""#,
+    );
+    assert!(refused_at(
+        &s3_config(&anchor_as_profile),
+        "profileArn",
+        "has the `profile ARN` \"arn:aws:rolesanywhere:eu-west-2:1:trust-anchor/ta\", which is not a profile's ARN"
+    ));
+    let blank = whole.replace(r#""worker-1""#, r#"" ""#);
+    assert!(refused_at(
+        &s3_config(&blank),
+        "rolesAnywhereCertificate",
+        "empty `certificate`"
+    ));
 }
 
 #[test]
@@ -3207,7 +3305,7 @@ fn a_minimal_s3_sqs_source_loads_with_the_defaults() {
     assert_eq!(queue_url, "https://sqs.us-east-1.amazonaws.com/123456789012/logs");
     assert_eq!(o.framing, Framing::Lines);
     assert_eq!(o.visibility, std::time::Duration::from_secs(60));
-    assert!(access.access_key.is_none() && access.role.is_none() && system.topology.sources[0].tls.is_none());
+    assert!(access.access_key().is_none() && access.role().is_none() && system.topology.sources[0].tls.is_none());
     assert!(system.topology.named_secrets.is_empty());
 }
 
@@ -3228,7 +3326,7 @@ fn an_s3_sqs_source_loads_with_every_field() {
     assert_eq!(access.region.as_deref(), Some("eu-west-1"));
     assert_eq!(access.endpoint.as_deref(), Some("https://s3.internal"));
     assert_eq!(access.auth_endpoint.as_deref(), Some("https://sts.internal"));
-    assert_eq!(access.role.as_ref().unwrap().external_id.as_deref(), Some("x-1"));
+    assert_eq!(access.role().unwrap().external_id(), Some("x-1"));
     assert_eq!(
         system.topology.sources[0].tls.as_ref().unwrap().certificate.as_deref(),
         Some("acme")
@@ -3391,7 +3489,7 @@ fn listing_of(o: &smeltr::io::settings::ObjectSourceConfig) -> &smeltr::io::sett
 #[test]
 fn a_minimal_s3_list_source_loads_with_the_defaults() {
     use smeltr::io::framing::Framing;
-    use smeltr::io::settings::{AfterCommit, ListPlace, ListStart, ObjectQueue};
+    use smeltr::io::settings::{AfterCommit, ListPlace, ListStart, ObjectQueue, ReadWhen};
 
     let json = s3_list_config("");
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
@@ -3402,6 +3500,7 @@ fn a_minimal_s3_list_source_loads_with_the_defaults() {
         prefix,
         poll_interval,
         start,
+        read_when,
         after_commit,
     } = listing_of(o)
     else {
@@ -3411,9 +3510,10 @@ fn a_minimal_s3_list_source_loads_with_the_defaults() {
     assert_eq!(prefix, "");
     assert_eq!(*poll_interval, std::time::Duration::from_secs(60));
     assert_eq!(*start, ListStart::Everything);
+    assert_eq!(*read_when, ReadWhen::Immediately);
     assert_eq!(*after_commit, AfterCommit::Keep);
     assert_eq!(o.framing, Framing::Lines);
-    assert!(access.access_key.is_none() && access.role.is_none() && system.topology.sources[0].tls.is_none());
+    assert!(access.access_key().is_none() && access.role().is_none() && system.topology.sources[0].tls.is_none());
     assert!(system.topology.named_secrets.is_empty());
     assert_eq!(
         system.topology.sources[0].meta(),
@@ -3428,7 +3528,7 @@ fn a_minimal_s3_list_source_loads_with_the_defaults() {
 #[test]
 fn an_s3_list_source_loads_with_every_field() {
     use smeltr::io::framing::Framing;
-    use smeltr::io::settings::{AfterCommit, ListPlace, ListStart, ObjectQueue};
+    use smeltr::io::settings::{AfterCommit, ListPlace, ListStart, ObjectQueue, ReadWhen};
 
     let json = s3_list_config(
         r#","prefix":"app/","region":"eu-west-1","endpoint":"https://s3.internal","authEndpoint":"https://sts.internal",
@@ -3454,7 +3554,7 @@ fn an_s3_list_source_loads_with_every_field() {
     assert_eq!(prefix, "app/");
     assert_eq!(access.region.as_deref(), Some("eu-west-1"));
     assert_eq!(access.endpoint.as_deref(), Some("https://s3.internal"));
-    assert_eq!(access.role.as_ref().unwrap().external_id.as_deref(), Some("x-1"));
+    assert_eq!(access.role().unwrap().external_id(), Some("x-1"));
     assert_eq!(*poll_interval, std::time::Duration::from_secs(300));
     assert_eq!(*start, ListStart::Everything);
     assert_eq!(
@@ -3481,6 +3581,17 @@ fn an_s3_list_source_loads_with_every_field() {
         unreachable!()
     };
     assert_eq!(*after_commit, AfterCommit::Delete);
+    for (when, ready) in [
+        ("immediately", ReadWhen::Immediately),
+        ("unchanged", ReadWhen::Unchanged),
+        ("settled", ReadWhen::Settled),
+    ] {
+        let system = load_str(&s3_list_config(&format!(r#","readWhen":"{when}""#))).expect("must load");
+        let ObjectQueue::List { read_when: loaded, .. } = listing_of(object_source(&system)) else {
+            unreachable!()
+        };
+        assert_eq!(*loaded, ready, "{when}");
+    }
 }
 
 #[test]
@@ -3628,6 +3739,7 @@ fn an_s3_list_source_with_bad_access_identity_or_encoding_is_refused() {
         r#","queueUrl":"https://q""#,
         r#","visibilitySecs":60"#,
         r#","afterCommit":"archive""#,
+        r#","readWhen":"later""#,
     ] {
         let e = serde_json::from_str::<smeltr::config_file::FileConfig>(&s3_list_config(unknown)).unwrap_err();
         assert!(e.to_string().contains("unknown"), "{unknown}: {e}");
@@ -3662,7 +3774,7 @@ fn refused_at(json: &str, field: &str, message: &str) -> bool {
 #[test]
 fn a_minimal_gcs_list_source_loads_with_the_defaults() {
     use smeltr::io::framing::Framing;
-    use smeltr::io::settings::{AfterCommit, GcsStore, ListPlace, ListStart, ObjectQueue};
+    use smeltr::io::settings::{AfterCommit, GcsStore, ListPlace, ListStart, ObjectQueue, ReadWhen};
     use smeltr::plan::fields::SourceMeta;
 
     let json = gcs_list_config("");
@@ -3674,6 +3786,7 @@ fn a_minimal_gcs_list_source_loads_with_the_defaults() {
         prefix,
         poll_interval,
         start,
+        read_when,
         after_commit,
     } = listing_of(o)
     else {
@@ -3683,6 +3796,7 @@ fn a_minimal_gcs_list_source_loads_with_the_defaults() {
     assert_eq!(prefix, "");
     assert_eq!(*poll_interval, std::time::Duration::from_secs(60));
     assert_eq!(*start, ListStart::Everything);
+    assert_eq!(*read_when, ReadWhen::Immediately);
     assert_eq!(*after_commit, AfterCommit::Keep);
     assert_eq!(o.framing, Framing::Lines);
     assert!(
@@ -3699,12 +3813,12 @@ fn a_minimal_gcs_list_source_loads_with_the_defaults() {
 #[test]
 fn a_gcs_list_source_loads_with_every_field() {
     use smeltr::io::framing::Framing;
-    use smeltr::io::settings::{AfterCommit, GcsStore, ListPlace, ListStart, ObjectQueue};
+    use smeltr::io::settings::{AfterCommit, GcsStore, ListPlace, ListStart, ObjectQueue, ReadWhen};
 
     let json = gcs_list_config(
         r#","prefix":"app/","endpoint":"https://storage.example.com",
            "serviceAccountKey":{"secret":"gcs-key","version":2},
-           "certificate":"acme","framing":"object","encoding":"windows-1252","pollIntervalSecs":300,
+           "certificate":"acme","framing":"object","encoding":"windows-1252","pollIntervalSecs":300,"readWhen":"settled",
            "afterCommit":"move","movePrefix":"done/""#,
     );
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
@@ -3715,12 +3829,14 @@ fn a_gcs_list_source_loads_with_every_field() {
         prefix,
         poll_interval,
         start,
+        read_when,
         after_commit,
     } = listing_of(o)
     else {
         panic!("expected a GCS listing, got {:?}", o.queue)
     };
     assert_eq!(prefix, "app/");
+    assert_eq!(*read_when, ReadWhen::Settled);
     assert_eq!(access.endpoint.as_deref(), Some("https://storage.example.com"));
     assert!(access.service_account_key.is_some());
     assert_eq!(*poll_interval, std::time::Duration::from_secs(300));
@@ -3829,7 +3945,7 @@ fn each_cloud_holds_a_store_name_to_its_own_rule() {
 #[test]
 fn a_minimal_azure_blob_list_source_loads_with_the_defaults() {
     use smeltr::io::framing::Framing;
-    use smeltr::io::settings::{AfterCommit, AzureStore, ListPlace, ListStart, ObjectQueue};
+    use smeltr::io::settings::{AfterCommit, AzureStore, ListPlace, ListStart, ObjectQueue, ReadWhen};
     use smeltr::plan::fields::SourceMeta;
 
     let json = azure_list_config("");
@@ -3841,6 +3957,7 @@ fn a_minimal_azure_blob_list_source_loads_with_the_defaults() {
         prefix,
         poll_interval,
         start,
+        read_when,
         after_commit,
     } = listing_of(o)
     else {
@@ -3851,6 +3968,7 @@ fn a_minimal_azure_blob_list_source_loads_with_the_defaults() {
     assert_eq!(prefix, "");
     assert_eq!(*poll_interval, std::time::Duration::from_secs(60));
     assert_eq!(*start, ListStart::Everything);
+    assert_eq!(*read_when, ReadWhen::Unchanged);
     assert_eq!(*after_commit, AfterCommit::Keep);
     assert_eq!(o.framing, Framing::Lines);
     assert!(access.credential.is_none() && access.endpoint.is_none() && system.topology.sources[0].tls.is_none());
@@ -3865,13 +3983,13 @@ fn a_minimal_azure_blob_list_source_loads_with_the_defaults() {
 #[test]
 fn an_azure_blob_list_source_loads_with_every_field() {
     use smeltr::io::framing::Framing;
-    use smeltr::io::settings::{AfterCommit, AzureCredential, AzureStore, ListPlace, ListStart, ObjectQueue};
+    use smeltr::io::settings::{AfterCommit, AzureCredential, AzureStore, ListPlace, ListStart, ObjectQueue, ReadWhen};
 
     let json = azure_list_config(
         r#","prefix":"app/","endpoint":"https://acme.blob.core.usgovcloudapi.net",
            "authEndpoint":"https://login.microsoftonline.us",
            "tenantId":"t","clientId":"c","clientSecret":{"secret":"azure-secret","version":2},
-           "certificate":"acme","framing":"escapedLines","encoding":"windows-1252","pollIntervalSecs":300,
+           "certificate":"acme","framing":"escapedLines","encoding":"windows-1252","pollIntervalSecs":300,"readWhen":"settled",
            "start":"new""#,
     );
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
@@ -3882,12 +4000,14 @@ fn an_azure_blob_list_source_loads_with_every_field() {
         prefix,
         poll_interval,
         start,
+        read_when,
         after_commit,
     } = listing_of(o)
     else {
         panic!("expected an Azure listing, got {:?}", o.queue)
     };
     assert_eq!(prefix, "app/");
+    assert_eq!(*read_when, ReadWhen::Settled);
     assert_eq!(
         access.endpoint.as_deref(),
         Some("https://acme.blob.core.usgovcloudapi.net")
@@ -3959,7 +4079,7 @@ fn sftp_config(extra: &str) -> String {
 #[test]
 fn a_minimal_sftp_source_loads_with_the_defaults() {
     use smeltr::io::framing::Framing;
-    use smeltr::io::settings::{AfterCommit, ListPlace, ListStart, ObjectQueue, SftpCredential, SftpStore};
+    use smeltr::io::settings::{AfterCommit, ListPlace, ListStart, ObjectQueue, ReadWhen, SftpCredential, SftpStore};
     use smeltr::plan::fields::SourceMeta;
 
     let json = sftp_config(r#","password":"SFTP_PASSWORD""#);
@@ -3971,6 +4091,7 @@ fn a_minimal_sftp_source_loads_with_the_defaults() {
         prefix,
         poll_interval,
         start,
+        read_when,
         after_commit,
     } = listing_of(o)
     else {
@@ -3985,6 +4106,7 @@ fn a_minimal_sftp_source_loads_with_the_defaults() {
     assert_eq!(prefix, "");
     assert_eq!(*poll_interval, std::time::Duration::from_secs(60));
     assert_eq!(*start, ListStart::Everything);
+    assert_eq!(*read_when, ReadWhen::Unchanged);
     assert_eq!(*after_commit, AfterCommit::Keep);
     assert_eq!(o.framing, Framing::Lines);
     assert!(system.topology.sources[0].tls.is_none());
@@ -4036,12 +4158,12 @@ fn an_sftp_directory_reads_as_one_path() {
 #[test]
 fn an_sftp_source_loads_with_every_field() {
     use smeltr::io::framing::Framing;
-    use smeltr::io::settings::{AfterCommit, ListPlace, ListStart, ObjectQueue, SftpCredential, SftpStore};
+    use smeltr::io::settings::{AfterCommit, ListPlace, ListStart, ObjectQueue, ReadWhen, SftpCredential, SftpStore};
 
     let json = sftp_config(
         r#","port":2222,"privateKey":{"secret":"sftp-key","version":2},
            "directory":"/srv/export","prefix":"app/","framing":"object","encoding":"windows-1252",
-           "pollIntervalSecs":300,"afterCommit":"move","movePrefix":"done/""#,
+           "pollIntervalSecs":300,"readWhen":"immediately","afterCommit":"move","movePrefix":"done/""#,
     );
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
     let system = load_str(&json).expect("must load");
@@ -4051,6 +4173,7 @@ fn an_sftp_source_loads_with_every_field() {
         prefix,
         poll_interval,
         start,
+        read_when,
         after_commit,
     } = listing_of(o)
     else {
@@ -4062,6 +4185,7 @@ fn an_sftp_source_loads_with_every_field() {
     assert_eq!(prefix, "app/");
     assert_eq!(*poll_interval, std::time::Duration::from_secs(300));
     assert_eq!(*start, ListStart::Everything);
+    assert_eq!(*read_when, ReadWhen::Immediately);
     assert_eq!(
         *after_commit,
         AfterCommit::Move {

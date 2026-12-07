@@ -69,12 +69,20 @@ impl AccessDto for S3AccessDto {
                 "{what} has an `external ID` or `auth endpoint` and no `role ARN`; both serve assuming a role"
             ));
         }
+        self.check_roles_anywhere(what, errors);
         for (field, label, value) in [
             ("region", "region", &self.region),
             ("endpoint", "endpoint", &self.endpoint),
             ("authEndpoint", "auth endpoint", &self.auth_endpoint),
             ("roleArn", "role ARN", &self.role_arn),
             ("externalId", "external ID", &self.external_id),
+            (
+                "rolesAnywhereCertificate",
+                "certificate",
+                &self.roles_anywhere_certificate,
+            ),
+            ("trustAnchorArn", "trust anchor ARN", &self.trust_anchor_arn),
+            ("profileArn", "profile ARN", &self.profile_arn),
         ] {
             if value.as_deref().is_some_and(|v| v.trim().is_empty()) {
                 errors
@@ -90,6 +98,14 @@ impl AccessDto for S3AccessDto {
             .collect()
     }
 
+    fn certificates(&self) -> Vec<(&'static str, &str)> {
+        let certificate = self.roles_anywhere_certificate.as_deref();
+        certificate
+            .map(|c| ("rolesAnywhereCertificate", c))
+            .into_iter()
+            .collect()
+    }
+
     fn secrets(&self) -> Vec<(&'static str, &SecretRefDto)> {
         let id = self.access_key_id.iter().map(|r| ("accessKeyId", r));
         id.chain(self.secret_access_key.iter().map(|r| ("secretAccessKey", r)))
@@ -101,6 +117,69 @@ impl AccessDto for S3AccessDto {
             .into_iter()
             .flatten()
             .collect()
+    }
+}
+
+impl S3AccessDto {
+    /// Refuses part of a Roles Anywhere sign-in, and one beside what it replaces: an access key or an external ID,
+    /// which only STS reads.
+    fn check_roles_anywhere(&self, what: &str, errors: &mut ItemErrors<'_>) {
+        let fields = [
+            ("rolesAnywhereCertificate", &self.roles_anywhere_certificate),
+            ("trustAnchorArn", &self.trust_anchor_arn),
+            ("profileArn", &self.profile_arn),
+        ];
+        if fields.iter().all(|(_, v)| v.is_none()) {
+            return;
+        }
+        for (field, _) in fields.iter().filter(|(_, v)| v.is_none()) {
+            errors.at(field).push(format!(
+                "{what} names part of a Roles Anywhere sign-in; name `certificate`, `trust anchor ARN` and \
+                 `profile ARN` together"
+            ));
+        }
+        if self.role_arn.is_none() {
+            errors.at("roleArn").push(format!(
+                "{what} signs in through Roles Anywhere and names no `role ARN` to assume; name the `role ARN`"
+            ));
+        }
+        for (field, label, value) in [
+            ("accessKeyId", "access key ID", self.access_key_id.is_some()),
+            ("secretAccessKey", "secret access key", self.secret_access_key.is_some()),
+            ("externalId", "external ID", self.external_id.is_some()),
+        ] {
+            if value {
+                errors.at(field).push(format!(
+                    "{what} signs in through Roles Anywhere, which takes no `{label}`; leave it out"
+                ));
+            }
+        }
+        use crate::io::roles_anywhere::{Resource, region_of};
+        for (field, label, value, of, noun) in [
+            (
+                "trustAnchorArn",
+                "trust anchor ARN",
+                &self.trust_anchor_arn,
+                Resource::TrustAnchor,
+                "a trust anchor",
+            ),
+            (
+                "profileArn",
+                "profile ARN",
+                &self.profile_arn,
+                Resource::Profile,
+                "a profile",
+            ),
+        ] {
+            if let Some(arn) = value
+                && !blank(arn)
+                && region_of(arn, of).is_none()
+            {
+                errors
+                    .at(field)
+                    .push(format!("{what} has the `{label}` {arn:?}, which is not {noun}'s ARN"));
+            }
+        }
     }
 }
 

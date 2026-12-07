@@ -26,9 +26,13 @@
 
 mod certs;
 mod engines;
+#[allow(dead_code)]
 mod harness;
+#[allow(dead_code)]
 mod live;
+#[allow(dead_code)]
 mod panos;
+#[allow(dead_code)]
 mod reference;
 
 use std::io::Read;
@@ -1982,7 +1986,12 @@ mod s3 {
     }
 
     pub fn seaweedfs_list_source(run: &str, rows: u64) -> Option<Value> {
-        Some(listed(&live::seaweedfs(&named(run))?, run, rows))
+        let at = live::service(
+            &named(run),
+            "SEAWEEDFS_TEST_ENDPOINT",
+            "SeaweedFS's S3 (`just live-up`)",
+        )?;
+        Some(listed(&at, run, rows))
     }
 
     /// An `s3List` source reading the bucket at `at`, which holds the corpus.
