@@ -145,8 +145,9 @@ binops! {
     Shr,    I64, I64 => I64, arith::shr_i64;
 }
 
-/// Whether the kernel for `(op, lhs, rhs)` reads a constant operand as one value. Every kernel does, through
-/// `helpers::side` or as an n-ary kernel, but array concatenation, which reads rows; the dispatcher gives it rows.
+/// Returns whether the kernel for `(op, lhs, rhs)` reads a constant operand as one value. Every kernel does, through
+/// `helpers::side` or as an n-ary kernel, except array concatenation, which reads rows, so the dispatcher gives it
+/// rows.
 pub(crate) fn takes_constant(op: BinOp, lhs: &DataType, rhs: &DataType) -> bool {
     array_add(op, lhs, rhs).is_none()
 }
@@ -219,7 +220,8 @@ mod tests {
         }
     }
 
-    /// A `Bool` constant reads as a whole word of its value, so `==` and `!=` against one hold past the first 64 rows.
+    /// A `Bool` constant reads as a word whose 64 bits all hold its value, so `==` and `!=` against a constant are
+    /// right past the first 64 rows.
     #[test]
     fn a_bool_constant_holds_past_the_first_word() {
         let mut p = BufferPool::new();

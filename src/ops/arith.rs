@@ -310,7 +310,8 @@ div_like!(div_dur_f64, duration, f64, DataType::Duration, 0.0, |x: i64, y: f64| 
     micros(x as f64 / y)
 });
 
-/// A kernel with a value in every row: `$f` over the two operands, into a `DataType::$out` column.
+/// Builds a kernel whose row is null only where an operand is: `$f` over the two operands, into a `DataType::$out`
+/// column.
 macro_rules! arith {
     ($name:ident, $la:ident, $ra:ident, $out:ident, $out_mut:ident, $f:expr) => {
         pub(crate) fn $name(ctx: &mut Ctx, ins: &[&Column]) -> Column {
@@ -346,7 +347,7 @@ arith!(pow_f64_f64, f64, f64, F64, f64_mut, |x: f64, y: f64| x.powf(y));
 arith!(pow_i64_i64, i64, i64, F64, f64_mut, |x: i64, y: i64| (x as f64)
     .powf(y as f64));
 
-// Float division. Divide by zero is null, not infinity.
+// Divides floats. A row that divides by zero is null, not infinity.
 div_like!(div_f64_f64, f64, f64, DataType::F64, 0.0, |x: f64, y: f64| Some(x / y));
 
 /// The microseconds `f` truncates to, or `None` where no `i64` holds them.

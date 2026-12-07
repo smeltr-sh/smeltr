@@ -352,7 +352,7 @@ pub(crate) mod helpers {
                 },
             )
         }
-        /// A `Bool` column's value words: a constant is the word of 64 of its value.
+        /// A `Bool` column's value words, 64 rows each: a constant is a word whose 64 bits all hold its value.
         pub(crate) fn bool(c: &Column) -> Option<Side<'_, &[u64], u64>> {
             match (c.bool(), c.constant_value()) {
                 (Ok(b), _) => Some(Side::Rows(b.values, b.validity)),
