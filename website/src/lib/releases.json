@@ -262,7 +262,7 @@
           },
           {
             "text": "An object source whose deletes, moves or queue acknowledgements keep failing now waits before it tries again. It waits 1 second, then twice as long after each failure, up to 5 minutes. Before, it tried again without a pause.",
-            "prs": []
+            "prs": [1382]
           },
           {
             "text": "An Amazon S3, Google Cloud Storage, Azure Blob Storage or SFTP source that reads by listing starts reading as soon as its listing finds something new. It holds at most one page of its listing in memory, and on SFTP one directory. Before, it listed everything first and held every new object it found.",
