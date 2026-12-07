@@ -638,7 +638,7 @@ test('a webhook added under System → Alerts takes a test, the issues ticked fo
     await dialog.getByRole('button', { name: 'Add' }).click();
     await expect(dialog).toBeHidden();
 
-    // The issues down the side name rows; only the heads across the top read as labels.
+    // Only the column heads are uppercase; the issue names down the side are row heads and stay in body text.
     const ticks = admin.getByRole('form', { name: 'What each channel gets' });
     await expect(ticks.getByRole('columnheader', { name: 'Issue' })).toHaveCSS(
       'text-transform',
