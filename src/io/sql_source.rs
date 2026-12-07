@@ -26,7 +26,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use super::PAYLOAD_RESERVE;
-use super::ledger::{Generation, Ledger, Seen};
+use super::ledger::{Generation, Ledger, Seen, wait};
 use super::pacer::Pacer;
 use super::reads::Reads;
 use super::sql::{Bind, Dialect, Poll, Query, ReadFrom, Statement};
@@ -797,7 +797,7 @@ impl<D: Driver + 'static> SqlSource<D> {
                 // The ledger changes only once nothing above can fail the poll, or a changed row would match it unsent.
                 let kept = pending.entries.iter().map(|e| (e.item.as_str(), e.entry.as_str()));
                 self.ledger
-                    .keep(kept, generation, &mut self.held)
+                    .keep(kept, generation, &mut self.held, wait)
                     .map_err(|e| too_many(rows, &e))?;
                 pending.removed = self.ledger.gone(generation, &mut self.held);
             }
@@ -1111,9 +1111,9 @@ impl<D: Driver + 'static> Source for SqlSource<D> {
         }
         let rows = from.added.len();
         let added = from.added.iter().map(|e| (e.item.as_str(), e.entry.as_str()));
-        let kept = self.ledger.keep(added, self.generation, &mut self.held);
+        let kept = self.ledger.keep(added, self.generation, &mut self.held, wait);
         self.trim();
-        kept.map_err(|e| IoError::rejected(too_many(rows, &e)))
+        kept.map(|_| ()).map_err(|e| IoError::rejected(too_many(rows, &e)))
     }
 }
 

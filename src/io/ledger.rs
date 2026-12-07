@@ -24,6 +24,11 @@ use std::collections::HashMap;
 
 use crate::memory_bank::{MemoryGrant, TooLarge};
 
+/// Grows `grant` by `bytes` for [`Ledger::keep`], waiting on this thread while the bank has no room.
+pub(crate) fn wait(grant: &mut MemoryGrant, bytes: usize) -> Result<bool, TooLarge> {
+    grant.grow_blocking(bytes).map(|()| true)
+}
+
 /// Names one read of a source: it stamps each key it finds.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Generation(u64);
@@ -107,32 +112,11 @@ impl Ledger {
         }
     }
 
-    /// Keeps each of `entries`, a key and its entry, stamped with `generation`, once the bytes they add are held. Grows
-    /// `grant`, its owner's grant, by those bytes, and waits on this thread while the bank has no room. A key twice
-    /// keeps its last entry. Err(`TooLarge`) keeps nothing.
+    /// Keeps each of `entries`, a key and its entry, stamped with `generation`, once `grow` has grown `grant`, the grant
+    /// of the ledger's owner, by the bytes they add. `grow` is [`wait`], which waits on this thread while the bank has no
+    /// room, or [`MemoryGrant::try_grow`], which takes the bytes only if it has room now. A key given twice keeps its
+    /// last entry. Ok(false), and nothing kept, when `grow` could not grow `grant`; Err(`TooLarge`) keeps nothing.
     pub(crate) fn keep<'e>(
-        &mut self,
-        entries: impl Iterator<Item = (&'e str, &'e str)> + Clone,
-        generation: Generation,
-        grant: &mut MemoryGrant,
-    ) -> Result<(), TooLarge> {
-        let grow = |grant: &mut MemoryGrant, more| grant.grow_blocking(more).map(|()| true);
-        self.keep_grown(entries, generation, grant, grow).map(|_| ())
-    }
-
-    /// Keeps `entries` as [`Ledger::keep`] does, but only if the bank has room for them now. Ok(false) keeps nothing.
-    pub(crate) fn try_keep<'e>(
-        &mut self,
-        entries: impl Iterator<Item = (&'e str, &'e str)> + Clone,
-        generation: Generation,
-        grant: &mut MemoryGrant,
-    ) -> Result<bool, TooLarge> {
-        self.keep_grown(entries, generation, grant, MemoryGrant::try_grow)
-    }
-
-    /// Keeps `entries` once `grow` grows `grant` by the bytes they add. Ok(false), and nothing kept, when `grow` could not
-    /// grow `grant`.
-    fn keep_grown<'e>(
         &mut self,
         entries: impl Iterator<Item = (&'e str, &'e str)> + Clone,
         generation: Generation,
@@ -255,7 +239,7 @@ mod tests {
         let mut ledger = Ledger::new();
         let mut grant = account.grant();
         ledger
-            .keep(pairs(&entries(1000, "abc")), Generation::default(), &mut grant)
+            .keep(pairs(&entries(1000, "abc")), Generation::default(), &mut grant, wait)
             .unwrap();
         assert_eq!(
             grant.bytes(),
@@ -280,7 +264,7 @@ mod tests {
         let mut ledger = Ledger::new();
         let mut grant = account.grant();
         ledger
-            .keep(pairs(&entries(1000, "a")), Generation::default(), &mut grant)
+            .keep(pairs(&entries(1000, "a")), Generation::default(), &mut grant, wait)
             .unwrap();
         let alone = MIB - ledger.held() / 2;
         let refused = grant.try_grow(alone).unwrap_err();
@@ -293,7 +277,7 @@ mod tests {
         let mut ledger = Ledger::new();
         let mut grant = account.grant();
         let first = Generation::default();
-        ledger.keep(pairs(&entries(2, "a")), first, &mut grant).unwrap();
+        ledger.keep(pairs(&entries(2, "a")), first, &mut grant, wait).unwrap();
         let next = first.next();
         assert_eq!(ledger.stamp("key-0", "a", next), Seen::Same);
         assert_eq!(ledger.stamp("key-1", "b", next), Seen::Changed);
@@ -307,7 +291,9 @@ mod tests {
         let mut ledger = Ledger::new();
         let mut grant = account.grant();
         let first = Generation::default();
-        ledger.keep(pairs(&entries(1000, "a")), first, &mut grant).unwrap();
+        ledger
+            .keep(pairs(&entries(1000, "a")), first, &mut grant, wait)
+            .unwrap();
         let full = ledger.held();
         let next = first.next();
         assert_eq!(ledger.stamp("key-7", "a", next), Seen::Same);
@@ -332,14 +318,16 @@ mod tests {
         let mut ledger = Ledger::new();
         let mut grant = account.grant();
         let first = Generation::default();
-        ledger.keep(pairs(&entries(1000, "a")), first, &mut grant).unwrap();
+        ledger
+            .keep(pairs(&entries(1000, "a")), first, &mut grant, wait)
+            .unwrap();
         let slots = ledger.entries.capacity();
         for i in 0..990 {
             ledger.remove(&format!("key-{i}"), &mut grant);
         }
         assert_eq!(ledger.slots, slots, "removed entries leave their slots allocated");
         let more: Vec<(String, String)> = (0..2000).map(|i| (format!("new-{i}"), "b".to_string())).collect();
-        ledger.keep(pairs(&more), first.next(), &mut grant).unwrap();
+        ledger.keep(pairs(&more), first.next(), &mut grant, wait).unwrap();
         assert!(ledger.slots >= 2010, "the slots fit the 2,010 entries held");
         assert_eq!(account.held(), ledger.measured());
     }
@@ -350,7 +338,12 @@ mod tests {
         let mut ledger = Ledger::new();
         let mut grant = account.grant();
         ledger
-            .keep(pairs(&entries(1, &"e".repeat(1000))), Generation::default(), &mut grant)
+            .keep(
+                pairs(&entries(1, &"e".repeat(1000))),
+                Generation::default(),
+                &mut grant,
+                wait,
+            )
             .unwrap();
         let full = ledger.held();
         ledger.remove("key-0", &mut grant);
@@ -370,10 +363,12 @@ mod tests {
         let mut grant = account.grant();
         let first = Generation::default();
         ledger
-            .keep(pairs(&entries(1, &"e".repeat(1000))), first, &mut grant)
+            .keep(pairs(&entries(1, &"e".repeat(1000))), first, &mut grant, wait)
             .unwrap();
         let long = ledger.held();
-        ledger.keep(pairs(&entries(1, "e")), first.next(), &mut grant).unwrap();
+        ledger
+            .keep(pairs(&entries(1, "e")), first.next(), &mut grant, wait)
+            .unwrap();
         assert_eq!(long - ledger.held(), 999);
         assert_eq!(account.held(), ledger.measured());
     }
@@ -385,7 +380,9 @@ mod tests {
         let mut grant = account.grant();
         let mut twice = entries(1, "a");
         twice.extend(entries(1, "b"));
-        ledger.keep(pairs(&twice), Generation::default(), &mut grant).unwrap();
+        ledger
+            .keep(pairs(&twice), Generation::default(), &mut grant, wait)
+            .unwrap();
         assert_eq!(
             ledger.stamp("key-0", "b", Generation::default().next()),
             Seen::Same,
@@ -400,12 +397,12 @@ mod tests {
         let mut ledger = Ledger::new();
         let mut grant = account.grant();
         let first = Generation::default();
-        ledger.keep(pairs(&entries(10, "a")), first, &mut grant).unwrap();
+        ledger.keep(pairs(&entries(10, "a")), first, &mut grant, wait).unwrap();
         let before = ledger.held();
         let capacity = ledger.entries.capacity();
         assert!(
             ledger
-                .keep(pairs(&entries(10_000, "b")), first.next(), &mut grant)
+                .keep(pairs(&entries(10_000, "b")), first.next(), &mut grant, wait)
                 .is_err()
         );
         assert_eq!(grant.bytes(), before);
