@@ -299,7 +299,7 @@ impl FileRow {
 /// Why a format does not take a row.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Refused {
-    /// The row cannot be written: it is refused.
+    /// The row is bad: it cannot be written, and it is refused.
     Row(String),
     /// Another writer changed the table, so no row can be written until the table is read again: the batch is sent
     /// again.
@@ -1217,8 +1217,8 @@ impl Writer {
         }
     }
 
-    /// Reads the table again after another writer changed it (`why`), so the rows sent again take the layout it gives.
-    /// Gives `why`, with what kept the table from being read.
+    /// Reads the table again after another writer changed it (`why`), so the rows sent again take the layout the table
+    /// now has. Returns `why`, with what kept the table from being read when it could not be.
     fn reopen(&self, why: String) -> String {
         match self.shared.config.reopen.as_ref().map(|reopen| reopen()) {
             Some(Ok(layout)) => {
