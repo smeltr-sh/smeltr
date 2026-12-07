@@ -1019,8 +1019,9 @@ fn blocked_sources(snapshot: &[ThreadHealth], stale_after: i64) -> HashMap<(Stri
     out
 }
 
-/// Each current thread's text fact `metric` about a source: its group, the source id, the sample and its text, in
-/// `(worker, thread)` order, so the first of several is an arbitrary but deterministic pick.
+/// Returns each current thread's text fact `metric` about a source, as the thread's group, the source id, the sample
+/// and its text, in `(worker, thread)` order. When several threads show the fact, the first is an arbitrary but
+/// deterministic pick.
 fn source_texts<'a>(
     snapshot: &'a [ThreadHealth],
     stale_after: i64,
@@ -1164,14 +1165,14 @@ fn refusing_destinations(
     freshest.into_iter().map(|(key, (_, message))| (key, message)).collect()
 }
 
-/// When the refusal `m` reports happened, if it is one.
+/// Returns when the refusal that `m` reports happened, or None when `m` reports no refusal.
 fn refused_at(m: &crate::heartbeat::MetricSampleDto) -> Option<i64> {
     (m.metric == DESTINATION_LAST_REFUSAL).then(|| label(&m.labels, "at_millis")?.parse().ok())?
 }
 
-/// How many workers in `group` have a current thread with a sample `shows` holds for. Asked of every sample about
-/// an object, it is how many workers run it, the denominator [`spread_clause`] reads; asked of a fact's own samples,
-/// how many it is true for. A row with no thread kind runs nothing: it holds registry samples under a thread id that
+/// Counts the workers in `group` that have a current thread with a sample `shows` holds for. Over every sample about
+/// an object, the count is the workers that run the object, the denominator [`spread_clause`] reads. Over a fact's own
+/// samples, the count is the workers the fact is true for. A row with no thread kind runs nothing: it holds registry samples under a thread id that
 /// no thread runs (see `unreachable_destinations`).
 fn workers_showing(
     snapshot: &[ThreadHealth],
@@ -1583,7 +1584,8 @@ fn destination_refusing(snapshot: &[ThreadHealth], now_ms: i64, heartbeat_interv
         .map(|((group, dest_id), cluster_message)| {
             let about =
                 |m: &crate::heartbeat::MetricSampleDto| label(&m.labels, "destination") == Some(dest_id.as_str());
-            // A refusal stays in its ring after it stops, so only a fresh one counts, as in [`refusing_destinations`].
+            // A refusal stays in the ring after the refusing stops, so only a fresh refusal counts, as in
+            // [`refusing_destinations`].
             let reporting = workers_showing(snapshot, &group, stale_after, |m| {
                 about(m) && refused_at(m).is_some_and(|at| now_ms - at <= stale_after)
             });
@@ -3533,8 +3535,8 @@ mod tests {
         }
     }
 
-    /// Like [`thread_health`], but tagged as the egress thread it needs to be to count toward `DESTINATION_HEALTHY`
-    /// ([`unreachable_destinations`] requires it).
+    /// Like [`thread_health`], but with the egress thread kind, which `DESTINATION_HEALTHY` counts and
+    /// [`unreachable_destinations`] requires.
     fn egress_thread_health(
         worker_id: &str,
         thread_id: &str,
