@@ -269,7 +269,7 @@
             "prs": [1350]
           },
           {
-            "text": "When another writer changes a Delta destination's table so that the files smeltr wrote no longer fit it, such as a column's default or the table's partitioning, the destination reads the table again and writes the same records to fit it. Before, it retried the same files until it stalled.",
+            "text": "When another writer changes a Delta destination's table so that the files smeltr wrote no longer fit it, such as a column's default or the table's partitioning, the destination reads the table again and writes the same records to fit it. As on a restart, the destination adds back any column of its records that the other writer dropped. If another table is now at its location, it writes to that table. Before, it retried the same files until it stalled.",
             "prs": [1367]
           }
         ]
