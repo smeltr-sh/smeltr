@@ -119,11 +119,7 @@ impl DestinationSpec for IcebergDestinationDto {
         check_file_limits(id, *in_flight, errors);
         let what = format!("destination {id:?}");
         let blank = |v: &str| v.trim().is_empty();
-        if token_url.as_deref().is_some_and(blank) {
-            errors
-                .at("tokenUrl")
-                .push(format!("{what} has an empty `token URL`; name one, or leave it out"));
-        }
+        check_not_blank(token_url.as_deref(), "tokenUrl", "token URL", &what, errors);
         if token.is_some() && client_id.is_some() {
             errors.at("token").push(format!(
                 "{what} names both a `token` and a `client id`. Name a `token`, or `client id` and `client secret`, not both"
@@ -175,11 +171,7 @@ impl DestinationSpec for IcebergDestinationDto {
             ("scope", "scope", scope),
             ("signingName", "signing service", signing_name),
         ] {
-            if value.as_deref().is_some_and(blank) {
-                errors
-                    .at(field)
-                    .push(format!("{what} has an empty `{label}`; name one, or leave it out"));
-            }
+            check_not_blank(value.as_deref(), field, label, &what, errors);
         }
         if blank(namespace) {
             errors.at("namespace").push(format!("{what} names no `namespace`"));
