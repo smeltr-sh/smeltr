@@ -583,10 +583,9 @@ impl DeltaCommitter {
             return Err(Refused::Unfit(why.clone()));
         }
         let evolved = evolved(&self.log, &mut self.snapshot, widened, &self.other_keys, &arrow, None)?;
-        if evolved.identities != self.identities {
-            return Err(Refused::Unfit(
-                "another writer changed the table's identity columns".to_string(),
-            ));
+        // Committing the columns reads any commit another writer made first, and the files open now must fit the table as that leaves it.
+        if let Err(why) = self.fit() {
+            return Err(Refused::Unfit(self.unfit.insert(why).clone()));
         }
         let generating = generated(&self.identities, &self.arrow, &self.snapshot.metadata.partition_columns)?;
         if evolved.generated != generating {
@@ -1349,6 +1348,8 @@ mod tests {
         Dropped,
         /// Its answer is an error, and it is written only when the test lands it.
         Late,
+        /// Another writer's commit, armed in `taken`, takes the version this writer's commit would have taken.
+        Taken,
     }
 
     /// An in-memory bucket whose creates fail as armed.
@@ -1357,6 +1358,7 @@ mod tests {
         pub(super) inner: InMemory,
         faults: Mutex<VecDeque<Fault>>,
         pub(super) late: Mutex<Option<(Path, PutPayload)>>,
+        taken: Mutex<Option<PutPayload>>,
         /// While set, a put that may overwrite, such as a checkpoint's, fails.
         pub(super) refuse_overwrites: std::sync::atomic::AtomicBool,
     }
@@ -1399,6 +1401,11 @@ mod tests {
                 Some(Fault::Late) => {
                     *self.late.lock() = Some((location.clone(), payload));
                     Err(lost_answer())
+                }
+                Some(Fault::Taken) => {
+                    let theirs = self.taken.lock().take().expect("another writer's commit");
+                    self.inner.put_opts(location, theirs, opts.clone()).await?;
+                    self.inner.put_opts(location, payload, opts).await
                 }
             }
         }
@@ -1493,6 +1500,13 @@ mod tests {
 
         pub(super) fn arm(&self, fault: Fault) {
             self.store.faults.lock().push_back(fault);
+        }
+
+        /// Arms another writer's commit of `actions` to take the version of this writer's next create.
+        fn take_next(&self, actions: &[Value]) {
+            let body = actions.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+            *self.store.taken.lock() = Some(body.into_bytes().into());
+            self.arm(Fault::Taken);
         }
 
         /// Writes the late create, where none is.
@@ -2345,6 +2359,38 @@ mod tests {
             matches!(&refused, Err(Refused::Unfit(why)) if why.contains("changed the default of a column")),
             "{refused:?}"
         );
+    }
+
+    #[test]
+    fn a_change_another_writer_commits_before_a_keys_column_is_checked_against_the_open_files() {
+        let route = DataType::Struct(vec![("host".into(), DataType::Str)], true);
+        let table = defaults_table(&route, &[], &[defaulted("n", "long", true, "1")]);
+        let mut committer = table.open_with(&route, &[], &OtherKeys::Each).unwrap();
+        let files = [file(&committer, &[], &[], None)];
+        let mut meta = action(&table.commit(0).unwrap(), "metaData").clone();
+        let schema = meta["schemaString"]
+            .as_str()
+            .unwrap()
+            .replace("\"CURRENT_DEFAULT\":\"1\"", "\"CURRENT_DEFAULT\":\"2\"");
+        meta["schemaString"] = json!(schema);
+        table.take_next(&[json!({"metaData": meta})]);
+        let widened = DataType::Struct(
+            vec![("host".into(), DataType::Str), ("k".into(), DataType::Variant)],
+            true,
+        );
+
+        let refused = committer.widen(&widened);
+
+        assert!(
+            matches!(&refused, Err(Refused::Unfit(why)) if why.contains("changed the default of a column")),
+            "{refused:?}"
+        );
+        assert!(
+            table.commit(2).is_some(),
+            "the key's column is committed after the other writer's change"
+        );
+        assert!(matches!(committer.commit(&files), Err(CommitError::Unfit(_))));
+        assert!(table.commit(3).is_none(), "the open files are not committed");
     }
 
     #[test]
