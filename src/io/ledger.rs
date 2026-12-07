@@ -116,6 +116,29 @@ impl Ledger {
         generation: Generation,
         grant: &mut MemoryGrant,
     ) -> Result<(), TooLarge> {
+        let grow = |grant: &mut MemoryGrant, more| grant.grow_blocking(more).map(|()| true);
+        self.keep_grown(entries, generation, grant, grow).map(|_| ())
+    }
+
+    /// Keeps `entries` as [`Ledger::keep`] does, but only if the bank has room for them now. Ok(false) keeps nothing.
+    pub(crate) fn try_keep<'e>(
+        &mut self,
+        entries: impl Iterator<Item = (&'e str, &'e str)> + Clone,
+        generation: Generation,
+        grant: &mut MemoryGrant,
+    ) -> Result<bool, TooLarge> {
+        self.keep_grown(entries, generation, grant, MemoryGrant::try_grow)
+    }
+
+    /// Keeps `entries` once `grow` grows `grant` by the bytes they add. Ok(false), and nothing kept, when `grow` could not
+    /// grow `grant`.
+    fn keep_grown<'e>(
+        &mut self,
+        entries: impl Iterator<Item = (&'e str, &'e str)> + Clone,
+        generation: Generation,
+        grant: &mut MemoryGrant,
+        grow: impl FnOnce(&mut MemoryGrant, usize) -> Result<bool, TooLarge>,
+    ) -> Result<bool, TooLarge> {
         // At most what they add: an entry replaced gives its bytes back once kept. The strings are copied exactly, so
         // their lengths are their capacities.
         let mut most = self.strings;
@@ -136,7 +159,9 @@ impl Ledger {
             false => Self::measure((2 * needed.max(self.slots + 1)).max(4), 0) + Self::measure(self.slots, 0),
         };
         let more = (tables + most).saturating_sub(self.held);
-        grant.grow_blocking(more)?;
+        if !grow(grant, more)? {
+            return Ok(false);
+        }
         self.held += more;
         self.entries.reserve(added);
         for (key, entry) in entries {
@@ -158,7 +183,7 @@ impl Ledger {
             }
         }
         self.settle(grant);
-        Ok(())
+        Ok(true)
     }
 
     /// Removes `key`'s entry, if it has one, and gives its bytes back from `grant`, its owner's grant.
