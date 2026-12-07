@@ -68,15 +68,9 @@
 <script lang="ts">
   import { Busy } from './busy.svelte';
   import Button, { BUSY, INCOMPLETE, UNCHANGED } from './Button.svelte';
-  import { reported } from './errors.svelte';
+  import { Baseline } from './baseline.svelte';
   import InlineError from './InlineError.svelte';
-  import {
-    getAgentSettings,
-    putAgentSettings,
-    refused,
-    type AgentSettingsDto,
-    type AgentSettingsResult,
-  } from './api';
+  import { getAgentSettings, putAgentSettings, refused, type AgentSettingsDto } from './api';
   import { recheck } from './session';
   import Help from './Help.svelte';
   import Panel from './Panel.svelte';
@@ -85,8 +79,8 @@
   import LeaderSecretField from './LeaderSecretField.svelte';
   import Toggle from './Toggle.svelte';
 
-  let settings = $state<AgentSettingsDto | null>(null);
-  let loadFailed = $state(false);
+  const form = new Baseline<AgentSettingsDto>(show, () => JSON.stringify(sent()));
+  const settings = $derived(form.value);
   const busy = new Busy();
 
   let enabled = $state(false);
@@ -98,8 +92,7 @@
   let keepDays = $state(90);
   let contextTokens = $state(200000);
 
-  function adopt(next: AgentSettingsDto) {
-    settings = next;
+  function show(next: AgentSettingsDto) {
     enabled = next.enabled;
     provider = next.provider;
     const defaults = PROVIDERS.find((p) => p.value === next.provider)!;
@@ -112,15 +105,7 @@
   }
 
   $effect(() => {
-    getAgentSettings()
-      .then((result) => {
-        if (result.settings) adopt(result.settings);
-        else loadFailed = true;
-      })
-      .catch((e) => {
-        loadFailed = true;
-        reported(e);
-      });
+    void form.load(async () => (await getAgentSettings()).settings);
   });
 
   /** A new provider starts from its own endpoint and model, unless the administrator already typed their own. */
@@ -133,48 +118,33 @@
   const missing = $derived(
     enabled ? missingForAgents({ endpoint, model, keyHeld: apiKey !== '' || keyKept }) : [],
   );
-  const dirty = $derived(
-    settings !== null &&
-      (enabled !== settings.enabled ||
-        provider !== settings.provider ||
-        endpoint.trim() !== settings.endpoint ||
-        model.trim() !== settings.model ||
-        apiKey !== '' ||
-        keepDays !== settings.keepDays ||
-        contextTokens !== settings.contextTokens),
-  );
-  const savable = $derived(dirty && !busy.on && missing.length === 0);
+  const savable = $derived(form.isDirty && !busy.on && missing.length === 0);
 
-  function answer(result: AgentSettingsResult) {
-    if (!result.ok || !result.settings) return;
-    adopt(result.settings);
-    // Whether the agent's screens are offered rides on the session.
-    void recheck();
-  }
+  /** The form as a save sends it: an empty key keeps the stored one. */
+  const sent = () => ({
+    enabled,
+    provider,
+    endpoint: endpoint.trim(),
+    model: model.trim(),
+    apiKey: apiKey === '' ? undefined : apiKey,
+    keepDays,
+    contextTokens,
+  });
 
   async function save(event: SubmitEvent) {
     event.preventDefault();
     if (!savable) return;
     await busy.run(async () => {
-      const result = await putAgentSettings({
-        enabled,
-        provider,
-        endpoint: endpoint.trim(),
-        model: model.trim(),
-        apiKey: apiKey === '' ? undefined : apiKey,
-        keepDays,
-        contextTokens,
-      });
-      if (!refused(result)) answer(result);
+      const result = await putAgentSettings(sent());
+      if (refused(result) || !result.ok || !result.settings) return;
+      form.adopt(result.settings);
+      // Whether the agent's screens are offered rides on the session.
+      void recheck();
     });
-  }
-
-  function discard() {
-    if (settings) adopt(settings);
   }
 </script>
 
-{#if loadFailed}
+{#if form.loadFailed}
   <!-- The error bar says why. -->
 {:else if settings === null}
   <p>Reading what this leader is set to…</p>
@@ -260,18 +230,21 @@
 
     {#if missing.length > 0}
       <InlineError>Turning AI agents on needs: {missing.join(', ')}.</InlineError>
-    {:else if enabled && dirty}
+    {:else if enabled && form.isDirty}
       <p class="note">Saving asks the endpoint for a short answer, to check the key works.</p>
     {/if}
 
     <div class="buttons">
-      <Button type="button" onclick={discard} disabled={busy.on ? BUSY : !dirty ? UNCHANGED : ''}
-        >Discard</Button
+      <Button
+        type="button"
+        onclick={() => form.discard()}
+        disabled={busy.on ? BUSY : !form.isDirty ? UNCHANGED : ''}>Discard</Button
       >
       <Button
         class="primary"
         type="submit"
-        disabled={busy.on ? BUSY : !dirty ? UNCHANGED : !savable ? INCOMPLETE : ''}>Save</Button
+        disabled={busy.on ? BUSY : !form.isDirty ? UNCHANGED : !savable ? INCOMPLETE : ''}
+        >Save</Button
       >
     </div>
   </Panel>

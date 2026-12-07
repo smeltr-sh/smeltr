@@ -1615,11 +1615,9 @@ fn sanitize_filename(name: &str) -> String {
 #[derive(serde::Deserialize)]
 pub struct LookupFileQuery {
     #[serde(flatten)]
-    branch: BranchQuery,
+    read: ConfigQuery,
     path: String,
     ip: Option<String>,
-    /// A commit to read at instead of the branch's tip, as `ConfigQuery`'s.
-    at: Option<String>,
 }
 
 /// A CSV lookup file's text, for the editor to page, search and change, and the commit it was read at. The text is
@@ -1663,11 +1661,7 @@ fn lookup_text_in(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Result<(m
 /// A lookup file at the branch's current commit or at `at`, and that commit. Only a path in `lookups/` is read.
 fn read_lookup_file_in(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Result<(LookupFile, String), Refusal> {
     let path = &config_file::LookupPath::try_from(q.path.clone()).map_err(Refusal::invalid)?;
-    let branch = q.branch.name();
-    let reading = match &q.at {
-        Some(at) => Reading::open_commit_in(data_dir, branch, area, at)?,
-        None => Reading::open_in(data_dir, branch, area)?,
-    };
+    let reading = q.read.open_in(data_dir, area)?;
     let file = reading
         .at()
         .lookup(path)
@@ -4289,13 +4283,32 @@ mod tests {
         let (path, ip) = (path.to_string(), ip.map(str::to_string));
         LookupFileQuery {
             // Where `a_repo_holding` seeds its files.
-            branch: BranchQuery {
-                branch: Some("work".to_string()),
+            read: ConfigQuery {
+                branch: BranchQuery {
+                    branch: Some("work".to_string()),
+                },
+                at: None,
             },
             path,
             ip,
-            at: None,
         }
+    }
+
+    /// A lookup file's query and its columns' query read `branch` and `at` as any config read does, and `path`; the
+    /// file query also reads `ip`.
+    #[test]
+    fn a_lookup_files_address_names_its_branch_and_commit() {
+        let uri: axum::http::Uri = "/x?branch=work&at=c0ffee&path=lookups%2Fa.csv&ip=10.0.0.1"
+            .parse()
+            .unwrap();
+        let axum::extract::Query(q) = axum::extract::Query::<LookupFileQuery>::try_from_uri(&uri).unwrap();
+        assert_eq!(q.read.branch.name(), "work");
+        assert_eq!(q.read.at.as_deref(), Some("c0ffee"));
+        assert_eq!((q.path.as_str(), q.ip.as_deref()), ("lookups/a.csv", Some("10.0.0.1")));
+        let uri: axum::http::Uri = "/x?at=c0ffee&path=lookups%2Fa.csv&type=csv".parse().unwrap();
+        let axum::extract::Query(q) = axum::extract::Query::<LookupColumnsQuery>::try_from_uri(&uri).unwrap();
+        assert_eq!(q.file.read.at.as_deref(), Some("c0ffee"));
+        assert_eq!(q.file.read.branch.name(), git::MAIN_BRANCH);
     }
 
     /// A review compares a file a change replaced with the one it replaced it with, so the old one is read at the
@@ -4310,9 +4323,10 @@ mod tests {
             content: None,
         };
         writing.commit(vec![removed], "remove", &Actor::system()).unwrap();
-        let work = |at: Option<&str>| LookupFileQuery {
-            at: at.map(str::to_string),
-            ..query("lookups/a.csv", None)
+        let work = |at: Option<&str>| {
+            let mut q = query("lookups/a.csv", None);
+            q.read.at = at.map(str::to_string);
+            q
         };
         lookup_text_in(&data, config_file::SHARED_DIR, &work(None)).expect_err("gone at the tip");
         assert_eq!(
