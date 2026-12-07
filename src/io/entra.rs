@@ -135,7 +135,7 @@ impl HoldsToken for Entra {
         }
     }
 
-    /// Drops the whole sign-in, which the next [`HoldsToken::bearer`] makes again with no token.
+    /// Drops the whole sign-in; the next [`HoldsToken::bearer`] makes a new one, with no token.
     fn forget(&mut self) {
         self.held = None;
     }
