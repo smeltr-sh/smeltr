@@ -1756,9 +1756,9 @@ impl Run {
         self.history.keys().next_back().copied().unwrap_or(-1)
     }
 
-    /// Opens the writer, as a destination start does, or reads the table again for `from`, as the file writer does
-    /// after a commit is refused as unfit; a fault armed now and then. Gives whether it opened; a refusal must leave
-    /// the log as it was.
+    /// Opens the writer, as a destination start does, or reads the table again for the writer `from`, as the file
+    /// writer does after a commit is refused as unfit. It arms a fault now and then, and returns whether it opened; a
+    /// refusal must leave the log as it was.
     fn open(&mut self, from: Option<DeltaCommitter>) -> Result<bool, String> {
         if self.rng.chance(3) {
             self.arm();
@@ -1871,8 +1871,8 @@ impl Run {
                     self.acked.insert(key(file));
                 }
             }
-            // As the file writer does: the files are dropped, the table is read again, and the batches are written
-            // again.
+            // As the file writer does, but the fuzzer has no files to delete: the table is read again, and the batches
+            // are written again.
             Err(CommitError::Unfit(_)) => {
                 let committer = self.committer.take();
                 if self.open(committer)? {
