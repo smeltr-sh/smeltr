@@ -203,8 +203,9 @@ pub enum CommitError {
     /// The commit may have landed: its answer was lost. Retried as `Transient`; the committer looks for it in the table
     /// before committing again. A destination that gives up after one keeps its files, which the table may name.
     Unknown(String),
-    /// Another writer changed the table so these files do not fit it. Never retried: the file writer deletes the files,
-    /// sends the rows again, and writes them in the layout [`FileConfig::reopen`] returns.
+    /// Another writer changed the table so these files do not fit it. Never retried: the file writer sends the rows
+    /// again, in the layout [`FileConfig::reopen`] returns, and deletes the files, unless an earlier try of the commit
+    /// was `Unknown`, when the table may name them.
     Unfit(String),
 }
 
