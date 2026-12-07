@@ -90,7 +90,7 @@ use crate::heartbeat::{
     CaptureInvitation, HeartbeatRequest, HeartbeatResponse, Hold, SecretDelivery, SenderFields, ThreadHeartbeat,
 };
 use envelope::{Envelope, Refusal};
-use registry::{FactKey, Registry, ThreadHealth, WorkerFacts};
+use registry::{Registry, ThreadHealth, WorkerFacts};
 use secrets::{SecretOut, SecretVersionOut, VerifyLimiter, is_certificate, store_value};
 use store::{Issued, Kept, Store, StoreError};
 
@@ -107,7 +107,7 @@ pub struct AppState {
     /// What bounds the rate a secret may be asked about.
     pub verify_limiter: Arc<VerifyLimiter>,
     /// The TLS each deployed group's connectors speak, by the commit it was read at.
-    pub expiries: Arc<Expiries>,
+    pub expiries: Arc<warnings::Expiries>,
     /// Each source's last window against its normal, recomputed once per five-minute bucket (`throughput`).
     pub throughput: Arc<throughput::Readings>,
     /// What is wrong with the deployed commit: groups that do not load there, and tests that fail there.
@@ -160,13 +160,6 @@ pub fn at_newest(quoted: &Quoted, newest: &std::collections::HashMap<String, i64
     quoted.secrets.iter().cloned().chain(certificates).collect()
 }
 
-/// The TLS each deployed group's connectors speak, remembered per `(group, commit)`. Answering means loading a
-/// bundle and parsing PEM, and the answer changes only when the bundle does -- the same reckoning
-/// [`Entitlements`] makes, about the same commit. Keyed by commit rather than overwritten in place: a group
-/// mid-rollout has workers on two commits at once, and each needs its own answer.
-#[derive(Default)]
-pub struct Expiries(crate::sync::Mutex<std::collections::HashMap<(String, String), Vec<DeployedTls>>>);
-
 /// What each of `groups` is deployed at, as [`git::ContentId::key`] names it. Empty with nothing deployed.
 ///
 /// Blocking; the caller is inside `spawn_blocking`.
@@ -183,17 +176,6 @@ fn deployed_configs(
         .filter_map(|group| Some((group.clone(), git::content_id(&repo, &commit, group).ok()?.key())))
         .collect()
 }
-
-/// One deployed connector's TLS as its bundle says it: the list entry it presents, by name, and the authorities it
-/// trusts, described. The chain the entry holds is read when it is asked for, since it changes without the bundle.
-#[derive(Clone, Debug)]
-struct DeployedTls {
-    subject_kind: warnings::SubjectKind,
-    subject_id: String,
-    certificate: Option<String>,
-    trusted: Vec<tls::Described>,
-}
-
 /// Every `(group, version)` a deployed bundle quotes, by secret name: the deployed commit's, and the one each of `running`'s
 /// `(group, commit)` runs.
 ///
@@ -1102,299 +1084,6 @@ async fn system_info(State(state): State<AppState>) -> Envelope<SystemInfo> {
 
 // -- warnings ---------------------------------------------------------------
 
-/// The fixed catalog (design doc, Control plane) without its info entries: what every view that judges health reads,
-/// so none of them can count a fact that asks nothing as trouble. [`catalog`] is the whole of it.
-pub async fn warnings_snapshot(state: &AppState) -> Result<Vec<warnings::Warning>, StoreError> {
-    let mut out = catalog(state).await?;
-    out.retain(|w| w.severity != warnings::Severity::Info);
-    Ok(out)
-}
-
-/// What `GET /api/warnings?info=true`, `GET /api/metrics` and the alert channels are given: the fixed catalog (design
-/// doc, Control plane), info entries and all, derived fresh from the registry and the worker roster on every call --
-/// there is no warning table, so this is the only place the answer lives.
-async fn catalog(state: &AppState) -> Result<Vec<warnings::Warning>, StoreError> {
-    let now_ms = now_millis();
-    let heartbeat_interval = crate::startup_config::leader_heartbeat_interval();
-    let snapshot = state.registry.snapshot();
-    let data_dir = state.data_dir.clone();
-    let checks = state.deploy_checks.clone();
-    let (deployed, held, findings, shared_pipelines) = tokio::task::spawn_blocking(move || {
-        let hold = git::hold(&git::repo_path(&data_dir)).ok().flatten();
-        (
-            deployed_groups(&data_dir),
-            hold,
-            checks.findings(&data_dir),
-            deployed_shared_pipelines(&data_dir),
-        )
-    })
-    .await
-    .unwrap_or_default();
-    let mut active_facts = warnings::currently_active_facts(&snapshot, now_ms, heartbeat_interval, &deployed);
-    active_facts.extend(warnings::deploy_facts(&findings, &state.registry));
-    let readings = throughput::readings(state, now_ms, heartbeat_interval, true).await;
-    active_facts.extend(warnings::outside_normal_facts(&readings, &snapshot, heartbeat_interval));
-    let (key, kept, channels, marks) = run_store(state.store.clone(), |s| {
-        Ok((
-            s.key_standing()?,
-            s.kept_certificates()?,
-            alerts::channels(s),
-            marks::Marks::read(s),
-        ))
-    })
-    .await?;
-    // Only to name a channel's secret: unreadable channels are the alerts loop's to report, not every warning's.
-    let channels = channels.unwrap_or_default();
-    active_facts.extend(warnings::encryption_key_facts(&key, &channels));
-    // Read, not yet observed: what else is active is known only once the whole catalog is.
-    let starts = state.registry.starts_of(&active_facts, now_ms);
-    if let Some(series) = state.registry.series()
-        && let Err(e) = series.keep_reasons(&warnings::below_reasons(&readings, &snapshot, heartbeat_interval))
-    {
-        tracing::warn!(
-            name: "reasons_not_kept", target: "status",
-            error = %e,
-            "could not keep why a warning began, so it shows no reason"
-        );
-    }
-    let key_warnings = warnings::encryption_key_warnings(&key, &channels, &kept, &starts);
-    let mut normal_warnings =
-        warnings::outside_normal_warnings(&readings, &snapshot, &starts, &marks, heartbeat_interval);
-    if let Some(series) = state.registry.series() {
-        // A crossing the clock has not stamped yet reads as this look's now. A look beside this one reads it as its
-        // own, so it is told from the next look on, once stamped, and is named by one time.
-        let stamped: std::collections::HashMap<FactKey, i64> = starts
-            .iter()
-            .filter(|(_, at)| **at != now_ms)
-            .map(|(k, at)| (k.clone(), *at))
-            .collect();
-        normal_warnings.extend(warnings::senders_below_warnings(
-            &readings,
-            &snapshot,
-            &stamped,
-            &marks,
-            heartbeat_interval,
-            |group, source, since| warnings::senders_back(series, group, source, since),
-        ));
-    }
-    let credentials = run_store(state.store.clone(), |s| s.list_worker_credentials()).await?;
-    let (signing, rotating) = serving_authority(&state.data_dir);
-    let serving = serving_certificate(&state.data_dir);
-    let presenting = enrollment_codes::Presenting::read(&tls::dir_of(&state.data_dir));
-    // Read only while a rotation is open, which is the only time an enrollment code can be about to be stranded by one.
-    // The steady state is every poll, and it does not pay for a table nothing would say anything about. Asked of the
-    // same value the standing is read from, so the two cannot disagree about what an empty list means.
-    let codes = if presenting.rotating() {
-        run_store(state.store.clone(), move |s| s.list_usable_enrollment_codes(now_ms)).await?
-    } else {
-        Vec::new()
-    };
-    // Off the async runtime: reading the tree and parsing PEM is blocking work, and it is what the cache is for
-    // that it is done once per commit rather than once per poll.
-    let data_dir = state.data_dir.clone();
-    let expiries = state.expiries.clone();
-    let store = state.store.clone();
-    let running = warnings::running_deployments(&snapshot, &credentials, heartbeat_interval);
-    let certificates = tokio::task::spawn_blocking(move || {
-        let chain = |name: &str| newest_chain(&store, name).ok().flatten().map(|(_, chain)| chain);
-        deployed_certificates(&data_dir, &expiries, running, &chain)
-    })
-    .await
-    .unwrap_or_default();
-    // Off the async runtime: `worker_logged_warnings` reads the logs table the same way `GET /api/logs` does, and
-    // that handler already makes this same trip through `spawn_blocking` rather than block the runtime on it.
-    let registry = state.registry.clone();
-    let remote_failure = state.remote.state().failure;
-    let newer_release = state.updates.newer();
-    let deploy_warnings = warnings::deploy_checked(&findings, &starts);
-    let data_dir = state.data_dir.clone();
-    let mut out = tokio::task::spawn_blocking(move || {
-        warnings::derive(
-            &snapshot,
-            &credentials,
-            &starts,
-            now_ms,
-            heartbeat_interval,
-            registry.series(),
-            &deployed_configs(&data_dir, &deployed),
-        )
-    })
-    .await
-    .unwrap_or_default();
-    out.extend(warnings::authority_aging(signing.as_ref(), &rotating, now_ms));
-    out.extend(warnings::enrollment_code_names_outgoing_authority(&codes, &presenting));
-    out.extend(warnings::certificate_expiring(&certificates, now_ms));
-    out.extend(held.as_ref().map(warnings::deploy_held));
-    out.extend(remote_failure.as_ref().map(warnings::remote_not_followed));
-    out.extend(
-        state
-            .alerts
-            .failing()
-            .values()
-            .map(|f| warnings::alert_channel_failing(&f.channel, f)),
-    );
-    out.extend(
-        newer_release
-            .as_ref()
-            .zip(crate::version::RELEASE)
-            .map(|(n, own)| warnings::newer_release(n, own)),
-    );
-    out.extend(deploy_warnings);
-    out.extend(normal_warnings);
-    out.extend(key_warnings);
-    out.extend(issued_certificates_not_renewed(state, now_ms).await?);
-    out.extend(
-        serving
-            .map(|s| warnings::leader_certificate(&s, now_ms))
-            .unwrap_or_default(),
-    );
-    for w in out
-        .iter_mut()
-        .filter(|w| w.subject_kind == warnings::SubjectKind::Pipeline)
-    {
-        w.area = match shared_pipelines.contains(&w.subject_id) {
-            true => Some(crate::config_file::SHARED_DIR.to_string()),
-            false => w.group.clone(),
-        };
-    }
-    // Every warnings read derives them, so the counts are made only when they will be said.
-    if crate::log_enabled!(name: "derived", target: "status", tracing::Level::TRACE) {
-        let mut by_condition = std::collections::BTreeMap::new();
-        for w in &out {
-            *by_condition.entry(w.condition.name()).or_insert(0usize) += 1;
-        }
-        tracing::trace!(
-            name: "derived", target: "status",
-            warnings = out.len(),
-            by_condition = ?by_condition,
-            "the current issues were worked out"
-        );
-    }
-    let issues = warnings::issue_facts(&out, &active_facts);
-    active_facts.extend(issues);
-    state.registry.observe_facts(&active_facts, now_ms);
-    Ok(out)
-}
-
-/// The root this leader signs the certificate it serves under, and whether it is already rotating away from it.
-///
-/// Of however many `ca.pem` holds: the others are there so a worker keeps verifying across a change, and their
-/// dates are nobody's to act on. Both `None` and false where this leader serves plain HTTP, which has no authority
-/// to run out.
-fn serving_authority(data_dir: &std::path::Path) -> (Option<tls::Described>, warnings::Rotating) {
-    // A leader behind a proxy has no authority of its own, whatever files an earlier configuration left behind:
-    // warning about one nothing presents is a warning nobody can act on.
-    if !crate::startup_config::leader_tls_enabled() {
-        return (None, warnings::Rotating::None);
-    }
-    let dir = tls::dir_of(data_dir);
-    // Which of the three, not merely whether a file is there. A rotation that cannot reach a cutover is when the
-    // operator most needs telling that the authority is running out -- and telling them to start another would
-    // send them to a page that refuses while this one is open.
-    let rotating = match tls::rotation(&dir) {
-        Ok(None) => warnings::Rotating::None,
-        Ok(Some(_)) => match tls::cut_over_is_possible(&dir) {
-            Ok(()) => warnings::Rotating::UnderWay,
-            Err(why) => warnings::Rotating::Stuck(why.message().to_string()),
-        },
-        Err(why) => warnings::Rotating::Unreadable(why),
-    };
-    let signing = tls::current(&dir)
-        .ok()
-        // An operator's certificate is issued by an authority this leader does not hold, and rotating it is
-        // theirs to do wherever they issue it. Telling them to use a page that refuses is worse than silence.
-        .filter(|materials| !materials.supplied)
-        .and_then(|materials| tls::signing_root(&materials.ca_pem, &materials.served).ok());
-    (signing, rotating)
-}
-
-/// The certificate this leader serves, for its warnings. `None` where it serves plain HTTP, which has no certificate
-/// to run out, or where what it serves cannot be read, which the Leader certificate tab says.
-fn serving_certificate(data_dir: &std::path::Path) -> Option<warnings::Serving> {
-    if !crate::startup_config::leader_tls_enabled() {
-        return None;
-    }
-    let dir = tls::dir_of(data_dir);
-    let served = tls::current(&dir).ok()?.served;
-    Some(warnings::Serving {
-        certificate: tls::describe(&served, "the certificate this leader serves").ok()?,
-        source: acme::source(&dir).ok()?,
-        entry: tls::served(&dir).ok().flatten().map(|entry| entry.name),
-        acme: acme::state(&dir).unwrap_or_default(),
-    })
-}
-
-/// Every certificate the fleet's connectors present or trust, with its validity window, from what each `running`
-/// `(group, commit)` says and the chain each presented entry holds now, through `chain`. A commit's answer is
-/// remembered and dropped once nothing runs it. A group whose bundle does not load contributes none -- something
-/// else already says so, and a warning about a certificate inside a bundle nothing can read would be the second
-/// answer to a question already asked.
-fn deployed_certificates(
-    data_dir: &std::path::Path,
-    cache: &Expiries,
-    running: std::collections::HashSet<(String, String)>,
-    chain: &dyn Fn(&str) -> Option<String>,
-) -> Vec<warnings::DeployedCertificate> {
-    let repo = git::repo_path(data_dir);
-    if !git::repo_ready(&repo) {
-        return Vec::new();
-    }
-
-    // Rebuilt rather than pruned in place: a commit no worker is running any more must not linger and grow this
-    // cache forever, and the fleet moves on from one every time it redeploys.
-    let mut cached = cache.0.lock();
-    let mut fresh = std::collections::HashMap::with_capacity(running.len());
-    let mut out = Vec::new();
-    for (group, commit) in running {
-        let key = (group.clone(), commit.clone());
-        let found = cached.remove(&key).unwrap_or_else(|| {
-            tree::load_group_at(&repo, &commit, &group)
-                .map(|system| tls_of(&system.topology))
-                .unwrap_or_default()
-        });
-        for deployed in &found {
-            let carried = |half, described: &tls::Described| warnings::DeployedCertificate {
-                group: group.clone(),
-                commit: commit.clone(),
-                subject_kind: deployed.subject_kind,
-                subject_id: deployed.subject_id.clone(),
-                half,
-                not_before_millis: described.not_before_millis,
-                not_after_millis: described.not_after_millis,
-            };
-            out.extend(deployed.trusted.iter().map(|c| carried(warnings::Half::Trusted, c)));
-            let presented = (deployed.certificate.as_deref().and_then(chain))
-                .and_then(|pem| tls::describe_each(pem.as_bytes(), "it").ok())
-                .unwrap_or_default();
-            out.extend(presented.iter().map(|c| carried(warnings::Half::Presented, c)));
-        }
-        fresh.insert(key, found);
-    }
-    *cached = fresh;
-    out
-}
-
-/// What a group's connectors say about their TLS: the list entry each presents and the authorities each trusts.
-/// PEM the connector would refuse is passed over: a bundle holding one never validated, and the save that refused
-/// it is where that is said.
-fn tls_of(topology: &crate::topology::TopologyConfig) -> Vec<DeployedTls> {
-    let sources = (topology.sources.iter())
-        .filter_map(|s| Some((warnings::SubjectKind::Source, s.name.as_str(), s.tls.as_ref()?)));
-    let destinations = (topology.destinations.iter())
-        .filter_map(|d| Some((warnings::SubjectKind::Destination, d.name.as_str(), d.tls.as_ref()?)));
-    sources
-        .chain(destinations)
-        .map(|(subject_kind, id, tls)| DeployedTls {
-            subject_kind,
-            subject_id: id.to_string(),
-            certificate: tls.certificate.clone(),
-            trusted: (tls.authorities.as_deref())
-                .and_then(|pem| tls::describe_each(pem.as_bytes(), "it").ok())
-                .unwrap_or_default(),
-        })
-        .collect()
-}
-
 fn deployed_groups(data_dir: &std::path::Path) -> std::collections::HashSet<String> {
     groups_in(data_dir, deployed_pointer(data_dir).as_deref())
 }
@@ -1448,8 +1137,8 @@ async fn list_warnings(
     Query(query): Query<WarningsQuery>,
 ) -> Result<Envelope<WarningList>, Refusal> {
     let all = match query.info {
-        true => catalog(&state).await,
-        false => warnings_snapshot(&state).await,
+        true => warnings::catalog(&state).await,
+        false => warnings::warnings_snapshot(&state).await,
     };
     let all = all.map_err(|e| Refusal::internal(e.to_string()))?;
     Ok(Envelope::ok(WarningList {
@@ -1460,7 +1149,7 @@ async fn list_warnings(
 /// `GET /api/metrics`: the warnings `access` may see, as Prometheus scrapes them (`warnings::as_metrics`), so an
 /// alert manager pages on what the Issues page shows. A scraper comes in as a key account, with its key.
 async fn warning_metrics(State(state): State<AppState>, Extension(access): Extension<access::Access>) -> Response {
-    match catalog(&state).await {
+    match warnings::catalog(&state).await {
         Ok(all) => {
             let visible: Vec<_> = all.into_iter().filter(|w| w.visible_to(&access)).collect();
             let text = warnings::as_metrics(&visible);
@@ -2595,99 +2284,10 @@ mod compressed_tests {
     }
 }
 
-/// Where a store would write its secrets encryption key. No fixture below stores a secret, so nothing is written --
-/// but two must not name one file between them if one ever does.
 #[cfg(test)]
-mod deployed_certificate_tests {
+mod deployed_bundle_tests {
     use super::*;
-    use crate::config_file::test_fixtures::example_json;
-
-    /// A self-signed certificate good for `days`, in PEM.
-    fn certificate(days: i64) -> String {
-        let key = rcgen::KeyPair::generate().unwrap();
-        let mut params = rcgen::CertificateParams::new(vec!["smeltr-test".to_string()]).unwrap();
-        params.not_before = time::OffsetDateTime::now_utc() - std::time::Duration::from_secs(60);
-        params.not_after = time::OffsetDateTime::now_utc() + std::time::Duration::from_secs(days as u64 * 24 * 60 * 60);
-        params.self_signed(&key).unwrap().pem()
-    }
-
-    /// A bundle whose Kafka source trusts `authorities`.
-    fn deployed(authorities: &str) -> crate::topology::TopologyConfig {
-        let json = example_json().replacen(
-            r#""groupId": "smeltr""#,
-            &format!(
-                r#""groupId": "smeltr", "properties": {{"security.protocol": "SSL"}}, "trustedAuthorities": {}"#,
-                serde_json::to_string(authorities).unwrap()
-            ),
-            1,
-        );
-        crate::config_file::load_str(&json)
-            .expect("a bundle trusting an authority")
-            .topology
-    }
-
-    /// The window comes off the certificate itself, so a warning about it is about a date rather than about when
-    /// anybody looked.
-    #[test]
-    fn a_deployed_connectors_authorities_are_read_off_the_bundle() {
-        let found = tls_of(&deployed(&certificate(90)));
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].subject_kind, warnings::SubjectKind::Source);
-        assert_eq!(found[0].subject_id, "kafka-main");
-        assert_eq!(found[0].certificate, None);
-        assert_eq!(found[0].trusted.len(), 1);
-        let life = found[0].trusted[0].not_after_millis - found[0].trusted[0].not_before_millis;
-        assert!(
-            (89..=91).contains(&(life / (24 * 60 * 60 * 1000))),
-            "read a life of {life}ms off a 90-day certificate"
-        );
-    }
-
-    /// A trust store holds more than one root, and each is its own answer about when trust runs out.
-    #[test]
-    fn every_authority_in_a_store_is_read_out_of_it() {
-        let store = format!("{}{}", certificate(30), certificate(3650));
-        let found = tls_of(&deployed(&store));
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].trusted.len(), 2);
-    }
-
-    fn temp_dir(label: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("smeltr-leader-deployed-certs-{label}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        dir
-    }
-
-    /// A group's own commit on `main`, with a Kafka source presenting the certificate `acme` and trusting
-    /// `authorities`.
-    fn commit_group(repo: &std::path::Path, parent: &str, group: &str, authorities: &str, message: &str) -> String {
-        let source = format!(
-            r#"[{{"id":"s","type":"kafka","brokers":"b:9092","topics":["t"],"groupId":"g","properties":{{"security.protocol":"SSL"}},"certificate":"acme","trustedAuthorities":{}}}]"#,
-            serde_json::to_string(authorities).unwrap()
-        );
-        let edits = [
-            (format!("groups/{group}/system.json"), br#"{"version":1}"#.to_vec()),
-            (format!("groups/{group}/sources.json"), source.into_bytes()),
-        ]
-        .map(|(path, content)| git::FileEdit {
-            path,
-            content: Some(content),
-        });
-        match git::commit_edits(
-            repo,
-            git::MAIN_BRANCH,
-            parent,
-            Some(parent),
-            &edits,
-            message,
-            &store::Actor::system(),
-        )
-        .unwrap()
-        {
-            git::Committed::At(commit) => commit,
-            _ => panic!("{message} did not land"),
-        }
-    }
+    use warnings::deployed_certificate_tests::{certificate, commit_group, temp_dir};
 
     /// A key's condition comes from its source's kind where the group's deployed bundle declares that source, and is
     /// left out where the group or the source is not deployed.
@@ -2721,125 +2321,6 @@ mod deployed_certificate_tests {
         stream_conditions(&data, &mut streams);
         let conditions: Vec<_> = streams.iter().map(|s| s.keys[0].condition.as_deref()).collect();
         assert_eq!(conditions, [Some(r#"__source.topic == "orders""#), None, None]);
-    }
-
-    /// The commit changed underneath a worker that has not caught up: `deployed_certificates` must keep answering
-    /// about what that worker actually runs, not about `main`.
-    #[test]
-    fn a_certificate_is_read_off_the_commit_a_worker_reports_not_off_main() {
-        let data = temp_dir("stale-worker");
-        let repo = git::repo_path(&data);
-        git::init_bare_repo(&repo).unwrap();
-        git::ensure_main_commit(&repo).unwrap();
-        let root = git::main_head(&repo).unwrap();
-
-        let old = commit_group(&repo, &root, "g", &certificate(3), "issue a short-lived certificate");
-        // `main` moves on to a replacement, but the worker in this test has not redeployed onto it yet.
-        commit_group(
-            &repo,
-            &old,
-            "g",
-            &certificate(3650),
-            "rotate onto a long-lived certificate",
-        );
-        assert_ne!(
-            git::main_head(&repo).unwrap(),
-            old,
-            "the fixture must have actually moved main"
-        );
-
-        let running = std::collections::HashSet::from([("g".to_string(), old.clone())]);
-        let found = deployed_certificates(&data, &Expiries::default(), running, &|_| None);
-
-        assert_eq!(found.len(), 1, "{found:?}");
-        let life = found[0].not_after_millis - found[0].not_before_millis;
-        assert!(
-            life < 4 * 24 * 60 * 60 * 1000,
-            "read the long-lived replacement off main instead of the commit the worker reports: {life}ms"
-        );
-    }
-
-    /// A group split across a rollout has workers on two commits, and a certificate on either is real: replacing
-    /// one on `main` must not silently drop the warning for a worker still running the one it replaced.
-    #[test]
-    fn a_group_split_across_two_commits_reads_both() {
-        let data = temp_dir("split-rollout");
-        let repo = git::repo_path(&data);
-        git::init_bare_repo(&repo).unwrap();
-        git::ensure_main_commit(&repo).unwrap();
-        let root = git::main_head(&repo).unwrap();
-
-        let old = commit_group(&repo, &root, "g", &certificate(3), "issue a short-lived certificate");
-        let new = commit_group(
-            &repo,
-            &old,
-            "g",
-            &certificate(3650),
-            "rotate onto a long-lived certificate",
-        );
-
-        let running = std::collections::HashSet::from([("g".to_string(), old), ("g".to_string(), new)]);
-        let found = deployed_certificates(&data, &Expiries::default(), running, &|_| None);
-
-        assert_eq!(
-            found.len(),
-            2,
-            "a worker on each commit contributes its own certificate: {found:?}"
-        );
-    }
-
-    /// The certificate a connector presents is read from the list at its newest version, on every poll: it changes
-    /// without the bundle.
-    #[test]
-    fn a_presented_certificate_is_read_from_the_list_as_it_is_now() {
-        let data = temp_dir("presented-from-list");
-        let repo = git::repo_path(&data);
-        git::init_bare_repo(&repo).unwrap();
-        git::ensure_main_commit(&repo).unwrap();
-        let root = git::main_head(&repo).unwrap();
-        let commit = commit_group(&repo, &root, "g", &certificate(3650), "name a certificate");
-        let running = std::collections::HashSet::from([("g".to_string(), commit)]);
-        let cache = Expiries::default();
-
-        let listed = certificate(30);
-        let chain = |name: &str| (name == "acme").then(|| listed.clone());
-        let found = deployed_certificates(&data, &cache, running.clone(), &chain);
-        let presented: Vec<_> = found.iter().filter(|c| c.half == warnings::Half::Presented).collect();
-        assert_eq!(presented.len(), 1, "{found:?}");
-        assert_eq!(presented[0].subject_id, "s");
-        let life = presented[0].not_after_millis - presented[0].not_before_millis;
-        assert!(life < 31 * 24 * 60 * 60 * 1000, "{life}ms");
-
-        let renewed = certificate(365);
-        let chain = |name: &str| (name == "acme").then(|| renewed.clone());
-        let found = deployed_certificates(&data, &cache, running, &chain);
-        let presented: Vec<_> = found.iter().filter(|c| c.half == warnings::Half::Presented).collect();
-        let life = presented[0].not_after_millis - presented[0].not_before_millis;
-        assert!(
-            life > 364 * 24 * 60 * 60 * 1000,
-            "the cached commit still reads the chain afresh: {life}ms"
-        );
-    }
-
-    /// A commit nothing has deployed yet -- `main` moved, no worker has heartbeated onto it -- must not raise a
-    /// warning about material nobody is running.
-    #[test]
-    fn a_commit_no_worker_reports_running_contributes_nothing() {
-        let data = temp_dir("nobody-running");
-        let repo = git::repo_path(&data);
-        git::init_bare_repo(&repo).unwrap();
-        git::ensure_main_commit(&repo).unwrap();
-        let root = git::main_head(&repo).unwrap();
-        commit_group(
-            &repo,
-            &root,
-            "g",
-            &certificate(3),
-            "issue a certificate nobody has deployed",
-        );
-
-        let found = deployed_certificates(&data, &Expiries::default(), std::collections::HashSet::new(), &|_| None);
-        assert!(found.is_empty(), "{found:?}");
     }
 
     /// Two sources sharing one certificate name it twice -- once each, so `missing_secrets` can say which connector
@@ -2961,6 +2442,8 @@ mod deployed_certificate_tests {
     }
 }
 
+/// Where a store would write its secrets encryption key. No fixture below stores a secret, so nothing is written --
+/// but two must not name one file between them if one ever does.
 #[cfg(test)]
 fn test_secret_key(label: &str) -> std::path::PathBuf {
     let path = std::env::temp_dir().join(format!("smeltr-leader-mod-{label}-{}.key", std::process::id()));
@@ -3468,7 +2951,7 @@ mod warnings_endpoint_tests {
                 0,
             )
             .unwrap();
-        assert!(warnings_snapshot(&state).await.unwrap().is_empty());
+        assert!(warnings::warnings_snapshot(&state).await.unwrap().is_empty());
     }
 
     /// The endpoint reads the worker roster from `Store`, not only the registry -- the one entry `health_snapshot`
@@ -3480,7 +2963,7 @@ mod warnings_endpoint_tests {
             .await
             .unwrap();
 
-        let warnings = warnings_snapshot(&state).await.unwrap();
+        let warnings = warnings::warnings_snapshot(&state).await.unwrap();
         assert_eq!(warnings.len(), 1);
         assert_eq!(warnings[0].subject_id, "w1");
         assert_eq!(warnings[0].severity, warnings::Severity::Warning);
@@ -3616,13 +3099,13 @@ mod warnings_endpoint_tests {
             )
             .unwrap();
 
-        let first = warnings_snapshot(&state).await.unwrap();
+        let first = warnings::warnings_snapshot(&state).await.unwrap();
         std::thread::sleep(std::time::Duration::from_millis(5));
         state
             .registry
             .record_heartbeat("w1", vec![held], WorkerFacts::default(), series::Window::default(), 0)
             .unwrap();
-        let second = warnings_snapshot(&state).await.unwrap();
+        let second = warnings::warnings_snapshot(&state).await.unwrap();
 
         assert_eq!(first.len(), 1);
         assert_eq!(

@@ -3100,7 +3100,7 @@ mod tests {
             post_sync(State(state.clone()), None).await.succeeded(),
             "a sync that reached the remote answers"
         );
-        let warnings = crate::leader::warnings_snapshot(&state).await.unwrap();
+        let warnings = crate::leader::warnings::warnings_snapshot(&state).await.unwrap();
         assert!(
             warnings
                 .iter()

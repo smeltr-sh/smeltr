@@ -168,7 +168,7 @@ async fn get_map(
         Ok(read) => read,
         Err(e) => return Envelope::refused(e),
     };
-    let warnings = match smeltr::leader::warnings_snapshot(&state).await {
+    let warnings = match smeltr::leader::warnings::warnings_snapshot(&state).await {
         Ok(w) => w,
         Err(e) => return Envelope::refused(e),
     };
@@ -205,7 +205,7 @@ async fn get_map_measurements(
 ) -> Envelope<smeltr::leader::measurements::Measurements> {
     use smeltr::leader::measurements::Measurements;
     let branch = q.name().to_string();
-    let warnings = match smeltr::leader::warnings_snapshot(&state).await {
+    let warnings = match smeltr::leader::warnings::warnings_snapshot(&state).await {
         Ok(w) => w,
         Err(e) => return Envelope::refused(e),
     };

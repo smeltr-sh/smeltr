@@ -303,7 +303,7 @@ pub fn visible_groups(groups: Vec<String>, access: &Access) -> Vec<String> {
 /// The fleet's map for one branch: `shared` is that branch's `shared/` bundle exactly as `config_api::Reading::raw`
 /// reads it, `shared_at` is where it was read from; `groups` is every worker group the branch holds
 /// (`leader::tree::groups_at`), each with its own subtree read the same way. `warnings` is
-/// `leader::warnings_snapshot`'s answer for the same moment, and `series_store` is the registry's durable series,
+/// `leader::warnings::warnings_snapshot`'s answer for the same moment, and `series_store` is the registry's durable series,
 /// when this leader has one (`Registry::series`).
 pub fn build(
     shared: config_file::RawBundle,

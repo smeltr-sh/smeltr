@@ -210,7 +210,7 @@ pub struct Registry {
     /// When the next look for progress no deployed source reads is due, in epoch milliseconds
     /// (`leader::prune_source_progress`).
     next_prune_ms: std::sync::atomic::AtomicI64,
-    /// When the housekeeping next looks at every issue, in epoch milliseconds (`leader::catalog`).
+    /// When the housekeeping next looks at every issue, in epoch milliseconds (`leader::warnings::catalog`).
     next_issue_look_ms: std::sync::atomic::AtomicI64,
     /// The newest time the fact clock was observed at, in epoch milliseconds (`Registry::observe_facts`).
     observed_ms: std::sync::atomic::AtomicI64,
