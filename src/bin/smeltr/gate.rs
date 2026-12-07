@@ -163,12 +163,6 @@ impl Origin {
     }
 }
 
-/// What a session whose account must change its password may reach. Everything else answers `403` until it has.
-///
-/// The session is on the list, and signing out is deleting it: an operator who cannot finish must still be able to
-/// leave.
-const RESTRICTED: &[&str] = &["/api/auth/session", "/api/auth/password"];
-
 /// A refusal, as the envelope every route answers in, so no route under the gate answers a browser's `fetch` with
 /// HTML it will try to parse. The message is the one error, and the GUI shows it as the reason.
 pub fn refuse(status: StatusCode, message: &str) -> Response {
@@ -314,8 +308,9 @@ pub async fn require_principal(
     };
 
     // Before any authorization an ordinary route would do: an account that has not chosen its own password has
-    // no business loading the fleet, and this is what keeps the GUI from asking for it.
-    if session.must_change && !RESTRICTED.contains(&path.as_str()) {
+    // no business loading the fleet, and this is what keeps the GUI from asking for it. Changing the password and
+    // signing out are auth routes, which are outside the gate.
+    if session.must_change {
         return refuse(
             StatusCode::FORBIDDEN,
             "choose a new password before doing anything else",

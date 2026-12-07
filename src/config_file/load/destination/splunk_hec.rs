@@ -109,18 +109,14 @@ impl DestinationSpec for SplunkHecDestinationDto {
             }
         }
         // Unset is the way to say "none"; an empty one is a field left half-filled.
-        for (what, value) in [
+        let what = format!("destination {:?}", d.id);
+        for (field, value) in [
             ("index", index),
             ("sourcetype", sourcetype),
             ("source", source),
             ("host", host),
         ] {
-            if value.as_deref().is_some_and(blank) {
-                errors.at(what).push(format!(
-                    "destination {:?} has an empty `{what}`; name one, or leave it out",
-                    d.id
-                ));
-            }
+            check_not_blank(value.as_deref(), field, field, &what, errors);
         }
     }
 
