@@ -121,7 +121,7 @@
   </p>
   <h2 id="logs">Change log verbosity</h2>
   <p>
-    Set log levels in Admin › System › Logging. The default level applies to every log line unless
+    Set log levels in Admin → System → Logging. The default level applies to every log line unless
     an override names it. An override gives its own level to a class, a class and one type, or a
     service, such as kafka. A line takes the first override that names it: its class and type, then
     its service, then its class. The leader keeps a change at once and each worker from its next
