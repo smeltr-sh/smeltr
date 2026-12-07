@@ -444,7 +444,8 @@ fn name_collision(repo_path: &Path, branch: &str) -> Result<Option<String>, GitE
     let inside = format!("{branch}/");
     Ok(branch_tips(repo_path)?
         .into_keys()
-        .find(|name| name.starts_with(&inside) || branch.starts_with(&format!("{name}/"))))
+        .filter(|name| name.starts_with(&inside) || branch.starts_with(&format!("{name}/")))
+        .min())
 }
 
 /// Delete a branch, and the change that was about it.
