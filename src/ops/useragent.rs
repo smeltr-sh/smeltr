@@ -298,8 +298,8 @@ fn substitute<'a>(template: &str, group: &dyn Fn(usize) -> Option<&'a str>) -> S
 mod tests {
     use super::*;
 
-    /// A header that names a browser, its version, and an operating system and its version has a value at every leaf
-    /// `USER_AGENT` names, so `UserAgent::get` matches each of their paths.
+    /// A header that names a browser and its version, and an operating system and its version, has a value at every
+    /// leaf `USER_AGENT` names, so `UserAgent::get` returns a value for each leaf's path.
     #[test]
     fn a_full_header_has_a_value_at_every_leaf() {
         let ua = rules().read(
