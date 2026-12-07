@@ -11,15 +11,42 @@ const FIRST_BACKOFF: Duration = Duration::from_secs(1);
 /// The most a backoff grows to.
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
 
+/// A wait after a failure that doubles from [`FIRST_BACKOFF`] to [`MAX_BACKOFF`], and starts over once a try succeeds.
+#[derive(Debug, Default)]
+pub(crate) struct Backoff {
+    /// Tried again no earlier than this, after a failure.
+    retry_at: Option<Instant>,
+    /// A value below [`FIRST_BACKOFF`], such as `Default`'s zero, means the next failure waits the first backoff.
+    next: Duration,
+}
+
+impl Backoff {
+    /// Sets the wait before the next try to `wait`, or to the next backoff when `wait` is `None`.
+    pub(crate) fn failed(&mut self, wait: Option<Duration>) {
+        let next = self.next.max(FIRST_BACKOFF);
+        let wait = wait.map_or(next, |w| w.max(FIRST_BACKOFF));
+        self.next = (next * 2).min(MAX_BACKOFF);
+        self.retry_at = Some(Instant::now() + wait);
+    }
+
+    /// A try succeeded: the next failure waits the first backoff.
+    pub(crate) fn succeeded(&mut self) {
+        *self = Backoff::default();
+    }
+
+    /// Whether a failure's wait is still being waited out.
+    pub(crate) fn retrying(&self) -> bool {
+        self.retry_at.is_some_and(|at| at > Instant::now())
+    }
+}
+
 /// The pace of a source that reads on its own clock. A failure sets when it may ask again; a read that lands puts
 /// it back to the first backoff.
 #[derive(Debug)]
 pub(crate) struct Pacer {
     /// The kind of source, as its warning names it.
     kind: &'static str,
-    /// Asked again no earlier than this, after a failure.
-    retry_at: Option<Instant>,
-    backoff: Duration,
+    backoff: Backoff,
     failing: Relog,
     /// The source's name, once the reader has given it (`Source::named`).
     pub(crate) subject: String,
@@ -30,8 +57,7 @@ impl Pacer {
         Pacer {
             kind,
             subject: String::new(),
-            retry_at: None,
-            backoff: FIRST_BACKOFF,
+            backoff: Backoff::default(),
             failing: Relog::default(),
         }
     }
@@ -39,9 +65,7 @@ impl Pacer {
     /// Sets when the source may ask again, after `wait` or the next backoff, keeps `why` to show, and logs it when
     /// it is due.
     pub(crate) fn failed(&mut self, why: String, wait: Option<Duration>) {
-        let wait = wait.map_or(self.backoff, |w| w.max(FIRST_BACKOFF));
-        self.backoff = (self.backoff * 2).min(MAX_BACKOFF);
-        self.retry_at = Some(Instant::now() + wait);
+        self.backoff.failed(wait);
         self.failing.fail(why);
         self.relog();
     }
@@ -57,8 +81,7 @@ impl Pacer {
 
     /// A read landed: the failure is over, and the next one waits the first backoff.
     pub(crate) fn landed(&mut self) {
-        self.retry_at = None;
-        self.backoff = FIRST_BACKOFF;
+        self.backoff.succeeded();
         if self.failing.clear() {
             tracing::info!(name: "poll_recovered", target: "sources", subject = %self.subject, source = self.kind, "a source reads again");
         }
@@ -71,30 +94,30 @@ impl Pacer {
 
     /// Whether a failure's wait is still being waited out.
     pub(crate) fn retrying(&self) -> bool {
-        self.retry_at.is_some_and(|at| at > Instant::now())
+        self.backoff.retrying()
     }
 
     /// Sleeps out the failure's wait, until `deadline` at most.
     pub(crate) fn wait(&self, deadline: Instant) {
-        if let Some(at) = self.retry_at {
+        if let Some(at) = self.backoff.retry_at {
             std::thread::sleep(at.min(deadline).saturating_duration_since(Instant::now()));
         }
     }
 
     #[cfg(test)]
     fn retry_at(&self) -> Option<Instant> {
-        self.retry_at
+        self.backoff.retry_at
     }
 
     #[cfg(test)]
     fn backoff(&self) -> Duration {
-        self.backoff
+        self.backoff.next.max(FIRST_BACKOFF)
     }
 
     /// Ends the wait, so a test asks again at once.
     #[cfg(test)]
     pub(crate) fn retry_now(&mut self) {
-        self.retry_at = None;
+        self.backoff.retry_at = None;
     }
 
     /// The failure under way, when it is due its log, counted as logged.

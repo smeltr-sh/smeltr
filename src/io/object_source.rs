@@ -28,6 +28,7 @@ use crate::io::avro;
 use crate::io::avro::SchemaId;
 use crate::io::avro::container::Container;
 use crate::io::framing::{Framed, Framer, Framing, unreadable};
+use crate::io::pacer::Backoff;
 use crate::io::reads::Reads;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{AfterCommit, ListPlace, ObjectQueue, ObjectSourceConfig, Tls};
@@ -421,8 +422,10 @@ pub struct ObjectSource {
     deleting: Option<Call<Deleted>>,
     /// A receive failing, said once per change and on the interval.
     receive_failing: Relog,
-    /// Deleting finished messages failing, said once per change and on the interval: every tend tries again.
+    /// Whether deleting finished messages is failing; this is said once per change and on the interval.
     delete_failing: Relog,
+    /// The backoff after a failed delete: when a tend may try again.
+    delete_backoff: Backoff,
 }
 
 impl ObjectSource {
@@ -478,6 +481,7 @@ impl ObjectSource {
             deleting: None,
             receive_failing: Relog::default(),
             delete_failing: Relog::default(),
+            delete_backoff: Backoff::default(),
         })
     }
 
@@ -509,7 +513,7 @@ impl ObjectSource {
             self.deleting = None;
             self.deleted(deleted);
         }
-        if self.held.lock().values().any(|h| h.open == 0) {
+        if !self.delete_backoff.retrying() && self.held.lock().values().any(|h| h.open == 0) {
             let (queue, held) = (self.queue.clone(), self.held.clone());
             match call("object-source-delete", move || delete(&*queue, &held)) {
                 Ok(deleting) => self.deleting = Some(deleting),
@@ -520,11 +524,12 @@ impl ObjectSource {
     }
 
     /// Counts what a delete deleted, and reports the ones that failed. A message whose delete failed stays kept
-    /// hidden, and the next tend tries it again.
+    /// hidden, and a tend tries it again once the backoff has passed.
     fn deleted(&mut self, (deleted, failed): Deleted) {
         self.messages_finished += deleted as u64;
         match failed.first() {
             Some((_, why)) => {
+                self.delete_backoff.failed(None);
                 if let Some(error) = self.delete_failing.fail_due(why.clone()) {
                     tracing::warn!(
                         name: "delete_failed", target: "sources",
@@ -536,6 +541,7 @@ impl ObjectSource {
                 }
             }
             None => {
+                self.delete_backoff.succeeded();
                 self.delete_failing.clear();
             }
         }

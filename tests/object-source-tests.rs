@@ -30,6 +30,8 @@ struct Calls {
     deletes_wait: bool,
     /// How many deletes fail before one succeeds.
     deletes_failing: usize,
+    /// How many deletes were asked for.
+    deletes: usize,
     /// Each message recorded; while `keeps` is set, none is left to delete, as under a listing's `keep`.
     recorded: Vec<String>,
     keeps: bool,
@@ -78,6 +80,7 @@ impl Queue for FakeQueue {
             (!self.0.lock().deletes_wait).then_some(())
         });
         let mut calls = self.0.lock();
+        calls.deletes += 1;
         if calls.deletes_failing > 0 {
             calls.deletes_failing -= 1;
             return handles.iter().map(|h| (h.clone(), "refused".to_string())).collect();
@@ -758,6 +761,32 @@ fn a_failed_delete_is_tried_again_and_never_shown_again() {
         "a committed message was shown again: {:?}",
         calls.shown
     );
+}
+
+/// Less than the first backoff after a failed delete, so no delete is tried again within it.
+const WITHIN_BACKOFF: Duration = Duration::from_millis(500);
+
+/// A delete that keeps failing is tried again only once its backoff has passed, however often the source is tended.
+#[test]
+fn a_failing_delete_waits_its_backoff_before_it_is_tried_again() {
+    let s = Setup::new();
+    s.put("a", b"1\n");
+    s.announce("m", &["a"]);
+    let mut source = s.source(Framing::Lines, HOUR);
+    let records = poll(&mut source);
+    s.queue.0.lock().deletes_failing = usize::MAX;
+    commit(&mut source, &records);
+    crate::harness::wait_for("the first delete", WAIT, || {
+        (s.queue.0.lock().deletes > 0).then_some(())
+    })
+    .unwrap();
+    let started = Instant::now();
+    while started.elapsed() < WITHIN_BACKOFF {
+        source.keep_membership(Duration::ZERO).unwrap();
+    }
+    assert_eq!(s.queue.0.lock().deletes, 1, "not tried again within its backoff");
+    s.queue.0.lock().deletes_failing = 0;
+    assert_eq!(s.deleted_once(&mut source, 1), ["m"], "tried again once it passed");
 }
 
 /// A bucket's listing as the queue: each object is read once, and once committed is in the progress a later holder
