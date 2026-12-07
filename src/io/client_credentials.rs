@@ -108,15 +108,15 @@ impl LastSent {
 
 /// A sign-in that holds one bearer token at a time.
 pub(crate) trait HoldsToken: Send {
-    /// The `Authorization` header's value, `Bearer {token}`, signing in first over `agent`, bounded by `timeout`,
-    /// when no token is held or the one held is about to expire.
+    /// The `Authorization` header's value, `Bearer {token}`. It signs in first, over `agent` and bounded by `timeout`,
+    /// when no token is held or the one held expires within [`RENEW_BEFORE`].
     fn bearer(&mut self, agent: &ureq::Agent, timeout: Duration) -> Result<String, IoError>;
 
     /// Drops the token held, so the next [`HoldsToken::bearer`] signs in again.
     fn forget(&mut self);
 }
 
-/// A bearer token sent on every request, and whether the one last sent was new.
+/// Sends the bearer token `sign_in` holds on every request, and notes whether the one last sent was new.
 pub(crate) struct Bearer<S> {
     sign_in: S,
     last: LastSent,
@@ -166,7 +166,7 @@ impl HoldsToken for ClientCredentials {
 }
 
 /// Posts `form` to the token endpoint at `url` with `headers` beside `Accept`: one sign-in's request, bounded by
-/// `timeout`, its status left for the caller to read.
+/// `timeout`; the caller reads its status.
 pub(crate) fn ask_token(
     agent: &ureq::Agent,
     timeout: Duration,

@@ -450,7 +450,7 @@ mod tests {
         assert_eq!(claims["nonce"], "n1");
     }
 
-    /// `s` holding the token `value`, sent once.
+    /// A sign-in `s` that holds the token `value` and has sent it once.
     fn sent(s: &mut SignIn, value: &str) {
         s.token = Some(Token {
             granted: crate::io::client_credentials::Token {
