@@ -579,7 +579,7 @@ impl Supervisor {
     fn follow_replaced_authority(&self, dir: &Path) {
         // Asked as one answer. The disk moving while the socket has not followed describes a leader this worker
         // cannot reach, and adopting it would replace trust that works with trust that does not, over a change no
-        // client has seen -- and asking that separately from the read lets a replacement land between the two.
+        // client has seen -- and asking that separately from the read lets a replacement happen between the two.
         let materials = match crate::leader::tls::current_if_agreed(dir) {
             Ok(materials) => materials,
             Err(crate::leader::tls::Refused::Conflict(_)) => return,
@@ -594,7 +594,8 @@ impl Supervisor {
                 return;
             }
         };
-        // Nothing is kept: what replaced the authority is already on disk, and a start reads it back.
+        // No copy is kept: the replacement is already on disk in the leader's authority directory, and a start reads
+        // it there.
         if self.adopt_authority(materials.ca_pem, None) {
             tracing::info!(
                 name: "authority_replaced", target: "enrollment",
@@ -603,11 +604,9 @@ impl Supervisor {
         }
     }
 
-    /// Takes `pem` as the authority this worker verifies its leader by, having been handed it on a beat.
-    ///
-    /// The leader is rotating its own and this worker does not hold what it is rotating to. It is kept too: without
-    /// that copy this worker verifies the new authority until it stops and the old one afterward, against a leader
-    /// that has by then signed under the new one.
+    /// Takes `pem`, the authority the leader is rotating to, which this worker does not yet hold, as the authority
+    /// this worker verifies its leader by. The worker also keeps `pem` on disk: without the kept copy, a restart would
+    /// verify by the old authority, which a leader that has rotated no longer signs under.
     fn take_authority(&self, pem: Vec<u8>) {
         if self.adopt_authority(pem, Some(&pinned_path(&self.config.state_dir))) {
             tracing::info!(
@@ -617,13 +616,13 @@ impl Supervisor {
         }
     }
 
-    /// Takes `pem` as the authority this worker verifies its leader by, first keeping it at `keep` where given.
-    /// Returns whether it took it: not when it already holds it, nor when a step fails, which is logged.
+    /// Takes `pem` as the authority this worker verifies its leader by, first keeping it at `keep` when given.
+    /// Returns false when it already holds `pem` and when a step fails; a failed step is logged.
     ///
     /// Everything that means trusting a leader moves together: the client that verifies a heartbeat, the file git
-    /// verifies through, the date the leader warns on, and the kept copy. Nothing counts as taken until all of it
-    /// is, so a write that fails is tried again on the next beat rather than leaving git behind under an authority
-    /// this worker has already reported adopting.
+    /// verifies through, and the date the leader warns on. Nothing counts as taken until all of it is, so a write
+    /// that fails is tried again on the next beat rather than leaving git behind under an authority this worker
+    /// has already reported adopting. The kept copy is written first, and stays when a later step fails.
     fn adopt_authority(&self, pem: Vec<u8>, keep: Option<&Path>) -> bool {
         if self.trusting.lock().as_deref() == Some(pem.as_slice()) {
             return false;
@@ -639,13 +638,14 @@ impl Supervisor {
                 tracing::warn!(
                     name: "authority_unusable", target: "enrollment",
                     error = %e,
-                    "the leader's authority is changing and this worker cannot use the new one"
+                    "the leader's authority is changing and this worker cannot use the new one, so this worker \
+                     trusts the old one"
                 );
                 return false;
             }
         };
         // The kept copy first. It is the one a restart resolves from, and git's is rebuilt from it at every
-        // start -- so a crash between the two loses git's copy and nothing else, while the other order leaves the
+        // start. So a crash between the two loses git's copy and nothing else, while the other order leaves the
         // restart resolving the old authority and writing it back over the new one.
         if let Some(kept) = keep
             && let Err(e) = crate::disk::write_whole(kept, &pem, crate::disk::Readers::Owner)
@@ -654,22 +654,23 @@ impl Supervisor {
                 name: "authority_not_kept", target: "enrollment",
                 error = %e,
                 path = %kept.display(),
-                "the leader is rotating its authority and this worker could not keep the new one, so it is not \
-                 taken"
+                "the leader is rotating its authority and this worker could not keep the new one, so this worker \
+                 trusts the old one"
             );
             return false;
         }
-        // Git's copy before the rest, because it is the half that cannot be held in memory. Taking the rest without
-        // it would leave this worker heartbeating under the new authority and fetching under the old one. Beside
-        // and renamed rather than in place, because `git fetch` reads this file from another thread and a
-        // truncating write is a window holding no usable authority.
+        // Git's copy goes before the rest, because the rest can be set at once from memory and git's copy is a file
+        // that can fail to write: taking the rest without it would leave this worker heartbeating under the new
+        // authority and fetching under the old one. It is written beside the file and renamed, not written in place,
+        // because `git fetch` reads the file from another thread and a truncating write is a window holding no
+        // usable authority.
         if let Err(e) = write_git_roots(&self.git_roots, Some(&pem), self.config.leader_trust_public) {
             tracing::warn!(
                 name: "authority_not_written", target: "enrollment",
                 error = %e,
                 path = %self.git_roots.display(),
                 "git's copy of the leader's new authority could not be written, so this worker trusts the old one \
-                 until it can be"
+                 until git's copy can be written"
             );
             return false;
         }
@@ -4908,7 +4909,8 @@ mod tests {
         assert_eq!(fetches.load(Ordering::SeqCst), 2, "the regrant fetched no ledger");
     }
 
-    /// A supervisor whose git copy of the leader's roots is written at `git_roots`.
+    /// Returns a supervisor that trusts no authority yet, with its git copy of the leader's roots at the path
+    /// `git_roots` gives from the state directory.
     fn trusting_nothing_yet(name: &str, git_roots: impl FnOnce(&Path) -> PathBuf) -> Supervisor {
         install_crypto_provider();
         let dir = temp_dir(name);
@@ -4951,11 +4953,15 @@ mod tests {
         assert!(supervisor.trusting.lock().is_none());
     }
 
-    /// Where git's copy cannot be written, nothing else is taken either, so the next beat tries the whole again.
+    /// When git's copy cannot be written, the authority is not trusted and its expiry is not taken either, so the
+    /// next beat tries again. The kept copy, written first, stays.
     #[test]
     fn an_authority_git_cannot_follow_is_not_trusted() {
         let supervisor = trusting_nothing_yet("git-unwritable", |dir| dir.join("missing").join("roots.pem"));
-        assert!(!supervisor.adopt_authority(authority_pem(), None));
+        let kept = pinned_path(&supervisor.config.state_dir);
+        assert!(!supervisor.adopt_authority(authority_pem(), Some(&kept)));
+        assert!(!supervisor.git_roots.exists(), "git's copy was written after all");
+        assert!(kept.exists(), "the kept copy was not written before git's");
         assert!(supervisor.trusting.lock().is_none());
         assert!(supervisor.authority_expires_millis.lock().is_none());
     }
