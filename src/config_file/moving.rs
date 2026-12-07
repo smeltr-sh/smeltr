@@ -451,7 +451,7 @@ mod tests {
     }
 
     /// Moving a grok pattern alone breaks a pattern that names it: `FW_LINE` names `FW_IP`. `WORD`, which nothing
-    /// declares, is no object, so naming it breaks nothing.
+    /// declares, is not an object, so a pattern that names `WORD` breaks nothing.
     #[test]
     fn a_grok_pattern_another_names_is_needed_by_it() {
         let (here, there) = (objects(), empty());
