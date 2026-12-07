@@ -757,8 +757,8 @@ mod tests {
         }
     }
 
-    /// A table is created partitioned by `partition by`, so a save is refused whose terms the record cannot take:
-    /// a field it lacks, or a transform that does not fit the field's type.
+    /// A table is created partitioned by `partitionBy`, so a save is refused when a term of it is one the record
+    /// cannot take: a field it lacks, or a transform that does not fit the field's type.
     #[test]
     fn a_table_is_partitioned_by_what_its_record_holds() {
         let iceberg =

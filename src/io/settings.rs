@@ -486,9 +486,9 @@ impl DestinationKind {
         }
     }
 
-    /// Why a table destination cannot write `records`, and the setting at fault: they are not one record, the one
-    /// schema a table has, or a table it creates of that record cannot take its `partitionBy`. `None` for any other
-    /// destination.
+    /// Why a table destination cannot write `records`, with the setting at fault when there is one: they are not one
+    /// record, which a table's one schema needs, or a table created of that record cannot take its `partitionBy`.
+    /// `None` when it can, and for any other destination.
     pub(crate) fn table_refusal(&self, records: &Records) -> Option<(Option<&'static str>, String)> {
         let mut all = records.values();
         let record = all.next()?;

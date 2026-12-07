@@ -678,9 +678,9 @@ pub struct CompileError {
     pub rule: Option<u32>,
     /// The destination this is about, for an error about no route or step.
     pub(crate) destination: Option<DestId>,
-    /// The step's setting whose text this came from, by its name in the file: `filter`, `condition`, `body` or
-    /// `expr`; or the destination's setting at fault. `None` for a route's error, whose `rule` says which text, and for
-    /// an error that is about no one setting.
+    /// The setting at fault: a step's text, by its name in the file (`filter`, `condition`, `body` or `expr`), or a
+    /// destination's setting. `None` for a route's error, whose `rule` says which text, and for an error about no one
+    /// setting.
     pub(crate) field: Option<&'static str>,
     /// The part of that text at fault, so an editor can underline it. `None` where the compiler cannot place it.
     pub(crate) span: Option<Span>,

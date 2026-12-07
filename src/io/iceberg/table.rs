@@ -387,8 +387,9 @@ fn create(
     Ok(created)
 }
 
-/// Why a table created for `record` could not take `partitionBy` as its spec. Compile asks it, so a save is refused
-/// that a creation would be. `None` where the record makes no table at all, which compile reports on its own.
+/// Why a table created for `record` could not take `partitionBy` as its spec; `None` when it could. Compile asks for
+/// it, so a save is refused whenever a creation would be. `None` too when the record makes no table at all, which
+/// compile reports on its own.
 pub(crate) fn partition_refusal(config: &IcebergDestinationConfig, record: &DataType) -> Option<String> {
     let fresh = table_schema(record, &config.other_keys, None, 0, FORMAT_VERSION).ok()?;
     spec_of(&config.partition_by, &fresh.schema).err()
