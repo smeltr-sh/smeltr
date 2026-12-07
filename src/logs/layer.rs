@@ -263,11 +263,11 @@ pub(crate) fn facade_ceiling(max: Level) -> Level {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// What the layer hands on while `f` runs, everything kept.
-    fn handed(f: impl FnOnce()) -> Vec<Event> {
+    pub(crate) fn handed(f: impl FnOnce()) -> Vec<Event> {
         handed_at(Level::TRACE, f)
     }
 

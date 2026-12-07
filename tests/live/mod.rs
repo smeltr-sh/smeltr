@@ -3,8 +3,6 @@
 //! `SMELTR_LIVE_TESTS=required` (set by `just check-live`) turns a missing
 //! service into a failure.
 
-#![allow(dead_code)]
-
 /// The address of a live Kafka broker, or `None` to skip this test.
 pub fn kafka(test_name: &str) -> Option<String> {
     service(test_name, "KAFKA_TEST_BROKERS", "a Kafka broker (`just live-up`)")
@@ -27,11 +25,6 @@ pub fn elastic(test_name: &str) -> Option<String> {
 /// The address of a live S3-compatible service that also answers STS, or `None` to skip this test.
 pub fn s3(test_name: &str) -> Option<String> {
     service(test_name, "S3_TEST_ENDPOINT", "an S3 emulator (`just live-up`)")
-}
-
-/// The address of SeaweedFS's S3, or `None` to skip this test.
-pub fn seaweedfs(test_name: &str) -> Option<String> {
-    service(test_name, "SEAWEEDFS_TEST_ENDPOINT", "SeaweedFS's S3 (`just live-up`)")
 }
 
 /// The base URL of a live Iceberg REST catalog keeping its tables in the S3 emulator, or `None` to skip this test.

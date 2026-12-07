@@ -53,6 +53,7 @@ const ALLOWED: &[(&str, &str)] = &[
     ("src/io/client_credentials.rs", "a token, once per expiry"),
     ("src/io/discovery.rs", "an OpenID provider's document, once per sign-in"),
     ("src/io/oauth.rs", "a token, once per expiry"),
+    ("src/io/roles_anywhere.rs", "a Roles Anywhere session, once per expiry"),
     ("src/io/pubsub.rs", "Pub/Sub's API, once per poll and ack"),
     ("src/io/sqs.rs", "SQS's API, once per poll and ack"),
     ("src/io/storage_queue.rs", "a storage notification, once per object"),
