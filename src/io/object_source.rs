@@ -517,8 +517,11 @@ impl ObjectSource {
             let (queue, held) = (self.queue.clone(), self.held.clone());
             match call("object-source-delete", move || delete(&*queue, &held)) {
                 Ok(deleting) => self.deleting = Some(deleting),
-                Err(e) => tracing::warn!(name: "delete_failed", target: "sources", error = %e.message,
-                    "a source could not start deleting its finished messages; trying again"),
+                Err(e) => {
+                    self.delete_backoff.failed(None);
+                    tracing::warn!(name: "delete_failed", target: "sources", error = %e.message,
+                        "a source could not start deleting its finished messages; trying again");
+                }
             }
         }
     }
