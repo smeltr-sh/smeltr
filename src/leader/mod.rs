@@ -349,6 +349,22 @@ fn kept_versions(
     Ok(out)
 }
 
+/// Returns the groups that name secret `name` at the deployed commit or at `main`'s head, each with the version it
+/// names: the versions [`kept_versions`] keeps for `name`. Err says why the groups' names could not be read.
+async fn users_of(state: &AppState, name: &str) -> Result<Vec<SecretAt>, String> {
+    let data_dir = state.data_dir.clone();
+    let entitlements = state.entitlements.clone();
+    let running = running_deployments(state).await;
+    let store = state.store.clone();
+    let name = name.to_string();
+    tokio::task::spawn_blocking(move || {
+        let mut kept = kept_versions(&data_dir, &entitlements, &running, &certificate_versions(&store)?)?;
+        Ok(kept.remove(&name).unwrap_or_default())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 // -- heartbeat ----------------------------------------------------------
 
 /// Records what each thread reported, and the worker process's own `stop_after_unreachable_secs` and running
@@ -2645,29 +2661,18 @@ async fn store_value(
         return Envelope::refused(e);
     }
 
-    let data_dir = state.data_dir.clone();
-    let entitlements = state.entitlements.clone();
-    let wanted = name.clone();
-    let running = running_deployments(&state).await;
-    let store = state.store.clone();
-    let pinned = tokio::task::spawn_blocking(move || {
-        // What the leader serves is kept as what the fleet runs is.
-        let served = served_entries(&tls::dir_of(&data_dir))?;
-        kept_versions(&data_dir, &entitlements, &running, &certificate_versions(&store)?).map(|mut deployed| {
-            (deployed.remove(&wanted).unwrap_or_default().into_iter())
-                .map(|(_, version)| version)
-                .chain(
-                    served
-                        .into_iter()
-                        .filter(|entry| entry.name == wanted)
-                        .map(|entry| entry.version),
-                )
-                .collect::<Vec<i64>>()
-        })
-    })
-    .await
-    .map_err(|e| e.to_string())
-    .and_then(|pinned| pinned);
+    // The versions the leader serves are kept, as the versions the fleet runs are.
+    let pinned = users_of(&state, &name).await.and_then(|users| {
+        let served = served_entries(&tls::dir_of(&state.data_dir))?;
+        Ok((users.into_iter().map(|(_, version)| version))
+            .chain(
+                served
+                    .into_iter()
+                    .filter(|entry| entry.name == name)
+                    .map(|entry| entry.version),
+            )
+            .collect::<Vec<i64>>())
+    });
     // Unknown pins forget nothing: the value is stored, and the next store prunes once the bundle reads again.
     let Ok(pinned) = pinned else {
         return Envelope::done();
@@ -3094,27 +3099,7 @@ async fn delete_secret(
         Ok(_) => {}
         Err(e) => return Envelope::refused(Refusal::internal(e)),
     }
-    let data_dir = state.data_dir.clone();
-    let entitlements = state.entitlements.clone();
-    let wanted = name.clone();
-    let running = running_deployments(&state).await;
-    let store = state.store.clone();
-    let users = tokio::task::spawn_blocking(move || {
-        kept_versions(&data_dir, &entitlements, &running, &certificate_versions(&store)?).map(|mut deployed| {
-            let mut groups: Vec<String> = deployed
-                .remove(&wanted)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(group, _)| group)
-                .collect();
-            groups.dedup();
-            groups
-        })
-    })
-    .await
-    .map_err(|e| e.to_string())
-    .and_then(|users| users);
-    let users = match users {
+    let users = match users_of(&state, &name).await {
         Ok(users) => users,
         Err(e) => return Envelope::refused(Refusal::internal(e)),
     };
@@ -3468,27 +3453,8 @@ async fn forget_secret_version(
         Ok(_) => {}
         Err(e) => return Envelope::refused(Refusal::internal(e)),
     }
-    let data_dir = state.data_dir.clone();
-    let entitlements = state.entitlements.clone();
-    let wanted = name.clone();
-    let running = running_deployments(&state).await;
-    let store = state.store.clone();
-    let users = tokio::task::spawn_blocking(move || {
-        kept_versions(&data_dir, &entitlements, &running, &certificate_versions(&store)?).map(|mut deployed| {
-            deployed
-                .remove(&wanted)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|(_, v)| *v == version)
-                .map(|(group, _)| group)
-                .collect::<Vec<String>>()
-        })
-    })
-    .await
-    .map_err(|e| e.to_string())
-    .and_then(|users| users);
-    let users = match users {
-        Ok(users) => users,
+    let users = match users_of(&state, &name).await {
+        Ok(users) => users.into_iter().filter(|(_, v)| *v == version).collect::<Vec<_>>(),
         Err(e) => return Envelope::refused(Refusal::internal(e)),
     };
     if !users.is_empty() {
