@@ -10,7 +10,6 @@
   from under the cursor.
 -->
 <script lang="ts" module>
-  import SearchBox from './SearchBox.svelte';
   import type { SortValue } from './sort.svelte';
 
   export type ObjectColumn<T> = {
@@ -26,6 +25,7 @@
 </script>
 
 <script lang="ts" generics="T">
+  import SearchBox from './SearchBox.svelte';
   import type { Snippet } from 'svelte';
   import { tick, untrack } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';

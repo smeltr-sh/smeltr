@@ -71,10 +71,12 @@
     } else if (e.key === 'Enter' && shown && picks[active]) {
       e.preventDefault();
       pick(picks[active]);
-    } else if (e.key === 'Escape' && open) {
+    } else if (e.key === 'Escape' && shown) {
       e.preventDefault();
       e.stopPropagation();
       open = false;
+    } else if (e.key === 'Escape' && !items) {
+      query = '';
     }
   }
 
@@ -166,6 +168,7 @@
   }
 
   .search-wrap.list {
+    min-width: 12rem;
     max-width: 28rem;
   }
 
