@@ -392,6 +392,10 @@
           {
             "text": "A source's error on the Issues page and in alerts is now named “Source error” and quotes the source's own reason. Before, every source error was named “Source unreachable” and told you to check a broker's address, even for an SQL source whose query failed.",
             "prs": [1352]
+          },
+          {
+            "text": "In Admin › System › Alerts, saving the Mail server or What each channel gets panel keeps the other panel's unsaved changes. Before, either save discarded them.",
+            "prs": [1332]
           }
         ]
       },

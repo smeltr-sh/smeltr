@@ -73,15 +73,9 @@
 <script lang="ts">
   import { Busy } from './busy.svelte';
   import Button, { BUSY, INCOMPLETE, UNCHANGED } from './Button.svelte';
-  import { reported } from './errors.svelte';
+  import { Baseline } from './baseline.svelte';
   import InlineError from './InlineError.svelte';
-  import {
-    getOidcSettings,
-    putOidcSettings,
-    refused,
-    type OidcSettingsDto,
-    type OidcSettingsResult,
-  } from './api';
+  import { getOidcSettings, putOidcSettings, refused, type OidcSettingsDto } from './api';
   import Help from './Help.svelte';
   import Panel from './Panel.svelte';
   import Field from './Field.svelte';
@@ -92,8 +86,8 @@
 
   const DEFAULT_GROUPS_CLAIM = 'groups';
 
-  let settings = $state<OidcSettingsDto | null>(null);
-  let loadFailed = $state(false);
+  const form = new Baseline<OidcSettingsDto>(show, () => JSON.stringify(sent()));
+  const settings = $derived(form.value);
   const busy = new Busy();
   let enabled = $state(false);
   let issuer = $state('');
@@ -102,8 +96,7 @@
   let replacingSecret = $state(false);
   let groupsClaim = $state(DEFAULT_GROUPS_CLAIM);
 
-  function adopt(next: OidcSettingsDto) {
-    settings = next;
+  function show(next: OidcSettingsDto) {
     enabled = next.enabled;
     issuer = next.issuer;
     clientId = next.clientId;
@@ -113,15 +106,7 @@
   }
 
   $effect(() => {
-    getOidcSettings()
-      .then((result) => {
-        if (result.settings) adopt(result.settings);
-        else loadFailed = true;
-      })
-      .catch((e) => {
-        loadFailed = true;
-        reported(e);
-      });
+    void form.load(async () => (await getOidcSettings()).settings);
   });
 
   const issuerError = $derived(issuerProblem(issuer));
@@ -136,44 +121,30 @@
       : [],
   );
   const claimProblem = $derived(groupsClaim.trim() === '' ? 'Name the claim.' : '');
-  const dirty = $derived(
-    settings !== null &&
-      (enabled !== settings.enabled ||
-        issuer.trim() !== settings.issuer ||
-        clientId.trim() !== settings.clientId ||
-        clientSecret !== '' ||
-        groupsClaim.trim() !== settings.groupsClaim),
-  );
   const savable = $derived(
-    dirty && !busy.on && issuerError === '' && claimProblem === '' && missing.length === 0,
+    form.isDirty && !busy.on && issuerError === '' && claimProblem === '' && missing.length === 0,
   );
 
-  function answer(result: OidcSettingsResult) {
-    if (!result.ok || !result.settings) return;
-    adopt(result.settings);
-  }
+  /** The form as a save sends it: an empty secret keeps the stored one. */
+  const sent = () => ({
+    enabled,
+    issuer: issuer.trim(),
+    clientId: clientId.trim(),
+    clientSecret: clientSecret === '' ? undefined : clientSecret,
+    groupsClaim: groupsClaim.trim(),
+  });
 
   async function save(event: SubmitEvent) {
     event.preventDefault();
     if (!savable) return;
     await busy.run(async () => {
-      const result = await putOidcSettings({
-        enabled,
-        issuer: issuer.trim(),
-        clientId: clientId.trim(),
-        clientSecret: clientSecret === '' ? undefined : clientSecret,
-        groupsClaim: groupsClaim.trim(),
-      });
-      if (!refused(result)) answer(result);
+      const result = await putOidcSettings(sent());
+      if (!refused(result) && result.ok && result.settings) form.adopt(result.settings);
     });
-  }
-
-  function discard() {
-    if (settings) adopt(settings);
   }
 </script>
 
-{#if loadFailed}
+{#if form.loadFailed}
   <!-- The error bar says why. -->
 {:else if settings === null}
   <p>Reading what this leader is set to…</p>
@@ -248,13 +219,16 @@
     {/if}
 
     <div class="buttons">
-      <Button type="button" onclick={discard} disabled={busy.on ? BUSY : !dirty ? UNCHANGED : ''}
-        >Discard</Button
+      <Button
+        type="button"
+        onclick={() => form.discard()}
+        disabled={busy.on ? BUSY : !form.isDirty ? UNCHANGED : ''}>Discard</Button
       >
       <Button
         class="primary"
         type="submit"
-        disabled={busy.on ? BUSY : !dirty ? UNCHANGED : !savable ? INCOMPLETE : ''}>Save</Button
+        disabled={busy.on ? BUSY : !form.isDirty ? UNCHANGED : !savable ? INCOMPLETE : ''}
+        >Save</Button
       >
     </div>
   </Panel>
