@@ -2907,7 +2907,7 @@ fn a_minimal_s3_destination_loads_with_the_defaults() {
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
 }
 
-/// An optional setting given but empty is refused, naming it, wherever the setting is.
+/// An optional setting given but empty is refused, and named, in each of these connectors.
 #[test]
 fn an_optional_setting_given_empty_is_refused() {
     for (json, label) in [
