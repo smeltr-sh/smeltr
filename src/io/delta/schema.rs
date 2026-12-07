@@ -349,6 +349,9 @@ fn mapped_type(arrow: &Arrow, table: &Type, nested: Option<&Map<String, Value>>,
         }
         // A variant, which the record writes as a string (`parquet::Schema::with_written`).
         (Arrow::Utf8, Type::Primitive(p)) if p == VARIANT => variant_group(),
+        // A field that never holds a value is written untyped, whatever type the table gives the column
+        // (`parquet::columns`).
+        (Arrow::Null, _) => Arrow::Null,
         (other, Type::Primitive(p)) => narrow(p).unwrap_or_else(|| other.clone()),
         (other, _) => other.clone(),
     }
@@ -1542,6 +1545,42 @@ mod tests {
 
     /// A column the table holds narrower than the record types it takes the record's values, each converted as it is
     /// written; one of another type is still refused.
+    #[test]
+    fn a_field_that_never_holds_a_value_is_written_untyped_against_a_narrow_column() {
+        let mut table = table_schema(
+            &record(),
+            &OtherKeys::default(),
+            None,
+            Mapping::None,
+            None,
+            Variants::Json,
+        )
+        .unwrap()
+        .schema;
+        table.fields.push(plain("i", prim("integer")));
+        let array = Type::Array {
+            element: Box::new(prim("short")),
+            contains_null: true,
+        };
+        table.fields.push(plain("l", array));
+        let record = st(
+            &[("i", DataType::Null), ("l", DataType::Array(Box::new(DataType::Null)))],
+            false,
+        );
+        let file = crate::io::parquet::Schema::new(&record).unwrap();
+
+        let written = physical(file.named(), &table);
+
+        let types: Vec<_> = written.fields().iter().map(|f| f.data_type().clone()).collect();
+        assert_eq!(types[0], Arrow::Null);
+        assert!(
+            matches!(&types[1], Arrow::List(e) if *e.data_type() == Arrow::Null),
+            "{types:?}"
+        );
+        // Building the file's schema must not panic.
+        file.with_written(written);
+    }
+
     #[test]
     fn a_column_the_table_holds_narrower_is_written_as_its_type() {
         let mut table = table_schema(

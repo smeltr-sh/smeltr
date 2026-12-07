@@ -171,6 +171,9 @@ fn with_id(field: &Field, id: i32, ty: &Type, path: &str) -> Result<(Field, Writ
         (Arrow::Utf8, Type::Primitive(p @ Primitive::Other(name))) if name == "variant" => {
             (primitive_arrow(p).expect("a variant's group"), WriteDefault::Written)
         }
+        // A field that never holds a value is written untyped, whatever type the table gives the column
+        // (`parquet::columns`).
+        (Arrow::Null, _) => (Arrow::Null, WriteDefault::Written),
         (other, Type::Primitive(p)) => (narrow(p).unwrap_or_else(|| other.clone()), WriteDefault::Written),
         (other, _) => (other.clone(), WriteDefault::Written),
     };
@@ -892,6 +895,35 @@ mod tests {
             .unwrap_err()
             .starts_with("i is int in the table")
         );
+    }
+
+    #[test]
+    fn a_field_that_never_holds_a_value_is_written_untyped_against_a_narrow_column() {
+        let table = Schema {
+            kind: StructTag,
+            schema_id: 0,
+            identifier_field_ids: Vec::new(),
+            fields: vec![
+                field(1, "i", prim(Primitive::Int)),
+                field(2, "l", list(3, prim(Primitive::Date))),
+            ],
+        };
+        let record = st(
+            &[("i", DataType::Null), ("l", DataType::Array(Box::new(DataType::Null)))],
+            false,
+        );
+        let file = crate::io::parquet::Schema::new(&record).unwrap();
+
+        let (written, _) = with_field_ids(file.named(), &table).unwrap();
+
+        let types: Vec<_> = written.fields().iter().map(|f| f.data_type().clone()).collect();
+        assert_eq!(types[0], Arrow::Null);
+        assert!(
+            matches!(&types[1], Arrow::List(e) if *e.data_type() == Arrow::Null),
+            "{types:?}"
+        );
+        // Building the file's schema must not panic.
+        file.with_written(written);
     }
 
     #[test]
