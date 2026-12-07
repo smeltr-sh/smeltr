@@ -29,6 +29,7 @@
   import SaveConflictPanel from './SaveConflict.svelte';
   import HeldEdit from './HeldEdit.svelte';
   import LookupGrid from './LookupGrid.svelte';
+  import MmdbFields from './MmdbFields.svelte';
   import SortButton from './SortButton.svelte';
   import { TableSort, type SortValue } from './sort.svelte';
   import { drop } from './edits';
@@ -37,7 +38,7 @@
   import InlineError from './InlineError.svelte';
   import JsonEditPage from './JsonEditPage.svelte';
   import { RESOURCES_TABS } from './nav';
-  import { columnStats, parseCsv, serializeCsv, stepsReading } from './lookups';
+  import { parseCsv, serializeCsv, stepsReading } from './lookups';
   import {
     currentScope,
     SHARED_SCOPE,
@@ -122,8 +123,8 @@
   let tab = $state('Rows');
   let tabs = $derived(
     table?.type === 'mmdb'
-      ? ['Overview', 'Used by', 'File']
-      : ['Rows', 'Columns', 'Used by', ...(table?.type === 'csv' ? ['File'] : [])],
+      ? ['Overview', 'Fields', 'Used by', 'File']
+      : ['Rows', 'Used by', ...(table?.type === 'csv' ? ['File'] : [])],
   );
   let shownTab = $derived(tabs.includes(tab) ? tab : tabs[0]);
 
@@ -175,7 +176,6 @@
   let probe: { path: string; ip: string; record?: unknown; error?: string } | null = $state(null);
   const MMDB_FACTS = ['Database type', 'Built', 'IP version', 'Networks', 'Languages'];
   // Keyed by column position, since the heads are the snippet's data.
-  const columnsSort = new TableSort<string>();
   const readersSort = new TableSort<string>();
 
   /** `body` in `sort`'s order, every column sorting by the value in its cell. */
@@ -487,28 +487,25 @@
                 {/if}
               {/if}
             {/if}
-          {:else if shownTab === 'Rows' || shownTab === 'Columns'}
+          {:else if shownTab === 'Fields' && t.type === 'mmdb'}
+            <MmdbFields table={t} bind:fields={t.fields} {readOnly} />
+          {:else if shownTab === 'Rows'}
             {#if t.type === 'csv' && !grid}
               <p class="dim">Reading the file&hellip;</p>
             {:else if grid?.error}
               <InlineError message={grid.error} />
-            {:else if shownTab === 'Rows'}
+            {:else}
               {#key t}
                 <LookupGrid
                   bind:headers={cells.headers}
                   bind:rows={cells.rows}
+                  bind:fields={t.fields}
                   onedit={() => {
                     if (grid) grid.edited = true;
                     cellEdits++;
                   }}
                 />
               {/key}
-            {:else}
-              {@render facts(
-                ['column', 'distinct', 'empty'],
-                columnStats(cells.headers, cells.rows),
-                columnsSort,
-              )}
             {/if}
           {:else if shownTab === 'Used by'}
             {@const readers = stepsReading(pipelines, t.id)}

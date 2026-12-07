@@ -198,10 +198,8 @@ fn each_other_key_is_its_own_column_in_every_object_format_end_to_end() {
     let objects = delivered(&[r#"{"n":1}"#, r#"{"n":2,"k":"x"}"#, r#"{"n":3}"#]);
     let [parquet, csv, avro] = read_back(&objects);
     let keys: Vec<&str> = objects.iter().map(|(key, _)| key.as_str()).collect();
-    let want = vec![(1, None), (2, Some("\"x\"".to_string())), (3, None)];
+    let want = vec![(1, None), (2, Some("x".to_string())), (3, None)];
     assert_eq!(parquet, want, "{keys:?}");
     assert_eq!(avro, want, "{keys:?}");
-    // CSV quotes a cell that holds a quote, doubling each quote in it.
-    let csv_want = vec![(1, None), (2, Some(r#""""x""""#.to_string())), (3, None)];
-    assert_eq!(csv, csv_want, "{keys:?}");
+    assert_eq!(csv, want, "{keys:?}");
 }

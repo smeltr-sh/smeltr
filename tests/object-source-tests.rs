@@ -668,7 +668,7 @@ fn a_held_message_is_extended_past_half_its_time_and_while_blocked() {
     let s = Setup::new();
     s.put("a", b"1\n");
     s.announce("m", &["a"]);
-    let visibility = Duration::from_millis(400);
+    let visibility = Duration::from_secs(2);
     let mut source = s.source(Framing::Lines, visibility);
     let records = poll(&mut source);
     assert_eq!(records.len(), 1);

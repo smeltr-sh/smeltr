@@ -303,6 +303,7 @@ mod tests {
             match_kind: MatchKindDto::Exact,
             multiplicity: Default::default(),
             key_column: "city_id".to_string(),
+            into: "$".to_string(),
             outputs: vec![],
         }
     }
@@ -535,6 +536,7 @@ mod tests {
     fn a_pipeline_reached_two_ways_reports_both_reasons() {
         let table = |delimiter: &str| LookupTableDto {
             id: "geo".to_string(),
+            fields: Vec::new(),
             source: LookupSourceDto::Csv {
                 path: Some("lookups/geo.csv".to_string().try_into().unwrap()),
                 delimiter: delimiter.to_string(),
@@ -727,6 +729,7 @@ mod tests {
         );
         let table = |delimiter: &str| LookupTableDto {
             id: "geo".to_string(),
+            fields: Vec::new(),
             source: LookupSourceDto::Csv {
                 path: Some("lookups/geo.csv".to_string().try_into().unwrap()),
                 delimiter: delimiter.to_string(),
@@ -753,6 +756,7 @@ mod tests {
     fn a_table_whose_file_changed_reaches_its_readers() {
         let table = LookupTableDto {
             id: "geo".to_string(),
+            fields: Vec::new(),
             source: LookupSourceDto::Csv {
                 path: Some("lookups/geo.csv".to_string().try_into().unwrap()),
                 delimiter: ",".to_string(),

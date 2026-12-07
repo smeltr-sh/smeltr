@@ -20,14 +20,15 @@ describe('the Kafka properties editor', () => {
     expect(body).toContain('aria-label="property name"');
   });
 
-  it('says in the row why a save would refuse it', () => {
+  it('says in the row why a save would refuse it, with the setting it names as code', () => {
     const value: KafkaProps = { properties: { 'group.id': 'g' } };
     const kafka = {
       ...NO_KAFKA_FACTS,
-      reserved: new Map([['group.id', 'set from this source’s groupId']]),
+      reserved: new Map([['group.id', 'set from this source’s `group id` field']]),
     };
     const { body } = render(KafkaPropsEditor, { props: { value, kafka } });
     expect(body).toContain('smeltr owns this');
+    expect(body).toMatch(/<code[^>]*>group id<\/code>/);
   });
 });
 

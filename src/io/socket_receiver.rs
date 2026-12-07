@@ -146,7 +146,7 @@ impl Handler {
                     subject = %peer,
                     limit = self.max_message_bytes,
                     truncated,
-                    "a datagram larger than the receiver's maxRequestBytes keeps its first bytes, up to it"
+                    "a datagram larger than the receiver's `message size` keeps only the first bytes that fit"
                 );
             }
         }
@@ -236,7 +236,7 @@ impl Handler {
                 subject = %remote,
                 limit = self.max_message_bytes,
                 truncated,
-                "a sender sent messages larger than the receiver's maxRequestBytes; each keeps its first bytes, up to it"
+                "a sender sent messages larger than the receiver's `message size`; each keeps only the first bytes that fit"
             );
         }
     }
