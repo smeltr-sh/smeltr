@@ -865,6 +865,42 @@ fn after_a_failed_read_of_the_table_each_batch_fails_without_a_file_until_a_read
     assert_eq!(t.commits().len(), 2);
 }
 
+#[test]
+fn a_batch_handed_over_after_one_its_generation_failed_on_is_not_written() {
+    let schema = raw_schema();
+    let mut c = config(&schema, Arc::new(Unpartitioned));
+    c.layout.format = Arc::new(Lines);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = reads.clone();
+    // Read again, the table takes no row the first time, and every row the second.
+    c.reopen = Some(Box::new(move || {
+        let format: Arc<dyn FileFormat> = match counted.fetch_add(1, Ordering::Relaxed) {
+            0 => Arc::new(UnfitLines),
+            _ => Arc::new(Lines),
+        };
+        Ok(Layout {
+            format,
+            partitioner: Arc::new(Unpartitioned),
+        })
+    }));
+    let mut t = table(c, &[Answer::Unfit, Answer::Ok]);
+    let rows = rows(&schema, &["a"]);
+    assert!(t.deliver(1, &rows).is_empty());
+    t.error_within(DEADLINE)
+        .expect("the unfit commit fails the destination");
+
+    assert!(t.deliver(2, &rows).is_empty());
+    crate::harness::wait_for("the table to be read again", DEADLINE, || {
+        (reads.load(Ordering::Relaxed) == 2).then_some(())
+    })
+    .unwrap();
+    assert!(t.deliver(3, &rows).is_empty());
+    t.error_within(DEADLINE).expect("batch 2 fails the destination");
+
+    assert!(t.deliver(4, &rows).is_empty());
+    assert_eq!(t.completed(1), [4], "batch 3 was taken back with its generation");
+}
+
 /// Partitions as `Unpartitioned`, but once armed, holds each row until `open` says to go on.
 struct Gated {
     armed: AtomicBool,

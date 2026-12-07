@@ -1007,6 +1007,7 @@ impl Writer {
         if self.ended.is_some_and(|ended| job.generation <= ended) {
             return Ok(());
         }
+        self.seen = self.seen.max(job.generation);
         if !Arc::ptr_eq(&job.layout, &self.shared.layout.read()) {
             return Err(
                 "the table was read again after this batch's rows were prepared, so the batch is sent again".into(),
@@ -1015,7 +1016,6 @@ impl Writer {
         if let Some(why) = job.unfit.or_else(|| self.unread.take()) {
             return Err(self.reopen(why));
         }
-        self.seen = self.seen.max(job.generation);
         for (partition, rows) in job.groups {
             self.dispatch(partition, rows)?;
         }
