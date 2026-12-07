@@ -4,6 +4,7 @@
   `nav.ts` holds the tab list.
 -->
 <script lang="ts">
+  import { Baseline } from './baseline.svelte';
   import { Busy } from './busy.svelte';
   import Button, { BUSY, INCOMPLETE } from './Button.svelte';
   import { reported } from './errors.svelte';
@@ -64,25 +65,18 @@
       });
   });
 
-  let updates = $state<UpdateSettingsDto | null>(null);
   let checkShown = $state(true);
   let updatesMessage = $state('');
   const updatesBusy = new Busy();
-
-  const checkDirty = $derived(updates !== null && checkShown !== updates.check);
-
-  function adoptUpdates(next: UpdateSettingsDto) {
-    updates = next;
-    checkShown = next.check;
-  }
+  const updatesForm = new Baseline<UpdateSettingsDto>(
+    (next) => (checkShown = next.check),
+    () => String(checkShown),
+  );
+  const updates = $derived(updatesForm.value);
 
   $effect(() => {
     if (section !== 'general') return;
-    getUpdateSettings()
-      .then((next) => {
-        if (next.settings) adoptUpdates(next.settings);
-      })
-      .catch(reported);
+    void updatesForm.load(async () => (await getUpdateSettings()).settings);
   });
 
   const checking = new Busy();
@@ -101,13 +95,15 @@
     await updatesBusy.run(async () => {
       const result = await putUpdateSettings(checkShown);
       if (!result.ok || !result.settings) return;
-      adoptUpdates(result.settings);
+      updatesForm.adopt(result.settings);
       updatesMessage = 'saved';
     });
   }
 
-  let settings = $state<SessionSettingsDto | null>(null);
-  let loadFailed = $state(false);
+  const form = new Baseline<SessionSettingsDto>(show, () =>
+    JSON.stringify([idleSeconds, absoluteSeconds]),
+  );
+  const settings = $derived(form.value);
 
   // The leader stores seconds; a person thinks in minutes or hours. Each field
   // is shown in the largest unit that leaves it a whole number, so a deadline
@@ -141,17 +137,11 @@
   const absoluteMin = $derived((settings?.minSeconds ?? 60) / absoluteUnit.seconds);
   const absoluteMax = $derived((settings?.maxSeconds ?? 0) / absoluteUnit.seconds);
 
-  const dirty = $derived(
-    settings !== null &&
-      (idleSeconds !== settings.idleSeconds || absoluteSeconds !== settings.absoluteSeconds),
-  );
-
   /// Said before saving rather than after being refused. The leader enforces
   /// it too -- this is so the form does not offer a pair it knows is void.
   const impossible = $derived(settings !== null && idleSeconds > absoluteSeconds);
 
-  function adopt(next: SessionSettingsDto) {
-    settings = next;
+  function show(next: SessionSettingsDto) {
     // Exact, never rounded: a deadline that is not a whole minute would come
     // back as a different number, so an untouched form would read as changed,
     // Discard would repeat the same rounding and never clear it, and saving
@@ -164,15 +154,7 @@
 
   $effect(() => {
     if (section !== 'sessions') return;
-    getSessionSettings()
-      .then((next) => {
-        loadFailed = false;
-        adopt(next);
-      })
-      .catch((e) => {
-        loadFailed = true;
-        reported(e);
-      });
+    void form.load(getSessionSettings);
   });
 
   async function save(event: SubmitEvent) {
@@ -182,13 +164,13 @@
     await busy.run(async () => {
       const result = await putSessionSettings(idleSeconds, absoluteSeconds);
       if (refused(result)) return;
-      adopt(result);
+      form.adopt(result);
       message = 'saved -- these apply to every session on the next request it makes';
     });
   }
 
   function discard() {
-    if (settings) adopt(settings);
+    form.discard();
     message = '';
   }
 </script>
@@ -256,10 +238,10 @@
           <p class="message" role="status">{updatesMessage}</p>
         {/if}
         <InlineSaveBar
-          dirty={checkDirty}
+          dirty={updatesForm.isDirty}
           label="Save updates"
           disabled={updatesBusy.on ? BUSY : ''}
-          ondiscard={() => updates && adoptUpdates(updates)}
+          ondiscard={() => updatesForm.discard()}
         />
       </Panel>
     {:else if section === 'certificates'}
@@ -274,7 +256,7 @@
       <AlertsSettings />
     {:else if section === 'logging'}
       <LoggingSettings />
-    {:else if loadFailed}
+    {:else if form.loadFailed}
       <!-- The error bar says why. -->
     {:else if settings === null}
       <p>Reading what this leader is set to…</p>
@@ -323,7 +305,7 @@
         {/if}
 
         <InlineSaveBar
-          {dirty}
+          dirty={form.isDirty}
           label="Save sessions"
           disabled={busy.on ? BUSY : impossible ? INCOMPLETE : ''}
           ondiscard={discard}

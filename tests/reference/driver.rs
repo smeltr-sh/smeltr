@@ -210,11 +210,6 @@ impl Source for Generator {
     fn commit(&mut self, _offsets: &[BatchId]) -> Result<(), IoError> {
         Ok(())
     }
-
-    fn is_exhausted(&self) -> bool {
-        let g = self.0.lock();
-        g.next >= g.limit
-    }
 }
 
 #[derive(Default)]

@@ -2900,6 +2900,24 @@ fn a_minimal_s3_destination_loads_with_the_defaults() {
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
 }
 
+/// An optional setting given but empty is refused, and named, in the S3 and Azure Blob destinations.
+#[test]
+fn an_optional_setting_given_empty_is_refused() {
+    for (json, label) in [
+        (s3_config(r#","storageClass":" ""#), "storage class"),
+        (s3_config(r#","kmsKeyId":" ""#), "KMS key id"),
+        (
+            s3_config(r#","roleArn":"arn:aws:iam::123456789012:role/writer","externalId":" ""#),
+            "external ID",
+        ),
+        (azure_config(r#","endpoint":" ""#), "endpoint"),
+    ] {
+        let e = refusal(&json);
+        let want = format!("destination \"lake\" has an empty `{label}`; name one, or leave it out");
+        assert!(e.contains(&want), "{label}: {e}");
+    }
+}
+
 /// Both halves of an access key are named, never valued, and a role is assumed with its external ID.
 #[test]
 fn an_s3_access_key_is_two_secrets_and_a_role_is_assumed_with_it() {

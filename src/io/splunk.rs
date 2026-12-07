@@ -126,11 +126,8 @@ pub(crate) fn open(
     let made = c.clone();
     let make = move || transport(&made, &token, &config);
     Ok(Box::new(
-        super::http::HttpDestinationBuilder::new(Hec::new(c))
-            .with_subject(&d.name)
-            .with_metrics(metrics, d.id)
+        super::http::HttpDestinationBuilder::for_destination(Hec::new(c), d, metrics)
             .with_max_request_bytes(c.max_request_bytes)
-            .with_stall_after(d.stall_after)
             .with_senders_from(make, c.in_flight, account),
     ))
 }

@@ -18,7 +18,7 @@ use super::pipelined::{self, Pool};
 use super::{BatchCompletion, BatchId, Destination, IoError, OwnedRecord, Rejection, Unsent};
 use crate::core::id::DestId;
 use crate::io::secrets::HeldSecrets;
-use crate::io::settings::{IgzipLevel, Tls};
+use crate::io::settings::{DestinationConfig, IgzipLevel, Tls};
 use crate::metrics::MetricsHandle;
 
 /// Total time one request's round may spend, retries included.
@@ -295,8 +295,8 @@ pub struct HttpDestinationBuilder<P: Protocol> {
     max_request_bytes: usize,
     stall_after: Duration,
     throttle: Option<Throttle>,
-    /// The destination as its author named it, for its lines. The service's name until
-    /// [`HttpDestinationBuilder::with_subject`].
+    /// The destination as its author named it, for its lines: the service's name for a builder made by
+    /// [`HttpDestinationBuilder::new`].
     subject: Arc<str>,
     said: Arc<Said>,
 }
@@ -342,10 +342,15 @@ impl<P: Protocol> HttpDestinationBuilder<P> {
         }
     }
 
-    /// Name the destination as its author did in its lines.
-    pub(crate) fn with_subject(mut self, subject: &str) -> Self {
-        self.subject = Arc::from(subject);
-        self
+    /// The builder of destination `d`: its lines name it as its author named it, its throttled time is counted into
+    /// `metrics` under `d`'s id, and it is stalled after `d`'s stall time.
+    pub(crate) fn for_destination(protocol: P, d: &DestinationConfig, metrics: MetricsHandle) -> Self {
+        HttpDestinationBuilder {
+            subject: Arc::from(d.name.as_str()),
+            stall_after: d.stall_after,
+            ..Self::new(protocol)
+        }
+        .with_metrics(metrics, d.id)
     }
 
     /// Count throttled time into `metrics` under `destination`.
@@ -1097,6 +1102,35 @@ mod tests {
 
     use super::*;
     use crate::io::api::{Answer, Authorize};
+
+    /// A destination's builder takes its name, its id for the throttled time, and its stall time from the destination.
+    #[test]
+    fn a_destinations_builder_takes_what_the_destination_says() {
+        use crate::io::settings::{Address, DestinationKind, HttpDestinationConfig, Newlines, RequestBody};
+        let d = DestinationConfig {
+            id: DestId::new(7),
+            name: "intake".into(),
+            kind: DestinationKind::Http(HttpDestinationConfig {
+                address: Address::new("http://collector/in"),
+                body: RequestBody::Lines,
+                payload: crate::plan::config::Payload::Record,
+                newlines: Newlines::Escape,
+                gzip: None,
+                headers: Vec::new(),
+                credentials: Vec::new(),
+                in_flight: 1,
+                max_request_bytes: 1024,
+            }),
+            on_reject: crate::plan::config::Answer::Block,
+            tls: None,
+            stall_after: Duration::from_secs(42),
+        };
+        let metrics = MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7");
+        let b = HttpDestinationBuilder::for_destination(crate::io::elastic::Elastic::new("logs"), &d, metrics);
+        assert_eq!(&*b.subject, "intake");
+        assert_eq!(b.stall_after, Duration::from_secs(42));
+        assert_eq!(b.throttle.map(|t| t.destination), Some("7".to_string()));
+    }
 
     /// A host that does not resolve is named in the error, whatever the platform says of it.
     #[test]

@@ -39,9 +39,6 @@ mod kerberos;
 pub use client::Clients;
 pub use kerberos::cache_in_memory;
 
-/// Budget for one metadata call to the broker.
-const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
-
 /// How long one attempt to place newly assigned partitions waits on the broker. A partition not placed in time is
 /// held paused and placed again on a later poll, at most every `PLACE_RETRY_EVERY`, so neither the group's hand-over
 /// nor a poll waits long on a broker that does not answer.
@@ -256,38 +253,6 @@ fn is_stale_commit(e: &KafkaError) -> bool {
 pub(crate) fn topic_pattern(topic: &str) -> Option<Result<regex::Regex, regex::Error>> {
     let pattern = topic.strip_prefix('^')?;
     Some(regex::Regex::new(&format!("^(?:{pattern})$")))
-}
-
-/// How many partitions `config`'s topics have in total, asked over `tls`, or `None` if the broker could not be asked.
-pub fn total_partitions(config: &KafkaSourceConfig, tls: Option<&Tls>, secrets: &HeldSecrets) -> Option<usize> {
-    let mut client_config = ClientConfig::new();
-    client_config
-        .set("bootstrap.servers", &config.brokers)
-        .set("group.id", &config.group_id);
-    // The same configuration the source itself gets: a secured broker answers a metadata request no sooner than any
-    // other, so without it this asks anonymously, fails, and the source is sized as `Unknown`.
-    apply_client_config(&mut client_config, &config.props, tls, secrets).ok()?;
-    // A throwaway consumer for one metadata call, not a `KafkaSource`: nothing here reads its connectivity health
-    // back.
-    let _ticket = kerberos::hold(&client_config).ok()?;
-    let consumer: BaseConsumer = client_config.create().ok()?;
-    entra::sign_in_unpolled(consumer.client(), client_config.get("sasl.oauthbearer.config"));
-    let mut total = 0;
-    for topic in &config.topics {
-        let md = match consumer.fetch_metadata(Some(topic), SETUP_TIMEOUT) {
-            Ok(md) => md,
-            Err(e) => {
-                tracing::debug!(name: "size_unknown", target: "sources", %topic, group = %config.group_id, error = %e, "a topic's partitions could not be counted, so the source's size is unknown");
-                return None;
-            }
-        };
-        total += md
-            .topics()
-            .iter()
-            .find(|t| t.name() == topic)
-            .map(|t| t.partitions().len())?;
-    }
-    Some(total)
 }
 
 /// Checks operator-supplied literal properties against the linked librdkafka, one message per bad pair.
@@ -653,6 +618,19 @@ impl KafkaSource {
         KafkaSource::open(config, tls, secrets, &Arc::new(Clients::default()))
     }
 
+    /// `true` while this source owns partitions, every one is at its stop, and its fill queues hold nothing a fill
+    /// left. Always `false` with no stop.
+    pub fn is_exhausted(&self) -> bool {
+        if self.stop.is_none() {
+            return false;
+        }
+        let done = {
+            let state = self.slot.lock();
+            !state.owned.is_empty() && state.owned.iter().all(|k| state.exhausted.contains(k))
+        };
+        done && self.slot.left() == 0
+    }
+
     /// A source on the client in `clients` that its configuration and `tls` call for.
     pub fn open(
         config: &KafkaSourceConfig,
@@ -877,19 +855,6 @@ impl Drop for KafkaSource {
 }
 
 impl Source for KafkaSource {
-    /// `true` while this source owns partitions, every one is at its stop, and its fill queues hold nothing a fill
-    /// left. Always `false` with no stop.
-    fn is_exhausted(&self) -> bool {
-        if self.stop.is_none() {
-            return false;
-        }
-        let done = {
-            let state = self.slot.lock();
-            !state.owned.is_empty() && state.owned.iter().all(|k| state.exhausted.contains(k))
-        };
-        done && self.slot.left() == 0
-    }
-
     fn waiting(&self) -> usize {
         self.slot.offsets.lock().waiting()
     }
