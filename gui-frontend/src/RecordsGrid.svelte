@@ -65,6 +65,7 @@
 </script>
 
 <script lang="ts">
+  import Ticked from './Ticked.svelte';
   import ChevronIcon from './ChevronIcon.svelte';
   import { untrack, type Snippet } from 'svelte';
   import StateMark from './StateMark.svelte';
@@ -945,7 +946,7 @@
                                 type="button"
                                 class="link-button"
                                 onclick={a.by.onjump}>{a.by.label}</button
-                              >{': '}{/if}{a.message}
+                              >{': '}{/if}<Ticked text={a.message} />
                           </p>
                         {/each}
                       </div>

@@ -75,10 +75,11 @@
   <h2 id="how-it-works">How it works</h2>
   <p>
     Every poll interval the source lists every key that starts with <code>prefix</code>, and reads
-    each object it has not read before or that has changed since it last read it. It reads an object
-    whole, so it reads a changed object again from its start. The source decompresses a gzip, zstd,
-    framed snappy or framed lz4 object first and reads any other as it is. An empty object holds no
-    record, and the source does not read it.
+    each object it has not read before or that has changed since it last read it. Unless
+    <code>readWhen</code> says to wait, it reads an object as soon as a listing shows it. It reads an
+    object whole, so it reads a changed object again from its start. The source decompresses a gzip, zstd,
+    framed snappy or framed lz4 object first and reads any other as it is. An empty object holds no record,
+    and the source does not read it.
   </p>
   <p>
     One worker of the group reads the source at a time: the leader <strong>holds</strong> it for that

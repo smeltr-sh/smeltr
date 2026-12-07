@@ -17,6 +17,7 @@ use std::time::Duration;
 
 pub mod api;
 mod app_sign_in;
+mod arn;
 pub mod avro;
 mod batch_wait;
 pub(crate) mod client_credentials;
@@ -42,6 +43,7 @@ mod http_api;
 pub mod http_post;
 pub mod iceberg;
 pub mod kafka;
+mod ledger;
 pub mod line_breaker;
 pub mod lines;
 pub mod listing;
@@ -65,6 +67,7 @@ pub mod raw;
 mod reads;
 pub mod receiver;
 pub mod remote_write;
+pub(crate) mod roles_anywhere;
 pub mod s2s;
 mod s2s_receiver;
 pub mod secrets;
@@ -808,8 +811,8 @@ pub(crate) fn entra_authority(address: &str) -> &'static str {
         .map_or("https://login.microsoftonline.com", |(_, authority)| authority)
 }
 
-/// The value of the credential `what` takes its `name` from. One this worker cannot obtain is an error, in the one
-/// sentence every connector gives for it, never a connection that silently goes without.
+/// The value of the credential `what` takes from the setting labelled `name` on its form. One this worker cannot
+/// obtain is an error, in the one sentence every connector gives for it, never a connection that silently goes without.
 fn held(
     secrets: &crate::io::secrets::HeldSecrets,
     reference: &crate::io::settings::SecretRef,
@@ -818,7 +821,7 @@ fn held(
 ) -> Result<String, IoError> {
     secrets.value(reference).ok_or_else(|| {
         IoError::transient(format!(
-            "{what} takes its {name} from {}, which this worker does not have",
+            "{what} takes its `{name}` from {}, which this worker does not have",
             reference.describe()
         ))
     })
@@ -919,8 +922,8 @@ pub trait Source: Send {
         0
     }
 
-    /// The bytes it holds now that its reader has not taken: what senders sent a receiver, its reserve's and what it
-    /// shares, or what a poll or an object read and has not handed out.
+    /// The bytes it holds now: what senders sent a receiver and its reader has not taken, its reserve's and what it
+    /// shares, what a poll or an object read and has not handed out, and its ledger.
     /// `None` for a source that holds nothing of its own.
     fn held_bytes(&self) -> Option<u64> {
         None
@@ -992,11 +995,11 @@ pub trait Source: Send {
         Ok(())
     }
 
-    /// This source's most recent client-connectivity error, if it has not proven itself reachable since (E4): a
-    /// broker that does not resolve, refuses the connection, or is unreachable behind a firewall -- the failure a
-    /// source with nothing to read is otherwise indistinguishable from. `None` for a source kind that cannot
-    /// observe this at the client level, or one that is currently healthy; the common case, so this costs nothing
-    /// for most polls and for every source kind that has not overridden it.
+    /// Why this source cannot read, if it has not read since the failure (E4): what it reads from could not be
+    /// reached, or was reached and failed. Without this reason, a source that cannot read looks the same as one with
+    /// nothing to read. The warning quotes the reason as the source worded it. `None` for a source kind that cannot
+    /// observe this, or one that is healthy; the common case, so this costs nothing for most polls and for every source
+    /// kind that has not overridden it.
     fn connection_error(&self) -> Option<String> {
         None
     }

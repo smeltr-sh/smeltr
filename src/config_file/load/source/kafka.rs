@@ -38,12 +38,12 @@ impl SourceSpec for KafkaSourceDto {
         check_encoding(&self.encoding, &s.id, errors);
         validate_kafka_props(&self.props, &format!("source {:?}", s.id), errors);
         if blank(&self.brokers) {
-            errors.at("brokers").push(format!("source {:?} has no brokers", s.id));
+            errors.at("brokers").push(format!("source {:?} has no `brokers`", s.id));
         }
         if self.topics.iter().all(|t| blank(t)) {
             errors
                 .at("topics")
-                .push(format!("source {:?} subscribes to no topics", s.id));
+                .push(format!("source {:?} subscribes to no `topics`", s.id));
         }
         for topic in &self.topics {
             if let Some(Err(e)) = crate::io::kafka::topic_pattern(topic) {

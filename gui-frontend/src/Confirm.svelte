@@ -94,6 +94,7 @@
 </script>
 
 <script lang="ts">
+  import Ticked from './Ticked.svelte';
   import Dialog from './Dialog.svelte';
   import Help from './Help.svelte';
   import JumpLinks from './JumpLinks.svelte';
@@ -114,8 +115,8 @@
 >
   {#if pending}
     <p>
-      {pending.question.body}{#if pending.question.help}<Help label={pending.question.title}
-          >{pending.question.help}</Help
+      <Ticked text={pending.question.body} />{#if pending.question.help}<Help
+          label={pending.question.title}>{pending.question.help}</Help
         >{/if}
     </p>
     {#if pending.question.links && pending.question.links.length > 0}

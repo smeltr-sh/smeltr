@@ -17,7 +17,7 @@ use std::collections::BTreeSet;
 use super::SHARED_DIR;
 use super::dto::StepDto;
 use super::import::{Listed, Objects, Part, Standing, describe};
-use super::links::{delivered_to, pattern_name_spans, walk};
+use super::links::{delivered_to, lookup_tables, pattern_name_spans, walk};
 
 type Id = (Part, String);
 
@@ -115,6 +115,7 @@ impl<'a> Moving<'a> {
                 StepDto::Lookup { table, .. } => {
                     tables.insert(table.clone());
                 }
+                StepDto::Code { body, .. } => tables.extend(lookup_tables(body)),
                 _ => {}
             });
             calls.iter().for_each(|c| add(by(), Part::Pipeline, c, "calls"));
@@ -316,7 +317,7 @@ mod tests {
                  "steps": [{"type": "call", "id": "c", "pipeline": "common"}]},
                 {"id": "common", "name": "common", "steps": [
                     {"type": "lookup", "id": "site", "input": "_raw", "table": "sites", "matchKind": "exact",
-                     "multiplicity": "first", "keyColumn": "ip", "outputs": [{"source": "site", "field": "site"}]},
+                     "multiplicity": "first", "keyColumn": "ip", "outputs": ["site"]},
                     {"id": "line", "type": "parser", "input": "_raw",
                      "kind": {"type": "grok", "patterns": ["%{FW_LINE} %{WORD}"]}}]},
                 {"id": "web-normalize", "name": "web", "steps": []}
@@ -384,6 +385,18 @@ mod tests {
         );
         assert_eq!(ids(&rows, |r| !r.ticked), [(Part::Test, "t-fw")], "listed, unticked");
         assert_eq!(rows[0].listed.id, "fw", "the one asked for first");
+    }
+
+    #[test]
+    fn a_pipeline_takes_the_table_its_code_looks_up() {
+        let mut here = objects();
+        here.file.pipelines[2].steps = serde_json::from_value(json!([{"type": "code", "id": "site",
+            "body": "Object.assign($, lookup(\"sites\", ip, {fields: {site: [\"site\", null]}}));"}]))
+        .unwrap();
+        let there = empty();
+        let moving = Moving::new(&here, &there, (Part::Pipeline, "web-normalize".into()), "west", "east");
+        let (rows, _) = moving.list(None);
+        assert!(ids(&rows, |r| r.ticked).contains(&(Part::LookupTable, "sites")));
     }
 
     #[test]

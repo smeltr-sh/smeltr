@@ -822,7 +822,7 @@ pub struct Lookup {
 /// default and the compiler of every cell in a typed row-table column, so what a worker converts always fits.
 pub(crate) fn fits(text: &str, ty: &DataType, time_source: Option<&TimeSource>) -> bool {
     match ty {
-        DataType::Str => true,
+        DataType::Str | DataType::Variant => true,
         DataType::I64 => parse_i64(text).is_some(),
         DataType::F64 => parse_f64(text).is_some(),
         DataType::Bool => parse_bool(text).is_some(),

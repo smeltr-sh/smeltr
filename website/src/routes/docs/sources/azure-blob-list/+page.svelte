@@ -12,6 +12,7 @@
     { id: 'settings', title: 'Settings' },
     { id: 'fields-it-gives', title: 'Fields it gives' },
     { id: 'how-it-works', title: 'How it works' },
+    { id: 'when-it-reads', title: 'When it reads a blob' },
     { id: 'verify', title: 'Verify' },
     { id: 'troubleshooting', title: 'Troubleshooting' },
     { id: 'see-also', title: 'See also' },
@@ -108,10 +109,10 @@
   <h2 id="how-it-works">How it works</h2>
   <p>
     Every <code>pollIntervalSecs</code> it lists the blobs whose names start with
-    <code>prefix</code>. The source reads a blob once two listings in a row find it unchanged, since
-    an append blob grows while something writes it. It reads the blob whole: it decompresses a gzip,
-    zstd, framed snappy or framed lz4 blob first and reads any other as it is. An empty blob holds
-    no record, and the source does not read it.
+    <code>prefix</code>. The source reads a blob once two listings in a row find it the same, since
+    an append blob grows while something writes it. <code>readWhen</code> sets another wait. It reads
+    the blob whole: it decompresses a gzip, zstd, framed snappy or framed lz4 blob first and reads any
+    other as it is. An empty blob holds no record, and the source does not read it.
   </p>
   <p>
     One worker of the group reads it at a time, the one the leader holds it for; the others read
@@ -166,11 +167,65 @@
     brings the source back starts it afresh.
   </p>
 
+  <h2 id="when-it-reads">When it reads a blob</h2>
+  <p>
+    A blob read while it is still being written is read only in part. <code>readWhen</code> sets how the
+    source waits for the writer to finish. Pick it by how blobs are written:
+  </p>
+  <table>
+    <thead
+      ><tr
+        ><th scope="col"><code>readWhen</code></th><th scope="col">Pick it when</th><th scope="col"
+          >Reads a blob</th
+        ><th scope="col">Trade-off</th></tr
+      ></thead
+    >
+    <tbody>
+      <tr
+        ><td><code>unchanged</code>, the default</td><td
+          >The writer may still be writing when a listing runs.</td
+        ><td
+          >Once two listings in a row find it the same: one to two poll intervals after its last
+          write.</td
+        ><td
+          >Every new blob waits for a second listing, even one written long ago. The source
+          remembers at most 10,000 waiting blobs. More wait for later listings.</td
+        ></tr
+      >
+      <tr
+        ><td><code>immediately</code></td><td
+          >The writer uploads each blob whole, or writes it under another name and renames it into
+          place when done.</td
+        ><td>At the first listing that shows it.</td><td
+          >A blob still being written is read only in part.</td
+        ></tr
+      >
+      <tr
+        ><td><code>settled</code></td><td
+          >As for <code>unchanged</code>, when more than 10,000 new blobs can wait at once.</td
+        ><td
+          >Once a poll interval has passed since its last-modified time, so a blob written long ago
+          is read at the first listing.</td
+        ><td
+          >A blob still being written is read if the storage account's clock is a poll interval or
+          more behind the worker's.</td
+        ></tr
+      ></tbody
+    >
+  </table>
+  <p>
+    With <code>unchanged</code> or <code>settled</code>, a writer that pauses in the middle of a
+    blob for a poll interval or more looks finished. Set <code>pollIntervalSecs</code> above the longest
+    pause. Every read then waits longer.
+  </p>
+
   <h2 id="verify">Verify</h2>
   <p>
     Upload a blob with a line you can recognize under the prefix, then find that line at the
-    destination after two listings. On the Sources page, the source's <strong>worker</strong> column
-    names the worker that holds it, and with <code>keep</code> how many blobs its ledger holds. With
+    destination once the source has read it, within two poll intervals. On the Sources page, the
+    source's <strong>worker</strong> column names the worker that holds it, and with
+    <code>keep</code>
+    how many blobs its ledger holds. With
     <code>delete</code> or <code>move</code>, the blob leaves the prefix once it is delivered.
   </p>
 
@@ -178,9 +233,10 @@
   <dl>
     <dt><strong>Nothing arrives</strong></dt>
     <dd>
-      The source reads a blob only on the second listing that finds it unchanged, so wait two
-      <code>pollIntervalSecs</code>. Check that its name starts with <code>prefix</code>, which does
-      not start with <code>/</code>, and the worker log for a listing that failed.
+      Unless <code>readWhen</code> is <code>immediately</code>, the source waits before it reads a
+      blob, so wait two <code>pollIntervalSecs</code>. Check that its name starts with
+      <code>prefix</code>, which does not start with <code>/</code>, and the worker log for a
+      listing that failed.
     </dd>
     <dt><strong>The worker column is empty</strong></dt>
     <dd>

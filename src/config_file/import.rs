@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use super::dto::{AnswerDto, FileConfig, OnExceptionDto, SecretRefDto, StepDto};
-use super::links::{pattern_name_spans, walk};
+use super::links::{lookup_table_spans, pattern_name_spans, walk};
 use super::sample::SampleDto;
 use super::test::TestDto;
 
@@ -300,10 +300,10 @@ impl Objects {
             Part::LookupTable => {
                 f.lookup_tables.iter_mut().for_each(|t| swap(&mut t.id));
                 for p in &mut f.pipelines {
-                    walk_mut(&mut p.steps, &mut |step| {
-                        if let StepDto::Lookup { table, .. } = step {
-                            swap(table);
-                        }
+                    walk_mut(&mut p.steps, &mut |step| match step {
+                        StepDto::Lookup { table, .. } => swap(table),
+                        StepDto::Code { body, .. } => *body = renamed(body, lookup_table_spans(body), from, to),
+                        _ => {}
                     });
                 }
             }
@@ -372,17 +372,17 @@ impl Objects {
             s.secrets()
                 .into_iter()
                 .for_each(|(_, r)| add(false, r.name(), format!("Source {}", s.id)));
-            if let Some(name) = s.tls().and_then(|t| t.certificate) {
-                add(true, &name, format!("Source {}", s.id));
-            }
+            s.certificates()
+                .into_iter()
+                .for_each(|(_, name)| add(true, &name, format!("Source {}", s.id)));
         }
         for d in &self.file.destinations {
             d.secrets()
                 .into_iter()
                 .for_each(|(_, r)| add(false, r.name(), format!("Destination {}", d.id)));
-            if let Some(name) = d.tls().and_then(|t| t.certificate) {
-                add(true, &name, format!("Destination {}", d.id));
-            }
+            d.certificates()
+                .into_iter()
+                .for_each(|(_, name)| add(true, &name, format!("Destination {}", d.id)));
         }
         (found.into_iter())
             .map(|((certificate, name), named_by)| Credential {
@@ -400,20 +400,36 @@ impl Objects {
         refs.filter(|r| r.name() == from).for_each(|r| *r = to.clone());
     }
 
-    /// Points every reference to certificate `from` at `to`.
+    /// Points every reference to certificate `from` at `to`, in the fields that `certificates` lists for each source
+    /// and destination.
     pub fn match_certificate(&mut self, from: &str, to: &str) {
-        let renamed = |key: Option<&str>, name: &mut String| {
-            if key == Some("certificate") && name == from {
-                *name = to.to_string();
-            }
-        };
         for s in &mut self.file.sources {
-            *s = strings_rewritten(s, renamed);
+            let fields = s.certificates();
+            *s = certificate_renamed(s, fields, from, to);
         }
         for d in &mut self.file.destinations {
-            *d = strings_rewritten(d, renamed);
+            let fields = d.certificates();
+            *d = certificate_renamed(d, fields, from, to);
         }
     }
+}
+
+/// `item` with certificate `from` renamed `to` in each of `fields` whose certificate name is `from`.
+fn certificate_renamed<T: Serialize + serde::de::DeserializeOwned>(
+    item: &T,
+    fields: Vec<(&'static str, String)>,
+    from: &str,
+    to: &str,
+) -> T {
+    let naming: Vec<&str> = (fields.into_iter())
+        .filter(|(_, name)| name == from)
+        .map(|(field, _)| field)
+        .collect();
+    strings_rewritten(item, |key, name| {
+        if key.is_some_and(|k| naming.contains(&k)) && name == from {
+            *name = to.to_string();
+        }
+    })
 }
 
 /// Keeps only the objects of `f` that `keep` answers true for.
@@ -444,8 +460,13 @@ pub fn describe(part: Part) -> &'static str {
 
 /// `text` with every `%{from}` and `%{from:` naming `to` instead.
 fn renamed_pattern(text: &str, from: &str, to: &str) -> String {
+    renamed(text, pattern_name_spans(text), from, to)
+}
+
+/// `text` with `to` in place of `from` in each of `spans` whose text is `from`.
+fn renamed(text: &str, spans: impl Iterator<Item = std::ops::Range<usize>>, from: &str, to: &str) -> String {
     let (mut renamed, mut copied) = (String::new(), 0);
-    for span in pattern_name_spans(text).filter(|span| &text[span.clone()] == from) {
+    for span in spans.filter(|span| &text[span.clone()] == from) {
         renamed.push_str(&text[copied..span.start]);
         renamed.push_str(to);
         copied = span.end;
@@ -500,7 +521,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// An export of `fw-normalize` with its route: it calls `common`, which reads `sites` and names `%{FW_LINE}`.
+    /// An export of `fw-normalize` and its route. `fw-normalize` calls `common`, which names `%{FW_LINE}` and reads
+    /// `sites` in a lookup step and in code.
     fn imported() -> Objects {
         let file = serde_json::from_value(json!({
             "version": 1,
@@ -518,9 +540,11 @@ mod tests {
                                {"target": "hit", "expr": "grok(_raw, [\"%{FW_IP:ip}\"])"}]}]},
                 {"id": "common", "name": "common", "steps": [
                     {"type": "lookup", "id": "site", "input": "_raw", "table": "sites", "matchKind": "exact",
-                     "multiplicity": "first", "keyColumn": "ip", "outputs": [{"source": "site", "field": "site"}]},
+                     "multiplicity": "first", "keyColumn": "ip", "outputs": ["site"]},
                     {"id": "line", "type": "parser", "input": "_raw",
-                     "kind": {"type": "grok", "patterns": ["%{FW_LINE} %{WORD}"]}}]}],
+                     "kind": {"type": "grok", "patterns": ["%{FW_LINE} %{WORD}"]}},
+                    {"type": "code", "id": "region",
+                     "body": "Object.assign($, lookup(\"sites\", _raw, {fields: {region: [\"region\", null]}}));"}]}],
             "routes": [{"id": "r-fw", "source": "fw", "pipeline": "fw-normalize", "deliver": [{"to": ["es-net"]}]}],
             "lookupTables": [{"id": "sites", "type": "csv", "path": "lookups/sites.csv", "delimiter": ","}],
             "grokPatterns": [{"id": "FW_LINE", "pattern": "%{FW_IP:src} %{WORD:action}"},
@@ -635,6 +659,7 @@ mod tests {
             assert!(!file.contains(gone), "{gone} in {file}");
         }
         assert!(file.contains("%{FW_ADDR:src}") && file.contains("%{FW_ADDR:ip}"));
+        assert!(file.contains(r#"lookup(\"sites-2\""#), "{file}");
         assert_eq!(objects.file.routes[0].source, "fw-in");
         let sent = objects.tests[1].shown[0].sent.as_ref().unwrap();
         assert_eq!((sent.route.as_str(), sent.pipeline.as_str()), ("r-fw", "fw-2"));
@@ -713,5 +738,40 @@ mod tests {
         let source = serde_json::to_value(&objects.file.sources[0]).unwrap();
         assert_eq!(source["credentials"]["sasl.password"], json!("KAFKA_PASSWORD"));
         assert_eq!(source["certificate"], json!("fw-client"));
+    }
+
+    /// An imported S3 source's `rolesAnywhereCertificate`, the certificate it signs in with through IAM Roles Anywhere,
+    /// is matched to a local certificate as a Kafka source's `certificate` is.
+    #[test]
+    fn a_roles_anywhere_certificate_is_matched_to_one_here() {
+        let mut objects = imported();
+        objects.file.sources = vec![
+            serde_json::from_value(json!({"id": "landing", "type": "s3List", "bucket": "b",
+                "rolesAnywhereCertificate": "aws-signer",
+                "trustAnchorArn": "arn:aws:rolesanywhere:us-east-1:1:trust-anchor/t",
+                "profileArn": "arn:aws:rolesanywhere:us-east-1:1:profile/p",
+                "roleArn": "arn:aws:iam::1:role/reader"}))
+            .unwrap(),
+        ];
+        objects.match_certificate("aws-signer", "signer-here");
+        let source = serde_json::to_value(&objects.file.sources[0]).unwrap();
+        assert_eq!(source["rolesAnywhereCertificate"], json!("signer-here"));
+    }
+
+    /// A certificate is renamed only in the fields a source declares for certificates: a `properties` value equal to
+    /// the name is left as written.
+    #[test]
+    fn text_that_is_no_certificate_field_is_left_alone() {
+        let mut objects = imported();
+        objects.file.sources = vec![
+            serde_json::from_value(
+                json!({"id": "fw", "type": "kafka", "brokers": "b:9092", "topics": ["fw"],
+                "properties": {"certificate": "kafka-client"}}),
+            )
+            .unwrap(),
+        ];
+        objects.match_certificate("kafka-client", "fw-client");
+        let source = serde_json::to_value(&objects.file.sources[0]).unwrap();
+        assert_eq!(source["properties"]["certificate"], json!("kafka-client"));
     }
 }

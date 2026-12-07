@@ -1285,7 +1285,11 @@ pub async fn put_sources(
     Json(sources): Json<Vec<SourceDto>>,
 ) -> Envelope<Save> {
     let named = (sources.iter())
-        .filter_map(|s| Some((format!("source {:?}", s.id), s.tls()?.certificate?)))
+        .flat_map(|s| {
+            s.certificates()
+                .into_iter()
+                .map(|(_, name)| (format!("source {:?}", s.id), name))
+        })
         .collect();
     if let Some(refused) = refuse_unlisted_certificates(&state, named).await {
         return refused;
@@ -1303,7 +1307,11 @@ pub async fn put_destinations(
     Json(destinations): Json<Vec<DestinationDto>>,
 ) -> Envelope<Save> {
     let named = (destinations.iter())
-        .filter_map(|d| Some((format!("destination {:?}", d.id), d.tls()?.certificate?)))
+        .flat_map(|d| {
+            d.certificates()
+                .into_iter()
+                .map(|(_, name)| (format!("destination {:?}", d.id), name))
+        })
         .collect();
     if let Some(refused) = refuse_unlisted_certificates(&state, named).await {
         return refused;
@@ -3692,7 +3700,7 @@ mod tests {
                 "sources.json": [{"id": "fw", "type": "metrics", "bucketSeconds": 10}],
                 "pipelines/sites.json": {"id": "sites", "name": "sites", "steps": [
                     {"type": "lookup", "id": "site", "input": "_raw", "table": "sites", "matchKind": "exact",
-                     "multiplicity": "first", "keyColumn": "ip", "outputs": [{"source": "site", "field": "site"}]}]},
+                     "multiplicity": "first", "keyColumn": "ip", "outputs": ["site"]}]},
                 "routes.json": [{"id": "r-fw", "source": "fw", "pipeline": "sites"}],
                 "lookup-tables.json": [{"id": "sites", "type": "csv", "path": "lookups/sites.csv", "delimiter": ","}],
                 "lookups/sites.csv": incoming.finish(None).unwrap().text(),
@@ -4476,7 +4484,7 @@ mod tests {
         let pipeline = br#"{"id": "p", "name": "p", "steps": [
             {"id": "e", "type": "eval", "assignments": [{"target": "ip", "expr": "\"10.0.0.1\""}]},
             {"id": "l", "type": "lookup", "input": "ip", "table": "hosts", "matchKind": "exact", "keyColumn": "ip",
-             "outputs": [{"source": "host", "field": "h"}]}]}"#;
+             "outputs": ["host"]}]}"#;
         let tables = br#"[{"id": "hosts", "type": "csv", "path": "lookups/old.csv", "delimiter": ";"}]"#;
         let data = a_repo("lookup-contents");
         commit_to(
@@ -4540,7 +4548,7 @@ mod tests {
         let pipeline = br#"{"id": "p", "name": "p", "steps": [
             {"id": "e", "type": "eval", "assignments": [{"target": "ip", "expr": "\"10.0.0.1\""}]},
             {"id": "l", "type": "lookup", "input": "ip", "table": "hosts", "matchKind": "exact", "keyColumn": "ip",
-             "outputs": [{"source": "host", "field": "h"}]}]}"#;
+             "outputs": ["host"]}]}"#;
         let data = a_repo("lookup-contents-break");
         commit_to(&data, "work", &[("pipelines/p.json", pipeline.to_vec())]);
         let first = save_hosts(&data, "ip;host\n10.0.0.1;web\n");

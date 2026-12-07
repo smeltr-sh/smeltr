@@ -14,12 +14,16 @@
 //! `topic/n` sends through n relays, one of them down, so it loses every nth record.
 //! `tools/screenshots` runs it.
 
+#[allow(dead_code)]
 #[path = "../tests/certs/mod.rs"]
 mod certs;
+#[allow(dead_code)]
 #[path = "../tests/harness/mod.rs"]
 mod harness;
+#[allow(dead_code)]
 #[path = "../tests/panos/mod.rs"]
 mod panos;
+#[allow(dead_code)]
 #[path = "../tests/reference/mod.rs"]
 mod reference;
 

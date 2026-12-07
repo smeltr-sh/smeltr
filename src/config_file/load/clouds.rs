@@ -40,6 +40,10 @@ pub(super) trait AccessDto {
         self.urls().into_iter().map(|(_, url)| url.to_string()).collect()
     }
     fn secrets(&self) -> Vec<(&'static str, &SecretRefDto)>;
+    /// Every certificate from Admin -> Certificates it signs in with, by the field naming it.
+    fn certificates(&self) -> Vec<(&'static str, &str)> {
+        Vec::new()
+    }
     /// `secrets`, for the leader to move one onto a new version.
     fn secrets_mut(&mut self) -> Vec<&mut SecretRefDto>;
     /// The store named `name`, for a listing source.
@@ -81,10 +85,10 @@ pub(super) fn check_store_name<Access: AccessDto>(store: &Access::Store, what: &
     let NameRule { noun, scheme, fits } = Access::NAME;
     let name = store.name();
     if name.is_empty() {
-        errors.at(noun).push(format!("{what} names no {noun}"));
+        errors.at(noun).push(format!("{what} names no `{noun}`"));
     } else if !fits(name) {
         errors.at(noun).push(format!(
-            "{what} has the {noun} {name:?}, which is not a valid {noun} name; name the {noun} alone, with no {scheme} \
+            "{what} has the `{noun}` {name:?}, which is not a valid {noun} name; name the {noun} alone, with no {scheme} \
              or path"
         ));
     }
