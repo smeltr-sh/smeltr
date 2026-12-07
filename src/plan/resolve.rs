@@ -1190,16 +1190,16 @@ pub(crate) fn fits(from: &DataType, to: &DataType) -> bool {
     fits_with(from, to, Unnamed::Refused)
 }
 
-/// What [`fits_with`] does with a field of an object that the object it is written to has no name for.
+/// What [`fits_with`] does with a field of `from` that `to` has no name for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Unnamed {
-    /// The value does not fit.
+    /// `from` does not fit `to`.
     Refused,
-    /// It joins the unclaimed fields of an open object.
+    /// The field joins the unclaimed fields of `to`, an open object.
     JoinsUnclaimed,
 }
 
-/// [`fits`], with `unnamed` deciding what a field `to` has no name for does.
+/// [`fits`], where `unnamed` decides what happens to a field of `from` that `to` has no name for.
 pub(crate) fn fits_with(from: &DataType, to: &DataType, unnamed: Unnamed) -> bool {
     use DataType::*;
     match (from, to) {
@@ -2176,8 +2176,8 @@ mod tests {
     use crate::ops::stdfuncs::{Arg, ROWS, StdFunc};
     use crate::ops::testing::rows_of;
 
-    /// A field the open object written to has no name for fits only where it joins the unclaimed fields; a field
-    /// it names fits by its type either way, and a closed object takes no field it does not name.
+    /// A field that `to`, an open object, has no name for fits only as one that joins its unclaimed fields; a field it
+    /// names fits by its type either way, and a closed object takes no field it has no name for.
     #[test]
     fn an_unnamed_field_fits_an_open_object_only_where_it_joins_the_unclaimed_fields() {
         let object = |fields: &[(&str, DataType)], open| {

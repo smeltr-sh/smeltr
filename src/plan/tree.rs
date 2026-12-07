@@ -230,8 +230,8 @@ pub(crate) fn segments(name: &str) -> impl Iterator<Item = Cow<'_, str>> {
     keys(name).map(|(key, _)| key)
 }
 
-/// `leaf` at `path`, as the object type that holds it, each object on the way open where `open`. At the root's path,
-/// `""`, it is `leaf` itself.
+/// `leaf` at `path`, as the object type that holds it, each object on the way open or closed as `open` says. At the
+/// root's path, `""`, it is `leaf` itself.
 pub(crate) fn nested(path: &str, leaf: DataType, open: bool) -> DataType {
     let keys: Vec<_> = object_keys(path).collect();
     (keys.into_iter().rev()).fold(leaf, |ty, key| DataType::Struct(vec![(key.into_owned(), ty)], open))
