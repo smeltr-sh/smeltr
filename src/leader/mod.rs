@@ -160,20 +160,19 @@ pub fn at_newest(quoted: &Quoted, newest: &std::collections::HashMap<String, i64
     quoted.secrets.iter().cloned().chain(certificates).collect()
 }
 
-/// What each of `groups` is deployed at, as [`git::ContentId::key`] names it. Empty with nothing deployed.
+/// Returns what each of `groups` is at `commit`, the deployed commit, as [`git::ContentId::key`] names it. A group
+/// whose content cannot be read there is left out.
 ///
 /// Blocking; the caller is inside `spawn_blocking`.
 fn deployed_configs(
     data_dir: &std::path::Path,
+    commit: &str,
     groups: &std::collections::HashSet<String>,
 ) -> std::collections::HashMap<String, String> {
     let repo = git::repo_path(data_dir);
-    let Some(commit) = git::deployed(&repo) else {
-        return Default::default();
-    };
     groups
         .iter()
-        .filter_map(|group| Some((group.clone(), git::content_id(&repo, &commit, group).ok()?.key())))
+        .filter_map(|group| Some((group.clone(), git::content_id(&repo, commit, group).ok()?.key())))
         .collect()
 }
 /// Every `(group, version)` a deployed bundle quotes, by secret name: the deployed commit's, and the one each of `running`'s
@@ -1103,25 +1102,6 @@ fn groups_in(data_dir: &std::path::Path, commit: Option<&str>) -> std::collectio
         .collect()
 }
 
-/// The pipelines the deployed commit declares in `shared/`, which a warning about one links to there rather than to
-/// its group.
-fn deployed_shared_pipelines(data_dir: &std::path::Path) -> std::collections::HashSet<String> {
-    let repo = git::repo_path(data_dir);
-    if !git::repo_ready(&repo) {
-        return std::collections::HashSet::new();
-    }
-    let Some(deployed) = git::deployed(&repo) else {
-        return std::collections::HashSet::new();
-    };
-    let mut files = tree::TreeFiles::new(&repo, &deployed, crate::config_file::SHARED_DIR);
-    crate::config_file::read_raw_from(&mut files)
-        .file
-        .pipelines
-        .into_iter()
-        .map(|p| p.id)
-        .collect()
-}
-
 /// `GET /api/warnings`'s query: whether the catalog's info entries come too.
 #[derive(serde::Deserialize)]
 struct WarningsQuery {
@@ -1303,6 +1283,7 @@ async fn get_streams(
     let since_ms = now_millis() - query.window_minutes.clamp(1, MAX_WINDOW_MINUTES) * 60_000;
     let registry = state.registry.clone();
     let data_dir = state.data_dir.clone();
+    let checks = state.deploy_checks.clone();
     // Off the runtime's threads: a blocking read behind the lock every heartbeat's write takes, and the bundles read
     // from the tree.
     let stored = tokio::task::spawn_blocking(move || {
@@ -1312,7 +1293,8 @@ async fn get_streams(
         let mut stored = store.streams(since_ms)?;
         stream_conditions(&data_dir, &mut stored.unmatched);
         // `recent` is what the `StreamUnrouted` warning names: the same rows, read by the same rule.
-        let deployed = deployed_configs(&data_dir, &deployed_groups(&data_dir));
+        let at = checks.findings(&data_dir);
+        let deployed = deployed_configs(&data_dir, &at.commit, &at.groups);
         let since = now_millis() - millis(series::DRIFT_WINDOW);
         let unrouted = store.unrouted_since(since, |group| deployed.get(group).cloned())?;
         for u in &mut stored.unmatched {
