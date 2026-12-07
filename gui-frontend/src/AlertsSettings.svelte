@@ -516,7 +516,7 @@
                 <th scope="row">{label}</th>
                 {#each channels as c (c.id)}
                   {@const n = ticked(c.id, conditions)}
-                  <td class="tick"
+                  <td class="tick" data-label={c.name}
                     ><input
                       type="checkbox"
                       aria-label="{c.name}: {label}"
@@ -539,7 +539,7 @@
                 <tr>
                   <th scope="row" class="issue">{conditionLabel(condition)}</th>
                   {#each settings.channels as c (c.id)}
-                    <td class="tick"
+                    <td class="tick" data-label={c.name}
                       ><input
                         type="checkbox"
                         aria-label="{c.name}: {conditionLabel(condition)}"

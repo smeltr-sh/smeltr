@@ -121,6 +121,13 @@ test('a revoked worker is shown revoked, and once removed it leaves the list', a
   // The enrollment code still says whom it brought in; the worker itself is in no list.
   await openWorkersTab(admin, 'Enrollment codes');
   await expect(admin.getByRole('cell', { name: /1 of 1.*w-revoke/ })).toBeVisible();
+
+  // On a phone a row wraps onto lines of its own, and each cell names its column.
+  await admin.setViewportSize({ width: 400, height: 800 });
+  const used = admin.getByRole('cell', { name: /1 of 1.*w-revoke/ });
+  await expect
+    .poll(() => used.evaluate((td) => getComputedStyle(td, '::before').content))
+    .toContain('Used');
 });
 
 test("the Cluster page shows each worker's deployed commit and what it does offline", async ({

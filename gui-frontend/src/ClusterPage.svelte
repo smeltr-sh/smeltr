@@ -1224,21 +1224,26 @@
                       onclick={() => pick(isPicked(r) ? null : r)}>{nameOf(r)}</button
                     ></td
                   >
-                  <td>{r.group}</td>
-                  {#if kind === 'route'}<td class="mono">{r.source ?? ''}</td><td class="mono"
+                  <td data-label="Worker group">{r.group}</td>
+                  {#if kind === 'route'}<td class="mono" data-label="Source">{r.source ?? ''}</td
+                    ><td class="mono" data-label="Pipeline"
                       >{r.pipeline
                         ? names.of(MAIN_BRANCH, r.group, 'pipelines', r.pipeline)
                         : ''}</td
                     >{/if}
-                  <td class="num">{amount(r.in)}</td><td class="num">{amount(r.out)}</td>
+                  <td class="num" data-label="{unitWord} {WORDS[kind][0]}">{amount(r.in)}</td><td
+                    class="num"
+                    data-label="{unitWord} {WORDS[kind][1]}">{amount(r.out)}</td
+                  >
                 </tr>
               {/each}
             </tbody>
             {#if showsSum}
               <tfoot
                 ><tr
-                  ><td>Total</td><td></td><td class="num">{amount(sumIn)}</td><td class="num"
-                    >{amount(sumOut)}</td
+                  ><td>Total</td><td></td><td class="num" data-label="{unitWord} {WORDS[kind][0]}"
+                    >{amount(sumIn)}</td
+                  ><td class="num" data-label="{unitWord} {WORDS[kind][1]}">{amount(sumOut)}</td
                   ></tr
                 ></tfoot
               >
@@ -1296,11 +1301,16 @@
               {#each sortedRanked as r (JSON.stringify([r.group, r.subjectId]))}
                 {@const away = Math.abs(r.awayPercent)}
                 <tr>
-                  <td class="mono">{r.subjectId}</td><td>{r.group}</td>
-                  <td class="num">{Math.round(r.now)}</td><td class="num dim"
-                    >{Math.round(r.low)}–{Math.round(r.high)}</td
+                  <td class="mono">{r.subjectId}</td><td data-label="Worker group">{r.group}</td>
+                  <td class="num" data-label="Now, rows/s">{Math.round(r.now)}</td><td
+                    class="num dim"
+                    data-label="Normally">{Math.round(r.low)}–{Math.round(r.high)}</td
                   >
-                  <td class="num away" class:big={away >= 50} class:mid={away >= 20 && away < 50}
+                  <td
+                    class="num away"
+                    data-label="Away by"
+                    class:big={away >= 50}
+                    class:mid={away >= 20 && away < 50}
                     >{r.awayPercent > 0 ? '+' : ''}{Math.round(r.awayPercent)}%</td
                   >
                 </tr>
@@ -1356,8 +1366,9 @@
               >
               <tbody
                 >{#each sortedExceptionRows as r (`${r.pipeline} ${r.function} ${r.kind}`)}<tr
-                    ><td>{r.pipeline}</td><td><code>{r.function}</code></td><td>{r.kind}</td><td
-                      class="num">{r.total.toLocaleString()}</td
+                    ><td>{r.pipeline}</td><td data-label="Function"><code>{r.function}</code></td
+                    ><td data-label="Kind">{r.kind}</td><td class="num" data-label="Exceptions"
+                      >{r.total.toLocaleString()}</td
                     ></tr
                   >{/each}</tbody
               >
