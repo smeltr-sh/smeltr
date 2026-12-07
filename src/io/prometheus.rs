@@ -267,10 +267,10 @@ pub(super) enum MetricType {
 }
 
 /// `WriteRequest.timeseries`.
-const TIMESERIES_FIELD: u64 = 1;
+const TIMESERIES_FIELD: u32 = 1;
 
 /// `WriteRequest.metadata`.
-const METADATA_FIELD: u64 = 3;
+const METADATA_FIELD: u32 = 3;
 
 // The messages of remote_write 2.0 that differ from 1.0's, by their field numbers in prompb's `write/v2`. A label, an
 // exemplar's label, a help and a unit are each an index into the request's `symbols`.
@@ -313,10 +313,10 @@ pub(super) struct MetadataV2 {
 }
 
 /// `Request.symbols`.
-const SYMBOLS_FIELD: u64 = 4;
+const SYMBOLS_FIELD: u32 = 4;
 
 /// `Request.timeseries`.
-const TIMESERIES_V2_FIELD: u64 = 5;
+const TIMESERIES_V2_FIELD: u32 = 5;
 
 /// Where each field of a Prometheus receiver's record sits in a [`Row`], in `SourceMeta::prometheus_receiver`'s order.
 mod field {
@@ -1268,9 +1268,9 @@ fn metadata_size(metadata: &[u8]) -> usize {
 fn decoded_size_v2(series: &[u8], symbols: &[Range<usize>]) -> Result<usize, String> {
     let not = |e: String| format!("not a remote_write request: {e}");
     let named = |refs: &[u8]| -> Result<(usize, usize), String> {
-        let (mut n, mut bytes, mut at) = (0usize, 0usize, 0);
-        while at < refs.len() {
-            let s = varint(refs, &mut at)?;
+        let (mut n, mut bytes, mut rest) = (0usize, 0usize, refs);
+        while !rest.is_empty() {
+            let s = prost::encoding::decode_varint(&mut rest).map_err(|e| e.to_string())?;
             bytes = bytes.saturating_add(
                 usize::try_from(s)
                     .ok()
@@ -1484,7 +1484,7 @@ fn next_entry(body: &[u8], mut at: usize, version: Version) -> Result<Option<(En
 
 /// One protobuf field of a message.
 struct Field<'a> {
-    number: u64,
+    number: u32,
     wire: u64,
     /// Its bytes: a length-delimited field's contents.
     value: &'a [u8],
@@ -1493,51 +1493,35 @@ struct Field<'a> {
 }
 
 /// The protobuf field of `message` at `at`. `None` past the last.
-fn next_field(message: &[u8], mut at: usize) -> Result<Option<Field<'_>>, String> {
-    if at >= message.len() {
+fn next_field(message: &[u8], at: usize) -> Result<Option<Field<'_>>, String> {
+    use prost::encoding::{WireType, decode_key, decode_varint};
+    let Some(mut rest) = message.get(at..).filter(|rest| !rest.is_empty()) else {
         return Ok(None);
-    }
-    let key = varint(message, &mut at)?;
-    let (number, wire) = (key >> 3, key & 7);
-    let len = match wire {
-        0 => {
-            let start = at;
-            varint(message, &mut at)?;
-            return Ok(Some(Field {
-                number,
-                wire,
-                value: &message[start..at],
-                next: at,
-            }));
-        }
-        1 => 8,
-        2 => usize::try_from(varint(message, &mut at)?).map_err(|_| "a field longer than memory".to_string())?,
-        5 => 4,
-        other => return Err(format!("wire type {other}, which remote_write does not send")),
     };
-    let end = at
+    let (number, wire) = decode_key(&mut rest).map_err(|e| e.to_string())?;
+    let len = match wire {
+        WireType::Varint => {
+            let mut after = rest;
+            decode_varint(&mut after).map_err(|e| e.to_string())?;
+            rest.len() - after.len()
+        }
+        WireType::SixtyFourBit => 8,
+        WireType::LengthDelimited => usize::try_from(decode_varint(&mut rest).map_err(|e| e.to_string())?)
+            .map_err(|_| "a field longer than memory".to_string())?,
+        WireType::ThirtyTwoBit => 4,
+        other => return Err(format!("wire type {}, which remote_write does not send", other as u64)),
+    };
+    let start = message.len() - rest.len();
+    let end = start
         .checked_add(len)
         .filter(|end| *end <= message.len())
         .ok_or("a field past the body's end")?;
     Ok(Some(Field {
         number,
-        wire,
-        value: &message[at..end],
+        wire: wire as u64,
+        value: &message[start..end],
         next: end,
     }))
-}
-
-fn varint(body: &[u8], at: &mut usize) -> Result<u64, String> {
-    let mut value = 0u64;
-    for shift in (0..64).step_by(7) {
-        let byte = *body.get(*at).ok_or("a varint past the body's end")?;
-        *at += 1;
-        value |= u64::from(byte & 0x7f) << shift;
-        if byte & 0x80 == 0 {
-            return Ok(value);
-        }
-    }
-    Err("a varint longer than ten bytes".into())
 }
 
 /// Prometheus's staleness marker, written when a series goes stale: a NaN that only its bits tell from other NaNs, so
@@ -2944,5 +2928,20 @@ mod tests {
         assert!(readable(Some("application/json")).is_err());
         assert!(readable(None).is_err());
         assert!(is_snappy(Some("snappy")) && !is_snappy(Some("gzip")) && !is_snappy(None));
+    }
+
+    /// A field reads through protobuf's own decoder: a length-delimited field's contents, a varint's bytes, and a
+    /// refusal of field 0, a group, and a field past the body's end.
+    #[test]
+    fn a_field_is_read_by_protobufs_own_decoder() {
+        let message = [0x0a, 2, b'a', b'b', 0x10, 0xac, 0x02];
+        let f = next_field(&message, 0).unwrap().unwrap();
+        assert_eq!((f.number, f.wire, f.value, f.next), (1, 2, &b"ab"[..], 4));
+        let f = next_field(&message, 4).unwrap().unwrap();
+        assert_eq!((f.number, f.wire, f.value, f.next), (2, 0, &[0xac, 0x02][..], 7));
+        assert!(next_field(&message, 7).unwrap().is_none());
+        assert!(next_field(&[0x00, 1], 0).is_err(), "field 0");
+        assert!(next_field(&[0x0b], 0).is_err(), "a group");
+        assert!(next_field(&[0x0a, 5, b'a'], 0).is_err(), "past the end");
     }
 }
