@@ -2939,6 +2939,52 @@ async function openLookupStep(page: Page) {
   await card.locator(':scope > .card-head > .expander').click({ position: { x: 8, y: 8 } });
 }
 
+// A9, reference data. A long column name and a long destination each give up width, so neither covers the other.
+test('A9: a lookup output with a long name and destination keeps both on its row', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  const long = 'a_column_name_long_enough_to_run_past_the_edge_of_the_step_card_on_its_own';
+  await api.put(`/api/areas/shared/lookups${ON}`, [
+    { id: 'users', type: 'inline', headers: ['user', long], rows: [['alice', 'x']] },
+  ]);
+  await api.put(`/api/areas/shared/pipelines/owners${ON}`, {
+    id: 'owners',
+    name: 'owners',
+    steps: [
+      {
+        type: 'parser',
+        id: 'body',
+        input: '_raw',
+        kind: { type: 'json' },
+        declared: [{ name: 'user', type: 'str' }],
+      },
+      {
+        type: 'lookup',
+        id: 'owner',
+        input: 'user',
+        table: 'users',
+        matchKind: 'exact',
+        multiplicity: 'best',
+        keyColumn: 'user',
+        into: 'enrichment.from_the_user_directory.owner_details',
+        outputs: [long],
+      },
+    ],
+  });
+  await goto(admin, leader, '#/build/pipelines/owners');
+  await openLookupStep(admin);
+  const name = (await admin
+    .getByRole('checkbox', { name: long, exact: true })
+    .locator('..')
+    .boundingBox())!;
+  const to = (await admin.getByText(/^→ enrichment\./).boundingBox())!;
+  const list = (await admin.getByRole('group', { name: 'Fields' }).boundingBox())!;
+  expect(name.x + name.width).toBeLessThanOrEqual(to.x);
+  expect(to.x + to.width).toBeLessThanOrEqual(list.x + list.width);
+});
+
 // A9, reference data. An MMDB lookup's outputs are ticked in a tree of the paths the file's records hold, and one
 // the file does not hold says so.
 test('A9: an MMDB lookup ticks its outputs in the paths the file holds', async ({

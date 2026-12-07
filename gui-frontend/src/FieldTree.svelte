@@ -171,7 +171,7 @@
   /* The rows share the list's columns, so every row's `trail` starts in the same column. */
   .list {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 1fr) fit-content(60%);
     align-content: start;
     column-gap: 0.4rem;
     max-height: 20rem;

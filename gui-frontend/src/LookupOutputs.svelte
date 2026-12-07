@@ -70,7 +70,7 @@
     {@const name = sources.get(n.path)}
     <span class="trail">
       {#if name !== undefined && step.outputs.includes(name)}
-        <span class="mono">→ {declaredPath(step, name)}</span>
+        <span class="mono ellipsis">→ {declaredPath(step, name)}</span>
       {:else}
         <span></span>
       {/if}
@@ -88,7 +88,7 @@
 
   .trail {
     display: grid;
-    grid-template-columns: 1fr auto;
+    grid-template-columns: minmax(0, 1fr) auto;
     gap: 1rem;
   }
 
