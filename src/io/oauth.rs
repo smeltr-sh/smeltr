@@ -25,6 +25,7 @@ use base64::Engine as _;
 
 use super::IoError;
 use super::api::{Answer, Authorize};
+use super::client_credentials::{LastSent, ask_token};
 
 /// How long an assertion is good for. Okta takes at most an hour.
 const ASSERTION_LIFE: u64 = 300;
@@ -75,6 +76,7 @@ pub(crate) struct SignIn {
     token_nonce: Option<String>,
     api_nonce: Option<String>,
     token: Option<Token>,
+    last: LastSent,
     random: aws_lc_rs::rand::SystemRandom,
 }
 
@@ -82,8 +84,6 @@ struct Token {
     granted: super::client_credentials::Token,
     /// Whether it is bound to the DPoP key, so each request proves it holds that key.
     dpop: bool,
-    /// Whether no request has used it yet, so a refusal of it is not a refusal of an expired token.
-    fresh: bool,
 }
 
 impl SignIn {
@@ -118,6 +118,7 @@ impl SignIn {
             token_nonce: None,
             api_nonce: None,
             token: None,
+            last: LastSent::default(),
             random: aws_lc_rs::rand::SystemRandom::new(),
         })
     }
@@ -137,6 +138,7 @@ impl SignIn {
             self.sign_in(agent, timeout)?;
         }
         let token = self.token.as_ref().expect("a token");
+        self.last.sent(&token.granted.value);
         if !token.dpop {
             return Ok(vec![(
                 "Authorization".to_string(),
@@ -164,15 +166,13 @@ impl SignIn {
             return true;
         }
         // Dropped either way, so a token refused is never sent again; only one used before is worth asking again now.
-        self.token.take().is_some_and(|token| !token.fresh)
+        self.token.take().is_some() && self.last.worth_replacing()
     }
 
     /// Takes what an answer the API let through says: the token held is used, and a nonce it names is the one the
     /// next request carries, since the API may move it on any answer.
     fn take_answer(&mut self, answer: &Answer) {
-        if let Some(token) = &mut self.token {
-            token.fresh = false;
-        }
+        self.last.used();
         if let Some(nonce) = answer.header("dpop-nonce") {
             self.api_nonce = Some(nonce.to_string());
         }
@@ -183,16 +183,9 @@ impl SignIn {
         let url = self.token_url.clone();
         for _ in 0..2 {
             let assertion = self.assertion()?;
-            let mut request = agent
-                .post(&url)
-                .config()
-                .timeout_global(Some(timeout))
-                .http_status_as_error(false)
-                .max_redirects(0)
-                .build()
-                .header("Accept", "application/json");
+            let mut headers = Vec::new();
             if self.offer_dpop {
-                request = request.header("DPoP", &self.proof("POST", &url, None, self.token_nonce.clone())?);
+                headers.push(("DPoP", self.proof("POST", &url, None, self.token_nonce.clone())?));
             }
             let mut form = vec![
                 ("grant_type", "client_credentials"),
@@ -202,9 +195,7 @@ impl SignIn {
             if let Some(scope) = &self.scope {
                 form.push(("scope", scope.as_str()));
             }
-            let mut response = request
-                .send_form(form)
-                .map_err(|e| IoError::transient(format!("signing in at {url} failed: {e}")))?;
+            let mut response = ask_token(agent, timeout, &url, headers, form)?;
             if let Some(nonce) = response.headers().get("dpop-nonce").and_then(|v| v.to_str().ok()) {
                 self.token_nonce = Some(nonce.to_string());
             }
@@ -229,7 +220,6 @@ impl SignIn {
                 granted: super::client_credentials::granted(&url, &answer)?,
                 // The type it came back as is what it is: a service that does not bind tokens says Bearer.
                 dpop: text("token_type").eq_ignore_ascii_case("DPoP"),
-                fresh: true,
             });
             return Ok(());
         }
@@ -460,15 +450,18 @@ mod tests {
         assert_eq!(claims["nonce"], "n1");
     }
 
-    fn holding(s: &mut SignIn, fresh: bool) {
+    /// `s` holding the token `value`, sent once.
+    fn sent(s: &mut SignIn, value: &str) {
         s.token = Some(Token {
             granted: crate::io::client_credentials::Token {
-                value: "t".into(),
+                value: value.into(),
                 renew_at: Some(std::time::Instant::now() + Duration::from_secs(600)),
             },
             dpop: true,
-            fresh,
         });
+        let agent = ureq::Agent::new_with_defaults();
+        s.authorize(&agent, Duration::from_secs(1), "https://acme.okta.com/api/v1/logs")
+            .unwrap();
     }
 
     fn refusal(headers: &[(&str, &str)]) -> Answer {
@@ -482,7 +475,7 @@ mod tests {
     #[test]
     fn a_nonce_the_api_names_is_taken_and_asked_with() {
         let (mut s, _) = sign_in(None);
-        holding(&mut s, true);
+        sent(&mut s, "t");
         let asked = refusal(&[
             ("www-authenticate", r#"DPoP error="use_dpop_nonce""#),
             ("dpop-nonce", "n2"),
@@ -495,10 +488,11 @@ mod tests {
     #[test]
     fn a_used_token_refused_is_replaced_and_a_new_one_refused_is_shown() {
         let (mut s, _) = sign_in(None);
-        holding(&mut s, false);
+        sent(&mut s, "t1");
+        s.used(&Answer::default());
         assert!(s.refused(&refusal(&[])), "asked again with a new token");
         assert!(s.token.is_none());
-        holding(&mut s, true);
+        sent(&mut s, "t2");
         assert!(!s.refused(&refusal(&[])), "a new token refused is the answer");
     }
 
