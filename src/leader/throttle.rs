@@ -18,8 +18,8 @@ use std::hash::{BuildHasher, RandomState};
 use std::net::{IpAddr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
-/// The window both buckets count over.
-const WINDOW: Duration = Duration::from_secs(60);
+/// The window every bucket counts over.
+pub(crate) const WINDOW: Duration = Duration::from_secs(60);
 
 /// Attempts per minute against one username. Enough for a person mistyping a password manager's paste; far too
 /// few to work through anything.
@@ -47,7 +47,7 @@ const SLOTS: usize = 1 << 18;
 /// A counter holds the moment its attempts are paid off, each attempt costing the window over the limit. A key
 /// may try while the earlier of its two counters is no further than a window, less one attempt's cost, from
 /// now: its limit at once, then one more each time an attempt's cost has passed.
-struct Bucket {
+pub(crate) struct Bucket {
     /// What one attempt costs: the window over the limit.
     cost: Duration,
     /// Keyed at random when the bucket is made, so which keys share counters cannot be worked out from outside.
@@ -58,7 +58,7 @@ struct Bucket {
 }
 
 impl Bucket {
-    fn new(limit: u32, epoch: Instant) -> Bucket {
+    pub(crate) fn new(limit: u32, epoch: Instant) -> Bucket {
         Bucket {
             cost: WINDOW / limit,
             hasher: RandomState::new(),
@@ -82,7 +82,7 @@ impl Bucket {
     }
 
     /// Whether `key` may try again, counting the attempt either way.
-    fn allow(&self, key: &str, now: Instant) -> bool {
+    pub(crate) fn allow(&self, key: &str, now: Instant) -> bool {
         let (slots, now) = self.at(key, now);
         let mut paid_off = self.paid_off_ms.lock();
         let key_paid_off = paid_off[slots[0]].min(paid_off[slots[1]]);

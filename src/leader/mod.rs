@@ -2405,36 +2405,18 @@ struct VerifySecretResponse {
     matches: bool,
 }
 
-/// How often one secret may be asked "is this the value", and over how long.
-const VERIFY_ATTEMPTS: usize = 5;
-const VERIFY_WINDOW: Duration = Duration::from_secs(60);
+/// How often one secret may be asked "is this the value" in a minute.
+const VERIFY_ATTEMPTS: u32 = 5;
 
-/// Recent verify attempts per secret.
+/// What bounds how often each secret may be asked about.
 ///
 /// Verify is an oracle: it answers a question about a value. Bounding the rate is what keeps it from being a way to
 /// guess a value one try at a time. Per secret rather than per caller, so more accounts do not buy more guesses.
-#[derive(Default)]
-pub struct VerifyLimiter(crate::sync::Mutex<std::collections::HashMap<String, Vec<std::time::Instant>>>);
+pub struct VerifyLimiter(throttle::Bucket);
 
-impl VerifyLimiter {
-    /// Whether `name` may be asked again, counting the attempt when it may. An attempt refused still counts as
-    /// asking, so a caller cannot spend the window and then wait out only the refusals.
-    fn allow(&self, name: &str, now: std::time::Instant) -> bool {
-        let fresh = |t: &std::time::Instant| now.duration_since(*t) < VERIFY_WINDOW;
-        let mut attempts = self.0.lock();
-        // A name is whatever the URL carried, including secrets that do not exist, so an entry that has aged out
-        // goes with its attempts rather than keeping a row for a name nobody will ask about again.
-        attempts.retain(|_, recent| recent.iter().any(fresh));
-        let recent = attempts.entry(name.to_string()).or_default();
-        recent.retain(fresh);
-        let allowed = recent.len() < VERIFY_ATTEMPTS;
-        recent.push(now);
-        allowed
-    }
-
-    #[cfg(test)]
-    fn tracked(&self) -> usize {
-        self.0.lock().len()
+impl Default for VerifyLimiter {
+    fn default() -> VerifyLimiter {
+        VerifyLimiter(throttle::Bucket::new(VERIFY_ATTEMPTS, std::time::Instant::now()))
     }
 }
 
@@ -3139,7 +3121,7 @@ async fn verify_secret(
     Path(name): Path<String>,
     Json(req): Json<VerifySecretRequest>,
 ) -> Result<Envelope<VerifySecretResponse>, Refusal> {
-    if !state.verify_limiter.allow(&name, std::time::Instant::now()) {
+    if !state.verify_limiter.0.allow(&name, std::time::Instant::now()) {
         tracing::warn!(
             name: "verify_refused", target: "secrets",
             subject = %name,
@@ -3149,7 +3131,7 @@ async fn verify_secret(
             StatusCode::TOO_MANY_REQUESTS,
             format!(
                 "{name:?} has been asked about {VERIFY_ATTEMPTS} times in the last {} seconds",
-                VERIFY_WINDOW.as_secs()
+                throttle::WINDOW.as_secs()
             ),
         ));
     }
@@ -4897,47 +4879,32 @@ mod secrets_delivery_tests {
         assert_eq!(versions_to_forget(&[1, 2], usize::MAX, &[]), Vec::<i64>::new());
     }
 
-    /// The name is whatever was in the URL, so a caller who asks about names that do not exist must not be able to
-    /// grow this without bound.
-    #[test]
-    fn a_name_stops_being_tracked_once_its_attempts_age_out() {
-        let limiter = VerifyLimiter::default();
-        let t0 = std::time::Instant::now();
-        for i in 0..20 {
-            limiter.allow(&format!("no-such-secret-{i}"), t0);
-        }
-        assert_eq!(limiter.tracked(), 20);
-
-        limiter.allow("es-auth", t0 + VERIFY_WINDOW + Duration::from_millis(1));
-        assert_eq!(limiter.tracked(), 1, "the aged-out names went with their attempts");
-    }
-
-    /// The oracle's bound. The window is what makes verify a check rather than a way to guess a value, and a
-    /// refused attempt still counts -- otherwise spending the window and waiting out only the refusals would
-    /// buy back a free attempt every second.
+    /// The oracle's bound. A refused attempt still counts, so a caller who keeps asking keeps themselves locked out,
+    /// and one who stops gets the secret's attempts back.
     #[test]
     fn a_secret_can_only_be_asked_about_so_often() {
-        let limiter = VerifyLimiter::default();
+        let limiter = VerifyLimiter::default().0;
         let t0 = std::time::Instant::now();
 
         for i in 0..VERIFY_ATTEMPTS {
             assert!(limiter.allow("es-auth", t0), "attempt {i} should be allowed");
         }
         assert!(!limiter.allow("es-auth", t0), "the bound holds");
-        assert!(
-            limiter.allow("kafka-west-sasl", t0),
-            "another secret has its own window"
-        );
-        // Hammering through a full window refills it with refusals, so waiting out only the allowed attempts
-        // buys nothing: a caller who keeps asking keeps themselves locked out.
-        let halfway = t0 + VERIFY_WINDOW / 2;
-        for _ in 0..VERIFY_ATTEMPTS {
-            assert!(!limiter.allow("es-auth", halfway));
+        assert!(limiter.allow("kafka-west-sasl", t0), "another secret has its own bound");
+        for second in 1..=throttle::WINDOW.as_secs() {
+            assert!(
+                !limiter.allow("es-auth", t0 + Duration::from_secs(second)),
+                "asked again at {second}s"
+            );
         }
-        assert!(!limiter.allow("es-auth", t0 + VERIFY_WINDOW + Duration::from_millis(1)));
 
-        // A caller who stops asking gets the window back.
-        assert!(limiter.allow("es-auth", halfway + VERIFY_WINDOW + Duration::from_millis(1)));
+        let stopped = t0 + throttle::WINDOW * 2;
+        for i in 0..VERIFY_ATTEMPTS {
+            assert!(
+                limiter.allow("es-auth", stopped),
+                "attempt {i} after stopping should be allowed"
+            );
+        }
     }
 
     /// A deployed bundle naming the secret is the one delete that cannot be undone, so it is the one refused.
