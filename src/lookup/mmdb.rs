@@ -8,8 +8,9 @@
 //! shape MaxMind's own `mmdbinspect` tooling prints a record as. `MmdbTable::survey` lists every path some record in
 //! the file holds a readable value at, which is what the GUI offers an author to pick from.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::IpAddr;
 use std::rc::Rc;
@@ -17,7 +18,8 @@ use std::rc::Rc;
 use maxminddb::LookupResult;
 use serde::de::{Deserialize, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
-use super::LookupError;
+use super::{Guess, Guessed, LookupError};
+use crate::format::tag::Tag;
 
 /// The record an address fell in.
 type Record<'a> = LookupResult<'a, memmap2::Mmap>;
@@ -78,9 +80,11 @@ impl MmdbTable {
                 SURVEYED.with(|s| s.borrow_mut().forget_after(before));
             }
         }
-        let paths = SURVEYED.with(|s| std::mem::take(&mut *s.borrow_mut()).paths);
-        let mut paths: Vec<String> = paths;
-        paths.sort_unstable();
+        let Surveyed { paths, guesses, .. } = SURVEYED.with(|s| std::mem::take(&mut *s.borrow_mut()));
+        let mut paths: Vec<Guessed> = (paths.into_iter().zip(guesses))
+            .map(|(name, guess)| Guessed { name, ty: guess.ty() })
+            .collect();
+        paths.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         Ok(Survey { networks, paths })
     }
 }
@@ -89,17 +93,21 @@ impl MmdbTable {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Survey {
     pub networks: u64,
-    /// Every path `Paths::read` gives a value at in at least one record, sorted.
-    pub paths: Vec<String>,
+    /// Every path `Paths::read` gives a value at in at least one record, sorted, with the type its values are
+    /// guessed to have.
+    pub paths: Vec<Guessed>,
 }
 
-/// Every path found in the records a survey has decoded, each once, in the order found, and the path to the value
-/// being walked.
+/// Every path found in the records a survey has decoded, each once, in the order found, the guess at each one's type,
+/// and the path to the value being walked. A record the decoder rejects drops the paths first found in it, but the
+/// values it gave paths found before stay in their guesses: they are still values the file holds there.
 #[derive(Default)]
 struct Surveyed {
     at: String,
     paths: Vec<String>,
-    found: HashSet<String>,
+    guesses: Vec<Guess>,
+    /// Each path's place in `paths`.
+    found: HashMap<String, usize>,
 }
 
 impl Surveyed {
@@ -108,6 +116,7 @@ impl Surveyed {
         for path in self.paths.drain(kept..) {
             self.found.remove(&path);
         }
+        self.guesses.truncate(kept);
     }
 }
 
@@ -160,10 +169,19 @@ impl At for Everywhere {
     }
 
     fn leaf(self, found: &mut Surveyed, value: Scalar<'_>) {
-        if !found.at.is_empty() && value.readable() && !found.found.contains(&found.at) {
-            found.found.insert(found.at.clone());
-            found.paths.push(found.at.clone());
-        }
+        let Some(tag) = value.tag().filter(|_| !found.at.is_empty()) else {
+            return;
+        };
+        let at = match found.found.get(&found.at) {
+            Some(&at) => at,
+            None => {
+                found.found.insert(found.at.clone(), found.paths.len());
+                found.paths.push(found.at.clone());
+                found.guesses.push(Guess::default());
+                found.paths.len() - 1
+            }
+        };
+        found.guesses[at].saw(&tag);
     }
 }
 
@@ -310,6 +328,27 @@ impl Scalar<'_> {
             Scalar::Bytes => false,
             Scalar::Bool(_) | Scalar::I64(_) | Scalar::U64(_) | Scalar::Str(_) => true,
         }
+    }
+
+    /// The value as a guess counts it, when it is `readable`: a whole number past `i64` counts as a float.
+    fn tag(&self) -> Option<Tag<'_>> {
+        if !self.readable() {
+            return None;
+        }
+        let unsigned = |v: u128| match i64::try_from(v) {
+            Ok(v) => Tag::I64(v),
+            // A guess counts only the kind of number, so the float nearest it is as good as the number itself.
+            Err(_) => Tag::F64(v as f64),
+        };
+        Some(match *self {
+            Scalar::Bool(v) => Tag::Bool(v),
+            Scalar::I64(v) => Tag::I64(v),
+            Scalar::U64(v) => unsigned(u128::from(v)),
+            Scalar::U128(v) => unsigned(v),
+            Scalar::F64(v) => Tag::F64(v),
+            Scalar::Str(v) => Tag::Str(Cow::Borrowed(v)),
+            Scalar::Bytes => return None,
+        })
     }
 
     /// The text a read gives the value, when it is `readable`. A float is written by `zmij`, as `serde_json` does.
@@ -625,7 +664,8 @@ mod tests {
             records.push(network.unwrap());
         }
         assert_eq!(survey.networks, u64::try_from(records.len()).unwrap());
-        let read = Paths::new(survey.paths.iter().map(String::as_str));
+        let names: Vec<String> = survey.paths.iter().map(|p| p.name.clone()).collect();
+        let read = Paths::new(names.iter().map(String::as_str));
         let mut found = vec![false; survey.paths.len()];
         let mut wanted = BTreeSet::new();
         for record in &records {
@@ -636,8 +676,8 @@ mod tests {
             scalar_paths(&whole, String::new(), &mut wanted);
         }
         assert!(found.iter().all(|f| *f), "a surveyed path no record gives a value at");
-        assert_eq!(survey.paths, wanted.into_iter().collect::<Vec<_>>());
-        assert!(survey.paths.contains(&"country.iso_code".to_string()));
+        assert_eq!(names, wanted.into_iter().collect::<Vec<_>>());
+        assert!(names.contains(&"country.iso_code".to_string()));
     }
 
     /// Every path to a value `path_value` gives text for, in a whole record.
@@ -668,7 +708,34 @@ mod tests {
         let want = [
             "bf", "bt", "e", "f32", "f64", "i", "ip", "m.k", "m.n.d", "s", "u128s", "u16", "u32", "u64", "whole",
         ];
-        assert_eq!(survey.paths, want);
+        let names: Vec<&str> = survey.paths.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, want);
+    }
+
+    /// A path is guessed the type its values have in the file: a whole number past `i64` a float, since an `i64`
+    /// output could not hold it.
+    #[test]
+    fn a_survey_guesses_each_path_the_type_of_its_values() {
+        let survey = fixture("every-type.mmdb").survey().unwrap();
+        let types: Vec<String> = survey.paths.iter().map(|p| format!("{} {}", p.name, p.ty)).collect();
+        let want = [
+            "bf bool",
+            "bt bool",
+            "e str",
+            "f32 f64",
+            "f64 f64",
+            "i i64",
+            "ip i64",
+            "m.k str",
+            "m.n.d i64",
+            "s str",
+            "u128s i64",
+            "u16 i64",
+            "u32 i64",
+            "u64 f64",
+            "whole f64",
+        ];
+        assert_eq!(types, want);
     }
 
     /// A record the decoder rejects holds no path, and the walk goes on past it.
@@ -676,7 +743,7 @@ mod tests {
     fn a_survey_skips_a_record_the_decoder_rejects() {
         let survey = fixture("bad-double.mmdb").survey().unwrap();
         assert!(survey.networks > 0);
-        assert_eq!(survey.paths, Vec::<String>::new());
+        assert_eq!(survey.paths, Vec::<Guessed>::new());
     }
 
     #[test]
