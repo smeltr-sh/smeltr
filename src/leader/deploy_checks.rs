@@ -142,8 +142,7 @@ fn read(repo: &Path, commit: &str) -> Result<Findings, git::GitError> {
     let mut not_loading = Vec::new();
     let mut schemas = Vec::new();
     let groups = super::tree::groups_at(repo, commit)?;
-    for group in &groups {
-        let group = group.clone();
+    for group in groups.iter().cloned() {
         match super::tree::load_group_at(repo, commit, &group) {
             Err(e) => not_loading.push(NotLoading {
                 group,
