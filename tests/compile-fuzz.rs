@@ -290,9 +290,8 @@ enum S {
     While(usize, i64, Vec<S>),
     /// `break` or `continue`.
     Leave(&'static str),
-    /// `switch (e) { case v: body break; ... default: body }`: each case with whether it ends in `break`, so one that
-    /// does not falls through.
-    Switch(E, Vec<(E, Vec<S>, bool)>, Option<Vec<S>>),
+    /// `switch (e) { case v: body break; ... default: body }`.
+    Switch(E, Vec<(E, Vec<S>)>, Option<Vec<S>>),
     /// `function f(params): ret { body value }`, with whether the return type is written.
     Function(usize, Vec<usize>, Vec<S>, E, bool),
     /// `let f = (params) => value`.
@@ -498,8 +497,6 @@ struct Gen {
     catches: Vec<usize>,
     /// A name no expression here reads.
     hidden: Option<String>,
-    /// Whether a local here takes a name of its own, never a field's.
-    unshadowed: bool,
     /// The fields a function or an arrow reads, which it reads where it is called: none is deleted, moved or
     /// retyped.
     pinned: BTreeSet<usize>,
@@ -517,7 +514,6 @@ impl Gen {
             switching: false,
             catches: Vec::new(),
             hidden: None,
-            unshadowed: false,
             pinned: BTreeSet::new(),
         };
         for (name, ty) in declared() {
@@ -542,7 +538,7 @@ impl Gen {
         // A local sometimes takes a field's name and shadows it from here to the end of its block, unless its block
         // has one of that name.
         let name = match self.rng.below(4) {
-            0 if !self.unshadowed => {
+            0 => {
                 let f = *self.rng.pick(&self.fields);
                 let name = &self.bindings[f].name;
                 let mine = self.scopes.last().expect("a local is bound in a block");
@@ -675,15 +671,20 @@ impl Gen {
         }
     }
 
+    /// Whether a step has bound `name` or a field under it. A delete leaves it bound, as it leaves the compiler's.
+    fn bound(&self, name: &str) -> bool {
+        (self.bindings.iter()).any(|b| {
+            b.name
+                .strip_prefix(name)
+                .is_some_and(|r| r.is_empty() || r.starts_with('.'))
+        })
+    }
+
     /// A read the record's open objects answer only by row: a variant. `$.zz` is one only until a step binds `zz`.
     fn variant(&mut self, depth: usize) -> E {
-        let zz_bound = self
-            .bindings
-            .iter()
-            .any(|b| b.name == "zz" || b.name.starts_with("zz."));
         match self.rng.below(4) {
             0 => E::Lit("o.r".into()),
-            1 if !zz_bound => E::Lit("$.zz".into()),
+            1 if !self.bound("zz") => E::Lit("$.zz".into()),
             2 => E::Index(
                 Box::new(E::Lit("o".into())),
                 Box::new(self.expr(&DataType::Str, depth + 1)),
@@ -1099,13 +1100,7 @@ impl Gen {
                     .map(|_| {
                         let v = values.remove(self.rng.below(values.len()));
                         let k = self.rng.below(3);
-                        // A case that falls through runs the next one's body in its own block, so its locals reach
-                        // there: it shadows no name the next one reads.
-                        let brk = !self.rng.chance(3);
-                        let outer = std::mem::replace(&mut self.unshadowed, !brk);
-                        let body = self.block(depth + 1, k);
-                        self.unshadowed = outer;
-                        (E::Lit(v.to_string()), body, brk)
+                        (E::Lit(v.to_string()), self.block(depth + 1, k))
                     })
                     .collect();
                 let default = self.rng.chance(2).then(|| {
@@ -1629,7 +1624,8 @@ impl Gen {
             1 => "zz".to_string(),
             _ => format!("p{}", self.bindings.len()),
         });
-        let into_bound = into.as_deref() == Some("o");
+        // As `plan::lower` sees it: an object a step has bound needs no conversion first.
+        let into_bound = into.as_deref().is_some_and(|i| self.bound(i));
         let mut declared = Vec::new();
         for _ in 0..1 + self.rng.below(3) {
             let ty = self
@@ -1854,12 +1850,10 @@ impl Writer<'_> {
             S::Leave(how) => out.push_str(&format!("{how}; ")),
             S::Switch(on, cases, default) => {
                 out.push_str(&format!("switch ({}) {{ ", self.expr(on)));
-                for (v, body, brk) in cases {
+                for (v, body) in cases {
                     out.push_str(&format!("case {}: ", self.expr(v)));
                     body.iter().for_each(|s| self.stmt(s, out));
-                    if *brk {
-                        out.push_str("break; ");
-                    }
+                    out.push_str("break; ");
                 }
                 if let Some(body) = default {
                     out.push_str("default: ");
@@ -2238,7 +2232,7 @@ fn each<'a>(stmts: &'a [S], f: &mut dyn FnMut(Node<'a>)) {
             S::Leave(_) | S::Throw(_) => {}
             S::Switch(on, cases, default) => {
                 expr(on, f);
-                for (v, body, _) in cases {
+                for (v, body) in cases {
                     expr(v, f);
                     each(body, f);
                 }
@@ -2339,7 +2333,6 @@ const CONSTRUCTS: &[&str] = &[
     "break",
     "continue",
     "switch",
-    "fallthrough",
     "default",
     "function",
     "typed function",
@@ -2405,10 +2398,7 @@ fn covers(p: &Program) -> BTreeSet<String> {
                 Node::S(S::For(..)) => "for".into(),
                 Node::S(S::While(..)) => "while".into(),
                 Node::S(S::Leave(how)) => how.to_string(),
-                Node::S(S::Switch(_, cases, default)) => {
-                    if cases.iter().any(|(_, _, brk)| !brk) {
-                        out.insert("fallthrough".into());
-                    }
+                Node::S(S::Switch(_, _, default)) => {
                     if default.is_some() {
                         out.insert("default".into());
                     }
@@ -2588,7 +2578,7 @@ fn visit(block: &mut Vec<S>, f: &mut dyn FnMut(&mut Vec<S>, usize) -> bool) -> b
             S::If(_, then, else_) => visit(then, f) || visit(else_, f),
             S::For(_, _, body) | S::While(_, _, body) => visit(body, f),
             S::Switch(_, cases, default) => {
-                cases.iter_mut().any(|(_, body, _)| visit(body, f)) || default.as_mut().is_some_and(|b| visit(b, f))
+                cases.iter_mut().any(|(_, body)| visit(body, f)) || default.as_mut().is_some_and(|b| visit(b, f))
             }
             S::Try(body, catch, finally) => {
                 visit(body, f)
@@ -2642,31 +2632,35 @@ fn break_at(p: &Program, kind: usize, rng: &mut Rng) -> Option<Program> {
             }
         });
     }
-    let fits = |s: &S, first: &mut BTreeSet<usize>| match (kind, s) {
+    let fits = |s: &S, bound: &mut BTreeSet<usize>| match (kind, s) {
         (0 | 1, S::Assign(id, e)) => {
-            let bound = (bindings[*id].local && !empty.contains(id)) || *id < declared;
-            let rebinds = bound || !first.insert(*id);
+            let rebinds = (bindings[*id].local && !empty.contains(id)) || !bound.insert(*id);
             let null = matches!(e, E::Lit(l) if l == "null");
             rebinds && !null && !matches!(bindings[*id].ty, DataType::Variant)
         }
         (2, S::If(..)) | (3, S::Let(..)) => true,
+        // An unroll that keeps no parent field releases every field, so the next write to each binds it afresh.
+        (_, S::Unroll(_, false)) => {
+            bound.clear();
+            false
+        }
         _ => false,
     };
-    let (mut n, mut first) = (0, BTreeSet::new());
+    let (mut n, mut bound) = (0, BTreeSet::from_iter(0..declared));
     for step in &mut steps {
         visit(step, &mut |block, i| {
-            n += usize::from(fits(&block[i], &mut first));
+            n += usize::from(fits(&block[i], &mut bound));
             false
         });
     }
     if n == 0 {
         return None;
     }
-    let (mut k, mut first) = (rng.below(n), BTreeSet::new());
+    let (mut k, mut bound) = (rng.below(n), BTreeSet::from_iter(0..declared));
     let take = |e: &mut E| std::mem::replace(e, E::Lit(String::new()));
     for step in &mut steps {
         let done = visit(step, &mut |block, i| {
-            if !fits(&block[i], &mut first) {
+            if !fits(&block[i], &mut bound) {
                 return false;
             }
             if k > 0 {

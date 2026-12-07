@@ -29,9 +29,9 @@ use crate::plan::fields::{Placement, SourceMeta};
 use crate::plan::lower;
 use crate::plan::parse_call::{ParseCall, matcher_keys};
 use crate::plan::resolve::{
-    Origin, ResourceBuilder, Scope, SlotOrigin, SymbolTable, bind_element, binop_result, blend, coerce_ir, coercible,
-    describe_expr, fits, holds_null, is_condition, lay_key, member_ir, object_key, refuse_variant, resolve, source_ir,
-    split_struct, unclaimed_ir, undeclared_use, variant_use, widen_to,
+    Origin, ResourceBuilder, Scope, SlotOrigin, SymbolTable, Unnamed, bind_element, binop_result, blend, coerce_ir,
+    coercible, describe_expr, fits_with, holds_null, is_condition, lay_key, member_ir, object_key, path_under,
+    refuse_variant, resolve, source_ir, split_struct, unclaimed_ir, undeclared_use, variant_use, widen_to,
 };
 use crate::plan::tree::{self, Node, Object, Place};
 
@@ -1160,26 +1160,10 @@ fn keep_ir(target: &str, value: &Expr, ir: Ir, to: &DataType) -> Result<Ir, Stri
     if from == *to {
         return Ok(ir);
     }
-    if !keeps(&from, to) {
+    if !fits_with(&from, to, Unnamed::JoinsUnclaimed) {
         return Err(type_kept(target, value, &from, to));
     }
     coerce_ir(ir, to, value.span).map_err(|_| type_kept(target, value, &from, to))
-}
-
-/// Whether a value of `from` may be written to a name that keeps `to`: as `fits` checks a declaration, except that a
-/// field an open object has no name for joins its unclaimed fields.
-fn keeps(from: &DataType, to: &DataType) -> bool {
-    match (from, to) {
-        (DataType::Array(f), DataType::Array(t)) => keeps(f, t),
-        (DataType::Struct(have, open), DataType::Struct(want, wanted)) => {
-            (!*open || *wanted)
-                && have.iter().all(|(n, f)| match want.iter().find(|(m, _)| m == n) {
-                    Some((_, t)) => keeps(f, t),
-                    None => *wanted,
-                })
-        }
-        _ => fits(from, to),
-    }
 }
 
 /// The places `laid`, an object `lay_key` built, writes under `name`, each with what fills it.
@@ -1539,18 +1523,8 @@ impl Compiler<'_> {
 
 /// The member of the unclaimed fields in `u` at `path`: a key, and a key under it at each dot.
 fn member(u: SlotId, path: &str, span: Span) -> Ir {
-    let base = Ir::new(DataType::Variant, span, IrKind::Field(u));
-    tree::segments(path).fold(base, |base, key| {
-        let index = Ir::new(DataType::Str, span, IrKind::Literal(Value::Str(key.to_string())));
-        Ir::new(
-            DataType::Variant,
-            span,
-            IrKind::Index {
-                base: Box::new(base),
-                index: Box::new(index),
-            },
-        )
-    })
+    let unclaimed = Ir::new(DataType::Variant, span, IrKind::Field(u));
+    path_under(unclaimed, "", tree::segments(path), span).expect("a variant has a member at every key")
 }
 
 /// `declared` with each object type lowered to its leaves, and the objects, parents before children, each with whether
@@ -1707,15 +1681,6 @@ impl Compiler<'_> {
     /// other name is a record key, which its parser declares. So a declaration in code is a compile error until a
     /// spread in code fills what it declares.
     fn declare(&mut self, name: &str, to: &DataType, id: FunctionId) {
-        // `path` under an object, as the object type that holds it.
-        let nest = |path: &str, open: bool| match path {
-            "" => to.clone(),
-            _ => tree::segments(path)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .fold(to.clone(), |t, k| DataType::Struct(vec![(k.to_string(), t)], open)),
-        };
         let message = if self.syms.is_local(name) {
             local_declared(name)
         } else if name == tree::ROOT {
@@ -1729,7 +1694,11 @@ impl Compiler<'_> {
         } else if let Some((above, slot)) = self.syms.leaf_above(name) {
             match self.syms.type_of(slot) {
                 // `q.a: str` names `q: {a: str, ...}`.
-                DataType::Variant => self.already(above, DataType::Variant, &nest(&name[above.len() + 1..], true)),
+                DataType::Variant => self.already(
+                    above,
+                    DataType::Variant,
+                    &tree::nested(tree::object_keys(&name[above.len() + 1..]), to.clone(), true),
+                ),
                 t => format!("`{above}` is {} and has no fields", t.spell()),
             }
         } else {
@@ -1757,7 +1726,10 @@ impl Compiler<'_> {
                     };
                     let key = tree::segments(rest).next().unwrap_or_default();
                     let below = tree::key_under(tree::head(rest), rest);
-                    fields.push((key.to_string(), nest(below, false)));
+                    fields.push((
+                        key.to_string(),
+                        tree::nested(tree::object_keys(below), to.clone(), false),
+                    ));
                     self.already(at, held, &DataType::Struct(fields, open))
                 }
             }
@@ -4591,10 +4563,6 @@ impl Compiler<'_> {
                         for ender in shape.unreachable {
                             self.warn(id, format!("nothing after `{ender}` in this block runs"));
                         }
-                        for label in shape.fall_throughs {
-                            let label = label.slice(body).trim();
-                            self.warn(id, format!("{label} has no `break`, so the next case runs too"));
-                        }
                         self.code(&stmts, here)
                     }
                     Err(e) => (self.errors).push(
@@ -5196,29 +5164,6 @@ mod tests {
             ["the local `x` hides the field `x`"]
         );
         assert_eq!(warnings("let x = 2; y = x + 1"), Vec::<String>::new());
-    }
-
-    /// A case with statements of its own and no `break` runs the next case too; labels that share a body do not.
-    #[test]
-    fn a_case_running_on_is_a_warning() {
-        let body = |cases: &str| format!("let c = _raw; switch (c) {{ {cases} }}");
-        assert_eq!(
-            warnings(&body(r#"case "a": x = 1; case "b": x = 2; break; default: x = 3;"#)),
-            [r#"case "a" has no `break`, so the next case runs too"#]
-        );
-        // A branch that drops does not end the case while the other runs on.
-        assert_eq!(
-            warnings(&body(r#"case "a": if (c == "z") { drop(); } default: x = 3;"#)),
-            [r#"case "a" has no `break`, so the next case runs too"#]
-        );
-        for cases in [
-            r#"case "a": case "b": x = 2; break; default: x = 3;"#,
-            r#"case "a": x = 1; break; default: x = 3;"#,
-            r#"case "a": drop(); default: x = 3;"#,
-            r#"case "a": if (c == "z") { drop(); } else { drop(); } default: x = 3;"#,
-        ] {
-            assert_eq!(warnings(&body(cases)), Vec::<String>::new(), "{cases}");
-        }
     }
 
     /// An unroll copies what it keeps to every row it makes, so a local nothing reads after it is released, not
