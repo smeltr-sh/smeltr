@@ -764,22 +764,27 @@ fn a_failed_delete_is_tried_again_and_never_shown_again() {
 /// resumes from.
 #[test]
 fn a_listed_object_is_read_and_its_progress_taken_once_committed() {
-    use smeltr::io::listing::Listing;
-    use smeltr::io::settings::{AfterCommit, ListStart};
+    use smeltr::io::listing::{Listing, Settings};
+    use smeltr::io::settings::{AfterCommit, ListStart, ReadWhen};
 
     let s = Setup::new();
     s.put("in/a.log", b"one\ntwo\n");
     s.put("in/b.log", b"three\n");
     s.put("out/c.log", b"elsewhere\n");
     let listing = |s: &Setup| {
+        let settings = Settings {
+            poll_interval: Duration::ZERO,
+            start: ListStart::Everything,
+            after_commit: AfterCommit::Keep,
+            read_when: ReadWhen::Immediately,
+        };
         Listing::new(
             s.store.clone(),
             "logs",
             "in/",
-            Duration::ZERO,
-            ListStart::Everything,
-            AfterCommit::Keep,
+            settings,
             s.runtime.clone(),
+            &smeltr::memory_bank::MemoryBank::new(1 << 30),
         )
         .unwrap()
     };

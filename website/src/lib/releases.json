@@ -267,6 +267,10 @@
           {
             "text": "Amazon S3, Google Cloud Storage, Azure Blob Storage and SFTP sources that read by listing take `readWhen`, which sets when they read what they list. `immediately` reads it at once. `unchanged` waits until two listings in a row find it the same. `settled` waits until a poll interval has passed since its last-modified time. Azure Blob Storage and SFTP sources default to `unchanged`, and remember the names of at most 10,000 new blobs or files while they wait.",
             "prs": [1350]
+          },
+          {
+            "text": "Amazon S3, Google Cloud Storage, Azure Blob Storage and SFTP sources that read by listing, with `afterCommit` set to `keep`, count their record of the objects they have read against the shared memory for sources. One whose record cannot fit there reads what its last listing found, then lists no more and shows a Source error on the Issues page. Before, the record was not counted and grew without limit.",
+            "prs": []
           }
         ]
       },

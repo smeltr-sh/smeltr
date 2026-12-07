@@ -86,6 +86,11 @@ impl Ledger {
         self.held
     }
 
+    /// Whether the ledger keeps `entry` for `key`.
+    pub(crate) fn holds(&self, key: &str, entry: &str) -> bool {
+        self.entries.get(key).is_some_and(|kept| kept.entry == entry)
+    }
+
     /// What a read that finds `key` with `entry` finds against the ledger. Stamps `key` with `generation` if the ledger
     /// has an entry for it, so a key the ledger lacks is New each time it is found.
     pub(crate) fn stamp(&mut self, key: &str, entry: &str, generation: Generation) -> Seen {

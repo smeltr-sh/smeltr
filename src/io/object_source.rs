@@ -259,16 +259,14 @@ pub fn open(
                     (sftp, &f.directory)
                 }
             };
-            let queue = crate::io::listing::Listing::new(
-                store.clone(),
-                bucket,
-                prefix,
-                *poll_interval,
-                *start,
-                after_commit.clone(),
-                runtime.clone(),
-            )?
-            .read_when(*read_when);
+            let settings = crate::io::listing::Settings {
+                poll_interval: *poll_interval,
+                start: *start,
+                after_commit: after_commit.clone(),
+                read_when: *read_when,
+            };
+            let queue =
+                crate::io::listing::Listing::new(store.clone(), bucket, prefix, settings, runtime.clone(), sources)?;
             let stores = move |_: &str| Ok(store.clone());
             (Arc::new(queue), Box::new(stores))
         }
