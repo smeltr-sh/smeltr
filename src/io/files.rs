@@ -561,11 +561,13 @@ struct Job {
     /// The destination's generation when the job was handed over. A failure ends a generation: egress hands every
     /// batch of it over again, so a job of that generation still in the inbox is one the writer must not write.
     generation: u64,
+    /// The layout its rows were admitted in.
+    layout: Arc<Layout>,
 }
 
 pub struct FileDestination {
     /// The layout the writer uses, replaced when it reopens the table.
-    layout: Arc<RwLock<Layout>>,
+    layout: Arc<RwLock<Arc<Layout>>>,
     /// `None` once dropping has closed the channel, which ends the writer thread. Unbounded: what the jobs hold is
     /// the grant's, taken before each is handed over.
     jobs: Option<Sender<Job>>,
@@ -594,10 +596,10 @@ impl FileDestination {
         committer: Box<dyn Committer>,
         account: Arc<MemoryAccount>,
     ) -> FileDestination {
-        let layout = Arc::new(RwLock::new(Layout {
+        let layout = Arc::new(RwLock::new(Arc::new(Layout {
             format: config.format.clone(),
             partitioner: config.partitioner.clone(),
-        }));
+        })));
         let writing = layout.clone();
         let (jobs, inbox) = channel();
         let (reports, results) = channel();
@@ -679,7 +681,8 @@ impl Destination for FileDestination {
         let mut groups: Vec<(Partition, Vec<FileRow>)> = Vec::new();
         let mut at: HashMap<Partition, usize> = HashMap::new();
         let bytes = super::held_bytes(rows) + encoded(rows);
-        let Layout { format, partitioner } = self.layout.read().clone();
+        let layout = self.layout.read().clone();
+        let Layout { format, partitioner } = &*layout;
         for (i, row) in rows.iter().enumerate() {
             if let Some(why) = &row.unfit {
                 refused.push(Rejection::of(rows, i, why.clone()));
@@ -722,6 +725,7 @@ impl Destination for FileDestination {
             groups,
             bytes,
             generation,
+            layout,
         })
         .map_err(|_| self.stopped())?;
         Ok(refused)
@@ -796,7 +800,7 @@ struct Shared {
     /// The destination, as its author named it, for its lines.
     subject: String,
     config: FileConfig,
-    layout: Arc<RwLock<Layout>>,
+    layout: Arc<RwLock<Arc<Layout>>>,
     store: Arc<dyn ObjectStore>,
     runtime: Arc<tokio::runtime::Runtime>,
     /// Names each file as an encoder opens it. The writer commits the files through it, while every encoder is idle.
@@ -820,13 +824,13 @@ impl Shared {
         self.account.most()
     }
 
-    /// What the open files may hold now: half of `bound`, since the account charges each row's bytes twice, once for
-    /// the row and once for the files that encode it (`encoded`), or more where their codecs need it
-    /// (`CodecBytes::buffer`). A widening Parquet part raises it as its columns arrive.
     fn format(&self) -> Arc<dyn FileFormat> {
         self.layout.read().format.clone()
     }
 
+    /// What the open files may hold now: half of `bound`, since the account charges each row's bytes twice, once for
+    /// the row and once for the files that encode it (`encoded`), or more where their codecs need it
+    /// (`CodecBytes::buffer`). A widening Parquet part raises it as its columns arrive.
     fn files_room(&self) -> usize {
         self.format().codec_bytes().buffer(self.bound() / 2)
     }
@@ -966,10 +970,13 @@ impl Writer {
     }
 
     /// Sends one batch's rows to the encoders by partition. A job of an ended generation is skipped: its batch comes
-    /// again under a new one.
+    /// again under a new one. A job admitted in a layout since replaced fails the writer, so its batch comes again too.
     fn take(&mut self, job: Job) -> Result<(), String> {
         if self.ended.is_some_and(|ended| job.generation <= ended) {
             return Ok(());
+        }
+        if !Arc::ptr_eq(&job.layout, &self.shared.layout.read()) {
+            return Err("the table was read again after this batch's rows were admitted".into());
         }
         self.seen = self.seen.max(job.generation);
         for (partition, rows) in job.groups {
@@ -1151,7 +1158,7 @@ impl Writer {
                         }
                         CommitError::Unfit(why) => match self.shared.config.reopen.as_ref().map(|reopen| reopen()) {
                             Some(Ok(layout)) => {
-                                *self.shared.layout.write() = layout;
+                                *self.shared.layout.write() = Arc::new(layout);
                                 why
                             }
                             Some(Err(e)) => format!("{why}; the table could not be read again: {e}"),

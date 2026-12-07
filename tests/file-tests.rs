@@ -799,6 +799,68 @@ fn files_unfit_for_the_table_fail_the_destination_at_once_and_the_rows_again_are
     );
 }
 
+/// Partitions as `Unpartitioned`, but once armed, holds each row until `open` says to go on.
+struct Gated {
+    armed: AtomicBool,
+    open: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl Partitioner for Gated {
+    fn partition(&self, row: &OwnedRecord) -> Result<Partition, String> {
+        if self.armed.load(Ordering::Relaxed) {
+            self.open.lock().recv().expect("the test lets the row go on");
+        }
+        Unpartitioned.partition(row)
+    }
+}
+
+#[test]
+fn rows_admitted_before_the_table_is_reopened_are_not_written_in_its_new_layout() {
+    let schema = raw_schema();
+    let (go, open) = std::sync::mpsc::channel();
+    let gated = Arc::new(Gated {
+        armed: AtomicBool::new(false),
+        open: Mutex::new(open),
+    });
+    let mut c = config(&schema, gated.clone());
+    let format = c.format.clone();
+    c.reopen = Some(Box::new(move || {
+        let partitioner: Arc<dyn Partitioner> = Arc::new(ByFirstChar);
+        Ok(Layout {
+            format: format.clone(),
+            partitioner,
+        })
+    }));
+    let t = table(c, &[Answer::Unfit, Answer::Ok]);
+    assert!(t.d.send(1, &partitioned_rows(&schema, &["apple"])).unwrap().is_empty());
+    gated.armed.store(true, Ordering::Relaxed);
+
+    std::thread::scope(|scope| {
+        // Admitted in the old layout, and handed over only after the failure that reopened the table was polled.
+        let late = scope.spawn(|| t.d.send(2, &partitioned_rows(&schema, &["avocado"])));
+        crate::harness::wait_for("the unfit commit to fail the destination", DEADLINE, || {
+            t.d.poll_completions().err()
+        })
+        .unwrap();
+        gated.armed.store(false, Ordering::Relaxed);
+        go.send(()).unwrap();
+        assert!(late.join().unwrap().unwrap().is_empty());
+    });
+
+    let error = crate::harness::wait_for("the late batch to fail the destination", DEADLINE, || {
+        t.d.poll_completions().err()
+    })
+    .unwrap();
+    assert!(error.message.contains("read again"), "{}", error.message);
+    assert!(t.d.send(3, &partitioned_rows(&schema, &["avocado"])).unwrap().is_empty());
+    crate::harness::wait_for("the batch sent again to commit", DEADLINE, || {
+        (t.commits().len() == 2).then_some(())
+    })
+    .unwrap();
+    let paths: Vec<String> = t.commits().concat().into_iter().map(|f| f.path).collect();
+    assert!(paths[1..].iter().all(|p| p.starts_with("data/k=a/")), "{paths:?}");
+}
+
 #[test]
 fn a_destination_that_fails_deletes_its_closed_files_side_by_side() {
     let schema = raw_schema();
