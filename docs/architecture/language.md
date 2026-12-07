@@ -493,8 +493,10 @@ switch (c) { case "a": x = 1; break; default: x = 0; }
   after it.
 - A caught exception is read and never written: `e = …`, `e.kind = …` and
   `delete(e)` are refused.
-- `switch` is TypeScript's: a case without `break` falls through to the next.
-  It is an `if` chain.
+- `switch` is TypeScript's: each case with statements ends in `break`,
+  `return`, `throw`, `continue` or `drop()`, unless it is the last, so no case
+  runs on into the next. It is an `if` chain, with `default`, the last case,
+  as its `else`.
 
 ## A name is a leaf or an object
 

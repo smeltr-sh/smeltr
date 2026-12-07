@@ -172,7 +172,7 @@ impl Driver for PostgresDriver {
         let sql = statement.sql.clone();
         let values = values.to_vec();
         self.shell.call(move |client| {
-            let (sql, values, held) = (sql.clone(), values.clone(), held.clone());
+            let (sql, values, held) = (sql.clone(), values.clone(), held.share());
             Box::pin(async move {
                 let tx = client
                     .build_transaction()
