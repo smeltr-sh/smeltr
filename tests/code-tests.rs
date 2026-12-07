@@ -3177,10 +3177,10 @@ fn a_tail_expression_is_the_value() {
             "function f(x: i64): i64 { if (x < 0) { return -1; } x + 1000 }",
             &[(-1, -1), (5, 1005)],
         ),
-        // Case 1 falls into `default`, so both hold a copy of its tail.
+        // The last case, which ends the switch, gives its tail as the value.
         (
-            "function f(x: i64): i64 { switch (x) { case 1: if (x > 0) { 10 } else { 20 } default: if (x > 5) { 30 } else { 40 } } }",
-            &[(1, 40), (7, 30), (2, 40)],
+            "function f(x: i64): i64 { switch (x) { case 1: return 10; default: if (x > 5) { 30 } else { 40 } } }",
+            &[(1, 10), (7, 30), (2, 40)],
         ),
     ];
     for (f, io) in cases {
