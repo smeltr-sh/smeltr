@@ -13,7 +13,7 @@
 //! ([`repack`]).
 
 use crate::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -444,8 +444,7 @@ fn name_collision(repo_path: &Path, branch: &str) -> Result<Option<String>, GitE
     let inside = format!("{branch}/");
     Ok(branch_tips(repo_path)?
         .into_keys()
-        .filter(|name| name.starts_with(&inside) || branch.starts_with(&format!("{name}/")))
-        .min())
+        .find(|name| name.starts_with(&inside) || branch.starts_with(&format!("{name}/"))))
 }
 
 /// Delete a branch, and the change that was about it.
@@ -2730,25 +2729,15 @@ pub fn list_branches(repo_path: &Path) -> Result<Vec<BranchSummary>, GitError> {
     let repo = open(repo_path)?;
     let failed = |e: String| GitError::failed(format!("listing branches: {e}"));
     let mut branches = Vec::new();
-    for reference in repo
-        .references()
-        .map_err(|e| failed(e.to_string()))?
-        .prefixed("refs/heads/")
-        .map_err(|e| failed(e.to_string()))?
-    {
-        let mut reference = reference.map_err(|e| failed(e.to_string()))?;
-        let name = reference.name().shorten().to_string();
-        let head = reference.peel_to_id().map_err(|e| failed(e.to_string()))?.detach();
-        let last_save = repo
-            .find_commit(head)
-            .map_err(|e| failed(e.to_string()))?
-            .time()
+    for (name, head) in branch_tips(repo_path)? {
+        let tip = gix::ObjectId::from_hex(head.as_bytes()).map_err(|e| failed(e.to_string()))?;
+        let last_save = (repo.find_commit(tip).map_err(|e| failed(e.to_string()))?.time())
             .map_err(|e| failed(e.to_string()))?
             .seconds;
         let (ahead, behind) = ahead_behind_in(&repo, &name)?;
         branches.push(BranchSummary {
             name,
-            head: head.to_string(),
+            head,
             last_save,
             ahead,
             behind,
@@ -3632,20 +3621,20 @@ pub(crate) fn packs_in(dir: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 /// Every branch the leader knows the host to have, `main` among them, and where.
-pub fn host_branches(repo_path: &Path) -> Result<std::collections::HashMap<String, String>, GitError> {
+pub fn host_branches(repo_path: &Path) -> Result<BTreeMap<String, String>, GitError> {
     tips_under(repo_path, HOST_REFS)
 }
 
 /// Every branch here, `main` among them, and where: [`list_branches`] without the walks that count commits.
-pub(crate) fn branch_tips(repo_path: &Path) -> Result<std::collections::HashMap<String, String>, GitError> {
+pub(crate) fn branch_tips(repo_path: &Path) -> Result<BTreeMap<String, String>, GitError> {
     tips_under(repo_path, "refs/heads/")
 }
 
-/// Every ref under `prefix`, by the rest of its name, and the commit it names.
-fn tips_under(repo_path: &Path, prefix: &str) -> Result<std::collections::HashMap<String, String>, GitError> {
+/// Every ref under `prefix`, by the rest of its name in name order, and the commit it names.
+fn tips_under(repo_path: &Path, prefix: &str) -> Result<BTreeMap<String, String>, GitError> {
     let repo = open(repo_path)?;
     let failed = |e: String| GitError::failed(format!("listing {prefix}: {e}"));
-    let mut out = std::collections::HashMap::new();
+    let mut out = BTreeMap::new();
     for reference in repo
         .references()
         .map_err(|e| failed(e.to_string()))?
