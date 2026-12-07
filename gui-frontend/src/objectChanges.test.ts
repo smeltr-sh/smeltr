@@ -45,7 +45,7 @@ const lookup = {
   matchKind: 'exact',
   multiplicity: 'best',
   keyColumn: 'app',
-  outputs: [{ source: 'risk', field: 'risk' }],
+  outputs: ['risk'],
 };
 const code = {
   type: 'code',

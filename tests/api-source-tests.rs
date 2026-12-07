@@ -585,7 +585,7 @@ fn a_refused_service_app_says_what_to_check_of_its_keys() {
     served.join().unwrap();
     let error = s.connection_error().unwrap();
     assert!(
-        error.contains("signature is invalid") && error.contains("keyId"),
+        error.contains("signature is invalid") && error.contains("`key id`"),
         "{error}"
     );
 }

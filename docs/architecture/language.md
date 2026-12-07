@@ -340,14 +340,18 @@ that no step has typed yet is read as `str` and converted after the step,
 `t: datetime = parseTime(t, format)`.
 
 A lookup's `fields` maps each output to its column, or to its column and its
-default; `first: true` takes table order, `all: true` an array of every match,
-and the longest match otherwise. A lookup output is a declared field. It carries a scalar type or a
-`datetime`, `str` unless declared, and a miss writes the default or null and
-is never an exception. A key that is a number or a bool matches the cell that
-holds its text, so `404` finds `"404"` with no cast. A row table is read
-whole before a worker runs, so a cell or a default that does not fit the type
-is a compile error. An MMDB value is met at run time: one that does not fit
-fails only its own field, as a parser's declared field does.
+default, and an object there holds outputs under its key: `fields: {geo:
+{city: "city"}}` writes `geo.city`. `first: true` takes table order, `all:
+true` an array of every match, and the longest match otherwise. A lookup
+output is a declared field of one value, or of an array of them under `all:
+true`: a scalar, a `datetime` or a `variant`. Its type is the one declared
+under its name, else the one its table gives the column, else `variant`. A
+miss writes the call's default or null and is never an exception. A key that
+is a number or a bool matches the cell that holds its text, so `404` finds
+`"404"` with no cast. A row table is read whole before a worker runs, so a
+cell or a default that does not fit the type is a compile error. An MMDB
+value is met at run time: one that does not fit fails only its own field, as
+a parser's declared field does.
 
 ## Every expression has a type
 
@@ -489,8 +493,10 @@ switch (c) { case "a": x = 1; break; default: x = 0; }
   after it.
 - A caught exception is read and never written: `e = …`, `e.kind = …` and
   `delete(e)` are refused.
-- `switch` is TypeScript's: a case without `break` falls through to the next.
-  It is an `if` chain.
+- `switch` is TypeScript's: each case with statements ends in `break`,
+  `return`, `throw`, `continue` or `drop()`, unless it is the last, so no case
+  runs on into the next. It is an `if` chain, with `default`, the last case,
+  as its `else`.
 
 ## A name is a leaf or an object
 

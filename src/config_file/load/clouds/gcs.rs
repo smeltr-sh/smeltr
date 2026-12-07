@@ -38,7 +38,7 @@ impl AccessDto for GcsAccessDto {
     }
 
     fn check(&self, what: &str, errors: &mut ItemErrors<'_>) {
-        check_endpoint(self.endpoint.as_deref(), "endpoint", what, errors);
+        check_endpoint(self.endpoint.as_deref(), "endpoint", "endpoint", what, errors);
     }
 
     fn urls(&self) -> Vec<(&'static str, &str)> {
@@ -78,7 +78,13 @@ impl QueueDto<AnnouncedDto, GcsAccessDto> for PubSubDto {
 
     fn check(&self, _: &AnnouncedDto, what: &str, errors: &mut ItemErrors<'_>) {
         check_subscription(&self.subscription, what, errors);
-        check_endpoint(self.pubsub_endpoint.as_deref(), "pubsubEndpoint", what, errors);
+        check_endpoint(
+            self.pubsub_endpoint.as_deref(),
+            "pubsubEndpoint",
+            "Pub/Sub endpoint",
+            what,
+            errors,
+        );
         check_visibility(self.visibility_secs, ACK_DEADLINE_MAX, what, errors);
     }
 

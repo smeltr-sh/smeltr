@@ -7,12 +7,14 @@ no other screenshot sees it. Each step the page shows (all but a leading parser)
 in light and dark, to `website/static/steps/<page>-<example>-<n>-<theme>.png`; `StepExample.svelte` draws those
 images. The PNGs are reduced to a palette, which keeps a page of them light.
 """
+import contextlib
 import json
 import pathlib
 import subprocess
 
 from PIL import Image
 
+from api import ApiError
 from stage import as_
 
 HERE = pathlib.Path(__file__).parent
@@ -42,7 +44,8 @@ def shown(steps):
 def main():
     c = as_("admin")
     # From main each run, so an example renamed or removed since leaves nothing behind.
-    c.call("DELETE", f"/api/branches/{BRANCH}")
+    with contextlib.suppress(ApiError):  # a fresh fleet has no such branch yet
+        c.call("DELETE", f"/api/branches/{BRANCH}")
     examples = [(page.stem, name, ex) for page in sorted(STEPS.glob("*.json"))
                 for name, ex in json.loads(page.read_text()).items()]
     # What the examples name goes in first: a pipeline naming a missing table or pipeline is refused.

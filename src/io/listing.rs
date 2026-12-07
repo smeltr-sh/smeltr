@@ -28,7 +28,7 @@ use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use crate::heartbeat::LedgerEntry;
 use crate::io::http_api::parse_time;
 use crate::io::object_source::{Message, ObjectRef, Queue, within};
-use crate::io::settings::{AfterCommit, ListStart};
+use crate::io::settings::{AfterCommit, ListStart, ReadWhen};
 use crate::io::{IoError, Progress};
 use crate::logs::stamp;
 
@@ -47,6 +47,11 @@ const CHANGES_AT_ONCE: usize = 16;
 /// How many times one version of an object may lapse before it counts as unreadable.
 const MAX_LAPSES: u32 = 5;
 
+/// The most keys [`ReadWhen::Unchanged`] waits on for a second listing, so a listing of many new objects costs a
+/// bounded amount of memory. A key over it is recorded by a later listing, once those waiting are read. While that
+/// many keys keep changing, a key listed after them is not read.
+const UNCHANGED_WAITING: usize = 10_000;
+
 /// The objects under a prefix of one bucket, as a [`Queue`]. A message's handle is its object's key.
 pub struct Listing {
     store: Arc<dyn ObjectStore>,
@@ -61,9 +66,7 @@ pub struct Listing {
     runtime: Arc<tokio::runtime::Runtime>,
     /// [`PAGE_TIMEOUT`] but in tests.
     page_timeout: Duration,
-    /// An object is read only once two listings in a row find it the same: what a file server shows may be an upload
-    /// under way.
-    steady: bool,
+    read_when: ReadWhen,
     state: Mutex<State>,
     /// Wakes a receive waiting for the next listing when the source closes.
     stopped: Condvar,
@@ -85,9 +88,9 @@ struct State {
     unreadable: HashMap<String, Read>,
     /// The source is closing: no listing goes on, and an object shown again has not lapsed.
     stopping: bool,
-    /// For a listing read [`Listing::when_steady`], what each key held at the last listing that found it new or
-    /// changed, and that listing's number.
-    unsteady: HashMap<String, (String, u64)>,
+    /// For [`ReadWhen::Unchanged`], each waiting key's entry at the last listing that found it new or changed, with
+    /// that listing's number; at most [`UNCHANGED_WAITING`] keys.
+    waiting: HashMap<String, (String, u64)>,
     /// The pages of the listing under way, or `None` when none is.
     pages: Option<BoxStream<'static, object_store::Result<ObjectMeta>>>,
     /// The number of the last listing started.
@@ -216,15 +219,16 @@ impl Listing {
             after_commit,
             runtime,
             page_timeout: PAGE_TIMEOUT,
-            steady: false,
+            read_when: ReadWhen::Immediately,
             state: Mutex::default(),
             stopped: Condvar::new(),
         })
     }
 
-    /// Reads an object only once two listings in a row find it the same.
-    pub fn when_steady(mut self) -> Listing {
-        self.steady = true;
+    /// Reads an object once it is ready by `read_when`. Without this, a listing reads an object as soon as it shows
+    /// it.
+    pub fn read_when(mut self, read_when: ReadWhen) -> Listing {
+        self.read_when = read_when;
         self
     }
 
@@ -382,17 +386,11 @@ impl Listing {
         })
         .expect("two strings serialize");
         // An empty object holds no record, and a folder marker (`logs/`) is listed as a key with its `/` gone, which
-        // no GET finds. Neither is read; delete and move still take an empty object, so the bucket drains, once it is
-        // steady where the listing waits for that: a file just created is empty until it is written.
+        // no GET finds. Neither is read. Delete and move still take an empty object, so the store drains, but only once
+        // it is ready to read: a file just created is empty until it is written.
         if meta.size == 0 {
-            if self.after_commit != AfterCommit::Keep {
-                let mut state = self.state();
-                if self.steady {
-                    let seen = state.unsteady.insert(key.to_string(), (entry.clone(), generation));
-                    if seen.is_none_or(|(before, _)| before != entry) {
-                        return;
-                    }
-                }
+            let mut state = self.state();
+            if self.after_commit != AfterCommit::Keep && self.ready_to_read(&mut state, generation, meta, &entry) {
                 state.empty.push((key.to_string(), meta.e_tag.clone()));
             }
             return;
@@ -408,9 +406,12 @@ impl Listing {
         if let Some(f) = state.in_flight.get_mut(key) {
             f.generation = generation;
             if f.until > now {
-                // Still steady should the read lapse: it is offered again without waiting a listing more.
-                if self.steady {
-                    state.unsteady.insert(key.to_string(), (entry, generation));
+                // A listing that finds the object still in flight keeps it waiting with its current entry, so a read
+                // that lapses is offered again on the next listing.
+                if self.read_when == ReadWhen::Unchanged
+                    && (state.waiting.len() < UNCHANGED_WAITING || state.waiting.contains_key(key))
+                {
+                    state.waiting.insert(key.to_string(), (entry, generation));
                 }
                 return;
             }
@@ -421,14 +422,8 @@ impl Listing {
                 return;
             }
         }
-        if state.committed.contains_key(key) {
+        if state.committed.contains_key(key) || !self.ready_to_read(&mut state, generation, meta, &entry) {
             return;
-        }
-        if self.steady {
-            let seen = state.unsteady.insert(key.to_string(), (entry.clone(), generation));
-            if seen.is_none_or(|(before, _)| before != entry) {
-                return;
-            }
         }
         state.found.push_back(Found {
             key: key.to_string(),
@@ -436,6 +431,32 @@ impl Listing {
             e_tag: meta.e_tag.clone(),
             version: meta.version.clone(),
         });
+    }
+
+    /// Whether `meta`, listed as `entry`, is ready to read by this listing's [`ReadWhen`].
+    fn ready_to_read(&self, state: &mut State, generation: u64, meta: &ObjectMeta, entry: &str) -> bool {
+        let key = meta.location.as_ref();
+        match self.read_when {
+            ReadWhen::Immediately => true,
+            ReadWhen::Settled => SystemTime::from(meta.last_modified) + self.poll_interval <= SystemTime::now(),
+            ReadWhen::Unchanged => match state.waiting.get_mut(key) {
+                Some((seen, _)) if seen == entry => {
+                    state.waiting.remove(key);
+                    true
+                }
+                Some(seen) => {
+                    *seen = (entry.to_string(), generation);
+                    false
+                }
+                // A key over the limit is not recorded; a later listing records it once those waiting are read.
+                None => {
+                    if state.waiting.len() < UNCHANGED_WAITING {
+                        state.waiting.insert(key.to_string(), (entry.to_string(), generation));
+                    }
+                    false
+                }
+            },
+        }
     }
 
     fn completed(&self, generation: u64) {
@@ -458,8 +479,8 @@ impl Listing {
         }
         // A listing that started after a delete no longer sees what it deleted.
         state.committed.retain(|_, c| c.generation >= generation);
+        state.waiting.retain(|_, (_, seen)| *seen == generation);
         state.unreadable.retain(|_, r| r.generation == generation);
-        state.unsteady.retain(|_, (_, seen)| *seen == generation);
         // One lapsed and gone is never offered again.
         state
             .in_flight
@@ -1208,22 +1229,96 @@ mod tests {
         assert!(receive(&listing).is_empty());
     }
 
+    /// The poll interval of a settled listing in these tests.
+    const SETTLE: Duration = Duration::from_secs(2);
+
+    fn settled(s: &Setup, after_commit: AfterCommit) -> Listing {
+        Listing::new(
+            s.store.clone(),
+            "logs",
+            "",
+            SETTLE,
+            ListStart::Everything,
+            after_commit,
+            s.runtime.clone(),
+        )
+        .unwrap()
+        .read_when(ReadWhen::Settled)
+    }
+
     #[test]
-    fn a_steady_listing_reads_an_object_once_two_listings_find_it_the_same() {
+    fn a_settled_listing_reads_an_object_once_unwritten_for_a_poll_interval() {
         let s = Setup::new();
         s.put("a", "1");
-        let listing = s.listing("", ListStart::Everything, AfterCommit::Keep).when_steady();
+        let listing = settled(&s, AfterCommit::Keep);
+        assert!(receive(&listing).is_empty(), "just written");
+        std::thread::sleep(SETTLE);
+        s.put("a", "12");
+        assert!(receive(&listing).is_empty(), "written again");
+        std::thread::sleep(SETTLE);
+        assert_eq!(receive(&listing), ["a"], "unwritten for a poll interval");
+        assert!(listing.state().found.is_empty());
+    }
+
+    #[test]
+    fn a_settled_listing_deletes_an_empty_object_once_unwritten_for_a_poll_interval() {
+        let s = Setup::new();
+        s.put("a", "");
+        let listing = settled(&s, AfterCommit::Delete);
+        assert!(receive(&listing).is_empty());
+        assert!(s.exists("a"), "just written");
+        std::thread::sleep(SETTLE);
+        assert!(receive(&listing).is_empty());
+        assert!(!s.exists("a"), "unwritten for a poll interval");
+    }
+
+    #[test]
+    fn a_settled_object_whose_read_lapses_is_offered_on_the_next_listing() {
+        let s = Setup::new();
+        s.put("a", "1");
+        let listing = settled(&s, AfterCommit::Delete);
+        std::thread::sleep(SETTLE);
+        assert_eq!(receive(&listing), ["a"]);
+        listing.extend(&handles(&["a"]), Duration::ZERO);
+        std::thread::sleep(SETTLE);
+        assert_eq!(receive(&listing), ["a"], "still unwritten");
+    }
+
+    #[test]
+    fn an_unchanged_listing_reads_an_object_once_two_listings_find_it_the_same() {
+        let s = Setup::new();
+        s.put("a", "1");
+        let listing = s
+            .listing("", ListStart::Everything, AfterCommit::Keep)
+            .read_when(ReadWhen::Unchanged);
         assert!(receive(&listing).is_empty(), "seen once");
         s.put("a", "12");
         assert!(receive(&listing).is_empty(), "changed since");
         assert_eq!(receive(&listing), ["a"], "the same twice");
+        assert!(listing.state().waiting.is_empty(), "no longer waiting");
     }
 
     #[test]
-    fn a_steady_listing_deletes_an_empty_object_once_two_listings_find_it_the_same() {
+    fn an_unchanged_object_whose_read_lapses_is_offered_on_the_next_listing() {
+        let s = Setup::new();
+        s.put("a", "1");
+        let listing = s
+            .listing("", ListStart::Everything, AfterCommit::Delete)
+            .read_when(ReadWhen::Unchanged);
+        assert!(receive(&listing).is_empty(), "seen once");
+        assert_eq!(receive(&listing), ["a"]);
+        assert!(receive(&listing).is_empty(), "in flight");
+        listing.extend(&handles(&["a"]), Duration::ZERO);
+        assert_eq!(receive(&listing), ["a"], "still the same");
+    }
+
+    #[test]
+    fn an_unchanged_listing_deletes_an_empty_object_once_two_listings_find_it_the_same() {
         let s = Setup::new();
         s.put("a", "");
-        let listing = s.listing("", ListStart::Everything, AfterCommit::Delete).when_steady();
+        let listing = s
+            .listing("", ListStart::Everything, AfterCommit::Delete)
+            .read_when(ReadWhen::Unchanged);
         assert!(receive(&listing).is_empty());
         assert!(s.exists("a"), "seen once");
         assert!(receive(&listing).is_empty());
@@ -1231,15 +1326,31 @@ mod tests {
     }
 
     #[test]
-    fn a_steady_object_whose_read_lapses_is_offered_on_the_next_listing() {
+    fn an_unchanged_listing_holds_a_bounded_number_waiting() {
         let s = Setup::new();
-        s.put("a", "1");
-        let listing = s.listing("", ListStart::Everything, AfterCommit::Delete).when_steady();
-        assert!(receive(&listing).is_empty(), "seen once");
-        assert_eq!(receive(&listing), ["a"]);
-        assert!(receive(&listing).is_empty(), "in flight");
-        listing.extend(&handles(&["a"]), Duration::ZERO);
-        assert_eq!(receive(&listing), ["a"], "still steady");
+        let keys: Vec<String> = (0..=UNCHANGED_WAITING).map(|i| format!("k{i:05}")).collect();
+        for key in &keys {
+            s.put(key, "1");
+        }
+        let listing = s
+            .listing("", ListStart::Everything, AfterCommit::Delete)
+            .read_when(ReadWhen::Unchanged);
+        let read = |listing: &Listing| listing.receive(usize::MAX, Duration::ZERO, HOUR).unwrap().len();
+        assert_eq!(read(&listing), 0, "seen once");
+        assert_eq!(listing.state().waiting.len(), UNCHANGED_WAITING);
+        assert_eq!(read(&listing), UNCHANGED_WAITING, "those waiting, the same twice");
+        assert_eq!(
+            listing.state().waiting.len(),
+            1,
+            "the one over the limit, recorded once room was made"
+        );
+        assert_eq!(read(&listing), 1);
+        assert_eq!(read(&listing), 0, "all in flight");
+        assert_eq!(
+            listing.state().waiting.len(),
+            UNCHANGED_WAITING,
+            "in flight and full, each still kept for a lapse"
+        );
     }
 
     #[test]

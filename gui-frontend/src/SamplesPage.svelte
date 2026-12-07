@@ -5,6 +5,7 @@
   branch's history rather than over whatever was last typed into a box.
 -->
 <script lang="ts">
+  import Ticked from './Ticked.svelte';
   import { Busy } from './busy.svelte';
   import Button, { BUSY, SAVE_FIRST } from './Button.svelte';
   import RowMenu from './RowMenu.svelte';
@@ -162,7 +163,7 @@
 
   <UnreadableFiles problems={loadWarnings} onchanged={load}>
     {#snippet rest(left)}
-      <p class="warn">{left.join('; ')}</p>
+      <p class="warn"><Ticked text={left.join('; ')} /></p>
     {/snippet}
   </UnreadableFiles>
 

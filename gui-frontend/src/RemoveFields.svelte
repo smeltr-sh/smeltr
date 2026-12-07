@@ -9,6 +9,7 @@
   import type { DictionaryOut } from './api';
   import { declaredRecord, type Declared } from './recordDiff';
   import { keySpans, pushKey } from './names';
+  import FieldTree, { flat, matching, type TreeNode as Node } from './FieldTree.svelte';
 
   let {
     fields = $bindable(),
@@ -21,8 +22,6 @@
     record?: () => Promise<DictionaryOut | null>;
     readOnly: boolean;
   } = $props();
-
-  type Node = { path: string; key: string; depth: number; children: Node[] };
 
   function nodes(d: Declared, prefix: string, depth: number): Node[] {
     if (d.kind !== 'struct') return [];
@@ -69,9 +68,6 @@
     };
   });
 
-  function flat(ns: Node[]): Node[] {
-    return ns.flatMap((n) => [n, ...flat(n.children)]);
-  }
   let tree = $derived(flat(roots));
   let known = $derived(new Set(tree.map((n) => n.path)));
   // A removed name the record does not list stays a row of its own, so it can be kept again.
@@ -116,32 +112,10 @@
     fields = [...order, ...names].filter((f, i, every) => next.has(f) && every.indexOf(f) === i);
   }
 
-  let q = $derived(query.trim().toLowerCase());
   let typed = $derived(query.trim());
-  let matches = $derived(q ? all.filter((n) => n.path.toLowerCase().includes(q)) : all);
+  let matches = $derived(matching(all, query));
   // A field inside a removed object is kept again only by keeping the object.
   let keepable = $derived(matches.filter((n) => !removedWith(n.path)));
-  /** The rows shown: under a search, each match and the objects above it; otherwise all but what a closed object hides. */
-  let rows = $derived.by(() => {
-    if (q) {
-      const keep = new Set(matches.flatMap((m) => [...ancestors(m.path), m.path]));
-      return all.filter((n) => keep.has(n.path));
-    }
-    return all.filter((n) => !ancestors(n.path).some((a) => collapsed.has(a)));
-  });
-
-  function toggleOpen(path: string) {
-    const next = new Set(collapsed);
-    if (!next.delete(path)) next.add(path);
-    collapsed = next;
-  }
-
-  /** `name` around the search's match, so the match can be marked. */
-  function parts(name: string): [string, string, string] {
-    const at = q ? name.toLowerCase().indexOf(q) : -1;
-    if (at < 0) return [name, '', ''];
-    return [name.slice(0, at), name.slice(at, at + q.length), name.slice(at + q.length)];
-  }
 
   function status(n: Node): string {
     const with_ = removedWith(n.path);
@@ -151,14 +125,23 @@
   }
 </script>
 
-<div class="picker">
-  <input type="search" bind:value={query} placeholder="Find a field" aria-label="Find a field" />
-  {#if !readOnly}
-    <div class="actions">
+<FieldTree
+  {all}
+  bind:query
+  bind:collapsed
+  {readOnly}
+  ticked={(n) => !gone(n.path)}
+  partial={(n) => someInside(n)}
+  locked={(n) => !!removedWith(n.path)}
+  dim={(n) => !!removedWith(n.path)}
+  ontick={(n, on) => set([n.path], !on)}
+>
+  {#snippet actions()}
+    {#if !readOnly}
       {#if matches.length}
         <button
           type="button"
-          onclick={() => set(q ? matches.map((n) => n.path) : roots.map((n) => n.path), true)}
+          onclick={() => set(typed ? matches.map((n) => n.path) : roots.map((n) => n.path), true)}
           >Remove all{typed ? ` ${matches.length}` : ''}</button
         >
       {/if}
@@ -173,43 +156,18 @@
         >
       {/if}
       <span class="dim">{goneLeaves} of {allLeaves.length} fields removed</span>
-    </div>
-  {/if}
-  <div class="list" role="group" aria-label="Fields">
-    {#each rows as n (n.path)}
-      {@const under = removedWith(n.path)}
-      {@const [before, match, after] = parts(n.key)}
-      {@const count = leaves(n).length}
-      <div class="row" class:under style:padding-left="{0.25 + n.depth * 1.1}rem">
-        {#if n.children.length}
-          <button
-            type="button"
-            class="twisty"
-            aria-label={`${collapsed.has(n.path) ? 'Open' : 'Close'} ${n.path}`}
-            aria-expanded={!collapsed.has(n.path)}
-            onclick={() => toggleOpen(n.path)}>{collapsed.has(n.path) && !q ? '▸' : '▾'}</button
-          >
-        {:else}
-          <span></span>
-        {/if}
-        <label class="tick">
-          <input
-            type="checkbox"
-            aria-label={n.path}
-            checked={!gone(n.path)}
-            indeterminate={!gone(n.path) && someInside(n)}
-            disabled={readOnly || !!under}
-            onchange={(e) => set([n.path], !e.currentTarget.checked)}
-          />
-          <span class="mono name ellipsis"
-            >{before}<mark>{match}</mark>{after}{#if n.children.length}<span class="dim"
-                >&nbsp;· {count} {count === 1 ? 'field' : 'fields'}</span
-              >{/if}</span
-          >
-        </label>
-        <span class="dim">{status(n)}</span>
-      </div>
-    {/each}
+    {/if}
+  {/snippet}
+  {#snippet tag(n)}
+    {@const count = leaves(n).length}
+    {#if n.children.length}<span class="dim"
+        >&nbsp;· {count} {count === 1 ? 'field' : 'fields'}</span
+      >{/if}
+  {/snippet}
+  {#snippet trail(n)}
+    <span class="dim">{status(n)}</span>
+  {/snippet}
+  {#snippet after()}
     {#if typed && !matches.length && !readOnly}
       <button
         type="button"
@@ -218,73 +176,13 @@
         >Remove <span class="mono">{typed}</span></button
       >
     {/if}
-  </div>
-</div>
+  {/snippet}
+</FieldTree>
 
 <style>
   .dim {
     color: var(--dim);
     font-size: var(--text-label);
-  }
-
-  .picker {
-    display: flex;
-    flex-direction: column;
-    gap: 0.4rem;
-    padding: 0.5rem;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-card);
-    background: var(--panel);
-  }
-
-  .actions {
-    display: flex;
-    align-items: center;
-    gap: 0.4rem;
-  }
-
-  .list {
-    max-height: 20rem;
-    overflow-y: auto;
-    border-top: 1px solid var(--border);
-  }
-
-  .row {
-    display: grid;
-    grid-template-columns: 1rem minmax(0, 1fr) auto;
-    align-items: center;
-    gap: 0.4rem;
-    padding: 0.1rem 0.25rem;
-    font-size: var(--text-label);
-  }
-
-  .tick {
-    display: grid;
-    grid-template-columns: 1.2rem minmax(0, 1fr);
-    align-items: center;
-    gap: 0.4rem;
-    margin: 0;
-    font-weight: 400;
-    cursor: pointer;
-  }
-
-  .under .name {
-    color: var(--dim);
-    text-decoration: line-through;
-  }
-
-  .twisty {
-    border: 0;
-    background: none;
-    padding: 0;
-    color: var(--dim);
-    cursor: pointer;
-    font: inherit;
-  }
-
-  mark {
-    background: color-mix(in srgb, var(--accent) 25%, transparent);
-    color: inherit;
   }
 
   .add {

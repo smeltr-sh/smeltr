@@ -76,7 +76,7 @@ impl DestinationSpec for SplunkHecDestinationDto {
         // An event is a JSON string, so its text is UTF-8; only the raw endpoint takes bytes that may not be.
         if *format == FormatDto::Bytes && *endpoint == EndpointDto::Event {
             errors.at("format").push(format!(
-                "destination {:?} writes format \"bytes\", which only the raw endpoint takes",
+                "destination {:?} writes `format` \"bytes\", which only the raw endpoint takes",
                 d.id
             ));
         }
@@ -117,7 +117,7 @@ impl DestinationSpec for SplunkHecDestinationDto {
         ] {
             if value.as_deref().is_some_and(blank) {
                 errors.at(what).push(format!(
-                    "destination {:?} has an empty {what}; name one, or leave it out",
+                    "destination {:?} has an empty `{what}`; name one, or leave it out",
                     d.id
                 ));
             }

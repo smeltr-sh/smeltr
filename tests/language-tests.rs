@@ -12,10 +12,11 @@
 
 use serde_json::Value;
 use smeltr::core::buffer::BufferPool;
+use smeltr::core::column::DataType;
 use smeltr::core::ctx::Ctx;
 use smeltr::core::error::ErrorSink;
 use smeltr::plan::compile::compile;
-use smeltr::plan::config::LookupSource;
+use smeltr::plan::config::{DeclaredField, LookupSource, LookupTable};
 use smeltr::plan::fields::SourceMeta;
 use smeltr::plan::output::run_to_json_marked;
 
@@ -88,6 +89,14 @@ fn case(code: &str, input: &[&str], expect: Expect) {
     let codes = LookupSource::Inline {
         headers: vec!["code".into(), "message".into()],
         rows: vec![vec!["200".into(), "ok".into()], vec!["404".into(), "not found".into()]],
+    };
+    let codes = LookupTable {
+        source: codes,
+        fields: vec![DeclaredField {
+            name: "message".into(),
+            ty: DataType::Str,
+            time_source: None,
+        }],
     };
     p.lookup_tables.insert("codes".into(), Ok(codes));
     let plan = compile(&p, &SourceMeta::KAFKA);
@@ -590,16 +599,9 @@ cases! {
     a_switch_computes_its_subject_once: r#"n: i64; Object.assign($, json(_raw)) x: str = null; switch (n + 1) { case 2: x = "two"; break; case 3: x = "three"; break; default: x = "other"; }"#,
         [r#"{"n": 1}"#, r#"{"n": 2}"#, r#"{"n": 5}"#],
         Rows(&[(r#"{"n": 1, "x": "two"}"#, None), (r#"{"n": 2, "x": "three"}"#, None), (r#"{"n": 5, "x": "other"}"#, None)]);
-    switch_falls_through: r#"Object.assign($, json(_raw)) c: str = $.c; x: i64 = 0; y: i64 = 0; switch (c) { case "a": x = 1; case "b": y = 2; break; default: x = 9; }"#,
+    a_label_stacked_on_default_is_default_s: r#"Object.assign($, json(_raw)) c: str = $.c; x: i64 = 0; switch (c) { case "a": x = 1; break; case "b": default: x = 2; }"#,
         [r#"{"c": "a"}"#, r#"{"c": "b"}"#, r#"{"c": "z"}"#],
-        Rows(&[
-            (r#"{"c": "a", "x": 1, "y": 2}"#, None),
-            (r#"{"c": "b", "x": 0, "y": 2}"#, None),
-            (r#"{"c": "z", "x": 9, "y": 0}"#, None),
-        ]);
-    a_switch_falls_into_default: r#"Object.assign($, json(_raw)) c: str = $.c; x: i64 = 0; y: i64 = 0; switch (c) { case "a": x = 1; default: y = 2; }"#,
-        [r#"{"c": "a"}"#, r#"{"c": "z"}"#],
-        Rows(&[(r#"{"c": "a", "x": 1, "y": 2}"#, None), (r#"{"c": "z", "x": 0, "y": 2}"#, None)]);
+        Rows(&[(r#"{"c": "a", "x": 1}"#, None), (r#"{"c": "b", "x": 2}"#, None), (r#"{"c": "z", "x": 2}"#, None)]);
     a_switch_takes_the_first_case_that_matches: r#"Object.assign($, json(_raw)) c: str = $.c; x: i64 = 0; switch (c) { case "a": x = 1; break; case "a": x = 2; break; }"#,
         [r#"{"c": "a"}"#], Rows(&[(r#"{"c": "a", "x": 1}"#, None)]);
     a_switch_where_every_case_returns_is_a_value: r#"Object.assign($, json(_raw)) c: str = $.c; function f(c: str): i64 { switch (c) { case "a": case "b": return 1; case "c": return 2; default: return 3; } } x = f(c);"#,

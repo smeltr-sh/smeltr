@@ -646,77 +646,35 @@ describe('object declared types', () => {
   });
 });
 
-describe('lookup output types', () => {
-  function lookup(outputs: Extract<Step, { type: 'lookup' }>['outputs']): Step {
-    return {
-      type: 'lookup',
-      id: 'l1',
-      filter: '',
-      disabled: false,
-      input: 'app',
-      table: 'apps',
-      matchKind: 'exact',
-      multiplicity: 'first',
-      keyColumn: 'name',
-      outputs,
-    };
-  }
+describe('a lookup step', () => {
+  const lookup: Step = {
+    type: 'lookup',
+    id: 'l1',
+    filter: '',
+    disabled: false,
+    input: 'ip',
+    table: 'geo',
+    matchKind: 'cidr',
+    multiplicity: 'best',
+    keyColumn: '',
+    into: 'maxmind',
+    outputs: ['city.names.en', 'location.latitude'],
+  };
 
-  it("writes a type only when it is not str, in a declared field's spelling", () => {
-    const dto = stepToDto(
-      lookup([
-        { source: 'category', field: 'cat', default: '', ty: { kind: 'named', name: 'str' } },
-        { source: 'risk', field: 'risk', default: '0', ty: { kind: 'named', name: 'i64' } },
-        { source: 'seen', field: 'seen', default: '', ty: { kind: 'datetime', format: '' } },
-        { source: 'eol', field: 'eol', default: '', ty: { kind: 'datetime', format: '%Y-%m-%d' } },
-      ]),
-    ) as { outputs: Record<string, unknown>[] };
-    expect(dto.outputs.map((o) => o.type)).toEqual([
-      undefined,
-      'i64',
-      'datetime',
-      { type: 'datetime', format: '%Y-%m-%d' },
-    ]);
+  it('writes the object it writes into and each name it writes, and reads them back', () => {
+    expect(stepToDto(lookup)).toMatchObject({
+      into: 'maxmind',
+      outputs: ['city.names.en', 'location.latitude'],
+    });
+    expect(roundTrip(lookup)).toEqual(lookup);
   });
 
-  it('reads a missing type as str and every other back as written', () => {
-    const step = lookup([
-      { source: 'category', field: 'cat', default: '', ty: { kind: 'named', name: 'str' } },
-      { source: 'risk', field: 'risk', default: '0', ty: { kind: 'named', name: 'i64' } },
-      { source: 'eol', field: 'eol', default: '', ty: { kind: 'datetime', format: '%Y-%m-%d' } },
-    ]);
-    expect(roundTrip(step)).toEqual(step);
-  });
-
-  it('refuses an array type on an output', () => {
+  it('refuses an output that is not a name', () => {
     const text = JSON.stringify({
       name: 'p',
-      steps: [
-        {
-          ...(stepToDto(lookup([])) as object),
-          outputs: [{ source: 'a', field: 'a', type: { type: 'array', of: 'str' } }],
-        },
-      ],
+      steps: [{ ...(stepToDto(lookup) as object), outputs: [{ source: 'a', field: 'a' }] }],
     });
-    expect(() => parsePipelineDtoJson(text)).toThrow(/one value/);
-  });
-
-  it('refuses a datetime format with no specifier, and keeps one with', () => {
-    const read = (format: string) => () =>
-      parsePipelineDtoJson(
-        JSON.stringify({
-          name: 'p',
-          steps: [
-            {
-              ...(stepToDto(lookup([])) as object),
-              outputs: [{ source: 'a', field: 'a', type: { type: 'datetime', format } }],
-            },
-          ],
-        }),
-      );
-    for (const format of ['', 'no time here', '%%'])
-      expect(read(format)).toThrow(/bare "datetime"/);
-    expect(read('%Y 100%%')).not.toThrow();
+    expect(() => parsePipelineDtoJson(text)).toThrow(/"outputs" to be a string/);
   });
 });
 

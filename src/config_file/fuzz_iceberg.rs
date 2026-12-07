@@ -15,7 +15,9 @@ use std::collections::BTreeSet;
 use serde_json::{Value, json};
 
 use super::dto::{ObjectBytes, StallAfter};
-use super::fuzz_loader::{self, Fuzzed, Pool, Verdict, garbage_value, parse, random_text, random_value};
+use super::fuzz_loader::{
+    self, Fuzzed, Pool, ROLES_ANYWHERE, Verdict, garbage_value, parse, random_text, random_value,
+};
 use super::test_fixtures::example_json;
 use crate::fuzz::Rng;
 use crate::io::settings::{CatalogSignIn, DestinationKind, MAX_SENDERS};
@@ -388,6 +390,14 @@ fn known(rng: &mut Rng) -> Case {
     {
         refused.insert("authEndpoint");
     }
+    let drawn = rng.chance(3);
+    let beside = [
+        ("accessKeyId", key_id.is_some()),
+        ("secretAccessKey", secret_key.is_some()),
+        ("externalId", external_id.is_some()),
+    ];
+    let roles_anywhere =
+        fuzz_loader::draw_roles_anywhere(rng, drawn, clean, false, role.is_some(), &beside, &mut refused);
 
     let (warehouse, namespace, table) = (
         rng.chance(2).then(|| take(rng, WAREHOUSES)),
@@ -428,6 +438,9 @@ fn known(rng: &mut Rng) -> Case {
         if let Some(v) = value {
             fields.insert(key.into(), v);
         }
+    }
+    for (key, value) in roles_anywhere {
+        fields.insert(key.into(), value);
     }
 
     let (mut unreadable, mut duplicate) = (false, false);
@@ -539,7 +552,7 @@ fn garbage(rng: &mut Rng) -> Case {
     let declared: Pool = &[(r#""lake-client""#, false), (r#"" ""#, true)];
     let terms: Vec<String> = TERMS.iter().map(|(t, ..)| Value::from(*t).to_string()).collect();
     let density = 1 + rng.below(6);
-    for (key, pool) in [
+    let rows = [
         ("catalog", address),
         ("warehouse", WAREHOUSES),
         ("namespace", NAMESPACES),
@@ -558,12 +571,17 @@ fn garbage(rng: &mut Rng) -> Case {
         ("secretAccessKey", SECRETS),
         ("roleArn", ROLES),
         ("externalId", EXTERNAL_IDS),
+    ]
+    .into_iter()
+    .chain(ROLES_ANYWHERE)
+    .chain([
         ("compression", COMPRESSIONS),
         ("inFlight", IN_FLIGHTS),
         ("maxObjectBytes", OBJECT_BYTES),
         ("stallAfterSecs", STALL_AFTERS),
         ("fileIntervalSecs", FILE_INTERVALS),
-    ] {
+    ]);
+    for (key, pool) in rows {
         // The fields every table names are there most of the time, so the rules past their absence are reached.
         let required = matches!(key, "catalog" | "namespace" | "table");
         if (required && !rng.chance(8)) || rng.chance(3) {
@@ -683,6 +701,9 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
         "secretAccessKey",
         "roleArn",
         "externalId",
+        "rolesAnywhereCertificate",
+        "trustAnchorArn",
+        "profileArn",
     ];
     if c.storage.is_some() != access.iter().any(|k| case.dest.get(*k).is_some()) {
         return Err(format!("built storage {:?}", c.storage));
@@ -710,7 +731,7 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
 }
 
 /// Every option of an Iceberg destination, by its name in the file.
-const OPTIONS: [&str; 24] = [
+const OPTIONS: [&str; 27] = [
     "catalog",
     "warehouse",
     "namespace",
@@ -730,6 +751,9 @@ const OPTIONS: [&str; 24] = [
     "secretAccessKey",
     "roleArn",
     "externalId",
+    "rolesAnywhereCertificate",
+    "trustAnchorArn",
+    "profileArn",
     "compression",
     "inFlight",
     "maxObjectBytes",

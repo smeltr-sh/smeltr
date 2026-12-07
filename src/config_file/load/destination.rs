@@ -44,6 +44,20 @@ pub(super) trait DestinationSpec {
     fn secrets(&self) -> Vec<(&'static str, &SecretRefDto)>;
     /// `secrets`, for the leader to move one onto a new version. Exhaustive as `secrets` is.
     fn secrets_mut(&mut self) -> Vec<&mut SecretRefDto>;
+    /// Every certificate from Admin -> Certificates this destination names, by the field naming it: its TLS's, and
+    /// any its access signs in with.
+    fn certificates(&self) -> Vec<(&'static str, String)> {
+        let tls = self.tls().and_then(|t| t.certificate).map(|c| ("certificate", c));
+        let access = self.access_certificates().into_iter();
+        tls.into_iter()
+            .chain(access.map(|(field, c)| (field, c.to_string())))
+            .collect()
+    }
+    /// The certificates from Admin -> Certificates this destination's access signs in with, by the field naming each.
+    /// Empty from a kind whose access names none.
+    fn access_certificates(&self) -> Vec<(&'static str, &str)> {
+        Vec::new()
+    }
     /// The TLS this destination connects out under. `None` from a kind that speaks none.
     fn tls(&self) -> Option<TlsDto>;
     /// `tls` as it loads (`DestinationConfig::tls`). `of` names the destination, as `destination "out"`, in the
@@ -111,6 +125,11 @@ impl DestinationDto {
     /// `secrets`, for the leader to move one onto a new version. Exhaustive as `secrets` is.
     pub(crate) fn secrets_mut(&mut self) -> Vec<&mut SecretRefDto> {
         self.kind.spec_mut().secrets_mut()
+    }
+
+    /// Every certificate from Admin -> Certificates this destination names, by the field naming it.
+    pub fn certificates(&self) -> Vec<(&'static str, String)> {
+        self.kind.spec().certificates()
     }
 
     /// The TLS this destination connects out under. `None` from a kind that speaks none.
