@@ -7108,7 +7108,7 @@ mod tests {
         let active = currently_active_facts(&heartbeating, NOW, INTERVAL, &deployed_groups());
         assert!(
             !active.contains(&FactKey::new(Condition::GroupNotDeployed, "w1")),
-            "a deployed group's fact clears the moment main holds it, same as source_blocked and destination_refusing"
+            "a group's fact stayed after the deployed commit's groups included it"
         );
     }
 
