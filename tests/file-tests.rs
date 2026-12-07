@@ -4,7 +4,7 @@
 
 use smeltr::sync::Mutex;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -827,6 +827,42 @@ fn a_batch_the_table_no_longer_fits_is_refused_nothing_and_sent_again_in_the_lay
     assert!(t.deliver(2, &rows).is_empty());
     assert_eq!(t.completed(1), [2]);
     assert_eq!(t.commits().len(), 1);
+}
+
+#[test]
+fn after_a_failed_read_of_the_table_each_batch_fails_without_a_file_until_a_read_succeeds() {
+    let schema = raw_schema();
+    let mut c = config(&schema, Arc::new(Unpartitioned));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = reads.clone();
+    let format = c.layout.format.clone();
+    c.reopen = Some(Box::new(move || match counted.fetch_add(1, Ordering::Relaxed) {
+        0 | 1 => Err("the table cannot be read".to_string()),
+        _ => Ok(Layout {
+            format: format.clone(),
+            partitioner: Arc::new(Unpartitioned),
+        }),
+    }));
+    let mut t = table(c, &[Answer::Unfit, Answer::Ok]);
+    let rows = rows(&schema, &["a"]);
+    assert!(t.deliver(1, &rows).is_empty());
+    t.error_within(DEADLINE)
+        .expect("the unfit commit fails the destination");
+
+    assert!(t.deliver(2, &rows).is_empty());
+    let error = t
+        .error_within(DEADLINE)
+        .expect("the second failed read fails the batch");
+    assert!(error.message.contains("could not be read again"), "{}", error.message);
+    assert_eq!(t.objects(), Vec::<String>::new(), "no file is written meanwhile");
+    assert_eq!(reads.load(Ordering::Relaxed), 2);
+
+    assert!(t.deliver(3, &rows).is_empty());
+    t.error_within(DEADLINE)
+        .expect("a batch prepared before the read is sent again");
+    assert!(t.deliver(4, &rows).is_empty());
+    assert_eq!(t.completed(1), [4]);
+    assert_eq!(t.commits().len(), 2);
 }
 
 /// Partitions as `Unpartitioned`, but once armed, holds each row until `open` says to go on.

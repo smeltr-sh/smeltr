@@ -655,6 +655,7 @@ impl FileDestination {
                 reset_said: crate::logs::Repeat::new(),
                 seen: 0,
                 ended: None,
+                unread: None,
                 finishing: told,
                 cpu: (Instant::now(), crate::resources::own_cpu_time()),
                 core_free: false,
@@ -918,6 +919,8 @@ struct Writer {
     /// one is a batch egress has already taken back.
     seen: u64,
     ended: Option<u64>,
+    /// Why the table must still be read again: the last read failed, so each batch fails until a read succeeds.
+    unread: Option<String>,
     /// See `FileDestination::finishing`.
     finishing: Arc<AtomicBool>,
     /// This process's CPU time when last read, and when, and whether a core of the worker's thread limit was free
@@ -1008,7 +1011,7 @@ impl Writer {
                 "the table was read again after this batch's rows were prepared, so the batch is sent again".into(),
             );
         }
-        if let Some(why) = job.unfit {
+        if let Some(why) = job.unfit.or_else(|| self.unread.take()) {
             return Err(self.reopen(why));
         }
         self.seen = self.seen.max(job.generation);
@@ -1134,7 +1137,7 @@ impl Writer {
             return Ok(());
         }
         let config = &self.shared.config;
-        let subject = &self.shared.subject;
+        let subject = self.shared.subject.clone();
         let mut retry = Retry::new(Instant::now(), config.stall_after);
         let mut maybe_landed = false;
         // Whether a failure other than a conflict was logged: the table stays unwritten while it is tried again.
@@ -1215,13 +1218,17 @@ impl Writer {
 
     /// Reads the table again after another writer changed it (`why`), so the rows sent again take the layout the table
     /// now has. Returns `why`, with what kept the table from being read when it could not be.
-    fn reopen(&self, why: String) -> String {
+    fn reopen(&mut self, why: String) -> String {
         match self.shared.config.reopen.as_ref().map(|reopen| reopen()) {
             Some(Ok(layout)) => {
                 *self.shared.layout.write() = Arc::new(layout);
                 why
             }
-            Some(Err(e)) => format!("{why}; the table could not be read again: {e}"),
+            Some(Err(e)) => {
+                let said = format!("{why}; the table could not be read again: {e}");
+                self.unread = Some(why);
+                said
+            }
             None => why,
         }
     }
