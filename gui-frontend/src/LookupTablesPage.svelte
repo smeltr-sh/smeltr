@@ -323,8 +323,11 @@
   }
 </script>
 
-{#snippet item(t: LookupTableDto, dirty: boolean)}
-  <span class="item-id">{t.id || '(unnamed)'}</span>
+{#snippet item(t: LookupTableDto, dirty: boolean, shared = false)}
+  <span class="item-id"
+    >{#if shared}<span class="shared-dot" title="from shared/"></span>{/if}{t.id ||
+      '(unnamed)'}</span
+  >
   <span>{KIND_LABEL[t.type]} · {summarizeTable(t)}</span>
   {#if dirty}<span class="dot" aria-label="unsaved">●</span>{/if}
 {/snippet}
@@ -405,8 +408,8 @@
         {#if sharedTables.length > 0}
           <div class="band">from shared/</div>
           {#each sharedTables as t (t.id)}
-            <div class="item shared">
-              {@render item(t, false)}
+            <div class="item">
+              {@render item(t, false, true)}
               <EditInShared hash="#/build/lookups" />
             </div>
           {/each}
@@ -680,12 +683,6 @@
   .dot {
     grid-area: 1 / 2;
     color: var(--changed);
-  }
-
-  /* `shared/`'s own: shown, because the group runs them, and not editable here -- the scope chip at
-     the rail head names what this page writes, and it does not name `shared/`. */
-  .item.shared {
-    border-left-color: oklch(var(--scope-l) var(--scope-c) var(--shared-h, 260));
   }
 
   /* An uppercase label: a band in the list, a fact's name, a column head. */

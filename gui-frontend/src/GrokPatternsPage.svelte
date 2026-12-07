@@ -198,7 +198,9 @@
             {#each sharedPatterns as p (p.id)}
               {#if shown(p.id, p.pattern)}
                 <tr class="fixed fromshared">
-                  <td class="name mono">{p.id}</td>
+                  <td class="name mono"
+                    ><span class="shared-dot" title="from shared/"></span>{p.id}</td
+                  >
                   <td class="mono">{p.pattern}</td>
                   <td class="act">
                     <EditInShared hash="#/build/grok" />
@@ -360,10 +362,6 @@
   }
 
   /* `shared/`'s own: shown, because a group's grok may name them, and not editable here. */
-  .fromshared td:first-child {
-    border-left: 3px solid oklch(var(--scope-l) var(--scope-c) var(--shared-h, 260));
-  }
-
   .fromshared td {
     color: var(--dim);
   }
