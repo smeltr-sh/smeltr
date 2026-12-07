@@ -2495,7 +2495,7 @@ async fn read_grpc(
     server: &Server,
 ) -> Result<(Vec<u8>, MemoryGrant), Outcome> {
     let named = headers.get("grpc-encoding").and_then(|v| v.to_str().ok());
-    let named_gzip = gzip_named(named, "a gRPC message")?;
+    let header_says_gzip = gzip_named(named, "a gRPC message")?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(BODY_READ_SECS);
     let mut chunks = body.into_data_stream();
     let mut prefix = Vec::with_capacity(otlp::GRPC_PREFIX);
@@ -2512,7 +2512,7 @@ async fn read_grpc(
     }
     let gzip = match prefix[0] {
         0 => false,
-        1 if named_gzip => true,
+        1 if header_says_gzip => true,
         1 => {
             let why = "a gRPC message marked compressed names no grpc-encoding".to_string();
             return Err(Outcome::Unreadable(why));
@@ -3385,8 +3385,8 @@ mod tests {
     const BATCH: BatchId = 1;
     use crate::io::batch_wait::SMALL_BATCH_WAIT;
 
-    /// A plain HTTP receiver and a Prometheus one answer alike, except to a delivery (200 and 202) and to a request sent
-    /// too slowly (408, and 503 with a `Retry-After`, which a Prometheus sender sends again on).
+    /// A plain HTTP receiver and a Prometheus one answer alike, except to a delivery (200 and 202) and to a request
+    /// sent too slowly (408, and 503 with a `Retry-After`, which a Prometheus sender sends again on).
     #[test]
     fn http_and_prometheus_differ_only_in_delivered_and_late() {
         let http = server(Speaks::Http(Framing::Object), &[], 1024);
@@ -3412,8 +3412,8 @@ mod tests {
         }
     }
 
-    /// No encoding, an empty value and `identity`, in any case and with spaces around, are the bytes as they are; `gzip`
-    /// in any case is gzip; any other encoding is refused, naming `what` and the encoding.
+    /// No encoding, an empty value and `identity`, in any case and with spaces around, are the bytes as they are;
+    /// `gzip` in any case is gzip; any other encoding is refused, naming `what` and the encoding.
     #[test]
     fn gzip_is_named_in_any_case_and_other_encodings_are_refused() {
         for plain in [None, Some(""), Some(" identity "), Some("IDENTITY")] {
