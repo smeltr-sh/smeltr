@@ -617,7 +617,8 @@ impl Since {
         }
     }
 
-    /// Lets go of the actions and their bytes and sets `spilled`, so the next checkpoint reads them from the commits again.
+    /// Lets go of the actions and their bytes and sets `spilled`, so the next checkpoint reads them from the commits
+    /// again.
     fn let_go(&mut self) {
         self.spilled = true;
         self.actions = Vec::new();
