@@ -9,7 +9,7 @@
 //! `tests/tls/up.sh` provides the broker. Under `SMELTR_LIVE_TESTS=required` a missing one fails rather than skips
 //! -- see `tests/live/mod.rs`.
 
-use crate::harness::{fake, wait_for, wait_until};
+use crate::harness::{ASSIGNED_WITHIN, KAFKA_POLL, fake, wait_assigned, wait_for};
 use crate::live;
 
 use std::sync::Arc;
@@ -24,11 +24,6 @@ use smeltr::io::{Destination, OutgoingRecord, OwnedRecord, Source};
 
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, Consumer, DefaultConsumerContext};
-
-/// How long a source may take to be assigned its partitions, or to report that the broker refused it.
-const ASSIGNED_WITHIN: Duration = Duration::from_secs(60);
-/// How long one poll of a source waits for records.
-const POLL: Duration = Duration::from_millis(100);
 
 /// Hand `rows` to `dest` as one batch.
 fn hand(dest: &mut dyn Destination, rows: &[OutgoingRecord<'_>]) {
@@ -117,14 +112,7 @@ fn a_source_under_a_certificate_connects_through_the_paths_deploy_uses() {
     let mut source = KafkaSource::new(&config, Some(&tls), &secrets).expect("open a source under a certificate");
     // `up.sh` gave the topic two partitions, and an auto-created topic would have one: being assigned both needs a
     // completed mutual-TLS handshake.
-    wait_until(
-        "the source to be assigned the topic's two partitions",
-        ASSIGNED_WITHIN,
-        || {
-            fake::poll(&mut source, 1, 1 << 20, POLL).unwrap();
-            source.assigned_partitions().len() == 2
-        },
-    );
+    wait_assigned(&mut source, 2);
 }
 
 /// The producer is the other call site that configures a client, and the reason both go through one function. A
@@ -211,7 +199,7 @@ fn trust_alone_is_refused_by_a_broker_that_demands_a_certificate() {
     let mut source =
         KafkaSource::new(&source(&brokers), Some(&trust_only), &HeldSecrets::default()).expect("open the source");
     let refused = wait_for("the broker to refuse the source", ASSIGNED_WITHIN, || {
-        let _ = fake::poll(&mut source, 1, 1 << 20, POLL);
+        let _ = fake::poll(&mut source, 1, 1 << 20, KAFKA_POLL);
         source.connection_error()
     })
     .unwrap();

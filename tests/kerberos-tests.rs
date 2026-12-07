@@ -11,10 +11,9 @@
 //! `SMELTR_LIVE_TESTS=required` a missing one fails rather than skips --
 //! see `tests/live/mod.rs`.
 
-use crate::harness::{fake, wait_until};
+use crate::harness::wait_assigned;
 use crate::live;
 
-use smeltr::io::Source;
 use smeltr::io::kafka::KafkaSource;
 use smeltr::io::settings::{KafkaProps, KafkaSourceConfig, StartPosition};
 
@@ -76,14 +75,7 @@ fn a_gssapi_source_authenticates_through_the_paths_deploy_uses() {
     let mut source = KafkaSource::new(&config, None, &Default::default()).expect("open a Kerberized source");
     // `up.sh` gave the topic two partitions: being assigned both needs an
     // authenticated session with the broker.
-    wait_until(
-        "the source to be assigned the topic's two partitions",
-        Duration::from_secs(60),
-        || {
-            fake::poll(&mut source, 1, 1 << 20, Duration::from_millis(100)).unwrap();
-            source.assigned_partitions().len() == 2
-        },
-    );
+    wait_assigned(&mut source, 2);
 
     // `just check-kerberos` puts a `kinit` that records it ran first on PATH, and starts the cache empty: the image
     // has no `kinit` and no shell, so the ticket must be smeltr's own.
