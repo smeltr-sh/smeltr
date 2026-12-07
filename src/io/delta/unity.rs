@@ -433,7 +433,7 @@ mod tests {
         use crate::fuzz::{Coverage, Rng};
         use crate::io::objects::{self, CatalogGrant};
         use crate::io::secrets::HeldSecrets;
-        use crate::io::settings::S3Access;
+        use crate::io::settings::{AwsSignIn, S3Access};
 
         /// The first of `values` half the time, else any.
         fn mostly<'a, T>(rng: &mut Rng, values: &'a [T]) -> &'a T {
@@ -1179,8 +1179,7 @@ mod tests {
                 region: None,
                 endpoint: None,
                 auth_endpoint: None,
-                access_key: None,
-                role: None,
+                sign_in: AwsSignIn::Host,
             };
             crate::fuzz::run(0..2000, |seed| {
                 let mut rng = Rng::seeded(seed);

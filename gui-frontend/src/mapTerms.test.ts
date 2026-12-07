@@ -208,7 +208,7 @@ describe('attention', () => {
     const list = attention([held, brokers, feed], (n) => cut[n.authorId]);
     expect(list.map((a) => [a.subject, a.text, a.rank])).toEqual([
       ['es-prod', 'Backpressure', 0],
-      ['feed', 'Source unreachable', 0],
+      ['feed', 'Source error', 0],
       ['kafka-1', 'Destination unreachable', 0],
     ]);
     expect(list[2].message).toBe('destinationUnreachable sentence');

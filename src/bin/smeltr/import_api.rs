@@ -629,7 +629,7 @@ mod tests {
                 {"id": "audit", "name": "audit", "steps": [
                     {"type": "call", "id": "c", "pipeline": "common"},
                     {"type": "lookup", "id": "site", "input": "_raw", "table": "sites", "matchKind": "exact",
-                     "keyColumn": "ip", "outputs": [{"source": "site", "field": "site"}]}]},
+                     "keyColumn": "ip", "outputs": ["site"]}]},
                 {"id": "common", "name": "common", "steps": []}],
             "lookupTables": [{"id": "sites", "type": "csv", "path": "lookups/848eac143ba4496d-sites.csv",
                               "delimiter": ",", "headers": ["ip", "site"]}]}))

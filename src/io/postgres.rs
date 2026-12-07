@@ -9,7 +9,6 @@
 //!
 //! tokio-postgres is async; the connection and the runtime it is driven on are a [`Shell`]'s.
 
-use crate::memory_bank::{MemoryAccount, MemoryGrant};
 use std::error::Error as StdError;
 use std::fmt::{self, Write as _};
 use std::future::Future;
@@ -34,8 +33,8 @@ use tokio_rustls::TlsConnector;
 use super::IoError;
 use super::sql::{Dialect, Statement, quote};
 use super::sql_source::{
-    CALL_TIMEOUT, CONNECT_TIMEOUT, Connection, Described, Driver, Encrypted, Failure, Rows, STATEMENT_MARGIN, Shell,
-    Verdict, hold_row, text_at,
+    CALL_TIMEOUT, CONNECT_TIMEOUT, Connection, Described, Driver, DriverGrant, Encrypted, Failure, Rows,
+    STATEMENT_MARGIN, Shell, Verdict, text_at,
 };
 use super::values::Value;
 use crate::core::column::DataType;
@@ -169,16 +168,11 @@ impl Driver for PostgresDriver {
         Dialect::Postgres
     }
 
-    fn run(
-        &mut self,
-        statement: &Statement,
-        values: &[Value],
-        account: &Arc<MemoryAccount>,
-    ) -> Result<(Rows, MemoryGrant), String> {
+    fn run(&mut self, statement: &Statement, values: &[Value], held: &DriverGrant) -> Result<Rows, String> {
         let sql = statement.sql.clone();
         let values = values.to_vec();
         self.shell.call(move |client| {
-            let (sql, values, account) = (sql.clone(), values.clone(), account.clone());
+            let (sql, values, held) = (sql.clone(), values.clone(), held.share());
             Box::pin(async move {
                 let tx = client
                     .build_transaction()
@@ -198,10 +192,10 @@ impl Driver for PostgresDriver {
                 let found = tx.query_raw(&prepared, bound(&params)).await.map_err(failed)?;
                 let mut found = std::pin::pin!(found);
                 let mut rows = Vec::new();
-                let mut held = account.grant();
+                let mut held = held.attempt();
                 while let Some(row) = found.next().await {
                     let row = read_row(&row.map_err(failed)?)?;
-                    hold_row(&mut held, &row).await?;
+                    held.hold(&row).await?;
                     rows.push(row);
                 }
                 let columns = prepared.columns().iter().map(|c| c.name().to_string()).collect();
@@ -211,7 +205,8 @@ impl Driver for PostgresDriver {
                     rows,
                     as_text: cast.into_iter().flatten().collect(),
                 };
-                Ok((rows, held))
+                held.answered();
+                Ok(rows)
             })
         })
     }

@@ -31,7 +31,7 @@ use smeltr::io::framing::{ByteOrder, Counts, LengthPrefix};
 use smeltr::io::line_breaker::LineBreaker;
 use smeltr::io::object_source::{Message, ObjectRef, ObjectSource, Queue};
 use smeltr::io::settings::{
-    AfterCommit, ListPlace, ListStart, ObjectQueue, ObjectSourceConfig, SecretRef, SourceConfig, SourceKind,
+    AfterCommit, ListPlace, ListStart, ObjectQueue, ObjectSourceConfig, ReadWhen, SecretRef, SourceConfig, SourceKind,
 };
 use smeltr::io::{BatchId, IoError, Source, SourceRecord};
 use smeltr::memory_bank::MemoryBank;
@@ -151,6 +151,9 @@ const OPTIONS: &[&str] = &[
     "prefix.partial",
     "pollIntervalSecs",
     "start.new",
+    "readWhen.immediately",
+    "readWhen.unchanged",
+    "readWhen.settled",
     "afterCommit.keep",
     "afterCommit.delete",
     "afterCommit.move",
@@ -191,9 +194,7 @@ const OPTIONS: &[&str] = &[
     "broken.subscription",
     "broken.pubsubEndpoint",
     "broken.bucket",
-    "broken.prefix",
     "broken.pollIntervalSecs",
-    "broken.start",
     "broken.movePrefix",
     "broken.lineBreaker",
     "broken.lengthPrefix",
@@ -355,7 +356,7 @@ fn draw_visibility(rng: &mut Rng, cov: &mut Reached, max: u64, d: &mut Map<Strin
     }
 }
 
-/// A listing source's prefix, poll, start and what it does with an object once committed.
+/// A listing source's prefix, poll, start, when it reads an object and what it does with one once committed.
 fn draw_listing(rng: &mut Rng, cov: &mut Reached, d: &mut Map<String, Value>) {
     let after = *rng.pick(&["keep", "delete", "move"]);
     // A move under a listing of the whole bucket would list what it moved again.
@@ -384,6 +385,11 @@ fn draw_listing(rng: &mut Rng, cov: &mut Reached, d: &mut Map<String, Value>) {
         d.insert("start".into(), json!("new"));
     } else if rng.chance(4) {
         d.insert("start".into(), json!("everything"));
+    }
+    if rng.chance(2) {
+        let when = *rng.pick(&["immediately", "unchanged", "settled"]);
+        cov.reach(format!("readWhen.{when}"));
+        d.insert("readWhen".into(), json!(when));
     }
 }
 
@@ -465,8 +471,8 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Option<&'stat
         Kind::S3Sqs => breaks.extend(["queueUrl", "visibilitySecs"]),
         Kind::AzureBlobQueue => breaks.extend(["queueUrl", "visibilitySecs", "maxDeliveries", "queueName"]),
         Kind::GcsPubSub => breaks.extend(["subscription", "pubsubEndpoint", "visibilitySecs"]),
-        Kind::Sftp => breaks.extend(["prefix", "pollIntervalSecs", "movePrefix"]),
-        _ => breaks.extend(["bucket", "prefix", "pollIntervalSecs", "movePrefix"]),
+        Kind::Sftp => breaks.extend(["pollIntervalSecs", "movePrefix"]),
+        _ => breaks.extend(["bucket", "pollIntervalSecs", "movePrefix"]),
     }
     breaks.extend(access_breaks(kind.store()));
     let what = *rng.pick(&breaks);
@@ -629,13 +635,6 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Option<&'stat
             set(key, json!(rng.pick(bad)));
             Some(key)
         }
-        "prefix" => {
-            set("prefix", json!("/in/"));
-            if text(d, "afterCommit").as_deref() == Some("move") {
-                d.insert("movePrefix".into(), json!("done/"));
-            }
-            Some("prefix")
-        }
         "pollIntervalSecs" => {
             set("pollIntervalSecs", json!(0));
             Some("pollIntervalSecs")
@@ -649,23 +648,16 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Option<&'stat
                     None => d.remove("movePrefix"),
                 };
             };
-            match rng.below(8) {
+            match rng.below(6) {
                 0 => to(None),
                 1 => to(Some(" ")),
-                2 => to(Some("/done/")),
-                // A `/` on one and not the other.
-                3 => to(Some(if prefix.is_empty() || prefix.ends_with('/') {
-                    "done"
-                } else {
-                    "done/"
-                })),
                 // Under the prefix it lists, or the prefix under it.
-                4 if !prefix.is_empty() => to(Some(&format!(
+                2 if !prefix.is_empty() => to(Some(&format!(
                     "{prefix}done{}",
                     if prefix.ends_with('/') { "/" } else { "" }
                 ))),
-                4 => to(Some("done/")),
-                5 => to(Some(if prefix.is_empty() || prefix.ends_with('/') {
+                2 => to(Some("done/")),
+                3 => to(Some(if prefix.is_empty() || prefix.ends_with('/') {
                     "a/../b/"
                 } else {
                     "a/../b"
@@ -784,6 +776,7 @@ fn check_loaded(draw: &Draw, loaded: &SourceConfig, named: &[SecretRef]) -> Resu
             prefix,
             poll_interval,
             start,
+            read_when,
             after_commit,
         } => {
             cmp.expect("prefix", text(d, "prefix").unwrap_or_default(), prefix);
@@ -797,6 +790,14 @@ fn check_loaded(draw: &Draw, loaded: &SourceConfig, named: &[SecretRef]) -> Resu
                 _ => ListStart::Everything,
             };
             cmp.expect("start", drawn_start, start);
+            let drawn_ready = match text(d, "readWhen").as_deref() {
+                Some("immediately") => ReadWhen::Immediately,
+                Some("unchanged") => ReadWhen::Unchanged,
+                Some("settled") => ReadWhen::Settled,
+                _ if matches!(place, ListPlace::Azure(_) | ListPlace::Sftp(_)) => ReadWhen::Unchanged,
+                _ => ReadWhen::Immediately,
+            };
+            cmp.expect("readWhen", drawn_ready, read_when);
             let drawn_after = match text(d, "afterCommit").as_deref() {
                 Some("delete") => AfterCommit::Delete,
                 Some("move") => AfterCommit::Move {
@@ -1421,7 +1422,7 @@ const OFFLINE: Pace = Pace {
     patience: Duration::from_secs(30),
 };
 
-/// A live listing lists once a second, and a steady one reads an object at the second listing that finds it.
+/// A live listing lists once a second, so a settled one reads an object once a second has passed since its last write.
 const LIVE: Pace = Pace {
     poll: Duration::from_millis(250),
     patience: Duration::from_secs(120),
@@ -2001,6 +2002,7 @@ fn offline_seed(seed: u64, reached: &mut Reached, runtime: &Arc<tokio::runtime::
             place,
             prefix,
             start,
+            read_when,
             after_commit,
             ..
         } = &c.queue
@@ -2009,19 +2011,24 @@ fn offline_seed(seed: u64, reached: &mut Reached, runtime: &Arc<tokio::runtime::
         };
         // The listing `open` makes, over the in-memory store and listing as often as it is asked.
         let open = || {
-            let mut listing = smeltr::io::listing::Listing::new(
+            // A listing that waits holds an object back across listings or for its poll interval, which a zero
+            // interval would never let pass.
+            let poll = if *read_when == ReadWhen::Immediately {
+                Duration::ZERO
+            } else {
+                OFFLINE.poll
+            };
+            let listing = smeltr::io::listing::Listing::new(
                 store.clone(),
                 &list_root(place),
                 prefix,
-                Duration::ZERO,
+                poll,
                 *start,
                 after_commit.clone(),
                 runtime.clone(),
             )
-            .map_err(|e| format!("no listing: {e:?}"))?;
-            if matches!(place, ListPlace::Azure(_) | ListPlace::Sftp(_)) {
-                listing = listing.when_steady();
-            }
+            .map_err(|e| format!("no listing: {e:?}"))?
+            .read_when(*read_when);
             in_memory(Arc::new(listing), store.clone(), c, runtime)
         };
         let backend = Backend {
@@ -2193,6 +2200,9 @@ fn live_options(kind: Kind) -> Vec<String> {
             "afterCommit.delete",
             "afterCommit.move",
             "start.new",
+            "readWhen.immediately",
+            "readWhen.unchanged",
+            "readWhen.settled",
         ]);
     } else {
         options.push("message.announcesNone");

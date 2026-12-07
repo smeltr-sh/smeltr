@@ -15,6 +15,7 @@
 <script lang="ts" generics="R extends { key: string }">
   import Field from './Field.svelte';
   import CrossButton from './CrossButton.svelte';
+  import Ticked from './Ticked.svelte';
   import type { Snippet } from 'svelte';
   import { editable } from './access';
 
@@ -89,7 +90,7 @@
         ? `Another ${noun} above has this name, so this one is not saved.`
         : refusal?.(i)}
       {#if refused}
-        <div class="refused">{refused}</div>
+        <div class="refused"><Ticked text={refused} /></div>
       {:else if below}
         {@render below(row)}
       {/if}
