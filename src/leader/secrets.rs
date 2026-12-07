@@ -1529,6 +1529,24 @@ mod catalog_tests {
         assert!(!state.store.verify_secret("unrelated", 1, "swordfish").unwrap());
     }
 
+    /// Every delete, forget and store asks one question of the same answer: the deployed commit's versions, and
+    /// those `main`'s head names.
+    #[tokio::test]
+    async fn the_users_of_a_secret_are_the_deployed_commit_s_and_main_s_head_s() {
+        let state = state("users-of");
+        assert_eq!(users_of(&state, "es-auth").await.unwrap(), vec![("g".to_string(), 1)]);
+        assert!(users_of(&state, "unrelated").await.unwrap().is_empty());
+
+        state.store.add_secret_version("es-auth", "ApiKey def", None).unwrap();
+        deploy_bundle(&state.data_dir, 2);
+        let repo = git::repo_path(&state.data_dir);
+        let first = git::log(&repo, git::MAIN_BRANCH, 10).unwrap()[1].commit.clone();
+        git::deploy_commit(&state.data_dir, &first, &store::Actor::system()).unwrap();
+        let mut users = users_of(&state, "es-auth").await.unwrap();
+        users.sort();
+        assert_eq!(users, vec![("g".to_string(), 1), ("g".to_string(), 2)]);
+    }
+
     /// A rollback holds the fleet on an older bundle, and releasing it deploys `main`'s head again, so the version
     /// that head names is kept while nothing runs it.
     #[tokio::test]
