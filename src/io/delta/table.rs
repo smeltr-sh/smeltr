@@ -172,6 +172,7 @@ fn layout(
     let options = config.compression.into();
     let format: Arc<dyn FileFormat> = match config.other_keys {
         OtherKeys::Each => {
+            table.lock().widen(record)?;
             let table = table.clone();
             let widen = move |_: usize, widened: &DataType| table.lock().widen(widened);
             Arc::new(ParquetFormat::widening(&[record], Box::new(widen), options))
@@ -2344,6 +2345,40 @@ mod tests {
             matches!(&refused, Err(Refused::Unfit(why)) if why.contains("changed the default of a column")),
             "{refused:?}"
         );
+    }
+
+    #[test]
+    fn a_layout_is_not_given_for_a_table_its_record_does_not_fit_until_it_is_read_again() {
+        let route = DataType::Struct(vec![("host".into(), DataType::Str)], true);
+        let table = defaults_table(&route, &[], &[defaulted("n", "long", true, "1")]);
+        let committer = Arc::new(Mutex::new(table.open_with(&route, &[], &OtherKeys::Each).unwrap()));
+        let mut meta = action(&table.commit(0).unwrap(), "metaData").clone();
+        let schema = meta["schemaString"]
+            .as_str()
+            .unwrap()
+            .replace("\"CURRENT_DEFAULT\":\"1\"", "\"CURRENT_DEFAULT\":\"2\"");
+        meta["schemaString"] = json!(schema);
+        table.put(1, &[json!({"metaData": meta})]);
+        let config = DeltaDestinationConfig {
+            location: String::new(),
+            unity_catalog: None,
+            partition_by: Vec::new(),
+            storage: crate::io::settings::S3Access::default(),
+            compression: crate::io::settings::Compression::None,
+            in_flight: 1,
+            max_object_bytes: 1024,
+            file_interval: std::time::Duration::from_secs(1),
+            other_keys: OtherKeys::Each,
+        };
+
+        let refused = layout(&committer, &route, &config).map(|_| ());
+
+        assert!(
+            matches!(&refused, Err(why) if why.contains("changed the default of a column")),
+            "{refused:?}"
+        );
+        committer.lock().reopen(&[]).unwrap();
+        assert!(layout(&committer, &route, &config).is_ok());
     }
 
     #[test]
