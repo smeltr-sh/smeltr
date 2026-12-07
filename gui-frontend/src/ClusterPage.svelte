@@ -1741,7 +1741,6 @@
     font-weight: normal;
   }
   .part-table {
-    width: 100%;
     margin-top: 0.65rem;
     font-size: var(--text-note);
   }
