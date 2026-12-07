@@ -901,6 +901,32 @@ fn a_batch_handed_over_after_one_its_generation_failed_on_is_not_written() {
     assert_eq!(t.completed(1), [4], "batch 3 was taken back with its generation");
 }
 
+#[test]
+fn rows_an_encoder_still_holds_when_the_table_is_read_again_open_no_file_in_its_new_layout() {
+    let schema = raw_schema();
+    let mut c = config(&schema, Arc::new(ByFirstChar));
+    c.layout.format = Arc::new(SlowUnlessUnfit);
+    let opened = Arc::new(AtomicBool::new(false));
+    let watched = opened.clone();
+    c.reopen = Some(Box::new(move || {
+        Ok(Layout {
+            format: Arc::new(Watched(watched.clone())),
+            partitioner: Arc::new(ByFirstChar),
+        })
+    }));
+    let mut t = table(c, &[Answer::Ok]);
+    // The one encoder writes `apple` slowly, with `banana` waiting behind it, as `unfit` reaches the writer.
+    for (batch, text) in [(1, "apple"), (2, "banana"), (3, "unfit")] {
+        assert!(t.deliver(batch, &partitioned_rows(&schema, &[text])).is_empty());
+    }
+
+    t.error_within(DEADLINE).expect("the unfit batch fails the destination");
+    assert!(!opened.load(Ordering::Relaxed), "no file opened in the new layout");
+    assert!(t.deliver(4, &partitioned_rows(&schema, &["apple"])).is_empty());
+    assert_eq!(t.completed(1), [4]);
+    assert!(opened.load(Ordering::Relaxed));
+}
+
 /// Partitions as `Unpartitioned`, but once armed, holds each row until `open` says to go on.
 struct Gated {
     armed: AtomicBool,
@@ -1197,6 +1223,44 @@ impl FileFormat for UnfitLines {
 
     fn open(&self, _partition: &Partition) -> Box<dyn FileEncoder> {
         Box::new(LineEncoder::default())
+    }
+
+    fn codec_bytes(&self) -> CodecBytes {
+        CodecBytes::default()
+    }
+}
+
+/// As `SlowLines`, but takes no row whose value starts with `u`: another writer changed its table.
+struct SlowUnlessUnfit;
+
+impl FileFormat for SlowUnlessUnfit {
+    fn admit(&self, row: &OwnedRecord, partition: &mut Partition) -> Result<FileRow, Refused> {
+        match row.value.starts_with(b"u") {
+            true => Err(Refused::Unfit("another writer changed the table".into())),
+            false => SlowLines.admit(row, partition),
+        }
+    }
+
+    fn open(&self, partition: &Partition) -> Box<dyn FileEncoder> {
+        SlowLines.open(partition)
+    }
+
+    fn codec_bytes(&self) -> CodecBytes {
+        CodecBytes::default()
+    }
+}
+
+/// As `Lines`, noting when it opens a file.
+struct Watched(Arc<AtomicBool>);
+
+impl FileFormat for Watched {
+    fn admit(&self, row: &OwnedRecord, partition: &mut Partition) -> Result<FileRow, Refused> {
+        Lines.admit(row, partition)
+    }
+
+    fn open(&self, partition: &Partition) -> Box<dyn FileEncoder> {
+        self.0.store(true, Ordering::Relaxed);
+        Lines.open(partition)
     }
 
     fn codec_bytes(&self) -> CodecBytes {

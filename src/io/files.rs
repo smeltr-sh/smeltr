@@ -920,7 +920,8 @@ struct Writer {
     /// one is a batch egress has already taken back.
     seen: u64,
     ended: Option<u64>,
-    /// Why the table must still be read again: the last read failed, so each batch fails until a read succeeds.
+    /// Why the table must be read again, which the writer does when it next fails: another writer changed it, and no
+    /// read since has succeeded. Each batch fails until one does.
     unread: Option<String>,
     /// See `FileDestination::finishing`.
     finishing: Arc<AtomicBool>,
@@ -1014,7 +1015,7 @@ impl Writer {
             );
         }
         if let Some(why) = job.unfit.or_else(|| self.unread.take()) {
-            return Err(self.reopen(why));
+            return Err(self.unread.insert(why).clone());
         }
         for (partition, rows) in job.groups {
             self.dispatch(partition, rows)?;
@@ -1193,7 +1194,7 @@ impl Writer {
                         CommitError::Transient(why) | CommitError::Unknown(why) => {
                             format!("commit did not land within {:?}: {why}", config.stall_after)
                         }
-                        CommitError::Unfit(why) => self.reopen(why),
+                        CommitError::Unfit(why) => self.unread.insert(why).clone(),
                     };
                     // Only this line can say the rows may land twice: the stall that follows says the commit failed.
                     tracing::error!(
@@ -1239,6 +1240,11 @@ impl Writer {
     fn fail(&mut self, why: String) -> IoError {
         let open = self.shared.open_files.load(Ordering::Relaxed);
         self.abort_encoders();
+        // Only now, as an encoder still writing rows of the old layout would open its files in the new one.
+        let why = match self.unread.take() {
+            Some(unfit) => self.reopen(unfit),
+            None => why,
+        };
         if self.reset_said.due() {
             tracing::warn!(
                 name: "writer_reset", target: "destinations",
