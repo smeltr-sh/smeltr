@@ -2406,7 +2406,7 @@ struct VerifySecretResponse {
 }
 
 /// How many times one secret may be asked "is this the value" at once. Past that, one more attempt is allowed every
-/// `throttle::WINDOW` / `VERIFY_ATTEMPTS`.
+/// `throttle::WINDOW / VERIFY_ATTEMPTS`.
 const VERIFY_ATTEMPTS: u32 = 5;
 
 /// Bounds how often each secret may be asked about.
