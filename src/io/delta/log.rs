@@ -575,10 +575,10 @@ pub(crate) struct Since {
     pub(crate) actions: Vec<SinceAction>,
     /// The bytes of `actions`, counted on the destination's account.
     held: MemoryGrant,
-    /// The actions were more than [`MAX_HELD_BYTES`], or more than the destination's memory could hold, so they were
-    /// let go; the next checkpoint reads them from the commits again.
+    /// Whether the actions were let go, as they came to more than [`MAX_HELD_BYTES`] or to more than the destination's
+    /// memory could hold; the next checkpoint then reads them from the commits again.
     pub(crate) spilled: bool,
-    /// Whether this writer made each commit since the last checkpoint, in commit order; kept when `actions` spill.
+    /// For each commit since the last checkpoint, in commit order, whether this writer made it; kept when `spilled`.
     ours: Vec<bool>,
 }
 
