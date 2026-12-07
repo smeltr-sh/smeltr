@@ -503,6 +503,11 @@ impl Listing {
         if self.settings.after_commit == AfterCommit::Keep {
             let Counted { ledger, grant, .. } = &mut *self.ledger.lock();
             for key in ledger.gone(generation, grant) {
+                // A key committed but still waiting for room in the ledger is handed on as read; the next listing that
+                // does not find it removes it.
+                if state.to_keep.contains_key(&key) {
+                    continue;
+                }
                 state.added.remove(&key);
                 state.removed.push(key);
             }
@@ -724,6 +729,10 @@ impl Queue for Listing {
             }
         }
         failed
+    }
+
+    fn kept(&self) -> Option<Arc<MemoryAccount>> {
+        Some(self.ledger.lock().account.clone())
     }
 
     fn take_progress(&self) -> Option<Progress> {
@@ -1183,6 +1192,33 @@ mod tests {
         assert!(receive(&listing).is_empty());
         assert!(listing.state().to_keep.is_empty());
         assert!(listing.ledger.lock().grant.bytes() > 0, "kept once there is room");
+    }
+
+    /// An object read again and committed while it waits for room in the ledger is handed on as read, though the listing
+    /// that ends first no longer finds it; the next listing that misses it removes it.
+    #[test]
+    fn a_key_waiting_for_the_ledger_is_handed_on_though_gone() {
+        let s = Setup::new();
+        s.put("a", "1");
+        let sources = MemoryBank::new(1 << 20);
+        let listing = held_of(&s, &sources);
+        assert_eq!(receive(&listing), ["a"]);
+        assert!(commit(&listing, &handles(&["a"])).is_empty());
+        assert!(receive(&listing).is_empty());
+        listing.take_progress();
+        s.put("a", "2");
+        assert_eq!(receive(&listing), ["a"]);
+        assert!(commit(&listing, &handles(&["a"])).is_empty());
+        let mut other = sources.open(0).grant();
+        let kept = listing.ledger.lock().grant.bytes();
+        assert!(other.try_grow((1 << 20) - kept).unwrap(), "the bank is full");
+        s.remove("a");
+        assert!(receive(&listing).is_empty());
+        let progress = listing.take_progress().unwrap();
+        assert_eq!((items(&progress), progress.removed.len()), (vec!["a"], 0));
+        drop(other);
+        assert!(receive(&listing).is_empty());
+        assert_eq!(listing.take_progress().unwrap().removed, handles(&["a"]));
     }
 
     /// A ledger that has grown lets the bank's turn go, so another source may still borrow.
