@@ -8,6 +8,7 @@
 -->
 <script lang="ts">
   import Button, { BUSY, UNCHANGED } from './Button.svelte';
+  import { Baseline } from './baseline.svelte';
   import { reported } from './errors.svelte';
   import InlineError from './InlineError.svelte';
   import {
@@ -34,8 +35,14 @@
   import WorkerGroupIcon from './WorkerGroupIcon.svelte';
   import { ago, dateTime, fromLocalInput } from './time';
 
-  let settings = $state<AlertSettingsDto | null>(null);
-  let loadFailed = $state(false);
+  const mailForm = new Baseline<AlertSettingsDto>(show, () =>
+    enabled ? JSON.stringify(mailSent()) : 'off',
+  );
+  const ticksForm = new Baseline<AlertSettingsDto>(
+    (next) => (ticks = Object.fromEntries(next.channels.map((c) => [c.id, [...c.conditions]]))),
+    () => JSON.stringify(Object.entries(ticks).map(([id, t]) => [id, [...t].sort()])),
+  );
+  const settings = $derived(mailForm.value);
   let busy = $state(false);
   let groupNames = $state<string[]>([]);
 
@@ -52,8 +59,8 @@
   // What each channel takes, as ticked and not yet saved.
   let ticks = $state<Record<string, WarningCondition[]>>({});
 
-  function adopt(next: AlertSettingsDto) {
-    settings = next;
+  /** Puts the saved mail server on its form. */
+  function show(next: AlertSettingsDto) {
     enabled = next.mail?.enabled ?? false;
     host = next.mail?.host ?? '';
     port = next.mail?.port ?? 587;
@@ -62,25 +69,24 @@
     username = next.mail?.username ?? '';
     password = '';
     replacingPassword = false;
-    ticks = Object.fromEntries(next.channels.map((c) => [c.id, [...c.conditions]]));
   }
 
-  function answer(result: AlertSettingsResult): boolean {
+  /** Takes the leader's answer to a save of `baseline`'s form as what that form has saved. The other form keeps what
+   * was typed in it, unsaved. */
+  function answer(result: AlertSettingsResult, baseline: Baseline<AlertSettingsDto>): boolean {
     if (!result.ok || !result.settings) return false;
-    adopt(result.settings);
+    baseline.adopt(result.settings);
+    const other = baseline === mailForm ? ticksForm : mailForm;
+    other.settled(result.settings, other.saved);
     return true;
   }
 
   $effect(() => {
-    getAlertSettings()
-      .then((result) => {
-        if (result.settings) adopt(result.settings);
-        else loadFailed = true;
-      })
-      .catch((e) => {
-        loadFailed = true;
-        reported(e);
-      });
+    void mailForm.load(async () => {
+      const read = (await getAlertSettings()).settings;
+      if (read) ticksForm.adopt(read);
+      return read;
+    });
     listWorkerGroups()
       .then((result) => (groupNames = result.groups.map((g) => g.id)))
       .catch(reported);
@@ -91,34 +97,23 @@
   const passwordKept = $derived(
     settings?.mail != null && settings.mail.passwordSet && host.trim() === settings.mail.host,
   );
-  const mailDirty = $derived(
-    settings !== null &&
-      (enabled !== (settings.mail?.enabled ?? false) ||
-        (enabled &&
-          (host.trim() !== (settings.mail?.host ?? '') ||
-            port !== (settings.mail?.port ?? 587) ||
-            encryption !== (settings.mail?.encryption ?? 'startTls') ||
-            from.trim() !== (settings.mail?.from ?? '') ||
-            username.trim() !== (settings.mail?.username ?? '') ||
-            password !== ''))),
-  );
+  /** The mail server's form as a save sends it: an empty password keeps the stored one. */
+  const mailSent = () => ({
+    enabled,
+    host: host.trim(),
+    port,
+    encryption,
+    from: from.trim(),
+    username: username.trim() || undefined,
+    password: password === '' ? undefined : password,
+  });
 
   async function saveMail(event: SubmitEvent) {
     event.preventDefault();
     if (busy) return;
     busy = true;
     try {
-      answer(
-        await putAlertMail({
-          enabled,
-          host: host.trim(),
-          port,
-          encryption,
-          from: from.trim(),
-          username: username.trim() || undefined,
-          password: password === '' ? undefined : password,
-        }),
-      );
+      answer(await putAlertMail(mailSent()), mailForm);
     } catch (e) {
       reported(e);
     } finally {
@@ -132,7 +127,7 @@
     busy = true;
     try {
       const { passwordSet: _, ...mail } = settings.mail;
-      answer(await putAlertMail({ ...mail, enabled: false }));
+      answer(await putAlertMail({ ...mail, enabled: false }), mailForm);
     } catch (e) {
       reported(e);
     } finally {
@@ -151,7 +146,7 @@
   async function saveChannels(channels: (AlertChannel & { secret?: string })[]): Promise<boolean> {
     busy = true;
     try {
-      return answer(await putAlertChannels(channels));
+      return answer(await putAlertChannels(channels), ticksForm);
     } catch (e) {
       reported(e);
       return false;
@@ -159,15 +154,6 @@
       busy = false;
     }
   }
-
-  const ticksDirty = $derived(
-    settings !== null &&
-      settings.channels.some(
-        (c) =>
-          (ticks[c.id] ?? []).length !== c.conditions.length ||
-          (ticks[c.id] ?? []).some((t) => !c.conditions.includes(t)),
-      ),
-  );
 
   /** Ticks or clears every one of `conditions` for `channel`. */
   function tick(channel: string, conditions: WarningCondition[], on: boolean) {
@@ -364,7 +350,7 @@
   const formatLabel = (f: AlertFormat) => FORMATS.find((x) => x.value === f)?.label ?? f;
 </script>
 
-{#if loadFailed}
+{#if mailForm.loadFailed}
   <!-- The error bar says why. -->
 {:else if settings === null}
   <p>Reading what this leader is set to…</p>
@@ -410,8 +396,10 @@
         </Field>
       </div>
       <div class="buttons">
-        <Button class="primary" type="submit" disabled={busy ? BUSY : !mailDirty ? UNCHANGED : ''}
-          >Save</Button
+        <Button
+          class="primary"
+          type="submit"
+          disabled={busy ? BUSY : !mailForm.isDirty ? UNCHANGED : ''}>Save</Button
         >
       </div>
     {/if}
@@ -567,8 +555,10 @@
         </table>
       </div>
       <div class="buttons">
-        <Button class="primary" type="submit" disabled={busy ? BUSY : !ticksDirty ? UNCHANGED : ''}
-          >Save</Button
+        <Button
+          class="primary"
+          type="submit"
+          disabled={busy ? BUSY : !ticksForm.isDirty ? UNCHANGED : ''}>Save</Button
         >
       </div>
     </Panel>

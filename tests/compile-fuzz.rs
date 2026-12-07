@@ -2632,31 +2632,35 @@ fn break_at(p: &Program, kind: usize, rng: &mut Rng) -> Option<Program> {
             }
         });
     }
-    let fits = |s: &S, first: &mut BTreeSet<usize>| match (kind, s) {
+    let fits = |s: &S, bound: &mut BTreeSet<usize>| match (kind, s) {
         (0 | 1, S::Assign(id, e)) => {
-            let bound = (bindings[*id].local && !empty.contains(id)) || *id < declared;
-            let rebinds = bound || !first.insert(*id);
+            let rebinds = (bindings[*id].local && !empty.contains(id)) || !bound.insert(*id);
             let null = matches!(e, E::Lit(l) if l == "null");
             rebinds && !null && !matches!(bindings[*id].ty, DataType::Variant)
         }
         (2, S::If(..)) | (3, S::Let(..)) => true,
+        // An unroll that keeps no parent field releases every field, so the next write to each binds it afresh.
+        (_, S::Unroll(_, false)) => {
+            bound.clear();
+            false
+        }
         _ => false,
     };
-    let (mut n, mut first) = (0, BTreeSet::new());
+    let (mut n, mut bound) = (0, BTreeSet::from_iter(0..declared));
     for step in &mut steps {
         visit(step, &mut |block, i| {
-            n += usize::from(fits(&block[i], &mut first));
+            n += usize::from(fits(&block[i], &mut bound));
             false
         });
     }
     if n == 0 {
         return None;
     }
-    let (mut k, mut first) = (rng.below(n), BTreeSet::new());
+    let (mut k, mut bound) = (rng.below(n), BTreeSet::from_iter(0..declared));
     let take = |e: &mut E| std::mem::replace(e, E::Lit(String::new()));
     for step in &mut steps {
         let done = visit(step, &mut |block, i| {
-            if !fits(&block[i], &mut first) {
+            if !fits(&block[i], &mut bound) {
                 return false;
             }
             if k > 0 {

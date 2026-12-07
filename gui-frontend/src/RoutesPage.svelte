@@ -193,7 +193,7 @@
     validation,
     onLoaded: async (config, res) => {
       loadedConfig = config;
-      await manifestEditor.adopt(res);
+      await manifestEditor.adoptRead(res);
       sourceIds = config.sources.map((s) => s.id);
       pipelineIds = config.pipelines.map((p) => p.id);
       pipelineNames = Object.fromEntries(config.pipelines.map((p) => [p.id, p.name]));
