@@ -1145,7 +1145,7 @@ async fn setup_leader(
     }
     smeltr::sync::keep_running("leader-logs", {
         let state = state.clone();
-        move || smeltr::leader::keep_own_logs(state.clone())
+        move || smeltr::leader::series::keep_own_logs(state.clone())
     });
 
     // A cutover changes the files and then withdraws the enrollment codes that named the root it retired. A process
