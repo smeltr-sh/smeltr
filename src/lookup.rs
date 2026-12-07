@@ -119,6 +119,10 @@ impl Default for Guess {
 impl Guess {
     /// Adds a CSV cell, whose text suggests the type it reads as.
     fn saw_text(&mut self, cell: &str) {
+        // No type is left that every cell reads as, so the guess is `str` and no later cell can change it.
+        if self.fit == 0 {
+            return;
+        }
         narrow(&mut self.fit, cell);
         self.seen.saw(&sniff_scalar(cell.trim().as_bytes()));
     }

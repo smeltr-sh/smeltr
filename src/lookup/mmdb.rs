@@ -700,22 +700,11 @@ mod tests {
         }
     }
 
-    /// Of every value type the format has, a survey lists the paths a read gives text at, and no list, bytes, number
-    /// past 64 bits or number that is not finite.
+    /// Of every value type the format has, a survey lists the paths a read gives text at; it lists none for a list,
+    /// bytes, a number past 64 bits or a number that is not finite. Each is guessed the type its values have in the
+    /// file: a whole number past `i64` is guessed a float, since an `i64` output could not hold it.
     #[test]
     fn a_survey_lists_only_the_values_a_read_gives_text_for() {
-        let survey = fixture("every-type.mmdb").survey().unwrap();
-        let want = [
-            "bf", "bt", "e", "f32", "f64", "i", "ip", "m.k", "m.n.d", "s", "u128s", "u16", "u32", "u64", "whole",
-        ];
-        let names: Vec<&str> = survey.paths.iter().map(|p| p.name.as_str()).collect();
-        assert_eq!(names, want);
-    }
-
-    /// A path is guessed the type its values have in the file: a whole number past `i64` is guessed a float, since an
-    /// `i64` output could not hold it.
-    #[test]
-    fn a_survey_guesses_each_path_the_type_of_its_values() {
         let survey = fixture("every-type.mmdb").survey().unwrap();
         let types: Vec<String> = survey.paths.iter().map(|p| format!("{} {}", p.name, p.ty)).collect();
         let want = [

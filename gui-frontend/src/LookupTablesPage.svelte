@@ -300,8 +300,8 @@
         grids.delete(t);
       }
       // When the file cannot be read, nothing is guessed and the types stay unset; the Rows or Fields tab says why.
-      const columns = await getLookupColumns(t);
-      if (columns.ok && columns.guessed) t.fields = withGuesses(t.fields, columns.guessed);
+      const columns = await getLookupColumns(t).catch(() => null);
+      if (columns?.ok && columns.guessed) t.fields = withGuesses(t.fields, columns.guessed);
     } catch (e) {
       uploadError = unreported(e);
     } finally {
