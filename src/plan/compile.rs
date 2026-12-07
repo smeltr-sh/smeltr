@@ -1697,7 +1697,7 @@ impl Compiler<'_> {
                 DataType::Variant => self.already(
                     above,
                     DataType::Variant,
-                    &tree::nested(&name[above.len() + 1..], to.clone(), true),
+                    &tree::nested(tree::object_keys(&name[above.len() + 1..]), to.clone(), true),
                 ),
                 t => format!("`{above}` is {} and has no fields", t.spell()),
             }
@@ -1726,7 +1726,10 @@ impl Compiler<'_> {
                     };
                     let key = tree::segments(rest).next().unwrap_or_default();
                     let below = tree::key_under(tree::head(rest), rest);
-                    fields.push((key.to_string(), tree::nested(below, to.clone(), false)));
+                    fields.push((
+                        key.to_string(),
+                        tree::nested(tree::object_keys(below), to.clone(), false),
+                    ));
                     self.already(at, held, &DataType::Struct(fields, open))
                 }
             }

@@ -230,10 +230,10 @@ pub(crate) fn segments(name: &str) -> impl Iterator<Item = Cow<'_, str>> {
     keys(name).map(|(key, _)| key)
 }
 
-/// `leaf` at `path`, as the object type that holds it, each object on the way open or closed as `open` says. At the
-/// root's path, `""`, it is `leaf` itself.
-pub(crate) fn nested(path: &str, leaf: DataType, open: bool) -> DataType {
-    let keys: Vec<_> = object_keys(path).collect();
+/// `leaf` under `keys`, as the object type that holds it, each object on the way open or closed as `open` says. With
+/// no keys, it is `leaf` itself.
+pub(crate) fn nested<'k>(keys: impl Iterator<Item = Cow<'k, str>>, leaf: DataType, open: bool) -> DataType {
+    let keys: Vec<_> = keys.collect();
     (keys.into_iter().rev()).fold(leaf, |ty, key| DataType::Struct(vec![(key.into_owned(), ty)], open))
 }
 
@@ -547,15 +547,19 @@ impl Object {
 mod tests {
     use super::*;
 
-    /// `nested` puts a type at a dotted path, each object on the way open or closed as asked; at the root it is the
+    /// `nested` puts a type under its keys, each object on the way open or closed as asked; with no keys it is the
     /// type itself.
     #[test]
     fn nested_puts_a_type_at_its_path() {
         let s = |k: &str, t, open| DataType::Struct(vec![(k.to_string(), t)], open);
-        assert_eq!(nested("", DataType::Str, true), DataType::Str);
-        assert_eq!(nested("a", DataType::Str, false), s("a", DataType::Str, false));
+        assert_eq!(nested(object_keys(""), DataType::Str, true), DataType::Str);
+        assert_eq!(nested(segments(""), DataType::Str, false), s("", DataType::Str, false));
         assert_eq!(
-            nested(&child("a", "b.c"), DataType::I64, true),
+            nested(segments("a"), DataType::Str, false),
+            s("a", DataType::Str, false)
+        );
+        assert_eq!(
+            nested(segments(&child("a", "b.c")), DataType::I64, true),
             s("a", s("b.c", DataType::I64, true), true)
         );
     }
