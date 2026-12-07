@@ -168,7 +168,7 @@
     gap: 0.4rem;
   }
 
-  /* The rows share the list's columns, so each trail starts where the others do. */
+  /* The rows share the list's columns, so every row's `trail` starts in the same column. */
   .list {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
