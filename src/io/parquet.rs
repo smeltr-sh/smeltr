@@ -536,6 +536,8 @@ fn narrowed(node: &Node, written: &Arrow) -> Option<Arrow> {
         }
         (Kind::Struct(_) | Kind::List(..), _) => None,
         (Kind::Variant, w @ Arrow::Struct(fields)) if is_variant_group(fields) => Some(w.clone()),
+        // A field that never holds a value is written as the table's column (`relabelled`).
+        (Kind::Null, w) => Some(w.clone()),
         (_, w) if *w == node.arrow => Some(node.arrow.clone()),
         (_, w) if narrows(&node.ty, w) => Some(w.clone()),
         _ => None,
@@ -872,6 +874,10 @@ fn relabelled(array: &ArrayRef, variants: Option<&ArrayRef>, to: &Arrow, default
     if array.data_type() == to {
         return array.clone();
     }
+    // A field that never holds a value is filled as a column the record lacks is.
+    if *array.data_type() == Arrow::Null {
+        return lacked(to, array.len(), default);
+    }
     match to {
         // A variant, which the record writes as a string.
         Arrow::Struct(fields) if *array.data_type() == Arrow::Utf8 => {
@@ -921,13 +927,20 @@ fn relabelled_fields(own: Own<'_>, fields: &Fields, rows: usize, defaults: &[Wri
     (fields.iter().enumerate())
         .map(|(i, field)| match (own.columns.get(i), defaults.get(i)) {
             (Some(column), default) => relabelled(column, own.variants(i), field.data_type(), default),
-            (None, Some(WriteDefault::Value(value))) if value.is_valid(0) => {
-                let first = arrow_array::UInt32Array::from(vec![0; rows]);
-                arrow_select::take::take(value, &first, None).expect("a default's one row")
-            }
-            (None, _) => new_null_array(field.data_type(), rows),
+            (None, default) => lacked(field.data_type(), rows, default),
         })
         .collect()
+}
+
+/// Returns `rows` rows of a column the record lacks, of type `to`: each row its default, else null.
+fn lacked(to: &Arrow, rows: usize, default: Option<&WriteDefault>) -> ArrayRef {
+    match default {
+        Some(WriteDefault::Value(value)) if value.is_valid(0) => {
+            let first = arrow_array::UInt32Array::from(vec![0; rows]);
+            arrow_select::take::take(value, &first, None).expect("a default's one row")
+        }
+        _ => new_null_array(to, rows),
+    }
 }
 
 /// `variants`, each its own bytes, as Parquet's variant group of `fields`: null where a variant is null.
@@ -961,7 +974,8 @@ fn parquet_variant(variants: &BinaryArray, fields: &Fields) -> ArrayRef {
 /// Why value `i` of `array` cannot be written as `to`, `written`'s type for it, naming it by `path`, made only then.
 fn unfit_at(array: &ArrayRef, to: &Arrow, i: usize, drops: bool, path: &dyn Fn() -> String) -> Option<String> {
     use arrow_array::cast::AsArray;
-    if array.is_null(i) {
+    // A `NullArray` has no validity buffer, so `is_null` does not see its nulls.
+    if array.is_null(i) || *array.data_type() == Arrow::Null {
         return None;
     }
     match (array.data_type(), to) {
@@ -2308,6 +2322,63 @@ mod tests {
             .as_primitive::<Int8Type>()
             .value(0);
         assert_eq!(m, -128);
+    }
+
+    #[test]
+    fn a_field_that_never_holds_a_value_is_written_as_the_tables_column_and_takes_its_default() {
+        use crate::core::column::Column;
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::{Int16Type, Int32Type};
+        let mut pool = BufferPool::new();
+        let mut i = Column::alloc(&mut pool, &DataType::I64, 2);
+        i.i64_mut().unwrap().values.copy_from_slice(&[1, 2]);
+        let record = st(
+            &[
+                ("i", DataType::I64),
+                ("n", DataType::Null),
+                ("z", DataType::Null),
+                ("l", DataType::Array(Box::new(DataType::Null))),
+                ("o", st(&[("x", DataType::Null)], false)),
+            ],
+            false,
+        );
+        let schema = Schema::new(&record).unwrap();
+        let o = Fields::from(vec![Field::new("x", Arrow::Int16, true)]);
+        let written = Arc::new(ArrowSchema::new(vec![
+            Field::new("i", Arrow::Int16, true),
+            Field::new("n", Arrow::Int32, true),
+            Field::new("z", Arrow::Date32, true),
+            Field::new("l", Arrow::new_list(Arrow::Date32, true), true),
+            Field::new("o", Arrow::Struct(o), true),
+        ]));
+        let defaults = vec![
+            WriteDefault::Written,
+            WriteDefault::Value(Arc::new(arrow_array::Int32Array::from(vec![5]))),
+            WriteDefault::Written,
+            WriteDefault::List(Box::new(WriteDefault::Written)),
+            WriteDefault::Struct(vec![WriteDefault::Written]),
+        ];
+        let narrow = schema.clone().with_written(written.clone()).with_defaults(defaults);
+        let view = RecordView::from_named([("i", &i)]);
+        let chunk = Arc::new(Chunk::cut(&schema, &[(&view, &[0, 1])], 0, &mut pool));
+        i.reclaim(&mut pool);
+        let row = Columns { chunk, row: 1 };
+
+        assert_eq!(
+            narrow.unfit(&row),
+            None,
+            "a field that never holds a value fits any column"
+        );
+        let batch = written_file(&narrow, &row);
+        assert_eq!(batch.schema().fields(), written.fields());
+        assert_eq!(batch.column(0).as_primitive::<Int16Type>().value(0), 2);
+        assert_eq!(
+            batch.column(1).as_primitive::<Int32Type>().value(0),
+            5,
+            "the column's default"
+        );
+        assert!(batch.column(2).is_null(0));
+        assert!(batch.column(4).as_struct().column(0).is_null(0));
     }
 
     /// A list's items a table holds narrower: a row is unfit for any one the column cannot hold, and written each one

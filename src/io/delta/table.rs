@@ -2253,6 +2253,49 @@ mod tests {
     }
 
     #[test]
+    fn a_field_that_never_holds_a_value_takes_its_columns_default_in_every_row() {
+        use arrow_array::Array;
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::{Int16Type, Int64Type};
+        let record = st(&[
+            ("host", DataType::Str),
+            ("n", DataType::Null),
+            ("w", DataType::Null),
+            ("d", DataType::Null),
+        ]);
+        let table = defaults_table(
+            &record,
+            &[],
+            &[
+                defaulted("n", "short", false, "7S"),
+                defaulted("w", "long", false, "8"),
+                defaulted("d", "date", true, "NULL"),
+            ],
+        );
+        let committer = table.open(&record, &[]).unwrap();
+        let schema = committer.file_schema().unwrap();
+        let rows = host_rows(&schema, 3);
+
+        let options = parquet::WriteOptions::from(crate::io::settings::Compression::None);
+        let mut writer = parquet::FileWriter::open(&schema, &options);
+        writer.write(&rows);
+        let (bytes, _) = writer.finish();
+        let read = ::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(Bytes::from(bytes))
+            .unwrap()
+            .build()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let n = read.column_by_name("n").unwrap().as_primitive::<Int16Type>();
+        assert_eq!((n.values().as_ref(), n.null_count()), (&[7, 7, 7][..], 0));
+        let w = read.column_by_name("w").unwrap().as_primitive::<Int64Type>();
+        assert_eq!((w.values().as_ref(), w.null_count()), (&[8, 8, 8][..], 0));
+        let d = read.column_by_name("d").unwrap();
+        assert_eq!((d.data_type(), d.null_count()), (&arrow_schema::DataType::Date32, 3));
+    }
+
+    #[test]
     fn a_default_this_writer_cannot_read_refuses_the_table() {
         let record = st(&[("host", DataType::Str)]);
         let refused = |column: Value| defaults_table(&record, &[], &[column]).refused(&record, &[]);
