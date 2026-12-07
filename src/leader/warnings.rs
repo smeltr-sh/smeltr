@@ -487,10 +487,6 @@ const LAG_WARN_BEHIND: Duration = Duration::from_secs(60);
 /// a warning logged just before it, short enough that a warning clears soon after the worker stops logging it.
 const WORKER_LOG_WINDOW: Duration = crate::logs::WARNING_FADES_AFTER;
 
-pub fn now_millis() -> i64 {
-    crate::core::time::DateTime::now().as_millis()
-}
-
 pub(super) fn label<'a>(labels: &'a [(String, String)], key: &str) -> Option<&'a str> {
     labels.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
 }

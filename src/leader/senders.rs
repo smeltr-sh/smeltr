@@ -474,7 +474,7 @@ pub(crate) async fn get(
     State(state): State<AppState>,
     Path((group, source)): Path<(String, String)>,
 ) -> Envelope<SourceSenders> {
-    let now_ms = warnings::now_millis();
+    let now_ms = crate::core::time::now_millis();
     let interval = crate::startup_config::leader_heartbeat_interval();
     let readings = throughput::readings(&state, now_ms, interval, false).await;
     super::blocking_answer(move || {

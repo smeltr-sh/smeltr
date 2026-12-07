@@ -7,7 +7,7 @@ use super::{
 /// Runs [`tick`] once a heartbeat interval, for as long as the leader runs.
 pub async fn run(state: AppState) {
     loop {
-        tick(&state, super::warnings::now_millis()).await;
+        tick(&state, crate::core::time::now_millis()).await;
         tokio::time::sleep(crate::startup_config::leader_heartbeat_interval()).await;
     }
 }

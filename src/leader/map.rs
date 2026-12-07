@@ -28,6 +28,7 @@ use serde::Serialize;
 use crate::config_file::{self, LoadError};
 use crate::core::error::{Category, ExceptionKind};
 use crate::core::id::{DestId, SourceId};
+use crate::core::time::now_millis;
 use crate::io::settings::{DestinationConfig, SourceConfig};
 use crate::plan::config::OnException;
 
@@ -354,7 +355,7 @@ pub fn build(
 
     mark_warnings(&mut graph.nodes, warnings);
     if let Some(store) = series_store {
-        let since_ms = warnings::now_millis() - POISON_WINDOW_BUCKETS * Tier::TenSeconds.bucket_ms();
+        let since_ms = now_millis() - POISON_WINDOW_BUCKETS * Tier::TenSeconds.bucket_ms();
         draw_poison(&mut graph, &latest_by_group_pair(store, BATCHES_DLQ_METRIC, since_ms));
     }
 
@@ -1231,7 +1232,7 @@ mod tests {
     #[test]
     fn a_poison_edge_is_drawn_only_where_a_batch_has_been_diverted() {
         let store = RegistryStore::open(std::path::Path::new(":memory:")).unwrap();
-        let now = warnings::now_millis();
+        let now = now_millis();
         store
             .record_delta(
                 BATCHES_DLQ_METRIC,

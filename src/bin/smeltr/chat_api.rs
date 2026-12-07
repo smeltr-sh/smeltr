@@ -23,13 +23,13 @@ use axum::response::{IntoResponse, Response};
 use futures_util::FutureExt;
 use serde_json::{Value, json};
 
+use smeltr::core::time::now_millis;
 use smeltr::leader::access::ByAgent;
 use smeltr::leader::agent::{self, Answer, ApiCall, Ended, Host};
 use smeltr::leader::blocking;
 use smeltr::leader::envelope::Envelope;
 use smeltr::leader::model::{self, Effort, Fresh, Said, Settings, Turn};
 use smeltr::leader::store::{Actor, ConversationRecord, StoreError};
-use smeltr::leader::warnings::now_millis;
 
 use crate::accounts_api::store_call;
 use crate::agent_catalog::CATALOG;

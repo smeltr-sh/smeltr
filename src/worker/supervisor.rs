@@ -1,7 +1,9 @@
 use super::slot::{Exited, Slot, Vacant};
 use super::{capture, child, held, memory, slot};
 use crate::config_file::LoadedSystem;
-use crate::core::time::millis;
+// Every deadline in this file is measured on a monotonic clock; the wall clock only says when something last happened,
+// to a leader that compares it against its own clock.
+use crate::core::time::now_millis;
 use crate::format::bytes_text::BytesForm;
 use crate::heartbeat::{self, HeartbeatClient, HeartbeatRequest};
 use crate::leader::git::{ContentId, content_id};
@@ -561,7 +563,7 @@ impl Supervisor {
         let mut supervising = self.supervising.lock();
         if supervising.phase.as_deref() != Some(phase) {
             supervising.phase = Some(phase.to_string());
-            supervising.phase_since_ms = Some(now_ms());
+            supervising.phase_since_ms = Some(now_millis());
         }
     }
 
@@ -1343,10 +1345,10 @@ impl Supervisor {
             // a heartbeat that fails cancels no discovery.
             if self.contacted() && self.cue_confirms_fetched() {
                 let mut supervising = self.supervising.lock();
-                supervising.attempted_ms = Some(now_ms());
+                supervising.attempted_ms = Some(now_millis());
                 supervising.discovered_ms = supervising.attempted_ms;
             } else if self.contacted() {
-                self.supervising.lock().attempted_ms = Some(now_ms());
+                self.supervising.lock().attempted_ms = Some(now_millis());
                 let began = std::time::Instant::now();
                 match fetch_deployed(&self.repo_dir, &self.config.leader_url, &self.token, &self.git_roots) {
                     Ok(head) => {
@@ -1365,7 +1367,7 @@ impl Supervisor {
                         // Distinct from having looked: a worker whose fetches all fail keeps trying and learns
                         // nothing, and only one of these two moves while that is true.
                         let mut supervising = self.supervising.lock();
-                        supervising.discovered_ms = Some(now_ms());
+                        supervising.discovered_ms = Some(now_millis());
                         supervising.desired_commit = Some(head.clone());
                         drop(supervising);
                         if let Err(e) = merge_packs(&self.repo_dir) {
@@ -2545,14 +2547,6 @@ fn ledger_file_name(key: &heartbeat::SourceKey, epoch: u64) -> String {
     let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, named.as_bytes());
     let hex = BytesForm::Hex.text(digest.as_ref());
     format!("{hex}-{epoch}.ndjson")
-}
-
-/// Wall-clock milliseconds, for facts a leader compares against its own clock. Every deadline in this file is
-/// measured on a monotonic clock instead; this is only for saying when something last happened.
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, millis)
 }
 
 /// Capped exponential backoff with jitter, so a fleet that all failed on one commit does not retry in step.

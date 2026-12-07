@@ -13,7 +13,7 @@ use axum::extract::{Query, State};
 use super::envelope::{Envelope, Refusal};
 use super::series::{Points, RegistryStore, SubjectPoints, Tier, chart_point_ms};
 use super::store::StoreError;
-use super::{AppState, GROUP_LABEL, MAX_WINDOW_MINUTES, access, warnings};
+use super::{AppState, GROUP_LABEL, MAX_WINDOW_MINUTES, access};
 
 const MINUTE_MS: i64 = 60_000;
 const HOUR_MS: i64 = 60 * MINUTE_MS;
@@ -257,7 +257,7 @@ pub(crate) async fn get_series(
         return Err(Refusal::unavailable("this leader keeps no series"));
     };
     let sees = |group: &str| access.allows(group, access::Level::Viewer);
-    match answer(store, &query, sees, warnings::now_millis()) {
+    match answer(store, &query, sees, crate::core::time::now_millis()) {
         Ok(Ok(answer)) => Ok(Envelope::ok(answer)),
         Ok(Err(why)) => Err(Refusal::bad_request(why)),
         Err(e) => Err(Refusal::internal(e.to_string())),

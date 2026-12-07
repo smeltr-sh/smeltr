@@ -12,6 +12,7 @@
 //! durable for the same reason `latest_state` is: a fact that began before a restart must keep its true start.
 
 use crate::core::time::millis;
+use crate::core::time::now_millis;
 use crate::sync::{Mutex, MutexGuard};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -21,7 +22,7 @@ use crate::heartbeat::{MetricValueDto, ThreadHeartbeat, ThreadKind};
 
 use super::series::{HeartbeatRows, LatestRow, RegistryStore, SeriesPoint};
 use super::store::StoreError;
-use super::warnings::{self, Fact};
+use super::warnings::Fact;
 
 /// What a worker process says about itself on each heartbeat, apart from its threads' reports.
 #[derive(Debug, Clone, Default)]
@@ -259,7 +260,7 @@ impl Registry {
     /// `series` module docs).
     pub fn open(path: &std::path::Path) -> Result<Registry, StoreError> {
         let store = RegistryStore::open(path)?;
-        let now_ms = warnings::now_millis();
+        let now_ms = now_millis();
 
         let mut threads = HashMap::new();
         let mut unreadable = (0usize, String::new());
@@ -452,7 +453,7 @@ impl Registry {
             Reported {
                 held: fingerprints,
                 takes: takes_authority,
-                at_ms: super::warnings::now_millis(),
+                at_ms: now_millis(),
             },
         );
     }
@@ -875,6 +876,7 @@ mod tests {
     use crate::heartbeat::{MetricSampleDto, ThreadKind};
     use crate::leader::series;
     use crate::leader::series::Window;
+    use crate::leader::warnings;
 
     /// The question a rotation asks is about the fleet, not about whoever has spoken. A leader restarted
     /// mid-rotation knows its workers from the durable snapshot and has heard from none of them yet; cutting over
@@ -974,7 +976,7 @@ mod tests {
     fn a_report_from_before_a_rotation_holds_nothing_for_it() {
         let r = Registry::default();
         r.record_authority("w1", vec!["incoming".to_string()], true);
-        let later = super::super::warnings::now_millis() + 1;
+        let later = now_millis() + 1;
         assert_eq!(
             r.authorities_held(&r.known_workers(), later),
             vec![Vec::<String>::new()]
@@ -1221,7 +1223,7 @@ mod tests {
     #[test]
     fn a_stop_on_notice_keeps_only_the_worker_and_survives_a_restart() {
         let path = temp_registry_path("stopped");
-        let started_at = warnings::now_millis();
+        let started_at = now_millis();
         let beat = |r: &Registry, threads: Vec<ThreadHeartbeat>, stopping: bool, at: i64| {
             r.record_heartbeat(
                 "w1",
@@ -1339,8 +1341,8 @@ mod tests {
         let path = temp_registry_path("reopen");
         let key = FactKey::new(warnings::Condition::SourceBlocked, "7");
         // Real epoch milliseconds, not small test literals: `recovered_instant` backdates against
-        // `warnings::now_millis()` at the reopen, so the start time here has to be a real "a moment ago".
-        let started_at = warnings::now_millis();
+        // `now_millis()` at the reopen, so the start time here has to be a real "a moment ago".
+        let started_at = now_millis();
         {
             let r = Registry::open(&path).unwrap();
             r.record_heartbeat(
@@ -1380,7 +1382,7 @@ mod tests {
     #[test]
     fn a_worker_behind_its_target_is_still_behind_after_a_restart() {
         let path = temp_registry_path("supervising-reopen");
-        let started_at = warnings::now_millis();
+        let started_at = now_millis();
         let supervising = crate::heartbeat::Supervising {
             desired_commit: Some("beef".to_string()),
             phase: Some("starting".to_string()),
@@ -1424,7 +1426,7 @@ mod tests {
     #[test]
     fn a_silent_worker_still_answers_what_it_does_when_the_leader_is_away() {
         let path = temp_registry_path("policy-reopen");
-        let started_at = warnings::now_millis();
+        let started_at = now_millis();
         {
             let r = Registry::open(&path).unwrap();
             r.record_heartbeat(
@@ -1462,7 +1464,7 @@ mod tests {
     #[test]
     fn a_heartbeat_carrying_no_thread_still_says_what_the_worker_holds() {
         let path = temp_registry_path("idle-worker-facts");
-        let started_at = warnings::now_millis();
+        let started_at = now_millis();
         let r = Registry::open(&path).unwrap();
         r.record_heartbeat(
             "w1",
@@ -1521,7 +1523,7 @@ mod tests {
     #[test]
     fn a_stranded_worker_s_authority_expiry_survives_a_restart() {
         let path = temp_registry_path("authority-reopen");
-        let started_at = warnings::now_millis();
+        let started_at = now_millis();
         let expires = started_at + 3 * 24 * 60 * 60 * 1000;
         {
             let r = Registry::open(&path).unwrap();

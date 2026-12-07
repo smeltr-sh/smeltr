@@ -415,7 +415,7 @@ pub fn choose_first_password(
 pub fn event_for(actor: &Actor, action: &str, target: &str, outcome: &str) -> SecurityEvent {
     SecurityEvent {
         id: auth::generate_secret().split_at(24).0.to_string(),
-        at: super::warnings::now_millis(),
+        at: crate::core::time::now_millis(),
         actor: actor.id.clone(),
         action: action.to_string(),
         target: target.to_string(),

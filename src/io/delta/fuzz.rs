@@ -39,6 +39,7 @@ use super::tests::{Fault, Table, str_col};
 use super::*;
 use crate::core::buffer::BufferPool;
 use crate::core::column::Column;
+use crate::core::time::now_millis;
 use crate::format::bytes_text::BytesForm;
 use crate::format::record::RecordView;
 use crate::fuzz::{self, Coverage, Rng};
@@ -1724,7 +1725,7 @@ impl Run {
                     m["configuration"]["delta.enableInCommitTimestamps"] = json!("true");
                 }
                 if let Some(info) = action.get_mut("commitInfo") {
-                    info["inCommitTimestamp"] = json!(now_ms() + ahead);
+                    info["inCommitTimestamp"] = json!(now_millis() + ahead);
                 }
             }
         }
@@ -2109,7 +2110,7 @@ impl Run {
         let rng = &mut self.rng;
         let mut lines = vec![json!({"commitInfo": {"operation": "WRITE", "engineInfo": OTHER}})];
         if snapshot.in_commit_timestamps() {
-            let now = now_ms();
+            let now = now_millis();
             lines[0]["commitInfo"]["inCommitTimestamp"] =
                 json!(snapshot.in_commit_timestamp.map_or(now, |t| now.max(t + 1)));
         }
@@ -2204,7 +2205,7 @@ impl Run {
             5 if !self.other_files.is_empty() => {
                 reach("other remove");
                 let path = self.other_files.remove(rng.below(self.other_files.len()));
-                lines.push(json!({"remove": {"path": path, "deletionTimestamp": now_ms(), "dataChange": true}}));
+                lines.push(json!({"remove": {"path": path, "deletionTimestamp": now_millis(), "dataChange": true}}));
             }
             6 => {
                 reach("other checkpointInterval");

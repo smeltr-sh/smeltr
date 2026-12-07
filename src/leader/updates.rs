@@ -159,7 +159,7 @@ pub async fn poll(state: AppState) {
             continue;
         }
         let pass = tracing::trace_span!(target: "updates", "a background pass", task = "check for a newer release");
-        let now = super::warnings::now_millis();
+        let now = crate::core::time::now_millis();
         match tracing::Instrument::instrument(fetch(own), pass).await {
             Ok(newest) => state.updates.found(newest, now),
             Err(why) => state.updates.failed(why, now),

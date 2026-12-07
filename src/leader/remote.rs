@@ -13,6 +13,7 @@
 //! The remote's credential is a leader setting sealed under the secrets key, and never in a bundle.
 
 use crate::core::time::millis;
+use crate::core::time::now_millis;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -897,7 +898,7 @@ impl Syncing {
     /// The remote took `head` on its `main` and the leader runs it, as a successful sync would leave things.
     pub fn heard(&self, head: &str) {
         *self.state.lock() = SyncState {
-            synced_at: Some(super::warnings::now_millis()),
+            synced_at: Some(now_millis()),
             remote_head: Some(head.to_string()),
             failure: None,
         };
@@ -923,7 +924,7 @@ async fn sync_now(state: &AppState) -> Result<SyncState, Refusal> {
         // Retention runs where files arrive, as it does after an upload.
         super::prune_lookups(state).await;
     }
-    let now = super::warnings::now_millis();
+    let now = now_millis();
     let mut held = state.remote.state.lock();
     match synced {
         Ok(head) => {
@@ -1031,7 +1032,7 @@ pub async fn push_saves(state: AppState) {
         let retry = millis(remote.poll.unwrap_or(DEFAULT_POLL));
         let repo = git::repo_path(&state.data_dir);
         let failures = state.remote.push_failures();
-        let now = super::warnings::now_millis();
+        let now = now_millis();
         let pushed = tokio::task::spawn_blocking(move || push_all(&repo, &remote, &failures, now, retry))
             .await
             .unwrap_or_else(|e| Err(format!("internal error: {e}")));
@@ -1218,7 +1219,7 @@ pub(crate) async fn overwrite(
                 message: refused_push(&branch),
                 refused: true,
                 host_tip,
-                at: super::warnings::now_millis(),
+                at: now_millis(),
             };
             state.remote.pushes.lock().insert(branch.clone(), failed);
             Envelope::refused(Refusal::conflict(format!(
