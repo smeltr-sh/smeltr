@@ -2262,7 +2262,10 @@ impl Run {
             }
             8 if self.dropped.is_some() => {
                 reach("other restore column");
-                schema.fields.push(self.dropped.take().expect("checked above"));
+                let field = self.dropped.take().expect("checked above");
+                if !schema.fields.iter().any(|f| f.name.eq_ignore_ascii_case(&field.name)) {
+                    schema.fields.push(field);
+                }
                 metadata.schema_string = schema.to_json();
                 lines.push(json!({"metaData": metadata}));
             }
