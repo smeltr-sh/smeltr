@@ -2905,7 +2905,7 @@ fn line_diff<'a>(
     (diff, input)
 }
 
-/// Where `branch` left `main`, and what it changes since.
+/// Where `branch` left `main`, and what it has changed since.
 fn diff_files(repo_path: &Path, branch: &str) -> Result<(String, Vec<FileChange>), GitError> {
     let repo = open(repo_path)?;
     let (base, tip) = since_main(&repo, branch)?;
