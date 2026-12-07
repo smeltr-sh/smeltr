@@ -681,16 +681,16 @@ pub(super) fn check_web_url(url: &str, field: &'static str, what: &str, errors: 
     }
 }
 
-/// Refuses a GCS access block with an endpoint that is named but empty. `what` names the connector, `field` the
-/// endpoint's setting and `label` its name on the form.
-pub(super) fn check_endpoint(
-    endpoint: Option<&str>,
+/// Refuses an optional setting that is given but empty. `what` names the connector, `field` the setting and `label`
+/// its name on the form.
+pub(super) fn check_not_blank(
+    value: Option<&str>,
     field: &'static str,
     label: &str,
     what: &str,
     errors: &mut ItemErrors<'_>,
 ) {
-    if endpoint.is_some_and(|e| e.trim().is_empty()) {
+    if value.is_some_and(|v| v.trim().is_empty()) {
         errors
             .at(field)
             .push(format!("{what} has an empty `{label}`; name one, or leave it out"));
@@ -1610,11 +1610,7 @@ pub(super) fn check_entra_sign_in(
         ("clientId", "client id", &a.client_id),
         ("managedIdentityClientId", "client id", &a.managed_identity_client_id),
     ] {
-        if value.as_deref().is_some_and(|v| v.trim().is_empty()) {
-            errors
-                .at(field)
-                .push(format!("{what} has an empty `{label}`; name one, or leave it out"));
-        }
+        check_not_blank(value.as_deref(), field, label, what, errors);
     }
 }
 
@@ -1934,14 +1930,21 @@ pub(super) const SIGNING_NAMES: [&str; 2] = ["glue", "s3tables"];
 
 /// A cloud destination's storage class is one of `classes`, the cloud's own.
 pub(super) fn check_storage_class(id: &str, cloud: &CloudSettingsDto, classes: &[&str], errors: &mut ItemErrors<'_>) {
-    match &cloud.storage_class {
-        Some(class) if class.trim().is_empty() => errors.at("storageClass").push(format!(
-            "destination {id:?} has an empty `storage class`; name one, or leave it out"
-        )),
-        Some(class) if !classes.contains(&class.as_str()) => errors.at("storageClass").push(format!(
-            "destination {id:?} has the storage class {class:?}, which is none of {}",
-            classes.join(", ")
-        )),
+    let class = cloud.storage_class.as_deref();
+    check_not_blank(
+        class,
+        "storageClass",
+        "storage class",
+        &format!("destination {id:?}"),
+        errors,
+    );
+    match class {
+        Some(class) if !class.trim().is_empty() && !classes.contains(&class) => {
+            errors.at("storageClass").push(format!(
+                "destination {id:?} has the storage class {class:?}, which is none of {}",
+                classes.join(", ")
+            ))
+        }
         _ => {}
     }
 }
