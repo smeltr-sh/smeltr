@@ -668,7 +668,8 @@ impl Supervisor {
                 name: "authority_not_written", target: "enrollment",
                 error = %e,
                 path = %self.git_roots.display(),
-                "git's copy of the leader's new authority could not be written, so the old one is kept until it can be"
+                "git's copy of the leader's new authority could not be written, so this worker trusts the old one \
+                 until it can be"
             );
             return false;
         }
