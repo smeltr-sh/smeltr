@@ -273,7 +273,7 @@
             "prs": [1350]
           },
           {
-            "text": "A Prometheus destination now takes a number written as text, such as `\"1.5\"` or `\"NaN\"`, as an OTLP destination does. It also takes `aggregationTemporality` by name, such as `AGGREGATION_TEMPORALITY_CUMULATIVE`. Before, it refused both. An OTLP destination now reads a `duration` where it expects a number, as its microseconds, as a Prometheus destination does. Before, it refused the row.",
+            "text": "A Prometheus destination now takes a number written as text, such as `\"1.5\"` or `\"NaN\"`, as an OTLP destination does. It also takes `aggregationTemporality` by name, such as `AGGREGATION_TEMPORALITY_CUMULATIVE`. Before, it refused both. Where an OTLP destination expects a number, it now takes a `duration` and reads its microseconds, as a Prometheus destination does. Before, it refused the row.",
             "prs": [1392]
           }
         ]
