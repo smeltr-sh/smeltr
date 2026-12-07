@@ -889,7 +889,8 @@ fn side(rng: &mut Rng) -> (Value, Vec<Value>) {
 /// doubles. None where one is no count.
 fn total(counts: &[Value]) -> Option<Value> {
     let counts: Vec<f64> = (counts.iter())
-        .map(|c| c.as_f64().filter(|c| *c >= 0.0))
+        // A count may be written as text, as the destination reads one.
+        .map(|c| (c.as_f64().or_else(|| c.as_str()?.parse().ok())).filter(|c| *c >= 0.0))
         .collect::<Option<_>>()?;
     if counts.iter().all(|c| c.fract() == 0.0 && *c <= 9_007_199_254_740_992.0) {
         return Some(json!(counts.iter().map(|c| *c as u64).sum::<u64>()));

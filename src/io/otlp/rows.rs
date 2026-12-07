@@ -121,22 +121,30 @@ pub(super) fn text(v: RowValue, name: &str) -> Result<String, String> {
 
 /// An integer, or decimal text.
 pub(super) fn int<T: TryFrom<i128>>(v: RowValue, name: &str) -> Result<T, String> {
-    (integer(v).and_then(|n| T::try_from(n).ok())).ok_or_else(|| format!("`{name}` is not an integer in range"))
+    integer(v).ok_or_else(|| format!("`{name}` is not an integer in range"))
 }
 
-fn integer(v: RowValue) -> Option<i128> {
-    match v.read() {
-        Read::I64(i) => Some(i.into()),
-        Read::Str(text) => text.parse().ok(),
-        _ => None,
-    }
+/// An integer in `T`'s range: an int, a duration's microseconds, or decimal text.
+pub(crate) fn integer<T: TryFrom<i128>>(v: RowValue) -> Option<T> {
+    let n: i128 = match v.read() {
+        Read::I64(i) | Read::Duration(i) => i.into(),
+        Read::Str(text) => text.parse().ok()?,
+        _ => return None,
+    };
+    T::try_from(n).ok()
 }
 
 /// A double: a number, or text, as NaN and the infinities are written.
 pub(super) fn double(v: RowValue, name: &str) -> Result<f64, String> {
-    let read = match v.read() {
+    number(v).ok_or_else(|| format!("`{name}` is not a number"))
+}
+
+/// A number: a double, an int, a duration's microseconds, or text, as NaN and the infinities are written. A double
+/// keeps its bits, so a NaN that marks a series stale stays one.
+pub(crate) fn number(v: RowValue) -> Option<f64> {
+    match v.read() {
         Read::F64(d) => Some(d),
-        Read::I64(i) => Some(i as f64),
+        Read::I64(i) | Read::Duration(i) => Some(i as f64),
         Read::Str(text) => match &*text {
             "NaN" => Some(f64::NAN),
             "Infinity" => Some(f64::INFINITY),
@@ -144,8 +152,7 @@ pub(super) fn double(v: RowValue, name: &str) -> Result<f64, String> {
             number => number.parse().ok(),
         },
         _ => None,
-    };
-    read.ok_or_else(|| format!("`{name}` is not a number"))
+    }
 }
 
 pub(super) fn bool(v: RowValue, name: &str) -> Result<bool, String> {
@@ -157,27 +164,39 @@ pub(super) fn bool(v: RowValue, name: &str) -> Result<bool, String> {
 
 /// An enum field: its number, or the name of one of `values`.
 pub(super) fn enumerated(v: RowValue, name: &str, values: &[&str]) -> Result<i32, String> {
-    let read = match v.read() {
+    enum_number(v, values).ok_or_else(|| format!("`{name}` is not one of its enum's numbers or names"))
+}
+
+fn enum_number(v: RowValue, values: &[&str]) -> Option<i32> {
+    match v.read() {
         Read::Str(text) => match values.iter().position(|v| *v == text) {
             Some(n) => i32::try_from(n).ok(),
             None => text.parse().ok(),
         },
         Read::I64(i) => i32::try_from(i).ok(),
         _ => None,
-    };
-    read.ok_or_else(|| format!("`{name}` is not one of its enum's numbers or names"))
+    }
+}
+
+/// `aggregationTemporality`'s number, read as [`enumerated`] reads it.
+pub(crate) fn temporality(v: RowValue) -> Option<i32> {
+    enum_number(v, super::metrics::TEMPORALITIES)
 }
 
 /// A datetime, as nanoseconds since the epoch: a time, or its text, to the microsecond.
 pub(super) fn time(v: RowValue, name: &str) -> Result<u64, String> {
-    let micros = match v.read() {
+    (micros(v).and_then(|us| u64::try_from(us).ok()))
+        .and_then(|us| us.checked_mul(1000))
+        .ok_or_else(|| format!("`{name}` is not a datetime after 1970"))
+}
+
+/// A datetime, as microseconds since the epoch: a time, or text in a form a datetime is written in.
+pub(crate) fn micros(v: RowValue) -> Option<i64> {
+    match v.read() {
         Read::DateTime(micros) => Some(micros),
         Read::Str(text) => crate::ops::timeparse::parse_auto(&text),
         _ => None,
-    };
-    (micros.and_then(|us| u64::try_from(us).ok()))
-        .and_then(|us| us.checked_mul(1000))
-        .ok_or_else(|| format!("`{name}` is not a datetime after 1970"))
+    }
 }
 
 /// A trace ID, 16 bytes, or as hex.
@@ -309,6 +328,14 @@ mod tests {
             scalar(Scalar::F64(f64::NEG_INFINITY)).value,
             Some(Any::Double(d)) if d == f64::NEG_INFINITY
         ));
+    }
+
+    /// A duration's microseconds are a number and an integer, as the record's JSON shows them.
+    #[test]
+    fn a_duration_reads_as_its_microseconds() {
+        let duration = Scalar::Duration(1_500);
+        assert_eq!(double(RowValue::Scalar(&duration), "v"), Ok(1_500.0));
+        assert_eq!(int::<u32>(RowValue::Scalar(&duration), "v"), Ok(1_500));
     }
 
     #[test]
