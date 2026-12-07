@@ -27,6 +27,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 
 use prost::Message;
+use prost::encoding::WireType;
 
 use super::otlp::{Cell, Row, variant_of};
 use crate::core::variant;
@@ -622,8 +623,11 @@ fn symbol_count(body: &[u8]) -> Result<usize, String> {
     let (mut count, mut at) = (0, 0);
     while let Some(field) = next_field(body, at)? {
         if field.number == SYMBOLS_FIELD {
-            if field.wire != 2 {
-                return Err(format!("a symbol as wire type {}, where it is a string", field.wire));
+            if field.wire != WireType::LengthDelimited {
+                return Err(format!(
+                    "a symbol as wire type {}, where it is a string",
+                    field.wire as u64
+                ));
             }
             std::str::from_utf8(field.value).map_err(|e| format!("symbol {count} is not UTF-8: {e}"))?;
             if count == 0 && !field.value.is_empty() {
@@ -1210,13 +1214,13 @@ fn decoded_size(series: &[u8]) -> Result<usize, String> {
     let not = |e: String| format!("not a remote_write request: {e}");
     while let Some(field) = next_field(series, at).map_err(not)? {
         match (field.number, field.wire) {
-            (1, 2) => (labels, label_bytes) = (labels + 1, label_bytes + field.value.len()),
-            (2, 2) => samples += 1,
-            (3, 2) => {
+            (1, WireType::LengthDelimited) => (labels, label_bytes) = (labels + 1, label_bytes + field.value.len()),
+            (2, WireType::LengthDelimited) => samples += 1,
+            (3, WireType::LengthDelimited) => {
                 exemplars += 1;
                 exemplar_bytes = exemplar_bytes.saturating_add(exemplar_size(field.value).map_err(not)?);
             }
-            (4, 2) => {
+            (4, WireType::LengthDelimited) => {
                 let h = Histogram::decode(field.value).map_err(|e| not(e.to_string()))?;
                 let size = histogram_size(&h)?.saturating_add(histogram_held(&h));
                 (histograms, histogram_bytes) = (histograms + 1, histogram_bytes.saturating_add(size));
@@ -1246,7 +1250,7 @@ fn decoded_size(series: &[u8]) -> Result<usize, String> {
 fn exemplar_size(exemplar: &[u8]) -> Result<usize, String> {
     let (mut labels, mut label_bytes, mut at) = (0usize, 0usize, 0);
     while let Some(field) = next_field(exemplar, at)? {
-        if (field.number, field.wire) == (1, 2) {
+        if (field.number, field.wire) == (1, WireType::LengthDelimited) {
             (labels, label_bytes) = (labels + 1, label_bytes + field.value.len());
         }
         at = field.next;
@@ -1287,20 +1291,20 @@ fn decoded_size_v2(series: &[u8], symbols: &[Range<usize>]) -> Result<usize, Str
     while let Some(field) = next_field(series, at).map_err(not)? {
         match (field.number, field.wire) {
             // Packed, or one at a time as a sender may send a repeated number.
-            (1, 2) | (1, 0) => {
+            (1, WireType::LengthDelimited | WireType::Varint) => {
                 let (n, bytes) = named(field.value).map_err(not)?;
                 (refs, label_bytes) = (refs + n, label_bytes.saturating_add(bytes));
             }
-            (2, 2) => samples += 1,
-            (3, 2) => {
+            (2, WireType::LengthDelimited) => samples += 1,
+            (3, WireType::LengthDelimited) => {
                 let h = Histogram::decode(field.value).map_err(|e| not(e.to_string()))?;
                 let size = histogram_size(&h)?.saturating_add(histogram_held(&h));
                 (histograms, histogram_bytes) = (histograms + 1, histogram_bytes.saturating_add(size));
             }
-            (4, 2) => {
+            (4, WireType::LengthDelimited) => {
                 let (mut n, mut bytes, mut at) = (0usize, 0usize, 0);
                 while let Some(field) = next_field(field.value, at).map_err(not)? {
-                    if field.number == 1 && (field.wire == 2 || field.wire == 0) {
+                    if field.number == 1 && matches!(field.wire, WireType::LengthDelimited | WireType::Varint) {
                         let (more, more_bytes) = named(field.value).map_err(not)?;
                         (n, bytes) = (n + more, bytes.saturating_add(more_bytes));
                     }
@@ -1311,7 +1315,7 @@ fn decoded_size_v2(series: &[u8], symbols: &[Range<usize>]) -> Result<usize, Str
                 exemplar_bytes =
                     (exemplar_bytes.saturating_add(size)).saturating_add((n / 2) * VARIANT_LABEL + VARIANT_EXEMPLAR);
             }
-            (5, 2) => {
+            (5, WireType::LengthDelimited) => {
                 let m = MetadataV2::decode(field.value).map_err(|e| not(e.to_string()))?;
                 let len = |s: u32| symbols.get(s as usize).map_or(0, Range::len);
                 metadata_bytes = size_of::<MetricMetadata>() + len(m.help_ref) + len(m.unit_ref);
@@ -1475,8 +1479,8 @@ fn next_entry(body: &[u8], mut at: usize, version: Version) -> Result<Option<(En
             }
         };
         return match field.wire {
-            2 => Ok(Some((entry, field.next))),
-            wire => Err(format!("a {what} as wire type {wire}, where it is a message")),
+            WireType::LengthDelimited => Ok(Some((entry, field.next))),
+            wire => Err(format!("a {what} as wire type {}, where it is a message", wire as u64)),
         };
     }
     Ok(None)
@@ -1485,7 +1489,7 @@ fn next_entry(body: &[u8], mut at: usize, version: Version) -> Result<Option<(En
 /// One protobuf field of a message.
 struct Field<'a> {
     number: u32,
-    wire: u64,
+    wire: WireType,
     /// Its bytes: a length-delimited field's contents.
     value: &'a [u8],
     /// Where the field after it starts.
@@ -1494,7 +1498,7 @@ struct Field<'a> {
 
 /// The protobuf field of `message` at `at`. `None` past the last.
 fn next_field(message: &[u8], at: usize) -> Result<Option<Field<'_>>, String> {
-    use prost::encoding::{WireType, decode_key, decode_varint};
+    use prost::encoding::{decode_key, decode_varint};
     let Some(mut rest) = message.get(at..).filter(|rest| !rest.is_empty()) else {
         return Ok(None);
     };
@@ -1518,7 +1522,7 @@ fn next_field(message: &[u8], at: usize) -> Result<Option<Field<'_>>, String> {
         .ok_or("a field past the body's end")?;
     Ok(Some(Field {
         number,
-        wire: wire as u64,
+        wire,
         value: &message[start..end],
         next: end,
     }))
@@ -2936,9 +2940,15 @@ mod tests {
     fn a_field_is_read_by_protobufs_own_decoder() {
         let message = [0x0a, 2, b'a', b'b', 0x10, 0xac, 0x02];
         let f = next_field(&message, 0).unwrap().unwrap();
-        assert_eq!((f.number, f.wire, f.value, f.next), (1, 2, &b"ab"[..], 4));
+        assert_eq!(
+            (f.number, f.wire, f.value, f.next),
+            (1, WireType::LengthDelimited, &b"ab"[..], 4)
+        );
         let f = next_field(&message, 4).unwrap().unwrap();
-        assert_eq!((f.number, f.wire, f.value, f.next), (2, 0, &[0xac, 0x02][..], 7));
+        assert_eq!(
+            (f.number, f.wire, f.value, f.next),
+            (2, WireType::Varint, &[0xac, 0x02][..], 7)
+        );
         assert!(next_field(&message, 7).unwrap().is_none());
         assert!(next_field(&[0x00, 1], 0).is_err(), "field 0");
         assert!(next_field(&[0x0b], 0).is_err(), "a group");
