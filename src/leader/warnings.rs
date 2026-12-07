@@ -390,8 +390,8 @@ pub(crate) fn issue_facts(issues: &[Warning], clocked: &HashSet<FactKey>) -> Has
     issues.iter().filter(|w| !is_timed(w)).map(issue_key).collect()
 }
 
-/// The fact of `w`'s condition about its subject, in its group. A worker's group not deployed is the worker's
-/// alone, the key the clock keeps its start under.
+/// The fact of `w`'s condition about its subject, in its group. A group-not-deployed fact is keyed by the worker
+/// alone, the key the clock stores its start under.
 fn issue_key(w: &Warning) -> FactKey {
     let subject = match &w.group {
         Some(group) if w.condition != Condition::GroupNotDeployed => scoped_subject(group, &w.subject_id),
@@ -1318,8 +1318,8 @@ fn fails_tests_key(scope: &str, test: &str) -> FactKey {
 }
 
 /// The fact of each worker not running the commit its supervisor named, read from that worker's freshest row. It
-/// holds from the first beat that names the commit, so its warning waits, and is dated, from when the deployment
-/// started.
+/// holds from the first beat that names the commit, so its warning is dated from when the deployment started, and is
+/// raised only once the deployment started [`NOT_DEPLOYING_AFTER_MS`] ago.
 ///
 /// The registry keeps the last row for every thread id a worker has ever reported, and a deployment that removes
 /// a thread leaves its row behind saying whatever was true when it stopped reporting. Reading every row would let
@@ -6725,7 +6725,7 @@ mod tests {
     }
 
     #[test]
-    fn group_not_deployeds_fact_is_the_workers_alone() {
+    fn a_group_not_deployed_fact_is_keyed_by_the_worker_alone() {
         let heartbeating = vec![thread_health("w1", "t0", 0, vec![])];
         let warnings = derive(
             &heartbeating,

@@ -5388,7 +5388,10 @@ mod warnings_endpoint_tests {
         let second = warnings_snapshot(&state).await.unwrap();
 
         assert_eq!(first.len(), 1);
-        assert!(first[0].since_millis.is_some(), "dated by the clock");
+        assert!(
+            first[0].since_millis.is_some(),
+            "the warning was not dated by the clock"
+        );
         assert_eq!(
             first[0].since_millis, second[0].since_millis,
             "the same occurrence, not a new one"
