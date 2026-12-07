@@ -12,20 +12,28 @@ const FIRST_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
 
 /// A wait after a failure that doubles from [`FIRST_BACKOFF`] to [`MAX_BACKOFF`], and starts over once a try succeeds.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Backoff {
     /// Tried again no earlier than this, after a failure.
     retry_at: Option<Instant>,
-    /// A value below [`FIRST_BACKOFF`], such as `Default`'s zero, means the next failure waits the first backoff.
+    /// The wait after the next failure.
     next: Duration,
+}
+
+impl Default for Backoff {
+    fn default() -> Self {
+        Backoff {
+            retry_at: None,
+            next: FIRST_BACKOFF,
+        }
+    }
 }
 
 impl Backoff {
     /// Sets the wait before the next try to `wait`, or to the next backoff when `wait` is `None`.
     pub(crate) fn failed(&mut self, wait: Option<Duration>) {
-        let next = self.next.max(FIRST_BACKOFF);
-        let wait = wait.map_or(next, |w| w.max(FIRST_BACKOFF));
-        self.next = (next * 2).min(MAX_BACKOFF);
+        let wait = wait.map_or(self.next, |w| w.max(FIRST_BACKOFF));
+        self.next = (self.next * 2).min(MAX_BACKOFF);
         self.retry_at = Some(Instant::now() + wait);
     }
 
@@ -111,7 +119,7 @@ impl Pacer {
 
     #[cfg(test)]
     fn backoff(&self) -> Duration {
-        self.backoff.next.max(FIRST_BACKOFF)
+        self.backoff.next
     }
 
     /// Ends the wait, so a test asks again at once.

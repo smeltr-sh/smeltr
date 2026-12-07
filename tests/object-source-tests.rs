@@ -787,6 +787,7 @@ fn a_failing_delete_waits_its_backoff_before_it_is_tried_again() {
     let started = Instant::now();
     while started.elapsed() < WITHIN_BACKOFF {
         source.keep_membership(Duration::ZERO).unwrap();
+        std::thread::sleep(POLL);
     }
     assert_eq!(s.queue.0.lock().deletes, 1, "not tried again within its backoff");
     s.queue.0.lock().deletes_failing = 0;
