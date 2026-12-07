@@ -2939,7 +2939,8 @@ async function openLookupStep(page: Page) {
   await card.locator(':scope > .card-head > .expander').click({ position: { x: 8, y: 8 } });
 }
 
-// A9, reference data. A long column name and a long destination each give up width, so neither covers the other.
+// A9, reference data. A long column name and a long destination each shrink, so neither covers the other and the
+// destination stays inside the list.
 test('A9: a lookup output with a long name and destination keeps both on its row', async ({
   admin,
   leader,
