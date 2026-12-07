@@ -558,7 +558,7 @@ fn readable(ty: &Type) -> bool {
     }
 }
 
-/// How a column of type `ty` is read as its text, where smeltr cannot read the type: as PostgreSQL prints it.
+/// How a column of type `ty` is read as its text, when smeltr cannot read the type: as PostgreSQL prints it.
 fn as_text(ty: &Type) -> Option<AsText> {
     if readable(ty) {
         None

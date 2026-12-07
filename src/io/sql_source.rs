@@ -1279,12 +1279,14 @@ fn chunk(fields: &[(String, DataType)], columns: &[usize], rows: &[Vec<Value>]) 
     RecordChunk::new(out, failed)
 }
 
-/// How a column smeltr cannot read is read as its text: the expression over the column's quoted name, `q.` before it.
+/// The SQL that reads a column smeltr cannot read as its text: an expression over the column's quoted name, with `q.`
+/// before the name.
 pub(crate) type AsText = fn(&str) -> String;
 
-/// `sql` reading each column smeltr cannot read as its text, with those columns' names, or None when it reads every
-/// column. `columns` are the statement's, each by name, with how it is read as text where smeltr cannot read its type.
-/// A query's own types are the user's to choose, and `SELECT *` takes whatever the table holds; text keeps the value.
+/// `sql` rebuilt to read each column smeltr cannot read as its text, with those columns' names; None when smeltr reads
+/// every column. `columns` are the statement's, each by name, with how it is read as text when smeltr cannot read its
+/// type. A query's own types are the user's to choose, and `SELECT *` takes whatever the table holds; text keeps the
+/// value.
 pub(crate) fn cast_unreadable<'c>(
     sql: &str,
     dialect: Dialect,

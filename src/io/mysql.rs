@@ -573,7 +573,7 @@ fn type_name(column: &Column) -> String {
     }
 }
 
-/// How `column` is read as its text, where smeltr cannot read its type.
+/// How `column` is read as its text, when smeltr cannot read its type.
 fn as_text(column: &Column) -> Option<AsText> {
     match column.column_type() {
         _ if readable(column) => None,
