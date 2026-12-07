@@ -3004,6 +3004,13 @@ test('A9: an MMDB lookup ticks its outputs in the paths the file holds', async (
   await expect(admin.getByRole('checkbox', { name: 'country', exact: true })).not.toBeChecked();
   await expect(admin.getByText('(not in this table)')).toBeVisible();
   await expect(admin.getByText('→ geo.country.iso_code', { exact: true })).toBeVisible();
+  // Each destination starts where the others do, whatever its length.
+  const left = async (text: string) =>
+    (await admin.getByText(text, { exact: true }).boundingBox())?.x;
+  expect(await left('→ geo.country.nosuch')).toBeCloseTo(
+    (await left('→ geo.country.iso_code'))!,
+    0,
+  );
 
   const row = admin
     .getByRole('table')

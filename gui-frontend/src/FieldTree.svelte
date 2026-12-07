@@ -117,31 +117,33 @@
     {#each rows as n (n.path)}
       {@const [before, match, rest] = parts(n.key)}
       {@const on = ticked(n)}
-      <div class="row" class:dim-name={dim(n)} style:padding-left="{0.25 + n.depth * 1.1}rem">
-        {#if n.children.length}
-          <button
-            type="button"
-            class="twisty"
-            aria-label={`${collapsed.has(n.path) ? 'Open' : 'Close'} ${n.path}`}
-            aria-expanded={!collapsed.has(n.path)}
-            onclick={() => toggleOpen(n.path)}>{collapsed.has(n.path) && !q ? '▸' : '▾'}</button
-          >
-        {:else}
-          <span></span>
-        {/if}
-        <label class="tick">
-          {#if ontick}<input
-              type="checkbox"
-              aria-label={n.path}
-              checked={on}
-              indeterminate={!on && partial(n)}
-              disabled={readOnly || locked(n)}
-              onchange={(e) => ontick(n, e.currentTarget.checked)}
-            />{/if}
-          <span class="mono name ellipsis"
-            >{before}<mark>{match}</mark>{rest}{#if tag}{@render tag(n)}{/if}</span
-          >
-        </label>
+      <div class="row" class:dim-name={dim(n)}>
+        <span class="lead" style:padding-left="{n.depth * 1.1}rem">
+          {#if n.children.length}
+            <button
+              type="button"
+              class="twisty"
+              aria-label={`${collapsed.has(n.path) ? 'Open' : 'Close'} ${n.path}`}
+              aria-expanded={!collapsed.has(n.path)}
+              onclick={() => toggleOpen(n.path)}>{collapsed.has(n.path) && !q ? '▸' : '▾'}</button
+            >
+          {:else}
+            <span></span>
+          {/if}
+          <label class="tick">
+            {#if ontick}<input
+                type="checkbox"
+                aria-label={n.path}
+                checked={on}
+                indeterminate={!on && partial(n)}
+                disabled={readOnly || locked(n)}
+                onchange={(e) => ontick(n, e.currentTarget.checked)}
+              />{/if}
+            <span class="mono name ellipsis"
+              >{before}<mark>{match}</mark>{rest}{#if tag}{@render tag(n)}{/if}</span
+            >
+          </label>
+        </span>
         {@render trail(n)}
       </div>
     {/each}
@@ -166,19 +168,34 @@
     gap: 0.4rem;
   }
 
+  /* The rows share the list's columns, so each trail starts where the others do. */
   .list {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-content: start;
+    column-gap: 0.4rem;
     max-height: 20rem;
     overflow-y: auto;
     border-top: 1px solid var(--border);
   }
 
+  .list > :global(*) {
+    grid-column: 1 / -1;
+  }
+
   .row {
     display: grid;
-    grid-template-columns: 1rem minmax(0, 1fr) auto;
+    grid-template-columns: subgrid;
     align-items: center;
-    gap: 0.4rem;
     padding: 0.1rem 0.25rem;
     font-size: var(--text-label);
+  }
+
+  .lead {
+    display: grid;
+    grid-template-columns: 1rem minmax(0, 1fr);
+    align-items: center;
+    gap: 0.4rem;
   }
 
   .tick {
