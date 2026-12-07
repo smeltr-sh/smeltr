@@ -96,7 +96,7 @@ impl Links {
             ..Links::default()
         };
         for d in &file.destinations {
-            // A bundle not yet validated can hold one id twice, and the links of both count.
+            // A bundle not yet validated can hold one id twice, and the refusals of both count.
             (links.refusals.entry(d.id.clone()).or_default()).extend(delivered_to(&d.on_exception));
         }
         for p in &file.pipelines {
