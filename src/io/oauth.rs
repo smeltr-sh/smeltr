@@ -183,12 +183,11 @@ impl SignIn {
         let url = self.token_url.clone();
         for _ in 0..2 {
             let assertion = self.assertion()?;
-            let dpop = (self.offer_dpop)
-                .then(|| {
-                    self.proof("POST", &url, None, self.token_nonce.clone())
-                        .map(|p| ("DPoP", p))
-                })
-                .transpose()?;
+            let dpop = if self.offer_dpop {
+                Some(("DPoP", self.proof("POST", &url, None, self.token_nonce.clone())?))
+            } else {
+                None
+            };
             let mut form = vec![
                 ("grant_type", "client_credentials"),
                 ("client_assertion_type", JWT_BEARER),
