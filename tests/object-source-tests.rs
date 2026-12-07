@@ -32,6 +32,8 @@ struct Calls {
     deletes_failing: usize,
     /// How many deletes were asked for.
     deletes: usize,
+    /// Messages whose every delete fails.
+    never_deleted: Vec<String>,
     /// Each message recorded; while `keeps` is set, none is left to delete, as under a listing's `keep`.
     recorded: Vec<String>,
     keeps: bool,
@@ -85,8 +87,10 @@ impl Queue for FakeQueue {
             calls.deletes_failing -= 1;
             return handles.iter().map(|h| (h.clone(), "refused".to_string())).collect();
         }
-        calls.deleted.extend_from_slice(handles);
-        Vec::new()
+        let (failed, deleted): (Vec<String>, Vec<String>) =
+            handles.iter().cloned().partition(|h| calls.never_deleted.contains(h));
+        calls.deleted.extend(deleted);
+        failed.into_iter().map(|h| (h, "refused".to_string())).collect()
     }
 
     fn depth(&self) -> Option<Result<PartitionLag, Unread>> {
@@ -787,6 +791,31 @@ fn a_failing_delete_waits_its_backoff_before_it_is_tried_again() {
     assert_eq!(s.queue.0.lock().deletes, 1, "not tried again within its backoff");
     s.queue.0.lock().deletes_failing = 0;
     assert_eq!(s.deleted_once(&mut source, 1), ["m"], "tried again once it passed");
+}
+
+/// A message whose delete keeps failing waits its own backoff, and a message finished later is deleted at once.
+#[test]
+fn a_message_whose_delete_keeps_failing_holds_back_no_other() {
+    let s = Setup::new();
+    s.put("a", b"1\n");
+    s.put("b", b"2\n");
+    s.announce("bad", &["a"]);
+    s.announce("m", &["b"]);
+    let mut source = s.source(Framing::Lines, HOUR);
+    s.queue.0.lock().never_deleted.push("bad".to_string());
+    let records = poll(&mut source);
+    commit(&mut source, &records);
+    assert_eq!(s.deleted_once(&mut source, 1), ["m"]);
+    s.put("c", b"3\n");
+    s.announce("n", &["c"]);
+    let records = poll(&mut source);
+    commit(&mut source, &records);
+    let started = Instant::now();
+    assert_eq!(s.deleted_once(&mut source, 2), ["m", "n"]);
+    assert!(
+        started.elapsed() < WITHIN_BACKOFF,
+        "deleted without waiting out the failing one's backoff"
+    );
 }
 
 /// A bucket's listing as the queue: each object is read once, and once committed is in the progress a later holder
