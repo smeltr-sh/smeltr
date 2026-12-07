@@ -480,10 +480,13 @@ impl LoadedSystem {
                     Ok(_) => return None,
                     Err(why) => why,
                 };
-                Some(CompileError::new(
-                    None,
-                    format!("destination `{}` cannot write its rows as {format}: {why}", d.name),
-                ))
+                Some(
+                    CompileError::new(
+                        None,
+                        format!("destination `{}` cannot write its rows as {format}: {why}", d.name),
+                    )
+                    .on_destination(d.id, None),
+                )
             })
             .collect::<Vec<_>>();
         for d in &parquet {
