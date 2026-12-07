@@ -129,6 +129,10 @@
           {
             "text": "Lookup steps: a step saved before this release becomes a Code step that does what it did. Its outputs are text unless it gave them a type. In a Code step, a `lookup` output whose column the table gives no type is now a `variant`. Before, it was text. Convert it where your code needs text.",
             "prs": [1333]
+          },
+          {
+            "text": "Code steps with a `switch` case whose statements run on into the next case: 1.4.0 refuses the step. After the upgrade the leader starts, but the configuration raises the \"Deployed config does not load\" warning and the pipeline editor marks the step. Running workers keep what they run, and a restarted worker stops processing. End each case with `break`. Where a case relied on running on, copy the next case's statements into it.",
+            "prs": [1369]
           }
         ]
       },
@@ -378,7 +382,7 @@
             "prs": [1109]
           },
           {
-            "text": "In Admin › System › Leader certificate, Cut over now, Abandon rotation, Abandon switch and a new Cut over by time act only on the rotation the page shows. Before, they acted on whichever rotation was open. Pressing Cut over now on a page that still showed a replaced rotation could put in force an authority no worker held yet. Every worker then had to be enrolled again.",
+            "text": "In Admin → System → Leader certificate, Cut over now, Abandon rotation, Abandon switch and a new Cut over by time act only on the rotation the page shows. Before, they acted on whichever rotation was open. Pressing Cut over now on a page that still showed a replaced rotation could put in force an authority no worker held yet. Every worker then had to be enrolled again.",
             "prs": [1216]
           },
           {
@@ -395,7 +399,7 @@
         "title": "Sources and destinations",
         "items": [
           {
-            "text": "A Kafka source or object source reading Avro holds each decimal field to its schema's [precision](https://avro.apache.org/docs/1.12.0/specification/#decimal). A decimal with more digits gets an `UnparsableField` exception, and Routes → Exceptions → `UnparsableField` decides what happens to it. Before, it was read, and a decimal of 100 KB took 80 s.",
+            "text": "A Kafka source or object source reading Avro holds each decimal field to its schema's precision. A decimal with more digits gets an `UnparsableField` exception, and Routes → Exceptions → `UnparsableField` decides what happens to it. Before, it was read, and a decimal of 100 KB took 80 s.",
             "prs": [1278]
           },
           {
@@ -656,7 +660,7 @@
             "text": "Choosing a source's warning preset, or marking a span Normal or Outage, asks first and says what changes."
           },
           {
-            "text": "Admin › System › General has Check now, which looks for a newer release at once."
+            "text": "Admin → System → General has Check now, which looks for a newer release at once."
           }
         ]
       },
@@ -723,7 +727,7 @@
       },
       {
         "title": "Every test on one tab",
-        "text": "Build › Resources › Tests lists every test in the area, failing first, each failing one with why. Open shows a test where it is locked, with the fields and rows it checks.",
+        "text": "Build → Resources → Tests lists every test in the area, failing first, each failing one with why. Open shows a test where it is locked, with the fields and rows it checks.",
         "href": "/docs/steps#verify"
       },
       {
@@ -948,7 +952,7 @@
       },
       {
         "title": "Chart any metric",
-        "text": "Status › Metrics charts any stored metric, narrowed by its labels and split by one of them, over any span. The agent can draw the same charts in its answers.",
+        "text": "Status → Metrics charts any stored metric, narrowed by its labels and split by one of them, over any span. The agent can draw the same charts in its answers.",
         "href": "/docs/logs-metrics#metrics"
       },
       {
@@ -1189,7 +1193,7 @@
             "text": "A deployment that stops or is replaced first delivers what it holds, waiting up to 30 seconds. Each destination writes its open files at once instead of at its interval. Each receiver stops taking new data and passes on the records it already took. The receivers that take requests (HTTP, HEC, OTLP, Prometheus, Elasticsearch) answer 503, so their senders try again; S2S and Syslog over TCP stop reading; Syslog over UDP drops what arrives and counts it."
           },
           {
-            "text": "Set log levels for the whole fleet in Admin › System › Logging: a default level, and overrides for a class, a class and one type, or a service. Each worker takes a change at its next heartbeat, with no restart. `SMELTR_LOG_LEVEL` is now the level a process starts at, until the leader's levels reach it."
+            "text": "Set log levels for the whole fleet in Admin → System → Logging: a default level, and overrides for a class, a class and one type, or a service. Each worker takes a change at its next heartbeat, with no restart. `SMELTR_LOG_LEVEL` is now the level a process starts at, until the leader's levels reach it."
           },
           {
             "text": "Each log line has a class, a type and a service, and Status → Logs filters by each."
