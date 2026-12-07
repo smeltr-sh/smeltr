@@ -163,6 +163,11 @@ impl Searched {
         held > self.0 && (held - self.0) * SEARCH_GROWTH >= held
     }
 
+    /// How many of the held bytes were searched without finding the break.
+    pub(crate) fn done(self) -> usize {
+        self.0
+    }
+
     /// The `held` bytes were searched, and no break found in them.
     pub(crate) fn missed(&mut self, held: usize) {
         self.0 = held;

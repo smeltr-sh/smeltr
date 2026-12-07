@@ -737,12 +737,15 @@ impl Framer {
         }
     }
 
-    /// `MSG LF`, starting at `start`. The frame drops the CR a sender may put before the LF.
-    fn line(&self, start: usize) -> Frame {
-        let Some(lf) = self.held[start..].iter().position(|&b| b == b'\n') else {
+    /// `MSG LF`, starting at `start`. The frame drops the CR a sender may put before the LF. The search resumes where
+    /// the last one for this line stopped, so a long line sent in pieces is searched once.
+    fn line(&mut self, start: usize) -> Frame {
+        let from = start + self.searched.done();
+        let Some(lf) = memchr::memchr(b'\n', &self.held[from..]) else {
+            self.searched.missed(self.held.len() - start);
             return Frame::Partial;
         };
-        self.line_ending(start, start + lf, start + lf + 1)
+        self.line_ending(start, from + lf, from + lf + 1)
     }
 
     /// The line `start..end`, the next starting at `next`, a `\r` that ends it dropped.
@@ -840,6 +843,25 @@ mod tests {
             framer.push(&[b'x'; 100]);
         }
         assert_eq!(framer.capacity(), 1000, "doubling would have held 1600");
+    }
+
+    /// A line sent in pieces is searched where the last search stopped, so each byte is searched once, and it is
+    /// framed whole once its newline arrives.
+    #[test]
+    fn a_line_sent_in_pieces_is_searched_once() {
+        let mut framer = Framer::refusing(Framing::Lines, 1000);
+        for held in (10..=500).step_by(10) {
+            framer.push(&[b'x'; 10]);
+            let mut framed = Framed::default();
+            framer.cut(&mut framed).unwrap();
+            assert!(framed.is_empty());
+            assert_eq!(framer.searched.done(), held, "searched up to what it holds");
+        }
+        framer.push(b"y\nz");
+        let mut framed = Framed::default();
+        framer.cut(&mut framed).unwrap();
+        assert_eq!(framed.strings(), [format!("{}y", "x".repeat(500))]);
+        assert_eq!(framer.searched.done(), 1, "the next line is searched from its start");
     }
 
     /// What the framer cuts after each of `pushes`, as strings, and the first refusal.
