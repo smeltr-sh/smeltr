@@ -206,6 +206,7 @@ const COVERED: &[&str] = &[
     "commit conflict",
     "commit unknown",
     "commit unfit",
+    "table read again",
     "footer",
     "other add",
     "other remove",
@@ -1544,7 +1545,7 @@ fn run(seed: u64) -> Result<(), String> {
     };
     let must_refuse = run.existing()?;
     run.harvest()?;
-    let opened = run.open()?;
+    let opened = run.open(None)?;
     if !opened {
         return run.finish();
     }
@@ -1559,7 +1560,7 @@ fn run(seed: u64) -> Result<(), String> {
             16 => run.other_checkpoint()?,
             _ => {
                 reach("restart");
-                run.open()?;
+                run.open(None)?;
             }
         }
         run.harvest()?;
@@ -1755,9 +1756,10 @@ impl Run {
         self.history.keys().next_back().copied().unwrap_or(-1)
     }
 
-    /// Opens the writer, as a destination start does, a fault armed now and then. Gives whether it opened; a refusal
-    /// must leave the log as it was.
-    fn open(&mut self) -> Result<bool, String> {
+    /// Opens the writer, as a destination start does, or reads the table again for `from`, as the file writer does
+    /// after a commit is refused as unfit; a fault armed now and then. Gives whether it opened; a refusal must leave
+    /// the log as it was.
+    fn open(&mut self, from: Option<DeltaCommitter>) -> Result<bool, String> {
         if self.rng.chance(3) {
             self.arm();
         }
@@ -1769,7 +1771,10 @@ impl Run {
                 && s.metadata.property("delta.columnMapping.maxColumnId").is_none()
         });
         let by: Vec<&str> = self.partition_by.iter().map(String::as_str).collect();
-        let opened = self.table.open_with(&self.record, &by, &self.other_keys);
+        let opened = match from {
+            Some(mut committer) => committer.reopen(&self.partition_by).map(|()| committer),
+            None => self.table.open_with(&self.record, &by, &self.other_keys),
+        };
         self.harvest()?;
         match opened {
             Ok(_) if no_max && self.latest() != before => {
@@ -1866,9 +1871,13 @@ impl Run {
                     self.acked.insert(key(file));
                 }
             }
-            // As the file writer does: the files are deleted, and the destination opens the table again.
+            // As the file writer does: the files are dropped, the table is read again, and the batches are written
+            // again.
             Err(CommitError::Unfit(_)) => {
-                self.open()?;
+                let committer = self.committer.take();
+                if self.open(committer)? {
+                    reach("table read again");
+                }
             }
             Err(_) => self.pending = Some(files),
         }
