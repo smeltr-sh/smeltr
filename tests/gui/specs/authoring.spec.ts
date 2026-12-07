@@ -2939,6 +2939,58 @@ async function openLookupStep(page: Page) {
   await card.locator(':scope > .card-head > .expander').click({ position: { x: 8, y: 8 } });
 }
 
+// A9, reference data. A long column name and a long destination each shrink, so neither covers the other and the
+// destination stays inside the list.
+test('A9: a lookup output with a long name and destination keeps both on its row', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  const long = 'a_column_name_long_enough_to_run_past_the_edge_of_the_step_card_on_its_own';
+  await api.put(`/api/areas/shared/lookups${ON}`, [
+    { id: 'users', type: 'inline', headers: ['user', long], rows: [['alice', 'x']] },
+  ]);
+  await api.put(`/api/areas/shared/pipelines/owners${ON}`, {
+    id: 'owners',
+    name: 'owners',
+    steps: [
+      {
+        type: 'parser',
+        id: 'body',
+        input: '_raw',
+        kind: { type: 'json' },
+        declared: [{ name: 'user', type: 'str' }],
+      },
+      {
+        type: 'lookup',
+        id: 'owner',
+        input: 'user',
+        table: 'users',
+        matchKind: 'exact',
+        multiplicity: 'best',
+        keyColumn: 'user',
+        into: 'enrichment.from_the_user_directory.owner_details',
+        outputs: [long],
+      },
+    ],
+  });
+  await goto(admin, leader, '#/build/pipelines/owners');
+  await openLookupStep(admin);
+  const name = (await admin
+    .getByRole('checkbox', { name: long, exact: true })
+    .locator('..')
+    .boundingBox())!;
+  const to = (await admin.getByText(/^→ enrichment\./).boundingBox())!;
+  const list = (await admin.getByRole('group', { name: 'Fields' }).boundingBox())!;
+  expect(name.x + name.width).toBeLessThanOrEqual(to.x);
+  expect(to.x + to.width).toBeLessThanOrEqual(list.x + list.width);
+  // Each carries its full text as a title, so hovering shows it whole.
+  await expect(admin.getByTitle(long, { exact: true })).toBeVisible();
+  await expect(
+    admin.getByTitle(`enrichment.from_the_user_directory.owner_details.${long}`, { exact: true }),
+  ).toBeVisible();
+});
+
 // A9, reference data. An MMDB lookup's outputs are ticked in a tree of the paths the file's records hold, and one
 // the file does not hold says so.
 test('A9: an MMDB lookup ticks its outputs in the paths the file holds', async ({
@@ -3004,6 +3056,13 @@ test('A9: an MMDB lookup ticks its outputs in the paths the file holds', async (
   await expect(admin.getByRole('checkbox', { name: 'country', exact: true })).not.toBeChecked();
   await expect(admin.getByText('(not in this table)')).toBeVisible();
   await expect(admin.getByText('→ geo.country.iso_code', { exact: true })).toBeVisible();
+  // Each destination starts where the others do, whatever its length.
+  const left = async (text: string) =>
+    (await admin.getByText(text, { exact: true }).boundingBox())?.x;
+  expect(await left('→ geo.country.nosuch')).toBeCloseTo(
+    (await left('→ geo.country.iso_code'))!,
+    0,
+  );
 
   const row = admin
     .getByRole('table')
