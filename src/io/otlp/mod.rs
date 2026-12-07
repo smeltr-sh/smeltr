@@ -531,7 +531,7 @@ struct KeyValue {
 
 /// The messages `walk` reads, by what each field holds: those every signal shares, and its own.
 #[derive(Clone, Copy)]
-enum Kind<S> {
+pub(crate) enum Kind<S> {
     Signal(S),
     Resource,
     Scope,
@@ -542,7 +542,7 @@ enum Kind<S> {
 }
 
 /// A signal's own messages, as `walk` reads them.
-trait Shape: Copy + Sized + 'static {
+pub(crate) trait Shape: Copy + Sized + 'static {
     /// Every message of the signal.
     const ALL: &'static [Self];
     fn size(self) -> usize;
@@ -558,7 +558,7 @@ trait Shape: Copy + Sized + 'static {
 
 /// How a repeated number is written on the wire.
 #[derive(Clone, Copy)]
-enum Number {
+pub(crate) enum Number {
     Varint,
     Fixed64,
 }
@@ -587,6 +587,14 @@ impl<S: Shape> Kind<S> {
             _ => return None,
         })
     }
+}
+
+/// The bytes `message`, of shape `shape`, holds once decoded, besides its own struct, counted from its wire form
+/// without decoding it.
+pub(crate) fn held<S: Shape>(message: &[u8], shape: S) -> Result<usize, String> {
+    let mut size = 0;
+    walk(message, Kind::Signal(shape), 0, &mut size)?;
+    Ok(size)
 }
 
 /// Prost's own limit, past which it refuses a body.
