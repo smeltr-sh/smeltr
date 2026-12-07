@@ -265,7 +265,7 @@ fn capitalized(word: &str) -> String {
         .unwrap_or_default()
 }
 
-/// What `map` links `id` to.
+/// Returns the ids `map` links `id` to.
 fn linked<'m>(map: &'m BTreeMap<String, BTreeSet<String>>, id: &str) -> impl Iterator<Item = &'m String> {
     map.get(id).into_iter().flatten()
 }
@@ -450,8 +450,8 @@ mod tests {
         assert!(broken.is_empty(), "{broken:?}");
     }
 
-    /// A grok pattern another names cannot leave without it: `FW_LINE` names `FW_IP`. `WORD`, which nothing declares,
-    /// asks for nothing.
+    /// Moving a grok pattern alone breaks a pattern that names it: `FW_LINE` names `FW_IP`. `WORD`, which nothing
+    /// declares, is no object, so naming it breaks nothing.
     #[test]
     fn a_grok_pattern_another_names_is_needed_by_it() {
         let (here, there) = (objects(), empty());
