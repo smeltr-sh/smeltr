@@ -852,7 +852,11 @@ fn rows_admitted_before_the_table_is_reopened_are_not_written_in_its_new_layout(
     })
     .unwrap();
     assert!(error.message.contains("read again"), "{}", error.message);
-    assert!(t.d.send(3, &partitioned_rows(&schema, &["avocado"])).unwrap().is_empty());
+    assert!(
+        t.d.send(3, &partitioned_rows(&schema, &["avocado"]))
+            .unwrap()
+            .is_empty()
+    );
     crate::harness::wait_for("the batch sent again to commit", DEADLINE, || {
         (t.commits().len() == 2).then_some(())
     })
