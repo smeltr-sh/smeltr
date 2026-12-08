@@ -1298,8 +1298,10 @@ impl AssumeRole {
             Grant::RolesAnywhere { .. } => "Roles Anywhere",
         };
         if !status.is_success() {
-            let start: String = body.chars().take(400).collect();
-            return Err(format!("{service} answered {status}: {start}"));
+            return Err(format!(
+                "{service} answered {status}: {}",
+                crate::io::http::said(body.as_bytes())
+            ));
         }
         match self.grant {
             Grant::Sts { .. } => read_assumed(&body),

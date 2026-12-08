@@ -293,7 +293,7 @@
         : 'Nothing has been delivered yet. A worker sends what it has said on its next heartbeat.'}
     </p>
   {:else}
-    <table>
+    <table class="readings">
       <thead>
         <tr>
           <th>when</th>
@@ -466,20 +466,9 @@
     color: var(--ink);
     font-weight: 600;
   }
-  table {
-    width: 100%;
-    border-collapse: collapse;
-  }
   th,
   td {
-    text-align: left;
-    padding: 0.35rem 0.5rem;
-    border-bottom: 1px solid var(--border);
     vertical-align: top;
-  }
-  th {
-    font-weight: 600;
-    font-size: 0.85em;
   }
   .when,
   .who {
