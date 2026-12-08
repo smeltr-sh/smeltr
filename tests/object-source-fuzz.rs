@@ -17,7 +17,7 @@ use smeltr::sync::Mutex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use object_store::memory::InMemory;
 use object_store::path::Path;
@@ -1704,6 +1704,13 @@ impl Backend<'_> {
         put(self.stores[bucket].as_ref(), self.runtime, key, bytes)
     }
 
+    /// When the store says `key` was last written.
+    fn modified(&self, bucket: &str, key: &str) -> Result<SystemTime, String> {
+        let path = Path::parse(key).map_err(|e| format!("{key:?} is no path: {e}"))?;
+        let head = self.runtime.block_on(self.stores[bucket].head(&path));
+        Ok(head.map_err(|e| format!("head {key:?}: {e}"))?.last_modified.into())
+    }
+
     /// Every key in `bucket`, with its bytes.
     fn all(&self, bucket: &str) -> BTreeMap<String, Vec<u8>> {
         let store = &self.stores[bucket];
@@ -1855,6 +1862,16 @@ fn read_listing(
             o.key = format!("{prefix}old-{}", &o.key[prefix.len()..]);
             backend.put(&bucket, &o.key, &o.body)?;
         }
+        // A store that keeps only the second an object was written in may have written it anywhere in that second, so
+        // a source that starts within it reads the object. The source starts once each such second is past.
+        let mut past = SystemTime::now();
+        for o in &old {
+            let at = backend.modified(&bucket, &o.key)?;
+            if at.duration_since(UNIX_EPOCH).is_ok_and(|d| d.subsec_nanos() == 0) {
+                past = past.max(at + Duration::from_secs(1));
+            }
+        }
+        std::thread::sleep(past.duration_since(SystemTime::now()).unwrap_or_default());
     }
     let mut source = open()?;
     source
