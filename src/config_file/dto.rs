@@ -1659,7 +1659,8 @@ pub(crate) enum OtherKeysDto {
 }
 
 /// What a table destination may change of its table: `autoCreate`, create it when missing, and `evolveSchema`, add a
-/// column for each field of the record it lacks. Each is on unless the config turns it off, and named only then.
+/// column for each field of the record that the table lacks. Each is on unless the config sets it to `false`, and the
+/// config names it only then.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TableChangesDto {

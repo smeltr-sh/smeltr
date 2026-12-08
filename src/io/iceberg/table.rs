@@ -1681,7 +1681,7 @@ mod tests {
         let Err(e) = open(&mut client(&url), "d", &fixed(false, true), &record) else {
             panic!("a missing table must be refused with auto-create off");
         };
-        assert!(e.message.contains("auto-create is off"), "{e}");
+        assert!(e.message.contains("`auto-create` is off"), "{e}");
         assert!(fake.lock().table.is_none(), "no table is created");
 
         committer(&url, &config, &record, &store);
@@ -1689,7 +1689,7 @@ mod tests {
         let Err(e) = open(&mut client(&url), "d", &fixed(true, false), &wider) else {
             panic!("a record the table lacks columns of must be refused with evolve schema off");
         };
-        assert!(e.message.contains("lacks the record's columns b, c"), "{e}");
+        assert!(e.message.contains("has no columns for: b, c."), "{e}");
         assert_eq!(
             fake.lock().table.as_ref().unwrap().schemas.len(),
             1,
@@ -1716,7 +1716,7 @@ mod tests {
 
         let widened = DataType::Struct(vec![("a".into(), DataType::Str), ("k".into(), DataType::Variant)], true);
         let why = committer.widen(&config, &route, &widened).unwrap_err();
-        assert!(why.contains("lacks the record's columns k"), "{why}");
+        assert!(why.contains("has no columns for: k."), "{why}");
         assert_eq!(fake.lock().table.as_ref().unwrap().schemas.len(), 1);
     }
 

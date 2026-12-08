@@ -300,12 +300,12 @@
       Two routes feeding the destination write records of different types. Make them write the same
       record, or give each table a destination of its own.
     </dd>
-    <dt><strong>the table does not exist, and auto-create is off …</strong></dt>
-    <dd>Create the table, or turn on <code>autoCreate</code>.</dd>
-    <dt><strong>the table lacks the record's columns …, and evolve schema is off …</strong></dt>
+    <dt><strong>the table does not exist, and <code>auto-create</code> is off …</strong></dt>
+    <dd>Create the table, or turn on <code>auto-create</code>.</dd>
+    <dt><strong>the record has fields the table has no columns for: …</strong></dt>
     <dd>
       Remove those fields from the pipeline, add the columns to the table, or turn on
-      <code>evolveSchema</code>.
+      <code>evolve schema</code>.
     </dd>
     <dt><strong>… is … in the table, and the record writes … there as …</strong></dt>
     <dd>

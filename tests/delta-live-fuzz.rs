@@ -661,7 +661,7 @@ fn run(s3: &str, seed: u64, case: &Case) -> Seen {
     )
     .err()
     .expect("a missing table is refused with auto-create off");
-    assert!(refused.to_string().contains("auto-create is off"), "{refused}");
+    assert!(refused.to_string().contains("`auto-create` is off"), "{refused}");
     let config = DeltaDestinationConfig {
         changes: TableChanges {
             auto_create: true,

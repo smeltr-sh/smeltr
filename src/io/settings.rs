@@ -671,13 +671,13 @@ pub struct IcebergDestinationConfig {
     pub changes: TableChanges,
 }
 
-/// What a table destination may change of its table. Where one it may not make is needed, the destination refuses to
-/// start and says what the table lacks.
+/// What a table destination may change of its table. When the table needs a change the destination may not make, the
+/// destination refuses to start and says what the table lacks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TableChanges {
-    /// Create the table from the route's record when it is missing.
+    /// Whether the destination creates the table from the route's record when the table is missing.
     pub auto_create: bool,
-    /// Add a column for each field of the record the table lacks.
+    /// Whether the destination adds a column for each field of the record that the table lacks.
     pub evolve_schema: bool,
 }
 

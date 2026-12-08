@@ -7109,14 +7109,14 @@
             "type": "bool",
             "default": true,
             "examples": [false],
-            "what": "Whether a missing table is created from the route's record. `false` refuses to start until the table exists."
+            "what": "Whether a missing table is created from the route's record. With `false`, the destination refuses to start until the table exists."
           },
           {
             "name": "evolveSchema",
             "type": "bool",
             "default": true,
             "examples": [false],
-            "what": "Whether a column is added to the table for each field of the record that the table lacks. `false` never changes the table's columns: the destination refuses to start while the record has a field the table lacks, and under `otherKeys` `each` refuses a row whose key the table has no column for."
+            "what": "Whether a column is added to the table for each field of the record that the table lacks. With `false`, the destination never changes the table's columns: it refuses to start while the record has a field the table lacks, and under `otherKeys` `each` refuses a row whose key the table has no column for."
           },
           {
             "name": "token",
@@ -7487,14 +7487,14 @@
             "type": "bool",
             "default": true,
             "examples": [false],
-            "what": "Whether a missing table is created from the route's record. `false` refuses to start until the table exists."
+            "what": "Whether a missing table is created from the route's record. With `false`, the destination refuses to start until the table exists."
           },
           {
             "name": "evolveSchema",
             "type": "bool",
             "default": true,
             "examples": [false],
-            "what": "Whether a column is added to the table for each field of the record that the table lacks. `false` never changes the table's columns: the destination refuses to start while the record has a field the table lacks, and under `otherKeys` `each` refuses a row whose key the table has no column for."
+            "what": "Whether a column is added to the table for each field of the record that the table lacks. With `false`, the destination never changes the table's columns: it refuses to start while the record has a field the table lacks, and under `otherKeys` `each` refuses a row whose key the table has no column for."
           },
           {
             "name": "accessKeyId",

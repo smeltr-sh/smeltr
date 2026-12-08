@@ -4129,6 +4129,9 @@ test('A10: a Unity Catalog Delta destination is added from its form and saved as
   await expect(dialog.getByText('as catalog.schema.table')).toBeHidden();
   await dialog.getByRole('textbox', { name: /^region/ }).fill('us-west-2');
   await expect(dialog.getByText("Name the bucket's region")).toBeHidden();
+  // A Unity Catalog table's log at its location may be missing, which auto-create makes.
+  await dialog.getByRole('button', { name: /^Table\b/ }).click();
+  await expect(dialog.getByRole('switch', { name: 'auto-create' })).toBeChecked();
   await dialog.getByRole('textbox', { name: /^client id/ }).fill('smeltr-writer');
   await dialog
     .getByRole('combobox', { name: 'client secret source' })

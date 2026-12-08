@@ -277,7 +277,7 @@ struct DeltaCommitter {
     widened: DataType,
     other_keys: OtherKeys,
     arrow: Arc<ArrowSchema>,
-    /// What it may change of the table.
+    /// What the committer may change of the table.
     changes: TableChanges,
     /// `arrow` as the data files carry it, under the table's physical names, then `defaulted`.
     written: Arc<ArrowSchema>,
@@ -466,9 +466,9 @@ impl DeltaCommitter {
             .collect()
     }
 
-    /// The committer of the table whose log is `log`, created from `record` and partitioned by `partition_by` when
-    /// missing, the record's new columns added, its other keys as `other_keys` says, as far as `changes` lets it.
-    /// Err when the table cannot be written.
+    /// Opens the committer of the table whose log is `log`. A missing table is created from `record` and partitioned by
+    /// `partition_by`, the record's new columns are added, and the record's other keys are handled as `other_keys`
+    /// says, each as far as `changes` allows. Err when the table cannot be written.
     fn open(
         log: Log,
         root: Root,
@@ -697,7 +697,8 @@ fn evolved(
             other_keys,
             Some(&current),
             mapping,
-            widens(snapshot),
+            // A column the table may not widen is written as the table holds it, as in a table that widens none.
+            widens(snapshot).filter(|_| changes.evolve_schema),
             variants(snapshot),
         )?;
         if evolution.mapping != mapping && snapshot.metadata.property("delta.columnMapping.maxColumnId").is_none() {
@@ -1703,7 +1704,7 @@ mod tests {
         let Err(why) = table.open_changing(&record, &[], &OtherKeys::default(), fixed(false, true)) else {
             panic!("a missing table must be refused with auto-create off");
         };
-        assert!(why.contains("auto-create is off"), "{why}");
+        assert!(why.contains("`auto-create` is off"), "{why}");
         assert!(table.commit(0).is_none(), "no table is created");
 
         table.open(&record, &[]).unwrap();
@@ -1711,7 +1712,7 @@ mod tests {
         let Err(why) = table.open_changing(&wider, &[], &OtherKeys::default(), fixed(true, false)) else {
             panic!("a record the table lacks columns of must be refused with evolve schema off");
         };
-        assert!(why.contains("lacks the record's columns b, c"), "{why}");
+        assert!(why.contains("has no columns for: b, c."), "{why}");
         assert!(table.commit(1).is_none(), "no column is added");
         // A record the table holds every column of is written as before.
         table
@@ -1731,7 +1732,7 @@ mod tests {
 
         let widened = DataType::Struct(vec![("a".into(), DataType::Str), ("k".into(), DataType::Variant)], true);
         let why = committer.widen(&widened).unwrap_err();
-        assert!(why.contains("lacks the record's columns k"), "{why}");
+        assert!(why.contains("has no columns for: k."), "{why}");
         assert!(table.commit(1).is_none());
     }
 

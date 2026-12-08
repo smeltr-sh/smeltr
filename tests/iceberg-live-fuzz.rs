@@ -585,7 +585,7 @@ fn run(catalog: &str, s3: &str, seed: u64, case: &Case) -> Seen {
         )
         .err()
         .expect("a missing table is refused with auto-create off");
-        assert!(refused.to_string().contains("auto-create is off"), "{refused}");
+        assert!(refused.to_string().contains("`auto-create` is off"), "{refused}");
     }
     if let Some((columns, batch)) = &case.earlier {
         let unpartitioned = IcebergDestinationConfig {

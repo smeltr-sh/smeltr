@@ -1288,7 +1288,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         max_object_bytes,
         file_interval,
         // By the seed, not a draw, so the seeds' other draws stay as they were. Under `each` a row's new key adds a
-        // column, which a table that may not change refuses row by row
+        // column, so a destination that may not change its table refuses such a row
         // (`a_new_key_is_refused_where_the_schema_may_not_change`).
         changes: TableChanges {
             auto_create: seed % 7 != 3,
@@ -1562,9 +1562,9 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     // Whether the table may not take what the record needs: created, or its columns added. A column of another type
     // is refused first.
     let refused_change = match () {
-        _ if !existing && !config.changes.auto_create => Some(("auto-create refused", "auto-create is off")),
+        _ if !existing && !config.changes.auto_create => Some(("auto-create refused", "`auto-create` is off")),
         _ if existing && evolve_needed && evolution_refused.is_none() && !config.changes.evolve_schema => {
-            Some(("evolve schema refused", "evolve schema is off"))
+            Some(("evolve schema refused", "`evolve schema` is off"))
         }
         _ => None,
     };

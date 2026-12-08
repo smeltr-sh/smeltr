@@ -1525,8 +1525,8 @@ fn run(seed: u64) -> Result<(), String> {
     let other_keys = other_keys(&mut Rng::seeded(!seed));
     let record = record(&mut rng, &other_keys);
     let partition_by = partition_by(&mut rng, &record, &other_keys);
-    // Drawn apart too. Under `each` a row's new key adds a column, which a table that may not change refuses row by
-    // row (`a_new_key_is_refused_where_the_schema_may_not_change`).
+    // Drawn apart too. Under `each` a row's new key adds a column, so a destination that may not change its table
+    // refuses such a row (`a_new_key_is_refused_where_the_schema_may_not_change`).
     let mut apart = Rng::seeded(seed.rotate_left(17));
     let changes = TableChanges {
         auto_create: !apart.chance(5),
@@ -1802,7 +1802,7 @@ impl Run {
                     return Err(format!("refusing a missing table ({why}) appended commits"));
                 }
                 // A record Parquet cannot hold is refused first.
-                if why.contains("auto-create is off") {
+                if why.contains("`auto-create` is off") {
                     reach("auto-create refused");
                 }
                 self.committer = None;
@@ -1811,7 +1811,7 @@ impl Run {
             Ok(_) if !missing && !self.changes.evolve_schema && self.latest() != before => {
                 Err("the writer changed the table's schema with evolve schema off".into())
             }
-            Err(why) if why.contains("evolve schema is off") => {
+            Err(why) if why.contains("`evolve schema` is off") => {
                 if self.changes.evolve_schema {
                     return Err(format!("refused for evolve schema, which is on: {why}"));
                 }

@@ -136,11 +136,7 @@
 {#if naming === 'location'}
   <ConnectorAccess store="s3" value={d} show="credential" {secrets} />
 {/if}
-<TableSettings
-  value={d}
-  creates={!d.unityCatalog}
-  partitionError={partitionRefusal(d.partitionBy ?? []) !== undefined}
->
+<TableSettings value={d} partitionError={partitionRefusal(d.partitionBy ?? []) !== undefined}>
   {#snippet partition()}
     <Field
       optional
