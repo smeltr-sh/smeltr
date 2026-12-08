@@ -84,11 +84,15 @@ pub(crate) const SOCKETS_ENV: &str = "SMELTR_RECEIVER_SOCKETS";
 /// protocol decodes it, or for a receiver that streams, what framing one request holds and the room a connection takes
 /// before it reads on; and the inflater's state, which a gzip request holds while it is read.
 pub(crate) fn reserve(config: &ReceiverConfig) -> usize {
-    let acks = match &config.receiver {
+    holds(config, config.max_request_bytes.min(INBOX_BYTES)) + acks_held(config)
+}
+
+/// Returns the bytes a receiver started from `config` keeps for its `ackId`s: none unless it acknowledges with them.
+fn acks_held(config: &ReceiverConfig) -> usize {
+    match &config.receiver {
         Receiver::Hec(hec) if !hec.acknowledging.is_empty() => hec::ACKS_HELD,
         _ => 0,
-    };
-    holds(config, config.max_request_bytes.min(INBOX_BYTES)) + acks
+    }
 }
 
 /// What one request of `request` bytes holds in a receiver started from `config`.
@@ -142,7 +146,7 @@ pub(crate) fn open(
             }
         })
         .collect::<Result<Vec<_>, IoError>>()?;
-    let shared = Arc::new(Shared::new(bank.open(reserve(config))));
+    let shared = Shared::opened(config, bank);
     let server = |speaks, tokens| {
         Arc::new(Server {
             shared: shared.clone(),
@@ -916,6 +920,8 @@ struct Shared {
     refused: Mutex<Refused>,
     /// Where what arrives is copied before it is framed, once the deployment reading this receiver has attached it.
     raw: OnceLock<Arc<dyn RawTap>>,
+    /// The room the receiver's `ackId`s take, held for the receiver's life so that no request takes it.
+    acks: MemoryGrant,
 }
 
 impl Default for Shared {
@@ -1380,9 +1386,20 @@ impl Shared {
         inbox.open() && (inbox.queued.is_empty() || self.account.held() < self.account.most())
     }
 
+    /// What a receiver started from `config` shares, with the room its `ackId`s take already held.
+    fn opened(config: &ReceiverConfig, bank: &Arc<MemoryBank>) -> Arc<Shared> {
+        let acks = acks_held(config);
+        let mut shared = Shared::new(bank.open(reserve(config) - acks));
+        // An account of its own, so requests are still measured against the reserve they had.
+        let taken = bank.open(acks).try_take(acks).ok().flatten();
+        shared.acks = taken.expect("the account's own reserve holds the room");
+        Arc::new(shared)
+    }
+
     fn new(account: Arc<MemoryAccount>) -> Shared {
         Shared {
             state: Mutex::default(),
+            acks: account.grant(),
             account,
             full: std::sync::atomic::AtomicU64::default(),
             arrived: Condvar::default(),
@@ -4430,5 +4447,18 @@ mod tests {
             ..http_config(1 << 20)
         };
         assert_eq!(reserve(&hec(&["acks"])), reserve(&hec(&[])) + hec::ACKS_HELD);
+        let opened = |config: &ReceiverConfig| Shared::opened(config, &MemoryBank::new(reserve(config)));
+        let acks = opened(&hec(&["acks"]));
+        assert_eq!(
+            acks.acks.bytes(),
+            hec::ACKS_HELD,
+            "the receiver does not hold its ackIds' room from the start"
+        );
+        assert_eq!(
+            acks.account.most(),
+            reserve(&hec(&[])),
+            "requests do not keep the reserve they had"
+        );
+        assert_eq!(opened(&hec(&[])).acks.bytes(), 0);
     }
 }
