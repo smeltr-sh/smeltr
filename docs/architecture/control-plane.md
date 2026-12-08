@@ -611,8 +611,8 @@ A worker removes a damaged clone or lookup file and fetches it again.
 - **`ledgers.db` is set aside, not rebuilt.** A source whose ledger the file
   held reads again what the source had read: duplicates, never lost records. The damaged file
   stays beside it, named with the time it was set aside. The first `ledgers.db`
-  takes the ledgers `leader.db` kept before it existed, and `leader.db` keeps
-  none after.
+  takes the ledgers `leader.db` kept before `ledgers.db` existed, and
+  `leader.db` keeps none after the copy.
 - **`registry.db` is set aside, not rebuilt.** The next heartbeats fill the
   empty one with what workers report now. These are not sent again, so they
   start over: the leader's own log lines, the security events among them; the

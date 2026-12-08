@@ -486,7 +486,7 @@ fn conversation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConversationRec
     })
 }
 
-/// A damaged file [`open_or_set_aside`] set aside.
+/// A damaged file that [`open_or_set_aside`] set aside.
 pub(super) struct SetAside {
     /// Where the damaged file is kept.
     pub(super) kept: PathBuf,
@@ -679,8 +679,8 @@ impl Store {
                 );
             }
         }
-        // On every start, so a start stopped after the copy empties it too: a `ledgers.db` set aside later must not
-        // take these back, older than what it held.
+        // On every start, so a start stopped after the copy still empties the table. A `ledgers.db` set aside later
+        // must not take these ledgers back: they are older than what the file held.
         conn.execute("DELETE FROM source_ledger", [])?;
         Ok(Store {
             conn: Mutex::new(conn),
@@ -1846,7 +1846,8 @@ impl Store {
     }
 
     /// Records what `holder` has delivered of `key`: an added entry replaces its item's, a removed item leaves the
-    /// ledger, and a cursor replaces the one kept while `holder` still holds `key`. A key nobody holds keeps no cursor.
+    /// ledger, and a cursor replaces the one kept, but only while `holder` still holds `key`. A key nobody holds keeps
+    /// no cursor.
     ///
     /// The ledger is written first ([`Ledgers::write`]) and the cursor after it, so an error leaves the cursor where
     /// it was: the holder sends the same progress again, and writing it again has the result of writing it once.
@@ -6332,7 +6333,8 @@ mod tests {
                 },
             )
             .unwrap();
-        // A new holder keeps what the old one delivered, and a late beat from the old one leaves its cursor.
+        // A new holder keeps what the old one delivered, and a late beat from the old one leaves the new holder's
+        // cursor.
         first.set_source_holder("g", &source, "w2").unwrap();
         let late = Progress {
             cursor: Some("late".to_string()),
@@ -6546,8 +6548,8 @@ mod tests {
         );
     }
 
-    /// The first start with `ledgers.db` copies the ledgers `leader.db` kept, of the holds it still keeps, and
-    /// `leader.db` keeps none after it, so a `ledgers.db` started again later starts empty.
+    /// The first start with `ledgers.db` copies the ledgers `leader.db` kept for the holds `leader.db` still keeps,
+    /// and `leader.db` keeps none after the copy, so a `ledgers.db` started later starts empty.
     #[test]
     fn the_first_start_with_ledgers_db_copies_what_leader_db_kept() {
         let dir = std::env::temp_dir().join(format!("smeltr-ledgers-copied-{}", std::process::id()));
