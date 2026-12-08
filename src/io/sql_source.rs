@@ -1037,15 +1037,14 @@ impl<D: Driver + 'static> SqlSource<D> {
             if reached.cursor.is_some() {
                 progress.cursor = reached.cursor;
             }
-            for entry in reached.added {
-                progress.removed.retain(|item| *item != entry.item);
-                progress.added.retain(|e| e.item != entry.item);
-                progress.added.push(entry);
-            }
-            for item in reached.removed {
-                progress.added.retain(|e| e.item != item);
-                progress.removed.push(item);
-            }
+            // One pass over each list per read, not per key: a read of a whole table adds every row.
+            let added: HashSet<&str> = reached.added.iter().map(|e| e.item.as_str()).collect();
+            progress.removed.retain(|item| !added.contains(item.as_str()));
+            progress.added.retain(|e| !added.contains(e.item.as_str()));
+            progress.added.extend(reached.added);
+            let removed: HashSet<&str> = reached.removed.iter().map(String::as_str).collect();
+            progress.added.retain(|e| !removed.contains(e.item.as_str()));
+            progress.removed.extend(reached.removed);
         }
     }
 }
@@ -1776,6 +1775,57 @@ mod tests {
             3,
             "text counts its bytes"
         );
+    }
+
+    /// What the leader is handed holds each key's last word: a key changed, gone and back is added once, with its last
+    /// entry, and not removed.
+    #[test]
+    fn progress_holds_each_keys_last_word_across_reads() {
+        let driver = Scripted::default();
+        driver.answer(COLUMNS, vec![row(1, "a"), row(2, "b")]);
+        driver.answer(COLUMNS, vec![row(2, "c")]);
+        driver.answer(COLUMNS, vec![row(1, "a"), row(2, "c")]);
+        let mut s = source(&driver, Mode::Comparing { key: vec!["id".into()] }, 100);
+        for _ in 0..3 {
+            let read = poll(&mut s, 10);
+            commit(&mut s, &read);
+        }
+        let progress = s.take_progress().unwrap();
+        assert!(progress.removed.is_empty(), "{:?}", progress.removed);
+        let mut added: Vec<&str> = progress.added.iter().map(|e| e.item.as_str()).collect();
+        added.sort_unstable();
+        assert_eq!(added, [r#"[{"int":1}]"#, r#"[{"int":2}]"#]);
+        let changed = progress.added.iter().find(|e| e.item == r#"[{"int":2}]"#).unwrap();
+        assert_eq!(
+            changed.entry,
+            hash(&[&Value::Int(2), &Value::Str("c".into())]),
+            "the last entry"
+        );
+    }
+
+    /// How many rows a whole table read in [`a_large_first_poll_commits_in_time`] has.
+    const LARGE_TABLE: i64 = 200_000;
+    /// The rows the reader takes at a time: the runtime's.
+    const READER_ROWS: usize = crate::worker::deploy::TICK_MAX_ROWS;
+    /// Far longer than committing [`LARGE_TABLE`] rows takes; a pass over every key per key took minutes.
+    const COMMITS_TAKE_AT_MOST: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn a_large_first_poll_commits_in_time() {
+        let driver = Scripted::default();
+        driver.answer(COLUMNS, (0..LARGE_TABLE).map(|i| row(i, "")).collect());
+        let mut s = source(&driver, Mode::Comparing { key: vec!["id".into()] }, 100);
+        let mut committing = Duration::ZERO;
+        let mut read = 0;
+        while read < LARGE_TABLE as usize {
+            let batch = poll(&mut s, READER_ROWS);
+            read += batch.records.len();
+            let started = Instant::now();
+            commit(&mut s, &batch);
+            committing += started.elapsed();
+        }
+        assert_eq!(s.take_progress().unwrap().added.len(), LARGE_TABLE as usize);
+        assert!(committing < COMMITS_TAKE_AT_MOST, "{committing:?}");
     }
 
     #[test]

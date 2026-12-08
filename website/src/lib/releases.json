@@ -537,6 +537,10 @@
           {
             "text": "An SQL source with mode “By comparing values” now counts the keys it keeps between polls in the shared memory for sources. Before, it kept the key and a hash of up to 1,000,000 rows outside it, and a large table could take a worker past its memory limit. A table whose keys could never fit fails its poll with an error that says they do not fit.",
             "prs": [1304]
+          },
+          {
+            "text": "An SQL source with mode “By comparing values” hands the leader its progress soon after a poll of many new or changed rows. Before, the time it took grew with the square of the number of rows, and the source read nothing until it was done.",
+            "prs": []
           }
         ]
       },
