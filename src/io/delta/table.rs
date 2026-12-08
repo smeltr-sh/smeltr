@@ -697,7 +697,8 @@ fn evolved(
             other_keys,
             Some(&current),
             mapping,
-            // A column the table may not widen is written as the table holds it, as in a table that widens none.
+            // With evolve schema off, a column the table holds narrower is written as the table holds it, as in a table
+            // that widens none.
             widens(snapshot).filter(|_| changes.evolve_schema),
             variants(snapshot),
         )?;
