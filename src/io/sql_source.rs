@@ -1042,15 +1042,15 @@ impl<D: Driver + 'static> SqlSource<D> {
             if reached.cursor.is_some() {
                 progress.cursor = reached.cursor;
             }
-            for entry in reached.added {
-                progress.removed.retain(|item| *item != entry.item);
-                progress.added.retain(|e| e.item != entry.item);
-                progress.added.push(entry);
-            }
-            for item in reached.removed {
-                progress.added.retain(|e| e.item != item);
-                progress.removed.push(item);
-            }
+            // One pass over each list for the whole read, not one per key: a commit can finish many reads of many new
+            // rows at once, so a pass per key is quadratic.
+            let added: HashSet<&str> = reached.added.iter().map(|e| e.item.as_str()).collect();
+            progress.removed.retain(|item| !added.contains(item.as_str()));
+            progress.added.retain(|e| !added.contains(e.item.as_str()));
+            progress.added.extend(reached.added);
+            let removed: HashSet<&str> = reached.removed.iter().map(String::as_str).collect();
+            progress.added.retain(|e| !removed.contains(e.item.as_str()));
+            progress.removed.extend(reached.removed);
         }
     }
 }
@@ -1781,6 +1781,59 @@ mod tests {
             3,
             "text counts its bytes"
         );
+    }
+
+    /// What the leader is handed holds each key at its last state: a key that changed, went away and came back is added
+    /// once, with its last entry, and is not removed.
+    #[test]
+    fn progress_holds_each_keys_last_word_across_reads() {
+        let driver = Scripted::default();
+        driver.answer(COLUMNS, vec![row(1, "a"), row(2, "b")]);
+        driver.answer(COLUMNS, vec![row(2, "c")]);
+        driver.answer(COLUMNS, vec![row(1, "a"), row(2, "c")]);
+        let mut s = source(&driver, Mode::Comparing { key: vec!["id".into()] }, 100);
+        for _ in 0..3 {
+            let read = poll(&mut s, 10);
+            commit(&mut s, &read);
+        }
+        let progress = s.take_progress().unwrap();
+        assert!(progress.removed.is_empty(), "{:?}", progress.removed);
+        let mut added: Vec<&str> = progress.added.iter().map(|e| e.item.as_str()).collect();
+        added.sort_unstable();
+        assert_eq!(added, [r#"[{"int":1}]"#, r#"[{"int":2}]"#]);
+        let changed = progress.added.iter().find(|e| e.item == r#"[{"int":2}]"#).unwrap();
+        assert_eq!(
+            changed.entry,
+            hash(&[&Value::Int(2), &Value::Str("c".into())]),
+            "the last entry"
+        );
+    }
+
+    /// The number of new rows that [`a_commit_of_many_reads_settles_in_time`] reads before one commit.
+    const ACKNOWLEDGED_AT_ONCE: i64 = 200_000;
+    /// How many rows the reader takes at a time, as the runtime sets it.
+    const READER_ROWS: usize = crate::worker::deploy::TICK_MAX_ROWS;
+    /// A limit far longer than committing [`ACKNOWLEDGED_AT_ONCE`] rows takes, and far shorter than a pass over every
+    /// key per key would take.
+    const COMMIT_TAKES_AT_MOST: Duration = Duration::from_secs(10);
+
+    /// A destination that acknowledges many reads at once, such as one that writes a file, commits them in one call.
+    #[test]
+    fn a_commit_of_many_reads_settles_in_time() {
+        let driver = Scripted::default();
+        driver.answer(COLUMNS, (0..ACKNOWLEDGED_AT_ONCE).map(|i| row(i, "")).collect());
+        let mut s = source(&driver, Mode::Comparing { key: vec!["id".into()] }, 100);
+        let mut read = poll(&mut s, READER_ROWS);
+        while read.records.len() < ACKNOWLEDGED_AT_ONCE as usize {
+            let more = poll(&mut s, READER_ROWS);
+            read.ids.extend(more.ids);
+            read.records.extend(more.records);
+        }
+        let started = Instant::now();
+        commit(&mut s, &read);
+        let took = started.elapsed();
+        assert_eq!(s.take_progress().unwrap().added.len(), ACKNOWLEDGED_AT_ONCE as usize);
+        assert!(took < COMMIT_TAKES_AT_MOST, "{took:?}");
     }
 
     #[test]
