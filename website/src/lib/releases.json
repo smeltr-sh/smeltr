@@ -287,6 +287,10 @@
           {
             "text": "A Prometheus destination now takes a number written as text, such as `\"1.5\"` or `\"NaN\"`, as an OTLP destination does. It also takes `aggregationTemporality` by name, such as `AGGREGATION_TEMPORALITY_CUMULATIVE`. Before, it refused both. Where an OTLP destination expects a number, it now takes a `duration` and reads its microseconds, as a Prometheus destination does. Before, it refused the row.",
             "prs": [1392]
+          },
+          {
+            "text": "A configuration whose routes write records of different types to one Iceberg or Delta table is now refused when it is saved. The error names the destination. Before, it was saved and deployed, and each worker refused it and kept running the configuration it ran before.",
+            "prs": [1385]
           }
         ]
       },

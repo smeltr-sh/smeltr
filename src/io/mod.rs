@@ -81,7 +81,7 @@ pub mod sql_source;
 pub mod sqs;
 pub mod storage_queue;
 mod stored;
-mod table;
+pub(crate) mod table;
 pub mod trust;
 pub mod values;
 mod vended;
