@@ -311,6 +311,18 @@ pub(crate) fn clear(folder: &Path) -> std::io::Result<()> {
 pub(crate) mod tests {
     use super::*;
 
+    /// Makes every read of `ledger`'s open file fail, until [`mend`] is called on it.
+    pub(crate) fn break_reads(ledger: &Ledger) {
+        let file = ledger.file.as_ref().expect("an open ledger");
+        file.db.execute_batch("ALTER TABLE ledger RENAME TO broken").unwrap();
+    }
+
+    /// Undoes [`break_reads`].
+    pub(crate) fn mend(ledger: &Ledger) {
+        let file = ledger.file.as_ref().expect("an open ledger");
+        file.db.execute_batch("ALTER TABLE broken RENAME TO ledger").unwrap();
+    }
+
     /// A folder of its own for a test's ledgers, emptied first.
     pub(crate) fn folder(tag: &str) -> PathBuf {
         static NEXT: AtomicU64 = AtomicU64::new(0);

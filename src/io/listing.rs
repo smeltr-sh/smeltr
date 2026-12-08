@@ -252,10 +252,21 @@ impl Listing {
         {
             let taken = state.in_flight.get(&found.key).is_some_and(|f| f.until > now)
                 || state.committed.contains_key(&found.key)
-                || state.to_keep.get(&found.key) == Some(&found.entry)
-                || ledger
-                    .holds(&found.key, &found.entry)
-                    .map_err(|why| self.failed(&why))?
+                || state.to_keep.get(&found.key) == Some(&found.entry);
+            let taken = taken
+                || match ledger.holds(&found.key, &found.entry) {
+                    Ok(held) => held,
+                    Err(why) => {
+                        // What is already in flight is handed out, so no object lapses unread: the one being checked
+                        // waits for the next receive.
+                        state.found.push_front(found);
+                        return if out.is_empty() {
+                            Err(self.failed(&why))
+                        } else {
+                            Ok(out)
+                        };
+                    }
+                }
                 || state.unreadable.get(&found.key).is_some_and(|r| r.entry == found.entry);
             if taken {
                 continue;
@@ -1147,6 +1158,30 @@ mod tests {
         listing.resume(resumed(1)).unwrap();
         assert!(!listing.ledger.lock().opened());
         assert_eq!(receive(&listing), ["k0000"]);
+    }
+
+    /// An offer whose ledger cannot be read marks nothing in flight that it does not hand out, and the object it was
+    /// checking waits for the next.
+    #[test]
+    fn a_ledger_that_cannot_be_read_strands_no_object() {
+        let s = Setup::new();
+        let listing = s.listing("", ListStart::Everything, AfterCommit::Keep);
+        listing.resume(resumed(1)).unwrap();
+        let found = |key: &str| Found {
+            key: key.to_string(),
+            entry: "{}".to_string(),
+            e_tag: None,
+            version: None,
+        };
+        listing.state().found.extend([found("a"), found("b")]);
+        crate::io::ledger::tests::break_reads(&listing.ledger.lock());
+        assert!(listing.offer(100, HOUR).is_err());
+        let state = listing.state();
+        assert!(state.in_flight.is_empty());
+        assert_eq!(state.found.len(), 2, "both wait");
+        drop(state);
+        crate::io::ledger::tests::mend(&listing.ledger.lock());
+        assert_eq!(listing.offer(100, HOUR).unwrap().len(), 2);
     }
 
     /// A resume whose ledger cannot be written fails, to be tried again.
