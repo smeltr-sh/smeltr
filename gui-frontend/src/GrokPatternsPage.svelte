@@ -181,7 +181,7 @@
         {/if}
       </div>
 
-      <table>
+      <table class="readings">
         <thead>
           <tr>
             <th class="name">Name</th>
@@ -192,8 +192,9 @@
         </thead>
         <tbody>
           {#if sharedPatterns.length > 0}
-            <tr class="band"
-              ><th colspan="3">from shared/ &mdash; every group may name these</th></tr
+            <tr class="bandrow"
+              ><td class="whole" colspan="3">from shared/ &mdash; every group may name these</td
+              ></tr
             >
             {#each sharedPatterns as p (p.id)}
               {#if shown(p.id, p.pattern)}
@@ -206,7 +207,7 @@
                 </tr>
               {/if}
             {/each}
-            <tr class="band"><th colspan="3">this group</th></tr>
+            <tr class="bandrow"><td class="whole" colspan="3">this group</td></tr>
           {/if}
 
           {#each patterns as p, n (n)}
@@ -278,7 +279,8 @@
             >
           {/if}
 
-          {#if !narrowing.ids}<tr class="band"><th colspan="3">built-in</th></tr>{/if}
+          {#if !narrowing.ids}<tr class="bandrow"><td class="whole" colspan="3">built-in</td></tr
+            >{/if}
           {#each builtins as b (b.id)}
             {#if shown(b.id, b.pattern)}
               <tr class="fixed" title={b.about}>
@@ -312,32 +314,6 @@
 {/if}
 
 <style>
-  table {
-    width: 100%;
-    border-collapse: collapse;
-  }
-
-  th,
-  td {
-    padding: 0.25rem 0.5rem;
-    border-bottom: 1px solid var(--border);
-    text-align: left;
-    vertical-align: middle;
-  }
-
-  thead th,
-  .band th {
-    font-size: var(--text-micro);
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
-    color: var(--dim);
-  }
-
-  .band th {
-    padding-top: 1rem;
-  }
-
   .name {
     width: 14rem;
   }

@@ -40,7 +40,8 @@ use serde_json::{Value, json};
 use super::outbound;
 use super::secrets::Secret;
 use super::store::{Store, StoreError};
-use crate::io::discovery::{check_url, said};
+use crate::io::discovery::check_url;
+use crate::io::http::said;
 
 pub const ENABLED_KEY: &str = "agents.enabled";
 pub const PROVIDER_KEY: &str = "agents.provider";

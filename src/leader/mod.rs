@@ -67,6 +67,7 @@ pub mod stats;
 pub mod steps;
 pub mod store;
 pub mod throttle;
+pub use throttle::VerifyLimiter;
 pub mod throughput;
 pub mod tls;
 pub mod tree;
@@ -92,7 +93,6 @@ use crate::heartbeat::{
 };
 use envelope::{Envelope, Refusal};
 use registry::{Registry, ThreadHealth, WorkerFacts, authority_to_hand};
-use secrets::VerifyLimiter;
 use store::{Store, StoreError};
 
 #[derive(Clone)]
@@ -2545,6 +2545,10 @@ mod warnings_endpoint_tests {
         let second = warnings::warnings_snapshot(&state).await.unwrap();
 
         assert_eq!(first.len(), 1);
+        assert!(
+            first[0].since_millis.is_some(),
+            "the warning was not dated by the clock"
+        );
         assert_eq!(
             first[0].since_millis, second[0].since_millis,
             "the same occurrence, not a new one"
