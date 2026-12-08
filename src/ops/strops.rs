@@ -137,10 +137,7 @@ fn find_char_pos(text: &[u8], ascii: bool, needle: &[u8], from_end: bool, from: 
         (true, Some(s)) => {
             // An occurrence that starts at or before `s` ends by `s + pat.len()`. That point can fall inside a
             // character, and slicing there panics, so it moves back to the character's start.
-            let mut end = (s + pat.len()).min(text.len());
-            while !text.is_char_boundary(end) {
-                end -= 1;
-            }
+            let end = text.floor_char_boundary(s + pat.len());
             text[..end].rfind(pat.as_ref())
         }
     }?;

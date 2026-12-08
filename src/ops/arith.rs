@@ -7,7 +7,7 @@
 //! `expr::eval` runs `fail_non_finite` on every kernel's result, so a float kernel here need not. A `datetime` or
 //! `duration` result outside `i64` microseconds is null and marked `Overflow`, by `temporal!` and `div_like!`.
 
-use super::helpers::{One, Operand, Rows, Side, alloc_with_merged_validity, f64_values, native, side, two_sides};
+use super::helpers::{One, Operand, Rows, Side, alloc_with_merged_validity, native, side, two_sides};
 use crate::core::column::{Column, DataType, Validity};
 use crate::core::ctx::Ctx;
 use crate::core::error::ExceptionKind;
@@ -310,8 +310,10 @@ div_like!(div_dur_f64, duration, f64, DataType::Duration, 0.0, |x: i64, y: f64| 
     micros(x as f64 / y)
 });
 
-macro_rules! float_arith {
-    ($name:ident, $la:ident, $ra:ident, $f:expr) => {
+/// Builds a kernel that is null in a row only when an operand is null in it: `$f` over the two operands, into a
+/// `DataType::$out` column.
+macro_rules! arith {
+    ($name:ident, $la:ident, $ra:ident, $out:ident, $out_mut:ident, $f:expr) => {
         pub(crate) fn $name(ctx: &mut Ctx, ins: &[&Column]) -> Column {
             fn run<A: Operand<native!($la)>, B: Operand<native!($ra)>>(
                 ctx: &mut Ctx,
@@ -321,12 +323,12 @@ macro_rules! float_arith {
                 vb: Option<&Validity>,
                 len: usize,
             ) -> Column {
-                let mut out = alloc_with_merged_validity(ctx, &DataType::F64, len, &[va, vb]);
+                let mut out = alloc_with_merged_validity(ctx, &DataType::$out, len, &[va, vb]);
                 {
-                    let o = out.f64_mut().unwrap();
+                    let o = out.$out_mut().unwrap();
                     let f = $f;
                     for i in 0..len {
-                        o.values[i] = f(a.at(i) as f64, b.at(i) as f64);
+                        o.values[i] = f(a.at(i), b.at(i));
                     }
                 }
                 out
@@ -337,37 +339,16 @@ macro_rules! float_arith {
     };
 }
 
-float_arith!(add_f64_f64, f64, f64, |x: f64, y: f64| x + y);
-float_arith!(sub_f64_f64, f64, f64, |x: f64, y: f64| x - y);
-float_arith!(mul_f64_f64, f64, f64, |x: f64, y: f64| x * y);
-float_arith!(pow_f64_f64, f64, f64, |x: f64, y: f64| x.powf(y));
+arith!(add_f64_f64, f64, f64, F64, f64_mut, |x: f64, y: f64| x + y);
+arith!(sub_f64_f64, f64, f64, F64, f64_mut, |x: f64, y: f64| x - y);
+arith!(mul_f64_f64, f64, f64, F64, f64_mut, |x: f64, y: f64| x * y);
+arith!(pow_f64_f64, f64, f64, F64, f64_mut, |x: f64, y: f64| x.powf(y));
 // A power is F64 whatever its operands (design doc, Language).
-float_arith!(pow_i64_i64, i64, i64, |x: f64, y: f64| x.powf(y));
+arith!(pow_i64_i64, i64, i64, F64, f64_mut, |x: i64, y: i64| (x as f64)
+    .powf(y as f64));
 
-/// Float division. Divide by zero is null, not infinity.
-pub(crate) fn div_f64_f64(ctx: &mut Ctx, ins: &[&Column]) -> Column {
-    let len = ins[0].len();
-    let av = f64_values(ins[0]).unwrap();
-    let bv = f64_values(ins[1]).unwrap();
-    let mut out = alloc_with_merged_validity(ctx, &DataType::F64, len, &[ins[0].validity(), ins[1].validity()]);
-    let mut zeros: Vec<u32> = Vec::new();
-    // A null operand is null already, thrown for where it was made: only a value divided by zero throws.
-    let held = |c: &Column, i| c.validity().is_none_or(|v| v.is_valid(i));
-    write_rows(&mut out, &DataType::F64, |i| {
-        if bv[i] == 0.0 {
-            if held(ins[0], i) && held(ins[1], i) {
-                zeros.push(i as u32);
-            }
-            None
-        } else {
-            Some(av[i] / bv[i])
-        }
-    });
-    for row in zeros {
-        ctx.raise(row as usize, ExceptionKind::DivideByZero);
-    }
-    out
-}
+// Divides floats. A row that divides by zero is null, not infinity.
+div_like!(div_f64_f64, f64, f64, DataType::F64, 0.0, |x: f64, y: f64| Some(x / y));
 
 /// The microseconds `f` truncates to, or `None` where no `i64` holds them.
 fn micros(f: f64) -> Option<i64> {
@@ -679,31 +660,14 @@ pub(crate) fn clamp_num(ctx: &mut Ctx, ins: &[&Column]) -> Column {
     out
 }
 
-macro_rules! bitwise {
-    ($name:ident, $f:expr) => {
-        pub(crate) fn $name(ctx: &mut Ctx, ins: &[&Column]) -> Column {
-            let len = ins[0].len();
-            let a = ins[0].i64().unwrap();
-            let b = ins[1].i64().unwrap();
-            let mut out = alloc_with_merged_validity(ctx, &DataType::I64, len, &[Some(a.validity), Some(b.validity)]);
-            {
-                let o = out.i64_mut().unwrap();
-                let f = $f;
-                for i in 0..len {
-                    o.values[i] = f(a.values[i], b.values[i]);
-                }
-            }
-            out
-        }
-    };
-}
-
-bitwise!(bitand_i64, |x: i64, y: i64| x & y);
-bitwise!(bitor_i64, |x: i64, y: i64| x | y);
-bitwise!(bitxor_i64, |x: i64, y: i64| x ^ y);
+arith!(bitand_i64, i64, i64, I64, i64_mut, |x: i64, y: i64| x & y);
+arith!(bitor_i64, i64, i64, I64, i64_mut, |x: i64, y: i64| x | y);
+arith!(bitxor_i64, i64, i64, I64, i64_mut, |x: i64, y: i64| x ^ y);
 // Shift counts are masked to 0..64 rather than being UB.
-bitwise!(shl_i64, |x: i64, y: i64| x.wrapping_shl(y as u32));
-bitwise!(shr_i64, |x: i64, y: i64| x.wrapping_shr(y as u32));
+arith!(shl_i64, i64, i64, I64, i64_mut, |x: i64, y: i64| x
+    .wrapping_shl(y as u32));
+arith!(shr_i64, i64, i64, I64, i64_mut, |x: i64, y: i64| x
+    .wrapping_shr(y as u32));
 
 /// `sign`: `-1`, `0` or `1` as `I64` for either numeric type. JS returns `NaN` for `NaN`; here that row is null.
 pub fn sign_num(ctx: &mut Ctx, ins: &[&Column]) -> Column {

@@ -597,7 +597,7 @@ mod tests {
                     registry: Arc::new(crate::leader::registry::Registry::default()),
                     captures: Arc::new(crate::leader::capture::Captures::default()),
                     entitlements: Arc::new(crate::leader::Entitlements::default()),
-                    verify_limiter: Arc::new(crate::leader::secrets::VerifyLimiter::default()),
+                    verify_limiter: Arc::new(crate::leader::VerifyLimiter::default()),
                     expiries: Default::default(),
                     throughput: Default::default(),
                     deploy_checks: Default::default(),

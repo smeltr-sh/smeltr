@@ -1106,7 +1106,7 @@ async fn setup_leader(
         captures: Arc::new(smeltr::leader::capture::Captures::default()),
         data_dir: data_dir.clone(),
         entitlements: Arc::new(smeltr::leader::Entitlements::default()),
-        verify_limiter: Arc::new(smeltr::leader::secrets::VerifyLimiter::default()),
+        verify_limiter: Arc::new(smeltr::leader::VerifyLimiter::default()),
         expiries: Default::default(),
         throughput: Default::default(),
         deploy_checks: Default::default(),
