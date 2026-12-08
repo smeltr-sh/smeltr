@@ -391,6 +391,13 @@ pub enum Mode {
     EveryPoll,
 }
 
+impl Mode {
+    /// Whether a source reading by this mode keeps a ledger of what it has read.
+    pub(crate) fn keeps_ledger(&self) -> bool {
+        matches!(self, Mode::Comparing { .. })
+    }
+}
+
 /// The columns that put the result in a fixed order, how long to wait for late commits, and where to begin.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Position {
@@ -1165,6 +1172,10 @@ impl<D: Driver + 'static> Source for SqlSource<D> {
                  it was stored under another position"
             )));
         }
+        // A source switched to a mode that keeps no ledger leaves its old one behind, and reads again what it held.
+        if !self.config.mode.keeps_ledger() {
+            return Ok(());
+        }
         for item in from.removed {
             self.ledger.remove(&item).map_err(IoError::transient)?;
         }
@@ -1751,6 +1762,22 @@ mod tests {
         let mut second = source(&driver, Mode::Comparing { key: vec!["id".into()] }, 100);
         second.resume(progress).unwrap();
         assert!(poll(&mut second, 10).is_empty(), "an unchanged row is not sent again");
+    }
+
+    /// A source switched from comparing values to a position reads again what its old ledger held, and keeps no ledger.
+    #[test]
+    fn a_source_switched_from_comparing_leaves_its_old_ledger_behind() {
+        let driver = Scripted::default();
+        let mut s = source(&driver, by_id(), 100);
+        s.resume(Progress {
+            added: vec![LedgerEntry {
+                item: r#"[{"int":1}]"#.to_string(),
+                entry: "e".to_string(),
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!s.ledger.opened());
     }
 
     #[test]

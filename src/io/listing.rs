@@ -722,7 +722,8 @@ impl Queue for Listing {
         let added: HashMap<String, String> = (from.added.into_iter())
             .map(|LedgerEntry { item, entry }| (item, stored_version(entry)))
             .collect();
-        {
+        // A source switched to a mode that keeps no ledger leaves its old one behind, and reads again what it held.
+        if self.settings.after_commit.keeps_ledger() {
             let mut ledger = self.ledger.lock();
             for item in &from.removed {
                 ledger.remove(item).map_err(|why| self.failed(&why))?;
@@ -1134,6 +1135,17 @@ mod tests {
         listing.resume(resumed(MANY)).unwrap();
         assert!(listing.state().to_keep.is_empty());
         assert!(listing.ledger.lock().holds("k0000", "{}").unwrap());
+    }
+
+    /// A source switched from `keep` to deleting reads again what its old ledger held, and keeps no ledger.
+    #[test]
+    fn a_source_switched_to_delete_leaves_its_old_ledger_behind() {
+        let s = Setup::new();
+        s.put("k0000", "1");
+        let listing = s.listing("", ListStart::Everything, AfterCommit::Delete);
+        listing.resume(resumed(1)).unwrap();
+        assert!(!listing.ledger.lock().opened());
+        assert_eq!(receive(&listing), ["k0000"]);
     }
 
     /// A resume whose ledger cannot be written fails, to be tried again.

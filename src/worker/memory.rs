@@ -144,12 +144,9 @@ fn keeps_ledger(kind: &SourceKind) -> bool {
     match kind {
         SourceKind::Objects(o) => matches!(
             &o.queue,
-            crate::io::settings::ObjectQueue::List {
-                after_commit: crate::io::settings::AfterCommit::Keep,
-                ..
-            }
+            crate::io::settings::ObjectQueue::List { after_commit, .. } if after_commit.keeps_ledger()
         ),
-        SourceKind::Sql(s) => matches!(s.source.mode, crate::io::sql_source::Mode::Comparing { .. }),
+        SourceKind::Sql(s) => s.source.mode.keeps_ledger(),
         _ => false,
     }
 }
