@@ -539,7 +539,7 @@
             "prs": [1304]
           },
           {
-            "text": "An SQL source with mode “By comparing values” no longer stops reading when a destination acknowledges many of its new or changed rows at once. Before, 200,000 rows acknowledged together stopped it for 77 seconds in a release build. They now take 0.15 seconds.",
+            "text": "An SQL source with mode “By comparing values” now pauses for 0.15 seconds, not 77, when a destination acknowledges 200,000 of its new or changed rows at once.",
             "prs": [1426]
           }
         ]
