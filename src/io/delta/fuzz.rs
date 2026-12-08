@@ -71,6 +71,8 @@ const COVERED: &[&str] = &[
     "auto-create refused",
     "evolve schema off",
     "evolve schema refused",
+    "new key added",
+    "new key refused",
     "narrowed byte",
     "narrowed short",
     "narrowed integer",
@@ -1501,12 +1503,11 @@ fn run(seed: u64) -> Result<(), String> {
     let other_keys = other_keys(&mut Rng::seeded(!seed));
     let record = record(&mut rng, &other_keys);
     let partition_by = partition_by(&mut rng, &record, &other_keys);
-    // Drawn apart too. Under `each` a row's new key adds a column, so a destination that may not change its table
-    // refuses such a row (`a_new_key_is_refused_where_the_schema_may_not_change`).
+    // Drawn apart too.
     let mut apart = Rng::seeded(seed.rotate_left(17));
     let changes = TableChanges {
         auto_create: !apart.chance(5),
-        evolve_schema: matches!(other_keys, OtherKeys::Each) || !apart.chance(5),
+        evolve_schema: !apart.chance(5),
     };
     if !changes.auto_create {
         reach("auto-create off");
@@ -1560,10 +1561,41 @@ fn run(seed: u64) -> Result<(), String> {
         }
         run.harvest()?;
     }
+    run.key_arrives()?;
     run.finish()
 }
 
 impl Run {
+    /// Under `each`, a row brings a key no column holds: the writer adds its column, or with `evolve schema` off refuses
+    /// the row and commits nothing.
+    fn key_arrives(&mut self) -> Result<(), String> {
+        let DataType::Struct(fields, true) = &self.record else {
+            return Ok(());
+        };
+        let before = self.latest();
+        let Some(committer) = self.committer.as_mut().filter(|_| self.other_keys == OtherKeys::Each) else {
+            return Ok(());
+        };
+        let mut widened = fields.clone();
+        widened.push(("zz_new_key".into(), DataType::Variant));
+        match committer.widen(&DataType::Struct(widened, true)) {
+            Ok(_) if self.changes.evolve_schema && committer.schema.fields.iter().any(|f| f.name == "zz_new_key") => {
+                reach("new key added")
+            }
+            Err(why) if !self.changes.evolve_schema && why.contains("has no columns for: zz_new_key.") => {
+                if self.latest() != before {
+                    return Err(format!("refusing a new key ({why}) appended commits"));
+                }
+                reach("new key refused");
+            }
+            Ok(_) => return Err("a new key added its column with evolve schema off".into()),
+            // Another writer's change refuses any row first.
+            Err(why) if why.starts_with("another ") => {}
+            Err(why) => return Err(format!("a new key was refused: {why}")),
+        }
+        self.harvest()
+    }
+
     /// Whether the writer must refuse to make a table of its partitioning.
     fn partitioning_refused(&self) -> bool {
         let refused = partitioning_refused(&self.record, &self.other_keys, &self.partition_by);

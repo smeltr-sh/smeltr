@@ -100,6 +100,8 @@ const COVERED: &[&str] = &[
     "auto-create refused",
     "evolve schema off",
     "evolve schema refused",
+    "new key added",
+    "new key refused",
     "narrowed int",
     "narrowed float",
     "narrowed date",
@@ -796,15 +798,15 @@ fn partition_by_key(table: &Schema, record: &DataType, reached: &mut Vec<String>
     Ok(())
 }
 
-/// A writer of `record` to the table, as `destination` builds one, its files in `store`.
-fn writer(
+/// The committer of a writer of `record` to the table, as `destination` opens one, its files in `store`.
+fn committer(
     config: &IcebergDestinationConfig,
     d: &DestinationConfig,
     secrets: &HeldSecrets,
     record: &DataType,
     store: &Arc<InMemory>,
     runtime: &Arc<tokio::runtime::Runtime>,
-) -> Result<FileDestination, IoError> {
+) -> Result<IcebergCommitter, IoError> {
     let mut catalog = client(config, d, secrets);
     let (loaded, schema) = open(&mut catalog, "d", config, record)?;
     let refused = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
@@ -820,7 +822,7 @@ fn writer(
             "the table holds {held:?} for the other keys, not {column:?}"
         )));
     }
-    let committer = IcebergCommitter::new(
+    IcebergCommitter::new(
         catalog,
         d,
         config,
@@ -829,9 +831,59 @@ fn writer(
         store.clone(),
         runtime.clone(),
     )
-    .map_err(refused)?;
+    .map_err(refused)
+}
+
+/// A writer of `record` to the table, as `destination` builds one, its files in `store`.
+fn writer(
+    config: &IcebergDestinationConfig,
+    d: &DestinationConfig,
+    secrets: &HeldSecrets,
+    record: &DataType,
+    store: &Arc<InMemory>,
+    runtime: &Arc<tokio::runtime::Runtime>,
+) -> Result<FileDestination, IoError> {
+    let committer = committer(config, d, secrets, record, store, runtime)?;
     let account = crate::memory_bank::MemoryBank::new(1 << 30).open(1 << 30);
     assemble(config, d, &account, record, committer, store.clone(), runtime.clone())
+}
+
+/// Under `each`, a row of `record` brings a key no column holds: a committer of the table adds its
+/// column, or with `evolve schema` off refuses the row and commits nothing.
+fn key_arrives(
+    config: &IcebergDestinationConfig,
+    d: &DestinationConfig,
+    secrets: &HeldSecrets,
+    record: &DataType,
+    store: &Arc<InMemory>,
+    runtime: &Arc<tokio::runtime::Runtime>,
+    fake: &Mutex<Fake>,
+) -> Result<&'static str, String> {
+    let DataType::Struct(fields, true) = record else {
+        return Err("a new key needs an open record".into());
+    };
+    let mut committer =
+        committer(config, d, secrets, record, store, runtime).map_err(|e| format!("reopening: {e:?}"))?;
+    let schemas = |fake: &Mutex<Fake>| fake.lock().table.as_ref().map(|t| t.schemas.clone());
+    let before = schemas(fake);
+    let mut widened = fields.clone();
+    widened.push(("zz_new_key".into(), DataType::Variant));
+    let added = |fake: &Mutex<Fake>| {
+        (fake.lock().table.as_ref())
+            .and_then(|t| t.schema().cloned())
+            .is_some_and(|s| s.fields.iter().any(|f| f.name == "zz_new_key"))
+    };
+    match committer.widen(config, record, &DataType::Struct(widened, true)) {
+        Ok(_) if config.changes.evolve_schema && added(fake) => Ok("new key added"),
+        Err(why) if !config.changes.evolve_schema && why.contains("has no columns for: zz_new_key.") => {
+            match schemas(fake) == before {
+                true => Ok("new key refused"),
+                false => Err(format!("refusing a new key ({why}) changed the table's schemas")),
+            }
+        }
+        Ok(_) => Err("a new key added no column, or one with evolve schema off".into()),
+        Err(why) => Err(format!("a new key was refused: {why}")),
+    }
 }
 
 fn stored(name: &str) -> SecretRef {
@@ -1287,12 +1339,11 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         in_flight,
         max_object_bytes,
         file_interval,
-        // By the seed, not a draw, so the seeds' other draws stay as they were. Under `each` a row's new key adds a
-        // column, so a destination that may not change its table refuses such a row
-        // (`a_new_key_is_refused_where_the_schema_may_not_change`).
+        // By the seed, not a draw, so the seeds' other draws stay as they were. Off more often under `each`, so some
+        // seed reaches a new key refused (`key_arrives`).
         changes: TableChanges {
             auto_create: seed % 7 != 3,
-            evolve_schema: each || seed % 6 != 2,
+            evolve_schema: seed % 6 != 2 && !(each && seed.is_multiple_of(3)),
         },
     };
     let mut d = DestinationConfig {
@@ -1724,6 +1775,12 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         .map(|(leaf, kind)| (leaf.clone(), narrow.get(leaf).copied().unwrap_or(kind)))
         .collect();
     check_table(&fake, &store, &runtime, &read, &lacked, &taken, reached)?;
+    if each && open_record {
+        // Its commits meet no fault, so the faults the rows met are counted as before.
+        let faults = std::mem::take(&mut fake.lock().faults);
+        reached.push(key_arrives(&config, &d, &secrets, &record, &store, &runtime, &fake)?.into());
+        fake.lock().faults = faults;
+    }
     let fake = fake.lock();
     if let Some(wrong) = fake.signed.iter().find(|s| *s != signed_as) {
         return Err(format!(
