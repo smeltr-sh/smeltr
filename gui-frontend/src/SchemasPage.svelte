@@ -322,7 +322,7 @@
 {#snippet row(id: string, kind: string, description: string, fromShared = false)}
   <tr class="fixed" class:fromshared={fromShared}>
     <td class="name">
-      <button
+      {#if fromShared}<span class="shared-dot" title="from shared/"></span>{/if}<button
         type="button"
         class="opener mono"
         aria-expanded={opened.has(id)}
@@ -411,11 +411,6 @@
 
   .about {
     overflow-wrap: anywhere;
-  }
-
-  /* `shared/`'s own: shown, because a group's pipelines may name them, and not editable here. */
-  .fromshared td:first-child {
-    border-left: 3px solid oklch(var(--scope-l) var(--scope-c) var(--shared-h, 260));
   }
 
   .opener {

@@ -369,15 +369,6 @@
     font-family: inherit;
   }
 
-  .shared-dot {
-    display: inline-block;
-    width: 0.45rem;
-    height: 0.45rem;
-    margin-right: 0.35rem;
-    border-radius: 50%;
-    background: oklch(var(--scope-l) var(--scope-c) var(--shared-h, 260));
-  }
-
   .none,
   .dim {
     margin: 0;
