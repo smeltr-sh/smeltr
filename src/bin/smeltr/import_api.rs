@@ -458,20 +458,6 @@ pub(crate) fn scope_objects(
     Ok(objects)
 }
 
-/// The SHA-256 of the file at `path`, as the lookup store names a file, read a piece at a time.
-fn content_hash(path: &Path) -> std::io::Result<String> {
-    let mut file = std::fs::File::open(path)?;
-    let mut digest = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
-    let mut buf = vec![0; 64 * 1024];
-    loop {
-        match file.read(&mut buf)? {
-            0 => break,
-            n => digest.update(&buf[..n]),
-        }
-    }
-    Ok(digest.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect())
-}
-
 /// The directory an upload is unpacked into, beside the repository, removed when this is dropped.
 struct Unpacking {
     root: PathBuf,
@@ -554,7 +540,8 @@ impl Unpacking {
             contents: BTreeMap::new(),
         };
         for path in objects.file.lookup_tables.iter().filter_map(|t| t.source.file()) {
-            let hash = content_hash(&dir.join(&**path)).map_err(|e| refused(&format!("{path}: {e}")))?;
+            let hash =
+                smeltr::lookup::store::hash_of(&dir.join(&**path)).map_err(|e| refused(&format!("{path}: {e}")))?;
             objects.contents.insert(path.to_string(), hash);
         }
         for path in files

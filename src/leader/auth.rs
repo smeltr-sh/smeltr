@@ -5,24 +5,17 @@
 //! password is verified, is `accounts`: a token is 256 random bits and a password is not, so they are hashed by
 //! different functions for different reasons.
 
+use crate::format::bytes_text::BytesForm;
+
 /// 32 bytes of OS-backed randomness, hex-encoded. The shape of both an enrollment code and a token.
 pub fn generate_secret() -> String {
-    hex_encode(&crate::crypto::random_bytes(32))
+    BytesForm::Hex.text(&crate::crypto::random_bytes(32))
 }
 
 /// SHA-256 of `secret`, hex-encoded: the stored form.
 pub fn hash_secret(secret: &str) -> String {
     let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, secret.as_bytes());
-    hex_encode(digest.as_ref())
-}
-
-pub(crate) fn hex_encode(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        write!(out, "{b:02x}").unwrap();
-    }
-    out
+    BytesForm::Hex.text(digest.as_ref())
 }
 
 #[cfg(test)]
