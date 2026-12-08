@@ -274,7 +274,7 @@
           },
           {
             "text": "Amazon S3, Google Cloud Storage, Azure Blob Storage and SFTP sources that read by listing with `afterCommit` set to `keep`, and SQL sources with mode “By comparing values”, keep their ledger of what they have read in a file on the worker's disk. The ledger uses 10 MiB of the worker's memory, however large it grows. Before, they kept it in memory, outside the worker's memory limit.",
-            "prs": [1304, 1372]
+            "prs": [1304, 1372, 1424]
           }
         ]
       },
