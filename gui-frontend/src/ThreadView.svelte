@@ -68,7 +68,7 @@
 
 <div class="thread">
   {#if folds && thread.resolved}
-    <button type="button" class="fold" aria-expanded={open} onclick={() => (open = !open)}>
+    <button type="button" class="link dim fold" aria-expanded={open} onclick={() => (open = !open)}>
       Resolved thread by {thread.settledBy?.author ?? thread.root.author}
     </button>
   {/if}
@@ -109,16 +109,7 @@
   }
   .fold {
     justify-self: start;
-    border: 0;
-    background: none;
-    padding: 0;
-    color: var(--dim);
     font-size: var(--text-note);
-    cursor: pointer;
-  }
-  .fold:hover,
-  .fold:focus-visible {
-    color: var(--ink);
   }
   .c {
     display: flex;

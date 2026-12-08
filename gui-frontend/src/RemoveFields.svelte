@@ -169,10 +169,7 @@
   {/snippet}
   {#snippet after()}
     {#if typed && !matches.length && !readOnly}
-      <button
-        type="button"
-        class="link-button add"
-        onclick={() => (set([typed], true), (query = ''))}
+      <button type="button" class="link add" onclick={() => (set([typed], true), (query = ''))}
         >Remove <span class="mono">{typed}</span></button
       >
     {/if}

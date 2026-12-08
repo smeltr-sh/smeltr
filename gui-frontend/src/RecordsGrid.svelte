@@ -941,10 +941,8 @@
                         {/each}
                         {#each row.exceptions as a}
                           <p class="exception">
-                            {#if a.by}<button
-                                type="button"
-                                class="link-button"
-                                onclick={a.by.onjump}>{a.by.label}</button
+                            {#if a.by}<button type="button" class="link" onclick={a.by.onjump}
+                                >{a.by.label}</button
                               >{': '}{/if}<Ticked text={a.message} />
                           </p>
                         {/each}
