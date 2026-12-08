@@ -2861,14 +2861,14 @@ test('a grok pattern added on its page is named by a grok step in a pipeline', a
 });
 
 // A9, reference data. Choosing the file commits it; the Save after it must not read that commit as somebody
-// else's.
+// else's. Each column is saved with the type its cells are guessed to have.
 test('A9: an uploaded CSV lookup table enriches the records of a pipeline that names it', async ({
   admin,
   leader,
   api,
 }, testInfo) => {
   const file = testInfo.outputPath('stores.csv');
-  fs.writeFileSync(file, 'store,region\ns1,west\ns2,east\n');
+  fs.writeFileSync(file, 'store,region,floor\ns1,west,1\ns2,east,2\n');
 
   await goto(admin, leader, '#/build/lookups');
   await admin.getByRole('button', { name: '+ Add table' }).click();
@@ -2889,6 +2889,11 @@ test('A9: an uploaded CSV lookup table enriches the records of a pipeline that n
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.lookupTables).toMatchObject([{ id: 'store-regions', type: 'csv' }]);
+  expect(saved.config.lookupTables[0].fields).toEqual([
+    { name: 'store', type: 'str' },
+    { name: 'region', type: 'str' },
+    { name: 'floor', type: 'i64' },
+  ]);
 
   await storesPipeline(api, 'store-regions', 'store', 'region');
   await expectRegions(admin, leader);
@@ -2896,7 +2901,12 @@ test('A9: an uploaded CSV lookup table enriches the records of a pipeline that n
   await openLookupStep(admin);
   const key = admin.getByRole('combobox', { name: 'key / match column' });
   await expect(key).toHaveValue('store');
-  await expect(key.getByRole('option')).toHaveText(['(choose a column)', 'store', 'region']);
+  await expect(key.getByRole('option')).toHaveText([
+    '(choose a column)',
+    'store',
+    'region',
+    'floor',
+  ]);
 
   // A group's pipeline may name the shared table, whose file is read from `shared/`.
   await api.post(`/api/worker-groups${ON}`, { id: 'west', name: 'west', hue: null });
@@ -2928,7 +2938,12 @@ test('A9: an uploaded CSV lookup table enriches the records of a pipeline that n
   await goto(admin, leader, '#/build/pipelines/west-stores');
   await admin.reload();
   await openLookupStep(admin);
-  await expect(key.getByRole('option')).toHaveText(['(choose a column)', 'store', 'region']);
+  await expect(key.getByRole('option')).toHaveText([
+    '(choose a column)',
+    'store',
+    'region',
+    'floor',
+  ]);
 });
 
 /** Opens the pipeline's lookup step, on the page the pipeline is open on. */
@@ -3008,13 +3023,17 @@ test('A9: an MMDB lookup ticks its outputs in the paths the file holds', async (
   await admin.getByRole('tab', { name: 'File' }).click();
   await admin.getByLabel(/^MMDB file/).setInputFiles(MMDB_FIXTURE);
   await expect(admin.getByText('already committed to the branch')).toBeVisible();
-  // The table types a path its records hold.
+  // Each path its records hold is guessed the type of its values, and a guess can be changed.
   await admin.getByRole('tab', { name: 'Fields' }).click();
-  await admin.getByRole('combobox', { name: 'country.iso_code type' }).selectOption('str');
+  await expect(admin.getByRole('combobox', { name: 'country.iso_code type' })).toHaveValue('str');
+  await admin.getByRole('combobox', { name: 'city.names.en type' }).selectOption('variant');
   await admin.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
   const saved = await api.get(`/api/areas/shared${ON}`);
-  expect(saved.config.lookupTables[0].fields).toEqual([{ name: 'country.iso_code', type: 'str' }]);
+  expect(saved.config.lookupTables[0].fields).toEqual([
+    { name: 'country.iso_code', type: 'str' },
+    { name: 'country.names.en', type: 'str' },
+  ]);
 
   await api.put(`/api/areas/shared/pipelines/geoip${ON}`, {
     id: 'geoip',
