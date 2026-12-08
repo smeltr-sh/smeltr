@@ -426,10 +426,7 @@ impl LoadedSystem {
     /// type it cannot hold. A destination writing Parquet, Iceberg or Delta holds it as columns; one writing Avro or CSV
     /// writes each row against it (`io::avro`, `io::csv`).
     fn parquet_records(&self, compiled: &CompiledTopology) -> (HashMap<DestId, Records>, Vec<CompileError>) {
-        let parquet: Vec<_> = self
-            .topology
-            .destinations
-            .iter()
+        let parquet: Vec<_> = (self.topology.destinations.iter())
             .filter(|d| d.kind.other_keys().is_some())
             .collect();
         let mut records: HashMap<DestId, Records> = HashMap::new();
@@ -460,7 +457,7 @@ impl LoadedSystem {
                 &record,
             );
         }
-        let errors = parquet
+        let mut errors = parquet
             .iter()
             .flat_map(|d| {
                 records
@@ -489,7 +486,15 @@ impl LoadedSystem {
                     format!("destination `{}` cannot write its rows as {format}: {why}", d.name),
                 ))
             })
-            .collect();
+            .collect::<Vec<_>>();
+        // A table has one schema, so every route writing to one must write the same record (`io::table::one_record`).
+        let mixed = |r: &Records| r.values().any(|t| Some(t) != r.values().next());
+        let tables =
+            (parquet.iter()).filter(|d| matches!(d.kind, DestinationKind::Iceberg(_) | DestinationKind::Delta(_)));
+        for d in tables.filter(|d| records.get(&d.id).is_some_and(mixed)) {
+            let why = format!("destination `{}`: {}", d.name, crate::io::table::MIXED_RECORDS);
+            errors.push(CompileError::new(None, why));
+        }
         (records, errors)
     }
 
@@ -716,6 +721,42 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// A table has one schema: a save is refused when the routes writing one write different records, and
+    /// accepted when they write the same one.
+    #[test]
+    fn routes_writing_one_table_write_one_record() {
+        let tables = [
+            r#"{ "id": "table", "type": "iceberg", "catalog": "https://catalog.example/api", "namespace": "logs",
+                 "table": "access" }"#,
+            r#"{ "id": "table", "type": "delta", "location": "s3://bucket/access" }"#,
+        ];
+        for table in tables {
+            let system = |second: &str| {
+                load_str(&format!(
+                    r#"{{
+                      "version": 1,
+                      "sources": [{{ "id": "k", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g" }}],
+                      "destinations": [{table}],
+                      "pipelines": [{{ "id": "str", "name": "str",
+                                       "steps": [{{ "id": "s", "type": "code", "body": "$.a = \"x\";" }}] }},
+                                    {{ "id": "i64", "name": "i64",
+                                       "steps": [{{ "id": "s", "type": "code", "body": "$.a = 1;" }}] }}],
+                      "routes": [{{ "id": "r1", "source": "k", "pipeline": "str", "deliver": [{{ "to": ["table"] }}] }},
+                                 {{ "id": "r2", "source": "k", "pipeline": "{second}", "deliver": [{{ "to": ["table"] }}] }}]
+                    }}"#
+                ))
+                .unwrap()
+            };
+            assert!(system("str").compile_topology().is_ok(), "{table}");
+            let errors = system("i64").compile_topology().expect_err(table);
+            assert!(
+                (errors.iter())
+                    .any(|e| e.message == format!("destination `table`: {}", crate::io::table::MIXED_RECORDS)),
+                "{errors:?}"
+            );
+        }
     }
 
     #[test]
