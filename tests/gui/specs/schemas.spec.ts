@@ -1457,6 +1457,48 @@ test("the Fields menu lists the produced schema's fields the rows lack, and assi
   await expect(admin.getByPlaceholder('target field').last()).toHaveValue('src_endpoint.ip');
 });
 
+test('the Fields menu lists the first fifty fields, and a button under them lists the rest', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  const wide = Object.fromEntries(Array.from({ length: 60 }, (_, i) => [`f${i}`, i]));
+  await api.put(`${SHARED}/pipelines/wide${ON}`, {
+    id: 'wide',
+    name: 'wide',
+    steps: [{ type: 'parser', id: 'parse', input: '_raw', kind: { type: 'json' } }],
+  });
+  await api.put(`${SHARED}/samples/wide-sample${ON}`, {
+    id: 'wide-sample',
+    name: 'wide',
+    ...pasted([{ _raw: JSON.stringify(wide) }]),
+  });
+  await goto(admin, leader, '#/build/pipelines/wide/for/wide-sample');
+  await admin.getByRole('button', { name: 'Choose fields' }).click();
+  const menu = admin.locator('.menu');
+  await expect(menu.locator('.path')).toHaveCount(50, { timeout: 15_000 });
+  const more = menu.getByRole('button', { name: /^\d+ more$/ });
+  const rest = Number((await more.textContent())?.split(' ')[0]);
+  await more.click();
+  await expect(menu.locator('.path')).toHaveCount(50 + rest);
+  await expect(more).toHaveCount(0);
+});
+
+test('a disabled link button, such as a count of no records, draws no box', async ({
+  admin,
+  leader,
+}) => {
+  await goto(admin, leader, '#/build/schemas');
+  const border = await admin.evaluate(() => {
+    const button = document.createElement('button');
+    button.className = 'link';
+    button.disabled = true;
+    document.body.append(button);
+    return getComputedStyle(button).borderTopStyle;
+  });
+  expect(border).toBe('none');
+});
+
 test("a field's documentation shows beside a name box's list and under a Fields menu row", async ({
   admin,
   leader,

@@ -3593,6 +3593,11 @@ mod tests {
             group_id: "resize-group".to_string(),
             topics: vec![topic.to_string()],
             start: StartPosition::Latest,
+            // The mock broker hands the rebuilt consumer its partitions only once the old member's session lapses.
+            props: crate::io::settings::KafkaProps {
+                literal: vec![("session.timeout.ms".to_string(), "6000".to_string())],
+                credentials: vec![],
+            },
             ..resizing_config()
         };
         let clients = Arc::new(Clients::default());
