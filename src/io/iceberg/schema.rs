@@ -131,11 +131,6 @@ fn labelled(fields: &Fields, table: &[NestedField], path: &str) -> Result<(Field
                 ((f, _), path) if *f.data_type() == Arrow::Utf8 => {
                     Ok((f, WriteDefault::Value(write_default(t, &Arrow::Utf8, &path)?)))
                 }
-                // A field that never holds a value: each row takes the column's default.
-                ((f, _), path) if *field.data_type() == Arrow::Null => {
-                    let default = write_default(t, f.data_type(), &path)?;
-                    Ok((f, WriteDefault::Value(default)))
-                }
                 (written, _) => Ok(written),
             },
             None => Ok((field.as_ref().clone(), WriteDefault::Written)),
@@ -143,7 +138,7 @@ fn labelled(fields: &Fields, table: &[NestedField], path: &str) -> Result<(Field
         .collect::<Result<Vec<_>, String>>()?
         .into_iter()
         .unzip();
-    for t in (table.iter()).filter(|t| stored(&t.field_type) && !fields.iter().any(|f| f.name() == &t.name)) {
+    for t in (table.iter()).filter(|t| stored(t) && !fields.iter().any(|f| f.name() == &t.name)) {
         let path = at(path, &t.name);
         let field = column(&t.name, &t.field_type, true, t.id, &path)?;
         defaults.push(WriteDefault::Value(write_default(t, field.data_type(), &path)?));
@@ -152,12 +147,12 @@ fn labelled(fields: &Fields, table: &[NestedField], path: &str) -> Result<(Field
     Ok((labelled.into(), defaults))
 }
 
-/// Returns whether a data file holds a column of `ty`. It holds none of type `unknown`, which is always null, nor of a
-/// struct that holds only such columns, as Parquet has no empty group.
-fn stored(ty: &Type) -> bool {
-    match ty {
+/// Whether a data file holds `field`'s column: an `unknown` one, always null, it does not, nor a struct of nothing
+/// else, which Parquet has no empty group for.
+fn stored(field: &NestedField) -> bool {
+    match &field.field_type {
         Type::Primitive(Primitive::Other(name)) => name != "unknown",
-        Type::Struct(s) => s.fields.iter().any(|f| stored(&f.field_type)),
+        Type::Struct(s) => s.fields.iter().any(stored),
         _ => true,
     }
 }
@@ -176,11 +171,6 @@ fn with_id(field: &Field, id: i32, ty: &Type, path: &str) -> Result<(Field, Writ
         (Arrow::Utf8, Type::Primitive(p @ Primitive::Other(name))) if name == "variant" => {
             (primitive_arrow(p).expect("a variant's group"), WriteDefault::Written)
         }
-        // A field that never holds a value is written as the table's column, as though the record lacked the field.
-        (Arrow::Null, ty) if stored(ty) => (
-            column(field.name(), ty, true, id, path)?.data_type().clone(),
-            WriteDefault::Written,
-        ),
         (other, Type::Primitive(p)) => (narrow(p).unwrap_or_else(|| other.clone()), WriteDefault::Written),
         (other, _) => (other.clone(), WriteDefault::Written),
     };
@@ -343,7 +333,7 @@ fn column(name: &str, ty: &Type, nullable: bool, id: i32, path: &str) -> Result<
         Type::Primitive(p) => primitive_arrow(p)
             .ok_or_else(|| format!("the table's column {path} is a {p}, a type this writer cannot write"))?,
         Type::Struct(s) => Arrow::Struct(
-            (s.fields.iter().filter(|t| stored(&t.field_type)))
+            (s.fields.iter().filter(|t| stored(t)))
                 .map(|t| column(&t.name, &t.field_type, true, t.id, &at(path, &t.name)))
                 .collect::<Result<Fields, String>>()?,
         ),
@@ -902,55 +892,6 @@ mod tests {
             .unwrap_err()
             .starts_with("i is int in the table")
         );
-    }
-
-    #[test]
-    fn a_field_that_never_holds_a_value_is_written_as_the_tables_column_with_its_default() {
-        use arrow_array::cast::AsArray;
-        use arrow_array::types::Int32Type;
-        let mut i = field(1, "i", prim(Primitive::Int));
-        i.required = true;
-        i.other.insert("write-default".into(), serde_json::json!(5));
-        let table = Schema {
-            kind: StructTag,
-            schema_id: 0,
-            identifier_field_ids: Vec::new(),
-            fields: vec![
-                i,
-                field(2, "l", list(3, prim(Primitive::Date))),
-                field(4, "v", prim(Primitive::Other("variant".into()))),
-                field(5, "w", prim(Primitive::Long)),
-            ],
-        };
-        let record = st(
-            &[
-                ("i", DataType::Null),
-                ("l", DataType::Array(Box::new(DataType::Null))),
-                ("v", DataType::Null),
-                ("w", DataType::Null),
-            ],
-            false,
-        );
-        assert!(table_schema(&record, &OtherKeys::default(), Some(&table), 5, 3).is_ok());
-        let file = crate::io::parquet::Schema::new(&record).unwrap();
-
-        let (written, defaults) = with_field_ids(file.named(), &table).unwrap();
-
-        let types: Vec<_> = written.fields().iter().map(|f| f.data_type().clone()).collect();
-        assert_eq!(types[0], Arrow::Int32);
-        assert!(
-            matches!(&types[1], Arrow::List(e) if *e.data_type() == Arrow::Date32),
-            "{types:?}"
-        );
-        assert_eq!(types[2], variant_group());
-        assert_eq!(types[3], Arrow::Int64);
-        assert!(
-            matches!(&defaults[0], WriteDefault::Value(v) if v.as_primitive::<Int32Type>().value(0) == 5),
-            "{defaults:?}"
-        );
-        let schema = (file.with_written(written).with_defaults(defaults)).with_annotations(parquet_annotations(&table));
-        // Opening a file annotates the variant column; that must not panic.
-        crate::io::parquet::FileWriter::open(&schema, &crate::io::settings::Compression::None.into());
     }
 
     #[test]

@@ -14,7 +14,7 @@ use std::cmp::Ordering;
 use std::fmt;
 
 use crate::core::column::DataType;
-use crate::io::parquet::OTHER_KEYS;
+use crate::io::parquet::{OTHER_KEYS, columns};
 use crate::io::settings::Records;
 use crate::ops::civil::{MICROS_PER_DAY, civil_from_days, valid_date_days};
 use crate::plan::config::OtherKeys;
@@ -93,8 +93,9 @@ pub enum Literal {
     Binary(Vec<u8>),
 }
 
-/// The one record every route writing here writes. A table has one schema.
-pub(crate) fn one_record(records: Option<&Records>) -> Result<&DataType, String> {
+/// Returns the one record every route writing here writes, as the table takes it, without the fields that never hold a
+/// value ([`lacking_nulls`]). A table has one schema; Err when the routes write different records, or none writes here.
+pub(crate) fn one_record(records: Option<&Records>) -> Result<DataType, String> {
     let mut found: Option<&DataType> = None;
     for record in records.into_iter().flatten().map(|(_, record)| record) {
         match found {
@@ -104,7 +105,24 @@ pub(crate) fn one_record(records: Option<&Records>) -> Result<&DataType, String>
             _ => found = Some(record),
         }
     }
-    found.ok_or_else(|| "no route writes here, so there is no record to write".into())
+    found
+        .map(lacking_nulls)
+        .ok_or_else(|| "no route writes here, so there is no record to write".into())
+}
+
+/// Returns `record` without its fields that never hold a value (`parquet::columns`), at any depth. A table column for
+/// such a field is then a column the record lacks, and takes its default.
+fn lacking_nulls(record: &DataType) -> DataType {
+    match record {
+        DataType::Struct(fields, open) => DataType::Struct(
+            (columns(fields).iter())
+                .map(|(name, t)| (name.clone(), lacking_nulls(t)))
+                .collect(),
+            *open,
+        ),
+        DataType::Array(element) => DataType::Array(Box::new(lacking_nulls(element))),
+        other => other.clone(),
+    }
 }
 
 /// `names`, a path of the table's columns, as the chunk of `record` names it: where the table's column holds an open
@@ -431,6 +449,43 @@ mod tests {
     use parquet::file::properties::WriterProperties;
 
     use super::*;
+
+    #[test]
+    fn a_table_takes_the_record_without_its_fields_that_never_hold_a_value() {
+        let st = |fields: &[(&str, DataType)], open: bool| {
+            DataType::Struct(fields.iter().map(|(n, t)| (n.to_string(), t.clone())).collect(), open)
+        };
+        let null = || DataType::Null;
+        let record = st(
+            &[
+                ("a", DataType::Str),
+                ("n", null()),
+                ("l", DataType::Array(Box::new(null()))),
+                ("s", st(&[("x", null())], false)),
+                ("o", st(&[("y", DataType::Str), ("z", null())], true)),
+                (
+                    "e",
+                    DataType::Array(Box::new(st(&[("k", DataType::I64), ("m", null())], false))),
+                ),
+            ],
+            false,
+        );
+        let records: crate::io::settings::Records = [(crate::io::settings::RecordOf::Route(1), record)]
+            .into_iter()
+            .collect();
+
+        let taken = one_record(Some(&records)).unwrap();
+
+        let expected = st(
+            &[
+                ("a", DataType::Str),
+                ("o", st(&[("y", DataType::Str)], true)),
+                ("e", DataType::Array(Box::new(st(&[("k", DataType::I64)], false)))),
+            ],
+            false,
+        );
+        assert_eq!(taken, expected);
+    }
 
     /// A partition on the name of the other keys' column is read from the chunk's `OTHER_KEYS` at that open struct, and
     /// under `each` a partition on a key's name is read from that key in `OTHER_KEYS`; every other name is read as it

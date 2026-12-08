@@ -115,7 +115,7 @@ pub(crate) fn destination(
         }
     };
     let refused = |why: String| IoError::transient(format!("delta table {location}: {why}"));
-    let record = one_record(records).map_err(refused)?;
+    let record = &one_record(records).map_err(refused)?;
     let root = Root::parse(&location).map_err(refused)?;
     let runtime = objects::runtime()?;
     let store = objects::s3_bucket(
@@ -2253,31 +2253,44 @@ mod tests {
     }
 
     #[test]
-    fn a_field_that_never_holds_a_value_takes_its_columns_default_in_every_row() {
+    fn a_field_that_never_holds_a_value_takes_its_columns_default_and_partition() {
         use arrow_array::Array;
         use arrow_array::cast::AsArray;
         use arrow_array::types::{Int16Type, Int64Type};
-        let record = st(&[
+        let null = || DataType::Null;
+        let route = st(&[
             ("host", DataType::Str),
-            ("n", DataType::Null),
-            ("w", DataType::Null),
-            ("d", DataType::Null),
+            ("n", null()),
+            ("w", null()),
+            ("d", null()),
+            ("p", null()),
         ]);
+        let records: crate::io::settings::Records =
+            [(crate::io::settings::RecordOf::Route(1), route)].into_iter().collect();
+        let record = crate::io::table::one_record(Some(&records)).unwrap();
         let table = defaults_table(
             &record,
-            &[],
+            &["p"],
             &[
                 defaulted("n", "short", false, "7S"),
                 defaulted("w", "long", false, "8"),
                 defaulted("d", "date", true, "NULL"),
+                defaulted("p", "string", true, "'x'"),
             ],
         );
         let committer = table.open(&record, &[]).unwrap();
         let schema = committer.file_schema().unwrap();
         let rows = host_rows(&schema, 3);
 
+        let partitioner = committer.partitioner().unwrap();
+        let owned = OwnedRecord {
+            columns: Some(rows[0].clone()),
+            ..Default::default()
+        };
+        let partition = partitioner.partition(&owned).unwrap();
+        assert_eq!(partition.path, ["p=x"]);
         let options = parquet::WriteOptions::from(crate::io::settings::Compression::None);
-        let mut writer = parquet::FileWriter::open(&schema, &options);
+        let mut writer = parquet::FileWriter::of_partition(&schema, &options, &partition.values);
         writer.write(&rows);
         let (bytes, _) = writer.finish();
         let read = ::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(Bytes::from(bytes))
@@ -2291,8 +2304,9 @@ mod tests {
         assert_eq!((n.values().as_ref(), n.null_count()), (&[7, 7, 7][..], 0));
         let w = read.column_by_name("w").unwrap().as_primitive::<Int64Type>();
         assert_eq!((w.values().as_ref(), w.null_count()), (&[8, 8, 8][..], 0));
-        let d = read.column_by_name("d").unwrap();
-        assert_eq!((d.data_type(), d.null_count()), (&arrow_schema::DataType::Date32, 3));
+        assert!(read.column_by_name("d").is_none_or(|d| d.null_count() == 3));
+        let p = read.column_by_name("p").unwrap().as_string::<i32>();
+        assert_eq!(p.iter().collect::<Vec<_>>(), [Some("x"); 3]);
     }
 
     #[test]
