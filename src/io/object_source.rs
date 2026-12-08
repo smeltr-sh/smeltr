@@ -206,6 +206,7 @@ pub fn open(
     tls: Option<&Tls>,
     secrets: &HeldSecrets,
     sources: &Arc<MemoryBank>,
+    ledgers: &std::path::Path,
 ) -> Result<Box<dyn Source>, IoError> {
     let runtime = crate::io::objects::runtime()?;
     let entered = runtime.clone();
@@ -259,16 +260,21 @@ pub fn open(
                     (sftp, &f.directory)
                 }
             };
+            let settings = crate::io::listing::Settings {
+                poll_interval: *poll_interval,
+                start: *start,
+                after_commit: after_commit.clone(),
+                read_when: *read_when,
+            };
             let queue = crate::io::listing::Listing::new(
                 store.clone(),
                 bucket,
                 prefix,
-                *poll_interval,
-                *start,
-                after_commit.clone(),
+                settings,
                 runtime.clone(),
-            )?
-            .read_when(*read_when);
+                sources,
+                ledgers,
+            )?;
             let stores = move |_: &str| Ok(store.clone());
             (Arc::new(queue), Box::new(stores))
         }
