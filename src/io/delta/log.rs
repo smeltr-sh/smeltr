@@ -4,11 +4,10 @@
 //! application's last transaction, the domains, and the last checkpoint's files. File actions are held only for
 //! the commits since the last checkpoint, which the next checkpoint writes after the last checkpoint's.
 
-use crate::core::time::millis;
 use crate::format::bytes_text::BytesForm;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use object_store::path::Path;
@@ -1011,11 +1010,6 @@ fn read_checkpoint(log: &Log, version: i64, files: Vec<Entry>, state: &mut State
         files,
         sidecars: std::mem::take(&mut state.sidecar_list),
     })
-}
-
-/// Milliseconds since the epoch.
-pub(crate) fn now_ms() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, millis)
 }
 
 /// A random UUID, version 4, as text.

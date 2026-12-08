@@ -26,8 +26,32 @@ impl DateTime {
     }
 }
 
+/// The wall clock now, in whole milliseconds since the epoch.
+pub fn now_millis() -> i64 {
+    DateTime::now().as_millis()
+}
+
 /// `span` in whole milliseconds, for what is stored or sent in milliseconds. A span longer than `i64::MAX` milliseconds
 /// gives `i64::MAX`.
 pub fn millis(span: std::time::Duration) -> i64 {
     i64::try_from(span.as_millis()).unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn now_millis_reads_the_wall_clock() {
+        let read = || {
+            millis(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap(),
+            )
+        };
+        let before = read();
+        let now = now_millis();
+        assert!(before <= now && now <= read(), "{before} {now}");
+    }
 }

@@ -44,6 +44,7 @@ mod test_api;
 mod worker_groups_api;
 
 use smeltr::config_file;
+use smeltr::core::time::now_millis;
 use smeltr::leader::envelope::{ApiError, Envelope, Refusal};
 use smeltr::leader::preview::{
     FormatRequest, Formatted, LineBreakerRequest, Preview, PreviewRequest, RoutePreview, RoutePreviewRequest,
@@ -210,7 +211,7 @@ async fn get_map_measurements(
     };
     let readings = smeltr::leader::throughput::readings(
         &state,
-        smeltr::leader::warnings::now_millis(),
+        now_millis(),
         smeltr::startup_config::leader_heartbeat_interval(),
         true,
     )
@@ -249,7 +250,7 @@ async fn get_map_measurements(
                     reading_now: &reading_now,
                 },
                 live,
-                smeltr::leader::warnings::now_millis(),
+                now_millis(),
             )
             .with_expected(&readings)
             .visible_to(&access)
@@ -945,7 +946,7 @@ fn mint_embedded_enrollment_code(
         .mints_against()
         .to_string();
     let secret = smeltr::leader::auth::generate_secret();
-    let now_ms = smeltr::leader::warnings::now_millis();
+    let now_ms = now_millis();
     store
         .create_enrollment_code(&smeltr::leader::store::NewEnrollmentCode {
             id: format!("ec_embedded_{now_ms}"),

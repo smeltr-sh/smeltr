@@ -74,7 +74,7 @@ pub mod updates;
 mod upload_pack;
 pub mod warnings;
 
-use crate::core::time::millis;
+use crate::core::time::{millis, now_millis};
 use crate::sync::Mutex;
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -381,7 +381,7 @@ async fn heartbeat(
     // ... on
     // every heartbeat") -- reconciling the fact clock while the timing is exact, rather than waiting for someone to
     // ask for `/api/warnings`, since nothing else has a source of "now" if a fact starts and clears between two reads.
-    let now_ms = warnings::now_millis();
+    let now_ms = now_millis();
     tracing::trace!(
         name: "received", target: "heartbeats",
         worker = %worker_id,
@@ -1114,7 +1114,7 @@ pub async fn warnings_snapshot(state: &AppState) -> Result<Vec<warnings::Warning
 /// doc, Control plane), info entries and all, derived fresh from the registry and the worker roster on every call --
 /// there is no warning table, so this is the only place the answer lives.
 async fn catalog(state: &AppState) -> Result<Vec<warnings::Warning>, StoreError> {
-    let now_ms = warnings::now_millis();
+    let now_ms = now_millis();
     let heartbeat_interval = crate::startup_config::leader_heartbeat_interval();
     let snapshot = state.registry.snapshot();
     let data_dir = state.data_dir.clone();
@@ -1567,7 +1567,7 @@ async fn get_flow(
     axum::Extension(access): axum::Extension<access::Access>,
 ) -> Envelope<FlowResponse> {
     let heartbeat_interval = crate::startup_config::leader_heartbeat_interval();
-    let readings = throughput::readings(&state, warnings::now_millis(), heartbeat_interval, false).await;
+    let readings = throughput::readings(&state, now_millis(), heartbeat_interval, false).await;
     let normals = readings.iter().filter_map(FlowNormal::of).collect();
     Envelope::ok(FlowResponse { normals }.visible_to(&access))
 }
@@ -1612,7 +1612,7 @@ async fn get_streams(
     axum::Extension(access): axum::Extension<access::Access>,
     Query(query): Query<StreamsQuery>,
 ) -> Result<Envelope<StreamsResponse>, Refusal> {
-    let since_ms = warnings::now_millis() - query.window_minutes.clamp(1, MAX_WINDOW_MINUTES) * 60_000;
+    let since_ms = now_millis() - query.window_minutes.clamp(1, MAX_WINDOW_MINUTES) * 60_000;
     let registry = state.registry.clone();
     let data_dir = state.data_dir.clone();
     // Off the runtime's threads: a blocking read behind the lock every heartbeat's write takes, and the bundles read
@@ -1625,7 +1625,7 @@ async fn get_streams(
         stream_conditions(&data_dir, &mut stored.unmatched);
         // `recent` is what the `StreamUnrouted` warning names: the same rows, read by the same rule.
         let deployed = deployed_configs(&data_dir, &deployed_groups(&data_dir));
-        let since = warnings::now_millis() - millis(series::DRIFT_WINDOW);
+        let since = now_millis() - millis(series::DRIFT_WINDOW);
         let unrouted = store.unrouted_since(since, |group| deployed.get(group).cloned())?;
         for u in &mut stored.unmatched {
             let named = unrouted
@@ -2002,7 +2002,7 @@ async fn enroll(State(state): State<AppState>, Json(req): Json<EnrollRequest>) -
     // Kept for the rollback below, which may only take back the row this call created.
     let issued = token_hash.clone();
     let worker_id = req.worker_id;
-    let now_ms = warnings::now_millis();
+    let now_ms = now_millis();
 
     // The root the pasted enrollment code names, written the way this leader writes one down. Compared with the row
     // rather than trusted: it rides the value in the clear beside the secret, and only the secret is hashed.
@@ -2263,7 +2263,7 @@ async fn remove_worker(
         Err(e) => return Envelope::refused(e),
     }
     let id = worker_id.clone();
-    let now_ms = warnings::now_millis();
+    let now_ms = now_millis();
     match run_store(state.store.clone(), move |s| s.remove_worker(&id, now_ms, Some(&event))).await {
         Ok(true) => {
             tracing::info!(name: "removed", target: "enrollment", subject = %worker_id, "a worker was removed");
@@ -5203,7 +5203,7 @@ mod warnings_endpoint_tests {
         // A leader up long enough to have heard the silence: one just started forgets nobody for it.
         state.registry =
             Arc::new(Registry::default().started_at(std::time::Instant::now() - 2 * forget::DEFAULT_FORGET_AFTER));
-        let long_ago = warnings::now_millis() - 2 * millis(forget::DEFAULT_FORGET_AFTER);
+        let long_ago = now_millis() - 2 * millis(forget::DEFAULT_FORGET_AFTER);
         run_store(state.store.clone(), move |s| {
             s.create_enrollment_code(&store::NewEnrollmentCode {
                 id: "j1".to_string(),
@@ -5222,7 +5222,7 @@ mod warnings_endpoint_tests {
         .await
         .unwrap();
 
-        housekeeping::tick(&state, warnings::now_millis()).await;
+        housekeeping::tick(&state, now_millis()).await;
         let roster = worker_list(&state, &access::Access::Administrator)
             .await
             .unwrap()
@@ -5752,7 +5752,7 @@ mod authority_delivery_tests {
         let tap = crate::logs::tap();
         let data_dir = a_leader_with_an_authority("cut-over-recorded");
         let dir = tls::dir_of(&data_dir);
-        let now_ms = warnings::now_millis();
+        let now_ms = now_millis();
         let rotation = tls::begin_rotation(&dir, Duration::from_secs(365 * 24 * 60 * 60), now_ms - 1000, now_ms)
             .expect("a rotation past its deadline");
         let state = AppState {
@@ -6173,7 +6173,7 @@ mod certificate_list_tests {
         tokio::time::timeout(Duration::from_secs(1), RENEW_NOW.notified())
             .await
             .expect("the renewal pass was not asked to run");
-        let renewed: Vec<String> = renew_issued(&state, crate::leader::warnings::now_millis())
+        let renewed: Vec<String> = renew_issued(&state, now_millis())
             .await
             .unwrap()
             .into_iter()
