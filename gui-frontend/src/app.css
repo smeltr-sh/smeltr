@@ -22,6 +22,8 @@ body {
    disagreeing with it -- the pipeline editor's own workspace is the one
    page that sets it, to the full width. */
 :root {
+  /* The color of what `shared/` declares: the groups' lightness and chroma, at the shared hue. */
+  --shared: oklch(var(--scope-l) var(--scope-c) var(--shared-h, 260));
   --width-page: 100rem;
   --width-prose: clamp(20rem, 58vw, 42rem);
 }
@@ -182,16 +184,15 @@ body {
   gap: 0.3rem;
 }
 
-/* A button that reads as part of the text it sits in, underlined dotted: it opens or jumps rather than
-   acts. */
-.link-button {
-  border: 0;
-  background: none;
-  padding: 0;
-  font: inherit;
-  color: inherit;
-  text-decoration: underline dotted;
-  cursor: pointer;
+/* The mark of what `shared/` declares, among a group's own (STYLE_GUIDE.md, "Lists"): a dot in the shared hue before
+   the item's name. */
+:where(.shared-dot) {
+  display: inline-block;
+  width: 0.45rem;
+  height: 0.45rem;
+  margin-right: 0.35rem;
+  border-radius: 50%;
+  background: var(--shared);
 }
 
 /* Where a test stands (`TestStanding`, `TestTally`): what failed, what could not run, what passed. */

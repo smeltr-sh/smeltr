@@ -79,6 +79,28 @@
   outline-offset: 1px;
 }
 
+/* A button that reads as part of the text it sits in, underlined with dots: it opens something or jumps to it
+   rather than acting. It takes its text's color and the ink color while hovered, and `.accent` draws it in the
+   accent, hovered or not. */
+:where(button, .btn).link {
+  border: 0;
+  background: none;
+  padding: 0;
+  font-size: inherit;
+  text-align: inherit;
+  color: inherit;
+  text-decoration: underline dotted;
+  text-underline-offset: 0.2em;
+}
+
+:where(button:not(:disabled), .btn).link:hover {
+  color: var(--ink);
+}
+
+:where(button, .btn).link.accent {
+  color: var(--accent);
+}
+
 /* Drained of fill and color, so no variant still reads as one to press. */
 :where(button):disabled {
   background: transparent;
@@ -89,6 +111,10 @@
 
 :where(button).icon:disabled {
   border-color: transparent;
+}
+
+:where(button).link:disabled {
+  border: 0;
 }
 
 :where(

@@ -7,6 +7,7 @@
   `shared/`'s, changed in `shared/`. A row opens to the schema's fields, narrowed to the search.
 -->
 <script lang="ts">
+  import SearchBox from './SearchBox.svelte';
   import RowMenu from './RowMenu.svelte';
   import MoveDialog, { type MoveTarget } from './MoveDialog.svelte';
   import type { Area } from './areas';
@@ -191,11 +192,10 @@
       {/if}
 
       <div class="toolbar">
-        <input
-          type="search"
+        <SearchBox
+          bind:query={q}
           placeholder="Search {count(total, 'schema')} and their fields"
-          aria-label="Search schemas"
-          bind:value={q}
+          label="Search schemas"
         />
         <span class="grow"></span>
         {#if !readOnly}
@@ -322,7 +322,7 @@
 {#snippet row(id: string, kind: string, description: string, fromShared = false)}
   <tr class="fixed" class:fromshared={fromShared}>
     <td class="name">
-      <button
+      {#if fromShared}<span class="shared-dot" title="from shared/"></span>{/if}<button
         type="button"
         class="opener mono"
         aria-expanded={opened.has(id)}
@@ -413,11 +413,6 @@
     overflow-wrap: anywhere;
   }
 
-  /* `shared/`'s own: shown, because a group's pipelines may name them, and not editable here. */
-  .fromshared td:first-child {
-    border-left: 3px solid oklch(var(--scope-l) var(--scope-c) var(--shared-h, 260));
-  }
-
   .opener {
     padding: 0;
     border: none;
@@ -453,10 +448,6 @@
     gap: 0.6rem;
     align-items: center;
     margin: 1.2rem 0;
-  }
-
-  .toolbar input {
-    width: 18rem;
   }
 
   .grow {

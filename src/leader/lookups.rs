@@ -75,7 +75,7 @@ pub(crate) fn prune(repo: &Path, keep: usize, running: &HashSet<(String, String)
     }
     for held in by_name.into_values() {
         let pins: Vec<_> = held.iter().filter(|(_, oid)| pinned.contains(oid)).cloned().collect();
-        for (_, oid) in super::versions_to_forget(&held, keep, &pins) {
+        for (_, oid) in super::secrets::versions_to_forget(&held, keep, &pins) {
             if store::remove(repo, &oid).is_ok() {
                 forgotten += 1;
             }

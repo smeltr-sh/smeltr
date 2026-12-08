@@ -20,6 +20,7 @@
 //! The authority is written once and kept; losing `ca-key.pem` means a new authority and a visit to every worker.
 
 use crate::core::time::millis;
+use crate::core::time::now_millis;
 use crate::format::bytes_text::BytesForm;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -330,7 +331,7 @@ fn own_current(dir: &Path, issued: &Issued) -> Result<Entry, String> {
     let (entry, stored, key) = own_newest(dir)?;
     let signing = authority_held(dir)?.2.fingerprint;
     let described = describe_each(stored.as_bytes(), "the certificate")?;
-    if let Some(due) = super::warnings::issued_due(&described, &signing, super::warnings::now_millis()) {
+    if let Some(due) = super::warnings::issued_due(&described, &signing, now_millis()) {
         return Err(format!("{OWN_ENTRY:?} is due: {due:?}"));
     }
     check_supplied(
@@ -346,7 +347,7 @@ fn own_current(dir: &Path, issued: &Issued) -> Result<Entry, String> {
 /// The newest version of the leader's own entry, with its chain as stored and its private key.
 fn own_newest(dir: &Path) -> Result<(Entry, String, String), String> {
     let list = list_of(dir)?;
-    let (version, chain, key) = super::newest_certificate(list.as_ref(), OWN_ENTRY)
+    let (version, chain, key) = super::certificates::newest_certificate(list.as_ref(), OWN_ENTRY)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("the certificate list holds no {OWN_ENTRY:?} this leader can open"))?;
     let (_, ca) = split_root(chain.as_bytes(), b"")?
@@ -1394,7 +1395,7 @@ pub fn cut_over_if_due(
     if state.installs == Installs::NextKey && serves_another(dir)? {
         return Ok(false);
     }
-    // No worker has been handed the incoming root while this holds: `leader::authority_to_hand` withholds the
+    // No worker has been handed the incoming root while this holds: `leader::registry::authority_to_hand` withholds the
     // bundle for exactly the same reason, so the deadline would otherwise sign under a root nobody in the fleet
     // could have. Held open rather than cut over, and the aging warning comes back to say so.
     //
@@ -1453,10 +1454,10 @@ pub fn cut_over(dir: &Path, incoming: &str, sans: Vec<String>, validity: Duratio
                 // Asked at the moment the key is promoted, not when the rotation opened. The rename below drops
                 // the outgoing key, and an incoming root that can no longer vouch for a certificate leaves this
                 // leader with no key that can sign one.
-                still_signs(&state, super::warnings::now_millis())?;
+                still_signs(&state, now_millis())?;
                 // Re-asked here, under the lock, because that is the only place the answer holds still: a reissue
                 // can replace and fail to reload between a caller's check and this one, and a cutover reached
-                // that way promotes a root while [`leader::authority_to_hand`] is withholding it from every
+                // that way promotes a root while [`leader::registry::authority_to_hand`] is withholding it from every
                 // worker.
                 socket_agrees(dir)?;
                 let next_key_path = dir.join(NEXT_CA_KEY);
@@ -1601,7 +1602,7 @@ pub fn cut_over_is_possible(dir: &Path) -> Result<(), Refused> {
             // about.
             disk::check_private(&dir.join(NEXT_CA_KEY), "the incoming authority's private key")
                 .map_err(Refused::Unavailable)?;
-            still_signs(&state, super::warnings::now_millis()).map_err(Refused::Conflict)
+            still_signs(&state, now_millis()).map_err(Refused::Conflict)
         }
         Installs::Supplied => incoming_serves(dir, &state).map(|_| ()).map_err(Refused::Conflict),
     }
@@ -1609,7 +1610,7 @@ pub fn cut_over_is_possible(dir: &Path) -> Result<(), Refused> {
 
 /// Refuses while a replacement of what is served is on its way to the socket ([`reload_pending`]).
 ///
-/// A rotation is a promise carried on the heartbeat, and [`leader::authority_to_hand`] withholds the bundle for
+/// A rotation is a promise carried on the heartbeat, and [`leader::registry::authority_to_hand`] withholds the bundle for
 /// as long as the two are parted -- so no worker can have been handed the incoming root, and a cutover reached
 /// past a replacement in flight would move the rotation past a fleet that never saw it.
 fn socket_agrees(dir: &Path) -> Result<(), String> {
@@ -2626,8 +2627,7 @@ pub(crate) mod tests {
             .unwrap();
         let third = ensure(&dir, names(), half, &[]).expect("a start with its newest due");
         assert_eq!(served(&dir).unwrap().unwrap().version, 4, "the due version was served");
-        let lasts = describe(&third.served, "the certificate").unwrap().not_after_millis
-            - crate::leader::warnings::now_millis();
+        let lasts = describe(&third.served, "the certificate").unwrap().not_after_millis - now_millis();
         assert!(lasts > 180 * 24 * 60 * 60 * 1000, "the minute-long version was served");
     }
 
@@ -3128,7 +3128,7 @@ pub(crate) mod tests {
         // An authority with a day in it, against a fortnight's wait. Real time, because the dates being compared
         // are the ones `ensure` wrote from the clock.
         ensure(&dir, names(), Duration::from_secs(24 * 60 * 60), &[]).expect("an authority");
-        let now_ms = crate::leader::warnings::now_millis();
+        let now_ms = now_millis();
         let a_fortnight = now_ms + 14 * 24 * 60 * 60 * 1000;
         let state = begin_rotation(&dir, Duration::from_secs(24 * 60 * 60), a_fortnight, now_ms).expect("a rotation");
 
@@ -3151,7 +3151,7 @@ pub(crate) mod tests {
         let dir = scratch("margin");
         let a_day = Duration::from_secs(24 * 60 * 60);
         ensure(&dir, names(), a_day, &[]).expect("an authority");
-        let now_ms = crate::leader::warnings::now_millis();
+        let now_ms = now_millis();
         let state = begin_rotation(&dir, a_day, now_ms + 14 * 24 * 60 * 60 * 1000, now_ms).expect("a rotation");
 
         let incoming = describe(state.incoming_pem.as_bytes(), "the incoming authority").unwrap();

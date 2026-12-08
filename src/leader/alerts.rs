@@ -6,6 +6,7 @@
 //! (`alerts_told` in the store). A row is written only once the channel took the send, so a send that failed is
 //! made again on the next look, and a restarted leader neither repeats nor drops one.
 
+use crate::core::time::now_millis;
 use crate::format::bytes_text::BytesForm;
 use crate::sync::Mutex;
 use std::collections::{BTreeMap, HashMap};
@@ -627,7 +628,7 @@ async fn record(state: &AppState, told: Vec<AlertTold>, cleared: Vec<(String, St
 /// One look: tell every channel what has changed since it was last told.
 async fn look(state: &AppState) -> Result<(), StoreError> {
     let _pass = tracing::trace_span!(target: "alerts", "a background pass", task = "check alerts");
-    let now = super::warnings::now_millis();
+    let now = now_millis();
     let (channels, mail, told) =
         run_store(state.store.clone(), |s| Ok((channels(s)?, mail(s)?, s.alerts_told()?))).await?;
     let ids: Vec<String> = channels.iter().map(|c| c.id.clone()).collect();
@@ -638,7 +639,7 @@ async fn look(state: &AppState) -> Result<(), StoreError> {
     if channels.is_empty() {
         return Ok(());
     }
-    let warnings = super::catalog(state).await?;
+    let warnings = super::warnings::catalog(state).await?;
     for channel in &channels {
         // What an email channel would be told waits for the mail server, which the page says is off.
         if matches!(channel.kind, Kind::Email { .. }) && mail.is_none() {
@@ -1080,7 +1081,7 @@ async fn test(state: &AppState, channel: &Channel, secret: Option<String>) -> Re
     let told = AlertTold {
         channel: channel.id.clone(),
         warning: format!("smeltr-test-{}", channel.id),
-        told_at: super::warnings::now_millis(),
+        told_at: now_millis(),
         body: "{}".into(),
     };
     match &channel.kind {

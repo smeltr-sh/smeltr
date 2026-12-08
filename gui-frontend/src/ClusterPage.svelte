@@ -28,6 +28,7 @@
   their own.
 -->
 <script lang="ts">
+  import SearchBox from './SearchBox.svelte';
   import Ticked from './Ticked.svelte';
   import Button, { BUSY } from './Button.svelte';
   import WorkerGroupIcon from './WorkerGroupIcon.svelte';
@@ -824,14 +825,11 @@
             disabled={displayedGroups.length === 0 ? 'No worker groups are shown.' : ''}
             onclick={() => setAllGroups(!allGroupsOpen)}
           />
-          <label class="matrix-search"
-            ><span aria-hidden="true">⌕</span><input
-              type="search"
-              bind:value={workerQuery}
-              placeholder="Search workers, worker groups, commits…"
-              aria-label="Search workers"
-            /></label
-          >
+          <SearchBox
+            bind:query={workerQuery}
+            placeholder="Search workers, worker groups, commits…"
+            label="Search workers"
+          />
           <button title="Refresh now" aria-label="Refresh now" onclick={refreshNow}>↻</button>
         </div>
         <div class="matrix-columns">
@@ -1500,26 +1498,6 @@
     gap: 0.75rem;
     padding: 0.7rem;
     border-bottom: 1px solid var(--border);
-  }
-  .matrix-search {
-    display: flex;
-    align-items: center;
-    gap: 0.5rem;
-    flex: 1;
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 0 0.7rem;
-    color: var(--dim);
-  }
-  .matrix-search input {
-    width: 100%;
-    border: 0;
-    outline: 0;
-    background: transparent;
-    color: var(--ink);
-    font: inherit;
-    /* The browser's own, which set this box's height before the shared field padding. */
-    padding: 1px 2px;
   }
   .matrix-columns,
   .worker-row {
