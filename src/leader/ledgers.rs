@@ -58,7 +58,7 @@ pub(crate) type HoldName = (String, String, String);
 
 impl Ledgers {
     /// Opens `ledgers.db` at `path`, setting a damaged one aside for an empty one. The bool is whether the file
-    /// opened had no ledger yet: new, or just set aside.
+    /// opened has no ledger: new, just set aside, or left by a start that stopped before it copied any.
     pub(crate) fn open(path: &Path) -> Result<(Ledgers, bool), StoreError> {
         let (mut conn, aside) = open_or_set_aside(path)?;
         if let Some(SetAside { kept, damage }) = aside {
@@ -75,9 +75,9 @@ impl Ledgers {
         // last commits may roll back after a power loss, which costs reading those items again.
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
         make_private(path)?;
-        let applied: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         super::steps::upgrade_sqlite(&mut conn, "ledgers.db", STEPS).map_err(StoreError::failed)?;
-        Ok((Ledgers { conn: Mutex::new(conn) }, applied == 0))
+        let held: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM holds)", [], |row| row.get(0))?;
+        Ok((Ledgers { conn: Mutex::new(conn) }, !held))
     }
 
     /// Writes `removed`, then `added`, into `key`'s ledger in `group`: an added entry replaces its item's, and a
