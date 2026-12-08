@@ -7,7 +7,7 @@
 //!                                                       Same: nothing to read
 //!                                                       Again: the read named the key twice
 //!   keep(entries, generation) ──► entries
-//!   gone(generation) ──► every key that generation did not stamp, removed
+//!   gone(generation) ──► at most GONE_AT_ONCE keys last stamped before that generation, removed
 //! ```
 //!
 //! The rules:
@@ -21,6 +21,9 @@
 //!    a worker's runtime starts. A write that fails rolls back.
 //! 4. Stamps and removals share one open transaction, so a listing or a poll is not a write per key. A keep, a settle
 //!    or a gone commits it first, and runs in a transaction of its own.
+//! 5. A gone takes at most [`GONE_AT_ONCE`] keys, which its owner hands the leader as progress: the progress waiting
+//!    for the leader is bounded, and a key last stamped before a generation is still gone at a later one, so the next
+//!    gone takes the rest.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -35,6 +38,9 @@ const CACHE_KIB: usize = 8 * 1024;
 
 /// What a ledger holds of the sources' bank: its page cache, and what SQLite takes besides it.
 pub(crate) const RESERVE: usize = CACHE_KIB * 1024 + 2 * 1024 * 1024;
+
+/// The most keys one gone takes (rule 5): one heartbeat's worth.
+pub(crate) const GONE_AT_ONCE: usize = crate::heartbeat::LEDGER_PER_HEARTBEAT;
 
 /// The folder under a worker's state folder that its sources' ledgers are kept in.
 pub(crate) const FOLDER: &str = "ledgers";
@@ -216,7 +222,7 @@ impl Ledger {
         kept.map_err(|e| file.failed(&e))
     }
 
-    /// Keeps `entries` as [`keep`](Self::keep) does, and removes every key `generation` did not stamp, returning them,
+    /// Keeps `entries` as [`keep`](Self::keep) does, and removes what [`gone`](Self::gone) does, returning those keys,
     /// all or none: for a read that finds every key at once, so a failure leaves no key kept that was not sent.
     pub(crate) fn settle<'e>(
         &mut self,
@@ -252,7 +258,7 @@ impl Ledger {
             .map_err(|e| file.failed(&e))
     }
 
-    /// Removes every key `generation` did not stamp, and returns them.
+    /// Removes at most [`GONE_AT_ONCE`] keys last stamped before `generation`, and returns them (rule 5).
     pub(crate) fn gone(&mut self, generation: Generation) -> Result<Vec<String>, String> {
         let Some(file) = &self.file else {
             return Ok(Vec::new());
@@ -292,11 +298,15 @@ fn put<'e>(
     Ok(())
 }
 
-/// Deletes from `db` every key `generation` did not stamp, and returns them.
+/// Deletes from `db` at most [`GONE_AT_ONCE`] keys last stamped before `generation`, and returns them.
 fn gone(db: &Connection, generation: Generation) -> rusqlite::Result<Vec<String>> {
-    db.prepare_cached("DELETE FROM ledger WHERE stamped <> ?1 RETURNING key")?
-        .query_map(params![generation.stored()], |r| r.get(0))?
-        .collect()
+    // A cast that loses nothing: the constant is a few thousand.
+    let at_most = GONE_AT_ONCE as i64;
+    db.prepare_cached(
+        "DELETE FROM ledger WHERE key IN (SELECT key FROM ledger WHERE stamped < ?1 LIMIT ?2) RETURNING key",
+    )?
+    .query_map(params![generation.stored(), at_most], |r| r.get(0))?
+    .collect()
 }
 
 /// Empties `folder` of what earlier runtimes' ledgers left, when a runtime starts with `folder` as its ledgers' folder.
@@ -387,6 +397,22 @@ pub(crate) mod tests {
         assert!(ledger.holds("key-1", "a").unwrap());
         assert!(!ledger.holds("key-0", "a").unwrap());
         assert!(ledger.gone(next).unwrap().is_empty(), "each is gone once");
+    }
+
+    /// Rule 5: a gone takes at most [`GONE_AT_ONCE`] keys, and a later gone takes the rest, even once a later
+    /// generation has stamped other keys.
+    #[test]
+    fn a_gone_takes_a_bounded_batch_and_the_next_the_rest() {
+        let (mut ledger, _bank) = ledger("batches");
+        let first = Generation::default();
+        ledger.keep(pairs(&entries(GONE_AT_ONCE + 10, "a")), first).unwrap();
+        let next = first.next();
+        assert_eq!(ledger.gone(next).unwrap().len(), GONE_AT_ONCE);
+        let later = next.next();
+        ledger.keep([("new", "a")].into_iter(), later).unwrap();
+        assert_eq!(ledger.gone(next).unwrap().len(), 10, "the rest");
+        assert!(ledger.holds("new", "a").unwrap(), "stamped since");
+        assert!(ledger.gone(next).unwrap().is_empty());
     }
 
     #[test]

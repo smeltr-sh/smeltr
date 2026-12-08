@@ -1813,6 +1813,33 @@ mod tests {
         assert!(!s.ledger.opened());
     }
 
+    /// A poll that finds more keys gone than one batch hands the leader one batch, and the next poll the rest.
+    #[test]
+    fn keys_gone_past_one_batch_are_handed_on_by_later_polls() {
+        let driver = Scripted::default();
+        driver.answer(COLUMNS, Vec::new());
+        driver.answer(COLUMNS, Vec::new());
+        let mut s = source(&driver, Mode::Comparing { key: vec!["id".into()] }, 100);
+        let many = crate::io::ledger::GONE_AT_ONCE + 3;
+        s.resume(Progress {
+            added: (0..many)
+                .map(|i| LedgerEntry {
+                    item: format!(r#"[{{"int":{i}}}]"#),
+                    entry: "e".to_string(),
+                })
+                .collect(),
+            ..Default::default()
+        })
+        .unwrap();
+        poll(&mut s, 10);
+        assert_eq!(
+            s.take_progress().unwrap().removed.len(),
+            crate::io::ledger::GONE_AT_ONCE
+        );
+        poll(&mut s, 10);
+        assert_eq!(s.take_progress().unwrap().removed.len(), 3, "the rest");
+    }
+
     #[test]
     fn comparing_refuses_a_key_two_rows_share() {
         let driver = Scripted::default();

@@ -88,6 +88,9 @@ struct State {
     /// The keys committed and not yet in the ledger, with their entries. A receive puts them into the ledger, so a
     /// commit never writes the ledger's file, and what a receive could not write the next tries again.
     to_keep: HashMap<String, String>,
+    /// The generation of the last listing that completed, while the ledger may still hold keys it found gone: each
+    /// receive takes another batch of them.
+    draining: Option<Generation>,
     /// What the last listing found new or changed and no receive has taken yet.
     found: VecDeque<Found>,
     /// Empty objects the last listing found, with the ETag listed, to delete or move unread: they hold no record.
@@ -339,6 +342,13 @@ impl Listing {
     /// completes says what is gone. One the source's closing stops fails.
     fn pull(&self, max: usize) -> Result<bool, IoError> {
         self.keep_read()?;
+        {
+            let mut state = self.state();
+            if let Some(generation) = state.draining {
+                self.take_gone(&mut state, generation)
+                    .map_err(|why| self.failed(&why))?;
+            }
+        }
         let (mut pages, generation) = {
             let mut state = self.state();
             let pages = state.pages.take().unwrap_or_else(|| {
@@ -495,15 +505,7 @@ impl Listing {
         let now = Instant::now();
         let mut state = self.state();
         if self.settings.after_commit == AfterCommit::Keep {
-            for key in self.ledger.lock().gone(generation)? {
-                // A key committed but not yet put into the ledger is handed on as read; the next listing that does not
-                // find it removes it.
-                if state.to_keep.contains_key(&key) {
-                    continue;
-                }
-                state.added.remove(&key);
-                state.removed.push(key);
-            }
+            self.take_gone(&mut state, generation)?;
         }
         // A listing that started after a delete no longer sees what it deleted.
         state
@@ -515,6 +517,23 @@ impl Listing {
         state
             .in_flight
             .retain(|_, f| f.until > now || f.generation == generation);
+        Ok(())
+    }
+
+    /// Takes a batch of the keys the listing of `generation` found gone out of the ledger, and hands them to the leader
+    /// as removed. Err says why the ledger could not be read, and changes nothing.
+    fn take_gone(&self, state: &mut State, generation: Generation) -> Result<(), String> {
+        let gone = self.ledger.lock().gone(generation)?;
+        state.draining = (gone.len() == crate::io::ledger::GONE_AT_ONCE).then_some(generation);
+        for key in gone {
+            // A key committed but not yet put into the ledger is handed on as read; the next listing that does not
+            // find it removes it.
+            if state.to_keep.contains_key(&key) {
+                continue;
+            }
+            state.added.remove(&key);
+            state.removed.push(key);
+        }
         Ok(())
     }
 
@@ -1138,6 +1157,20 @@ mod tests {
             added,
             removed: Vec::new(),
         }
+    }
+
+    /// A listing that finds more keys gone than one batch hands the leader one batch, and the next receive the rest.
+    #[test]
+    fn keys_gone_past_one_batch_are_handed_on_by_later_receives() {
+        let s = Setup::new();
+        let listing = kept_in(&s, &ledgers());
+        listing.resume(resumed(crate::io::ledger::GONE_AT_ONCE + 5)).unwrap();
+        assert!(receive(&listing).is_empty());
+        let first = listing.take_progress().unwrap().removed.len();
+        assert_eq!(first, crate::io::ledger::GONE_AT_ONCE);
+        assert!(receive(&listing).is_empty());
+        assert_eq!(listing.take_progress().unwrap().removed.len(), 5, "the rest");
+        assert!(listing.state().draining.is_none());
     }
 
     #[test]
