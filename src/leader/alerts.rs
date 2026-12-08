@@ -639,7 +639,7 @@ async fn look(state: &AppState) -> Result<(), StoreError> {
     if channels.is_empty() {
         return Ok(());
     }
-    let warnings = super::catalog(state).await?;
+    let warnings = super::warnings::catalog(state).await?;
     for channel in &channels {
         // What an email channel would be told waits for the mail server, which the page says is off.
         if matches!(channel.kind, Kind::Email { .. }) && mail.is_none() {
