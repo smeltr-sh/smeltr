@@ -2003,6 +2003,7 @@ fn offline_seed(seed: u64, reached: &mut Reached, runtime: &Arc<tokio::runtime::
             config.tls.as_ref(),
             &secrets,
             &smeltr::memory_bank::MemoryBank::new(0),
+            &crate::harness::ledgers(),
         ),
         unheld,
     ) {
@@ -2035,17 +2036,22 @@ fn offline_seed(seed: u64, reached: &mut Reached, runtime: &Arc<tokio::runtime::
             } else {
                 OFFLINE.poll
             };
+            let settings = smeltr::io::listing::Settings {
+                poll_interval: poll,
+                start: *start,
+                after_commit: after_commit.clone(),
+                read_when: *read_when,
+            };
             let listing = smeltr::io::listing::Listing::new(
                 store.clone(),
                 &list_root(place),
                 prefix,
-                poll,
-                *start,
-                after_commit.clone(),
+                settings,
                 runtime.clone(),
+                &MemoryBank::new(1 << 30),
+                &crate::harness::ledgers(),
             )
-            .map_err(|e| format!("no listing: {e:?}"))?
-            .read_when(*read_when);
+            .map_err(|e| format!("no listing: {e:?}"))?;
             in_memory(Arc::new(listing), store.clone(), c, runtime)
         };
         let backend = Backend {
@@ -2164,6 +2170,7 @@ fn live_fuzz(
                 config.tls.as_ref(),
                 &secrets,
                 &smeltr::memory_bank::MemoryBank::new(0),
+                &crate::harness::ledgers(),
             )
             .map_err(|e| format!("does not build: {e:?}"))
         };

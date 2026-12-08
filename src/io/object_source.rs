@@ -28,6 +28,7 @@ use crate::io::avro;
 use crate::io::avro::SchemaId;
 use crate::io::avro::container::Container;
 use crate::io::framing::{Framed, Framer, Framing, unreadable};
+use crate::io::pacer::Backoff;
 use crate::io::reads::Reads;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{AfterCommit, ListPlace, ObjectQueue, ObjectSourceConfig, Tls};
@@ -206,6 +207,7 @@ pub fn open(
     tls: Option<&Tls>,
     secrets: &HeldSecrets,
     sources: &Arc<MemoryBank>,
+    ledgers: &std::path::Path,
 ) -> Result<Box<dyn Source>, IoError> {
     let runtime = crate::io::objects::runtime()?;
     let entered = runtime.clone();
@@ -259,16 +261,21 @@ pub fn open(
                     (sftp, &f.directory)
                 }
             };
+            let settings = crate::io::listing::Settings {
+                poll_interval: *poll_interval,
+                start: *start,
+                after_commit: after_commit.clone(),
+                read_when: *read_when,
+            };
             let queue = crate::io::listing::Listing::new(
                 store.clone(),
                 bucket,
                 prefix,
-                *poll_interval,
-                *start,
-                after_commit.clone(),
+                settings,
                 runtime.clone(),
-            )?
-            .read_when(*read_when);
+                sources,
+                ledgers,
+            )?;
             let stores = move |_: &str| Ok(store.clone());
             (Arc::new(queue), Box::new(stores))
         }
@@ -332,6 +339,20 @@ struct Held {
     until: Instant,
     /// Its objects not yet read to the end and committed. At none, the message is finished: it is recorded, and then waits for its delete if the queue deletes it.
     open: usize,
+    /// The backoff of its failed delete: when it is tried again.
+    delete: Backoff,
+}
+
+impl Held {
+    /// Whether it is read and committed, so it waits only for its delete.
+    fn finished(&self) -> bool {
+        self.open == 0
+    }
+
+    /// Whether it is finished and not waiting out a failed delete.
+    fn due(&self) -> bool {
+        self.finished() && !self.delete.retrying()
+    }
 }
 
 /// The object being read now.
@@ -421,7 +442,7 @@ pub struct ObjectSource {
     deleting: Option<Call<Deleted>>,
     /// A receive failing, said once per change and on the interval.
     receive_failing: Relog,
-    /// Deleting finished messages failing, said once per change and on the interval: every tend tries again.
+    /// Whether deleting finished messages is failing; this is said once per change and on the interval.
     delete_failing: Relog,
 }
 
@@ -500,7 +521,8 @@ impl ObjectSource {
     }
 
     /// Takes what the delete under way answered, then, if none is under way, starts a delete of every finished
-    /// message. A delete whose thread cannot start is tried again on the next tend.
+    /// message not waiting out its backoff. A delete whose thread cannot start backs off each message it would have
+    /// deleted.
     fn delete_finished(&mut self) {
         if let Some(deleting) = &self.deleting {
             let Ok(deleted) = deleting.1.try_recv() else {
@@ -509,18 +531,25 @@ impl ObjectSource {
             self.deleting = None;
             self.deleted(deleted);
         }
-        if self.held.lock().values().any(|h| h.open == 0) {
+        if self.held.lock().values().any(Held::due) {
             let (queue, held) = (self.queue.clone(), self.held.clone());
-            match call("object-source-delete", move || delete(&*queue, &held)) {
+            match call("object-source-delete", move || delete(&*queue, &held, Held::due)) {
                 Ok(deleting) => self.deleting = Some(deleting),
-                Err(e) => tracing::warn!(name: "delete_failed", target: "sources", error = %e.message,
-                    "a source could not start deleting its finished messages; trying again"),
+                Err(e) => {
+                    self.held
+                        .lock()
+                        .values_mut()
+                        .filter(|h| h.due())
+                        .for_each(|h| h.delete.failed(None));
+                    tracing::warn!(name: "delete_failed", target: "sources", error = %e.message,
+                        "a source could not start deleting its finished messages; trying again");
+                }
             }
         }
     }
 
     /// Counts what a delete deleted, and reports the ones that failed. A message whose delete failed stays kept
-    /// hidden, and the next tend tries it again.
+    /// hidden, and a tend tries it again once its own backoff has passed.
     fn deleted(&mut self, (deleted, failed): Deleted) {
         self.messages_finished += deleted as u64;
         match failed.first() {
@@ -595,6 +624,7 @@ impl ObjectSource {
                     handle: message.handle,
                     until,
                     open: objects.len(),
+                    delete: Backoff::default(),
                 },
             );
             self.waiting.extend(objects.into_iter().map(|o| (id, o)));
@@ -721,7 +751,7 @@ impl Drop for ObjectSource {
         {
             self.deleted(deleted);
         }
-        let deleted = delete(&*self.queue, &self.held);
+        let deleted = delete(&*self.queue, &self.held, Held::finished);
         self.deleted(deleted);
         // The keeper stops before the rest is shown again below, so it extends none of it.
         if let Some((stop, thread)) = self.keeper.take() {
@@ -755,17 +785,25 @@ impl Drop for ObjectSource {
     }
 }
 
-/// Deletes each finished message in `held` and drops each one deleted from `held` at once, so the keeper never extends
-/// a message already deleted. Answers how many it deleted, and the ones it failed on.
-fn delete(queue: &dyn Queue, held: &Mutex<HashMap<u64, Held>>) -> Deleted {
-    let (ids, handles): (Vec<u64>, Vec<String>) = (held.lock().iter().filter(|(_, h)| h.open == 0))
+/// Deletes each message in `held` that `which` picks, and drops each one deleted from `held` at once, so the keeper never
+/// extends a message already deleted; one that failed waits its backoff. Returns how many it deleted, and which ones
+/// failed.
+fn delete(queue: &dyn Queue, held: &Mutex<HashMap<u64, Held>>, which: fn(&Held) -> bool) -> Deleted {
+    let (ids, handles): (Vec<u64>, Vec<String>) = (held.lock().iter().filter(|(_, h)| which(h)))
         .map(|(id, h)| (*id, h.handle.clone()))
         .unzip();
     let failed = queue.delete(&handles);
     let undeleted: HashSet<&String> = failed.iter().map(|(h, _)| h).collect();
     let mut held = held.lock();
-    let deleted = ids.iter().zip(&handles).filter(|(_, h)| !undeleted.contains(h));
-    (deleted.filter_map(|(id, _)| held.remove(id)).count(), failed)
+    let mut deleted = 0;
+    for (id, handle) in ids.iter().zip(&handles) {
+        if !undeleted.contains(handle) {
+            deleted += usize::from(held.remove(id).is_some());
+        } else if let Some(h) = held.get_mut(id) {
+            h.delete.failed(None);
+        }
+    }
+    (deleted, failed)
 }
 
 /// Extends each message in `held` before it shows again, until `stop` disconnects. On a thread of its own, so a read

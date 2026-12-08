@@ -265,6 +265,10 @@
             "prs": [1300]
           },
           {
+            "text": "An object source whose deletes, moves or queue acknowledgements keep failing now waits before it tries again. It waits 1 second, then twice as long after each failure, up to 5 minutes. Before, it tried again without a pause.",
+            "prs": [1382]
+          },
+          {
             "text": "An Amazon S3, Google Cloud Storage, Azure Blob Storage or SFTP source that reads by listing starts reading as soon as its listing finds something new. It holds at most one page of its listing in memory, and on SFTP one directory. Before, it listed everything first and held every new object it found.",
             "prs": [1312]
           },
@@ -275,6 +279,10 @@
           {
             "text": "Amazon S3, Google Cloud Storage, Azure Blob Storage and SFTP sources that read by listing take `readWhen`, which sets when they read what they list. `immediately` reads it at once. `unchanged` waits until two listings in a row find it the same. `settled` waits until a poll interval has passed since its last-modified time. Azure Blob Storage and SFTP sources default to `unchanged`, and remember the names of at most 10,000 new blobs or files while they wait.",
             "prs": [1350]
+          },
+          {
+            "text": "Amazon S3, Google Cloud Storage, Azure Blob Storage and SFTP sources that read by listing with `afterCommit` set to `keep`, and SQL sources with mode “By comparing values”, keep their ledger of what they have read in a file on the worker's disk. The ledger uses 10 MiB of the worker's memory, however large it grows. Before, they kept it in memory, outside the worker's memory limit.",
+            "prs": [1304, 1372, 1424]
           },
           {
             "text": "A Prometheus destination now takes a number written as text, such as `\"1.5\"` or `\"NaN\"`, as an OTLP destination does. It also takes `aggregationTemporality` by name, such as `AGGREGATION_TEMPORALITY_CUMULATIVE`. Before, it refused both. Where an OTLP destination expects a number, it now takes a `duration` and reads its microseconds, as a Prometheus destination does. Before, it refused the row.",
@@ -539,8 +547,8 @@
             "prs": [1186]
           },
           {
-            "text": "An SQL source with mode “By comparing values” now counts the keys it keeps between polls in the shared memory for sources. Before, it kept the key and a hash of up to 1,000,000 rows outside it, and a large table could take a worker past its memory limit. A table whose keys could never fit fails its poll with an error that says they do not fit.",
-            "prs": [1304]
+            "text": "An Amazon S3, Google Cloud Storage, Azure Blob Storage or SFTP source whose `afterCommit` is changed from `keep` to `delete` or `move` reads the objects it had already read again, sending their records a second time. Then it deletes or moves them. Before, it skipped them and left them in place.",
+            "prs": [1424]
           }
         ]
       },

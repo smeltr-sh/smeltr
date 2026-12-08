@@ -342,6 +342,7 @@ fn live_an_avro_object_lands_and_is_read_back() {
         &subjects,
         &secrets,
         &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
     )
     .expect("built");
     source.resume(smeltr::io::Progress::default()).expect("resumed");
@@ -574,6 +575,7 @@ fn live_an_announced_object_is_read_and_its_message_deleted() {
         &subjects,
         &secrets,
         &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
     )
     .expect("built");
     let name = queue.rsplit('/').next().unwrap();
@@ -663,6 +665,7 @@ fn live_a_listed_object_is_read_and_deleted_once_committed() {
         &subjects,
         &secrets,
         &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
     )
     .expect("built");
     source.resume(smeltr::io::Progress::default()).expect("resumed");
@@ -768,6 +771,7 @@ fn azure_source(queue: &str, blobs: &str, visibility: Duration, max_deliveries: 
         &subjects,
         &secrets,
         &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
     )
     .expect("built")
 }
@@ -948,6 +952,7 @@ fn live_an_announced_gcs_object_is_read_at_its_generation_and_acknowledged() {
         &subjects,
         &secrets,
         &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
     )
     .expect("built");
 
@@ -1013,6 +1018,7 @@ fn listing_source(
         &subjects,
         &secrets,
         &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
     )
     .expect("built");
     source.resume(smeltr::io::Progress::default()).expect("resumed");
@@ -1283,6 +1289,7 @@ fn sftp_source(
         &subjects,
         &sftp_secrets(),
         &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
     )
     .expect("built");
     source.resume(smeltr::io::Progress::default()).expect("resumed");
