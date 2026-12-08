@@ -2478,6 +2478,23 @@ mod tests {
         assert!(samples.size() > (1 << 31) * VARIANT_NUMBER, "{}", samples.size());
     }
 
+    /// A vector of one number takes room for four once decoded, and the count from the wire says so.
+    #[test]
+    fn a_bucket_of_its_own_is_held_at_the_room_its_vector_takes() {
+        let h = Histogram {
+            positive_spans: vec![span(0, 1)],
+            positive_deltas: vec![1],
+            negative_spans: vec![span(0, 1)],
+            negative_deltas: vec![1],
+            ..histogram()
+        };
+        let wire = prost::Message::encode_to_vec(&h);
+        let d = Histogram::decode(&*wire).unwrap();
+        let numbers = 8 * (d.positive_deltas.capacity() + d.negative_deltas.capacity());
+        let spans = size_of::<BucketSpan>() * (d.positive_spans.capacity() + d.negative_spans.capacity());
+        assert_eq!(histogram_held(&wire, 0).unwrap(), numbers + spans);
+    }
+
     fn exemplar(labels: &[(&str, &str)], value: f64, timestamp: i64) -> Exemplar {
         Exemplar {
             labels: labels.iter().map(|(n, v)| label(n, v)).collect(),
