@@ -18,7 +18,9 @@
 //!    sources' bank.
 //! 3. The file needs no crash safety: what a ledger keeps goes to the leader as its owner's progress, and the next
 //!    owner rebuilds it from there. It is deleted when the ledger is dropped, and the folder it is in is emptied when
-//!    a worker's runtime starts.
+//!    a worker's runtime starts. A write that fails rolls back.
+//! 4. Stamps and removals share one open transaction, so a listing or a poll is not a write per key. A keep, a settle
+//!    or a gone commits it first, and runs in a transaction of its own.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -78,9 +80,19 @@ pub(crate) struct Ledger {
 /// A ledger's file, open.
 struct File {
     db: Connection,
-    path: PathBuf,
+    /// Declared after `db`, so the connection is closed when it deletes the file: Windows deletes no open file.
+    path: Deleted,
     /// Its reserve, held for as long as the file is open (rule 2).
     _held: MemoryGrant,
+}
+
+/// The path of a file that is deleted when this is dropped.
+struct Deleted(PathBuf);
+
+impl Drop for Deleted {
+    fn drop(&mut self) {
+        drop(std::fs::remove_file(&self.0));
+    }
 }
 
 impl File {
@@ -95,12 +107,13 @@ impl File {
             .expect("a ledger's own reserve always has room for it");
         crate::disk::create_private_dir(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
         let name = format!("{}-{}.sqlite", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
-        let path = folder.join(name);
-        let failed = |e: rusqlite::Error| format!("the ledger file {}: {e}", path.display());
-        let db = Connection::open(&path).map_err(failed)?;
+        let path = Deleted(folder.join(name));
+        let failed = |e: rusqlite::Error| format!("the ledger file {}: {e}", path.0.display());
+        let db = Connection::open(&path.0).map_err(failed)?;
         db.execute_batch(&format!(
-            // No journal and no syncing: the file is rebuilt from the leader rather than recovered (rule 3).
-            "PRAGMA journal_mode = OFF;
+            // No syncing: the file is rebuilt from the leader rather than recovered. The journal stays, so a write that
+            // fails rolls back (rule 3).
+            "PRAGMA journal_mode = TRUNCATE;
              PRAGMA synchronous = OFF;
              PRAGMA cache_size = -{CACHE_KIB};
              PRAGMA temp_store = FILE;
@@ -111,7 +124,23 @@ impl File {
     }
 
     fn failed(&self, e: &rusqlite::Error) -> String {
-        format!("the ledger file {}: {e}", self.path.display())
+        format!("the ledger file {}: {e}", self.path.0.display())
+    }
+
+    /// Opens the transaction stamps and removals share, unless it is open (rule 4).
+    fn begin(&self) -> Result<(), String> {
+        match self.db.is_autocommit() {
+            true => self.db.execute_batch("BEGIN").map_err(|e| self.failed(&e)),
+            false => Ok(()),
+        }
+    }
+
+    /// Commits the transaction stamps and removals share, if it is open (rule 4).
+    fn commit(&self) -> Result<(), String> {
+        match self.db.is_autocommit() {
+            true => Ok(()),
+            false => self.db.execute_batch("COMMIT").map_err(|e| self.failed(&e)),
+        }
     }
 
     /// Returns `key`'s entry and the generation that last stamped it.
@@ -120,14 +149,6 @@ impl File {
             .prepare_cached("SELECT entry, stamped FROM ledger WHERE key = ?1")
             .and_then(|mut s| s.query_row(params![key], |r| Ok((r.get(0)?, r.get(1)?))).optional())
             .map_err(|e| self.failed(&e))
-    }
-}
-
-impl Drop for File {
-    fn drop(&mut self) {
-        // The connection is still open here: on Unix the file goes once the connection closes, and on other platforms
-        // the next runtime's start empties the folder (rule 3).
-        drop(std::fs::remove_file(&self.path));
     }
 }
 
@@ -162,6 +183,7 @@ impl Ledger {
         if stamped == generation.stored() {
             return Ok(Seen::Again);
         }
+        file.begin()?;
         file.db
             .prepare_cached("UPDATE ledger SET stamped = ?2 WHERE key = ?1")
             .and_then(|mut s| s.execute(params![key, generation.stored()]))
@@ -184,6 +206,7 @@ impl Ledger {
             return Ok(());
         }
         let file = self.file()?;
+        file.commit()?;
         let kept = (|| {
             let tx = file.db.transaction()?;
             put(&tx, entries, generation)?;
@@ -204,6 +227,7 @@ impl Ledger {
             return Ok(Vec::new());
         }
         let file = self.file()?;
+        file.commit()?;
         let settled = (|| {
             let tx = file.db.transaction()?;
             put(&tx, entries, generation)?;
@@ -219,6 +243,7 @@ impl Ledger {
         let Some(file) = &self.file else {
             return Ok(());
         };
+        file.begin()?;
         file.db
             .prepare_cached("DELETE FROM ledger WHERE key = ?1")
             .and_then(|mut s| s.execute(params![key]))
@@ -231,6 +256,7 @@ impl Ledger {
         let Some(file) = &self.file else {
             return Ok(Vec::new());
         };
+        file.commit()?;
         gone(&file.db, generation).map_err(|e| file.failed(&e))
     }
 
@@ -382,12 +408,42 @@ pub(crate) mod tests {
         let bank = MemoryBank::new(2 * RESERVE);
         let mut ledger = Ledger::new(&folder, &bank);
         ledger.keep([("k", "a")].into_iter(), Generation::default()).unwrap();
-        let path = ledger.file.as_ref().unwrap().path.clone();
+        let path = ledger.file.as_ref().unwrap().path.0.clone();
         assert!(path.exists());
         drop(ledger);
         assert!(!path.exists());
         assert_eq!(bank.borrowed(), 0);
         clear(&folder).unwrap();
         assert!(!folder.exists());
+    }
+
+    /// Rule 3: a settle that fails partway keeps none of its entries and removes nothing.
+    #[test]
+    fn a_settle_that_fails_partway_keeps_nothing() {
+        let (mut ledger, _bank) = ledger("rollback");
+        let first = Generation::default().next();
+        ledger.keep(pairs(&entries(10, "a")), first).unwrap();
+        let file = ledger.file.as_ref().unwrap();
+        let pages: i64 = file.db.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
+        file.db
+            .execute_batch(&format!("PRAGMA max_page_count = {pages}"))
+            .unwrap();
+        let more: Vec<(String, String)> = (0..10_000).map(|i| (format!("more-{i}"), "b".repeat(100))).collect();
+        assert!(ledger.settle(pairs(&more), first.next()).is_err(), "the file is full");
+        assert!(!ledger.holds("more-0", &"b".repeat(100)).unwrap(), "none kept");
+        assert!(ledger.holds("key-0", "a").unwrap(), "none removed");
+    }
+
+    /// Rule 4: stamps share one transaction, which the next gone commits.
+    #[test]
+    fn stamps_share_one_transaction_that_a_gone_commits() {
+        let (mut ledger, _bank) = ledger("shared");
+        ledger.keep(pairs(&entries(3, "a")), Generation::default()).unwrap();
+        let next = Generation::default().next();
+        assert_eq!(ledger.stamp("key-0", "a", next).unwrap(), Seen::Same);
+        assert_eq!(ledger.stamp("key-1", "b", next).unwrap(), Seen::Changed);
+        assert!(!ledger.file.as_ref().unwrap().db.is_autocommit(), "open");
+        assert_eq!(ledger.gone(next).unwrap(), ["key-2"]);
+        assert!(ledger.file.as_ref().unwrap().db.is_autocommit(), "committed");
     }
 }
