@@ -257,8 +257,8 @@ impl Listing {
                 || match ledger.holds(&found.key, &found.entry) {
                     Ok(held) => held,
                     Err(why) => {
-                        // What is already in flight is handed out, so no object lapses unread: the one being checked
-                        // waits for the next receive.
+                        // What is already in flight is handed out, so no object is lost unread. The object being
+                        // checked waits for the next receive.
                         state.found.push_front(found);
                         return if out.is_empty() {
                             Err(self.failed(&why))
@@ -1160,8 +1160,8 @@ mod tests {
         assert_eq!(receive(&listing), ["k0000"]);
     }
 
-    /// An offer whose ledger cannot be read marks nothing in flight that it does not hand out, and the object it was
-    /// checking waits for the next.
+    /// An offer whose ledger cannot be read hands out every object it marked in flight, and the object it was checking
+    /// waits for the next receive.
     #[test]
     fn a_ledger_that_cannot_be_read_strands_no_object() {
         let s = Setup::new();
