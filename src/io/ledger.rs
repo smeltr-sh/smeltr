@@ -80,13 +80,14 @@ pub(crate) struct Ledger {
 /// A ledger's file, open.
 struct File {
     db: Connection,
-    /// Declared after `db`, so the connection is closed when it deletes the file: Windows deletes no open file.
+    /// Declared after `db`, so the connection is closed before this deletes the file; Windows cannot delete an open
+    /// file.
     path: Deleted,
     /// Its reserve, held for as long as the file is open (rule 2).
     _held: MemoryGrant,
 }
 
-/// The path of a file that is deleted when this is dropped.
+/// A file's path. The file is deleted when the path is dropped.
 struct Deleted(PathBuf);
 
 impl Drop for Deleted {
@@ -127,7 +128,7 @@ impl File {
         format!("the ledger file {}: {e}", self.path.0.display())
     }
 
-    /// Opens the transaction stamps and removals share, unless it is open (rule 4).
+    /// Opens the transaction stamps and removals share, when it is not open (rule 4).
     fn begin(&self) -> Result<(), String> {
         match self.db.is_autocommit() {
             true => self.db.execute_batch("BEGIN").map_err(|e| self.failed(&e)),
