@@ -1863,11 +1863,9 @@ impl Store {
             conn.prepare("SELECT grp, source, place, holder FROM source_holds ORDER BY grp, source, place")?;
         let rows = stmt
             .query_map([], |row| {
-                let (group, source, place): (String, String, String) = (row.get(0)?, row.get(1)?, row.get(2)?);
-                let ledger_entries = sizes
-                    .get(&(group.clone(), source.clone(), place.clone()))
-                    .copied()
-                    .unwrap_or(0);
+                let name: (String, String, String) = (row.get(0)?, row.get(1)?, row.get(2)?);
+                let ledger_entries = sizes.get(&name).copied().unwrap_or(0);
+                let (group, source, place) = name;
                 Ok(HeldSource {
                     group,
                     key: SourceKey { source, place },
