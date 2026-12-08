@@ -286,7 +286,7 @@
           },
           {
             "text": "Iceberg and Delta destinations have two new switches under Table: auto-create, which creates a missing table, and evolve schema, which adds a column for each field the table lacks. Both are on, as before. With auto-create off, a destination refuses to start until its table exists. With evolve schema off, it never changes the table's columns, and refuses to start while the record has a field the table lacks, naming each missing column. Partition by and other keys have moved under Table too.",
-            "prs": []
+            "prs": [1425]
           }
         ]
       },
