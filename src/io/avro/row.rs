@@ -345,9 +345,17 @@ mod tests {
                 ("o", some(record(vec![("k", some(Avro::Long(1)))]))),
             ])
         );
+        let o = of(
+            vec![("a", DataType::Str), ("o", of(vec![], true)), ("z", DataType::Str)],
+            false,
+        );
         assert_eq!(
-            RowSchema::of(&of(vec![("o", of(vec![], true))], false), &OtherKeys::Drop).unwrap_err(),
-            "o is an open struct with no fields, and with its other keys dropped it writes nothing"
+            written_with(&o, &OtherKeys::Drop, r#"{"a":"b","o":{"q":1},"z":"y"}"#).unwrap(),
+            record(vec![
+                ("a", some(Avro::String("b".into()))),
+                ("z", some(Avro::String("y".into()))),
+            ]),
+            "an open struct with no fields wrote something"
         );
     }
 

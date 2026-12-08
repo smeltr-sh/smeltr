@@ -92,10 +92,9 @@ pub struct Schema {
 enum Others {
     /// Each under the name the setting gives (`OtherKeys::Column`).
     Kept,
-    /// None (`OtherKeys::Drop`).
-    Dropped,
-    /// Each key a column of its own (`OtherKeys::Each`, `expanded`).
-    Each,
+    /// Each key a column of its own, or none: the batch expanded to the record's columns (`OtherKeys::Each`,
+    /// `OtherKeys::Drop`, `expanded`).
+    Expanded,
 }
 
 /// What a field of a written schema takes in each row where the record does not write it.
@@ -277,8 +276,7 @@ impl Schema {
             named: named.clone(),
             others: match other_keys {
                 OtherKeys::Column(_) => Others::Kept,
-                OtherKeys::Drop => Others::Dropped,
-                OtherKeys::Each => Others::Each,
+                OtherKeys::Drop | OtherKeys::Each => Others::Expanded,
             },
             ..self
         };
@@ -1328,7 +1326,7 @@ impl FileWriter {
                 .map(|v| arrow_select::interleave::interleave_record_batch(&v, &at).expect("chunks of one schema"));
             let (own, variants) = match self.others {
                 Others::Kept => (batch, variants),
-                Others::Dropped | Others::Each => expanded(&batch, variants.as_ref(), &self.named, &self.defaults),
+                Others::Expanded => expanded(&batch, variants.as_ref(), &self.named, &self.defaults),
             };
             batch = relabel(&own, variants.as_ref(), written, &self.defaults);
         }
@@ -1524,11 +1522,12 @@ pub(crate) fn written_type(record: &DataType, other_keys: &OtherKeys) -> Result<
                         }
                         fields.push((column.to_string(), DataType::Str));
                     }
-                    OtherKeys::Drop if *open && fields.is_empty() => {
-                        let what = if path.is_empty() { "the record" } else { path };
-                        return Err(format!(
-                            "{what} is an open struct with no fields, and with its other keys dropped it writes nothing"
-                        ));
+                    // A root with no fields is refused. Below the root, `without_empty_structs` leaves such a struct out.
+                    OtherKeys::Drop if *open && fields.is_empty() && path.is_empty() => {
+                        return Err(
+                            "the record is an open struct with no fields, and with its other keys dropped it writes nothing"
+                                .into(),
+                        );
                     }
                     _ => {}
                 }
@@ -2648,10 +2647,10 @@ mod tests {
         // With the column named `rest`, no field has that name and `o` writes its other keys there, so the record
         // is written.
         route.clone().with_other_keys(&OtherKeys::default()).unwrap();
-        assert_eq!(
-            route.with_other_keys(&OtherKeys::Drop).unwrap_err(),
-            "o is an open struct with no fields, and with its other keys dropped it writes nothing"
-        );
+        // Under `drop`, `o` writes nothing and is left out.
+        let dropped = route.with_other_keys(&OtherKeys::Drop).unwrap();
+        let names: Vec<_> = dropped.named.fields().iter().map(|f| f.name().clone()).collect();
+        assert_eq!(names, ["extra"]);
         assert_eq!(
             Schema::route(&st(&[], true))
                 .unwrap()
