@@ -311,7 +311,7 @@ pub fn remove_damaged(repo: &Path) -> Vec<(String, std::io::Result<()>)> {
 }
 
 /// The SHA-256 of the file at `path`, in lowercase hex.
-fn hash_of(path: &Path) -> std::io::Result<String> {
+pub fn hash_of(path: &Path) -> std::io::Result<String> {
     let mut file = std::fs::File::open(path)?;
     let mut digest = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
     let mut buf = vec![0; 1 << 20];
@@ -370,6 +370,7 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         assert_eq!(&map(&path_of(&repo, &pointer.oid)).unwrap()[..], b"abc");
+        assert_eq!(hash_of(&path_of(&repo, &pointer.oid)).unwrap(), pointer.oid);
         assert_eq!(
             std::fs::read_dir(repo.join(STORE_DIR)).unwrap().count(),
             1,
