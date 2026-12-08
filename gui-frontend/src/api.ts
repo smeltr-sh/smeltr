@@ -1843,6 +1843,8 @@ export interface LookupColumnsResult {
   ok: boolean;
   errors: ApiError[];
   columns?: string[];
+  /** Each column with the type its values are guessed to have, as a table's `fields` types it. */
+  guessed?: { name: string; type: string }[];
   commit?: string;
 }
 

@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 
 use super::metadata::{PartitionSpec, Schema, Snapshot, SnapshotRef, TableMetadata};
 use crate::io::IoError;
-use crate::io::client_credentials::ClientCredentials;
+use crate::io::client_credentials::{ClientCredentials, HoldsToken};
 use crate::io::http::percent_encode;
 
 /// The most a catalog's answer may hold. A table's answer carries its whole metadata: every unexpired snapshot, every
