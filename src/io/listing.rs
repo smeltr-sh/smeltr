@@ -88,8 +88,8 @@ struct State {
     /// The keys committed and not yet in the ledger, with their entries. A receive puts them into the ledger, so a
     /// commit never writes the ledger's file, and what a receive could not write the next tries again.
     to_keep: HashMap<String, String>,
-    /// The generation of the last listing that completed, while the ledger may still hold keys it found gone: each
-    /// receive takes another batch of them.
+    /// The generation of the last listing that completed, while the ledger may still hold keys that listing found
+    /// gone. Each receive takes another batch of them.
     draining: Option<Generation>,
     /// What the last listing found new or changed and no receive has taken yet.
     found: VecDeque<Found>,
@@ -520,7 +520,7 @@ impl Listing {
         Ok(())
     }
 
-    /// Takes a batch of the keys the listing of `generation` found gone out of the ledger, and hands them to the leader
+    /// Takes a batch of the keys the listing of `generation` found gone, out of the ledger, and hands them to the leader
     /// as removed. Err says why the ledger could not be read, and changes nothing.
     fn take_gone(&self, state: &mut State, generation: Generation) -> Result<(), String> {
         let gone = self.ledger.lock().gone(generation)?;

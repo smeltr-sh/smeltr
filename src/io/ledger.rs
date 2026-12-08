@@ -21,9 +21,9 @@
 //!    a worker's runtime starts. A write that fails rolls back.
 //! 4. Stamps and removals share one open transaction, so a listing or a poll is not a write per key. A keep, a settle
 //!    or a gone commits it first, and runs in a transaction of its own.
-//! 5. A gone takes at most [`GONE_AT_ONCE`] keys, which its owner hands the leader as progress: the progress waiting
-//!    for the leader is bounded, and a key last stamped before a generation is still gone at a later one, so the next
-//!    gone takes the rest.
+//! 5. A gone takes at most [`GONE_AT_ONCE`] keys, and its owner hands them to the leader as progress, so the progress
+//!    waiting for the leader is bounded. A key last stamped before a generation is still gone at any later generation,
+//!    so the next gone takes the rest.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -39,7 +39,7 @@ const CACHE_KIB: usize = 8 * 1024;
 /// What a ledger holds of the sources' bank: its page cache, and what SQLite takes besides it.
 pub(crate) const RESERVE: usize = CACHE_KIB * 1024 + 2 * 1024 * 1024;
 
-/// The most keys one gone takes (rule 5): one heartbeat's worth.
+/// The most keys one gone takes (rule 5): the most ledger entries one heartbeat carries.
 pub(crate) const GONE_AT_ONCE: usize = crate::heartbeat::LEDGER_PER_HEARTBEAT;
 
 /// The folder under a worker's state folder that its sources' ledgers are kept in.
@@ -300,7 +300,7 @@ fn put<'e>(
 
 /// Deletes from `db` at most [`GONE_AT_ONCE`] keys last stamped before `generation`, and returns them.
 fn gone(db: &Connection, generation: Generation) -> rusqlite::Result<Vec<String>> {
-    // A cast that loses nothing: the constant is a few thousand.
+    // A cast that loses nothing: [`GONE_AT_ONCE`] is far below the range of the type.
     let at_most = GONE_AT_ONCE as i64;
     db.prepare_cached(
         "DELETE FROM ledger WHERE key IN (SELECT key FROM ledger WHERE stamped < ?1 LIMIT ?2) RETURNING key",
