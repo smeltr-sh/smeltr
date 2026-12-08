@@ -525,6 +525,10 @@
           {
             "text": "A Prometheus remote_write destination refuses a histogram with no time. Routes → Exceptions → `Refused` decides what happens to it. Before, it sent only the histogram's metadata and dropped its counts.",
             "prs": [1186]
+          },
+          {
+            "text": "An Amazon S3, Google Cloud Storage, Azure Blob Storage or SFTP source whose `afterCommit` is changed from `keep` to `delete` or `move` reads the objects it had already read again, sending their records a second time. Then it deletes or moves them. Before, it skipped them and left them in place.",
+            "prs": [1424]
           }
         ]
       },
