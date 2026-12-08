@@ -1037,7 +1037,8 @@ impl<D: Driver + 'static> SqlSource<D> {
             if reached.cursor.is_some() {
                 progress.cursor = reached.cursor;
             }
-            // One pass over each list per read, not per key: a read of a whole table adds every row.
+            // One pass over each list for the whole read, not one per key: a commit can finish many reads of many new
+            // rows at once, so a pass per key is quadratic.
             let added: HashSet<&str> = reached.added.iter().map(|e| e.item.as_str()).collect();
             progress.removed.retain(|item| !added.contains(item.as_str()));
             progress.added.retain(|e| !added.contains(e.item.as_str()));
@@ -1777,8 +1778,8 @@ mod tests {
         );
     }
 
-    /// What the leader is handed holds each key's last word: a key changed, gone and back is added once, with its last
-    /// entry, and not removed.
+    /// What the leader is handed holds each key at its last state: a key that changed, went away and came back is added
+    /// once, with its last entry, and is not removed.
     #[test]
     fn progress_holds_each_keys_last_word_across_reads() {
         let driver = Scripted::default();
@@ -1803,29 +1804,31 @@ mod tests {
         );
     }
 
-    /// How many rows a whole table read in [`a_large_first_poll_commits_in_time`] has.
-    const LARGE_TABLE: i64 = 200_000;
-    /// The rows the reader takes at a time: the runtime's.
+    /// The number of new rows that [`a_commit_of_many_reads_settles_in_time`] reads before one commit.
+    const ACKNOWLEDGED_AT_ONCE: i64 = 200_000;
+    /// How many rows the reader takes at a time, as the runtime sets it.
     const READER_ROWS: usize = crate::worker::deploy::TICK_MAX_ROWS;
-    /// Far longer than committing [`LARGE_TABLE`] rows takes; a pass over every key per key took minutes.
-    const COMMITS_TAKE_AT_MOST: Duration = Duration::from_secs(10);
+    /// A limit far longer than committing [`ACKNOWLEDGED_AT_ONCE`] rows takes, and far shorter than a pass over every
+    /// key per key would take.
+    const COMMIT_TAKES_AT_MOST: Duration = Duration::from_secs(10);
 
+    /// A destination that acknowledges many reads at once, such as one that writes a file, commits them in one call.
     #[test]
-    fn a_large_first_poll_commits_in_time() {
+    fn a_commit_of_many_reads_settles_in_time() {
         let driver = Scripted::default();
-        driver.answer(COLUMNS, (0..LARGE_TABLE).map(|i| row(i, "")).collect());
+        driver.answer(COLUMNS, (0..ACKNOWLEDGED_AT_ONCE).map(|i| row(i, "")).collect());
         let mut s = source(&driver, Mode::Comparing { key: vec!["id".into()] }, 100);
-        let mut committing = Duration::ZERO;
-        let mut read = 0;
-        while read < LARGE_TABLE as usize {
-            let batch = poll(&mut s, READER_ROWS);
-            read += batch.records.len();
-            let started = Instant::now();
-            commit(&mut s, &batch);
-            committing += started.elapsed();
+        let mut read = poll(&mut s, READER_ROWS);
+        while read.records.len() < ACKNOWLEDGED_AT_ONCE as usize {
+            let more = poll(&mut s, READER_ROWS);
+            read.ids.extend(more.ids);
+            read.records.extend(more.records);
         }
-        assert_eq!(s.take_progress().unwrap().added.len(), LARGE_TABLE as usize);
-        assert!(committing < COMMITS_TAKE_AT_MOST, "{committing:?}");
+        let started = Instant::now();
+        commit(&mut s, &read);
+        let took = started.elapsed();
+        assert_eq!(s.take_progress().unwrap().added.len(), ACKNOWLEDGED_AT_ONCE as usize);
+        assert!(took < COMMIT_TAKES_AT_MOST, "{took:?}");
     }
 
     #[test]
