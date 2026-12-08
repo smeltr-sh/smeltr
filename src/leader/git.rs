@@ -1236,20 +1236,8 @@ fn encoded(word: &str) -> String {
 }
 
 fn decoded(word: &str) -> Option<String> {
-    let bytes = word.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
-            out.push(u8::from_str_radix(hex, 16).ok()?);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok().filter(|w| !w.is_empty())
+    let bytes = crate::ops::webops::percent_decode(word.as_bytes(), false, false)?;
+    String::from_utf8(bytes).ok().filter(|w| !w.is_empty())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5690,6 +5678,12 @@ mod tests {
             })
             .collect();
         assert_eq!(read, expected);
+    }
+
+    #[test]
+    fn a_trailer_word_decodes_only_whole_escapes() {
+        assert_eq!(decoded("Orders%20West").as_deref(), Some("Orders West"));
+        assert_eq!(decoded("%+5"), None);
     }
 
     #[test]
