@@ -287,6 +287,16 @@ pub(crate) mod tests {
         }
     }
 
+    /// Progress of `source` with one entry, padded so that it weighs `weight` against the backlog's bound.
+    pub(crate) fn progress_weighing(source: &str, weight: usize) -> heartbeat::SourceProgress {
+        let mut p = progress_of(source, 1, "c");
+        p.progress.added[0].item.clear();
+        let pad = weight - super::held::backlog(std::slice::from_ref(&p));
+        p.progress.added[0].item = "x".repeat(pad);
+        assert_eq!(super::held::backlog(std::slice::from_ref(&p)), weight);
+        p
+    }
+
     pub(crate) fn ledger_entries(progress: &[heartbeat::SourceProgress]) -> usize {
         progress
             .iter()

@@ -39,8 +39,9 @@ const CACHE_KIB: usize = 8 * 1024;
 /// What a ledger holds of the sources' bank: its page cache, and what SQLite takes besides it.
 pub(crate) const RESERVE: usize = CACHE_KIB * 1024 + 2 * 1024 * 1024;
 
-/// The most keys one gone takes (rule 5): the most ledger entries one heartbeat carries.
-pub(crate) const GONE_AT_ONCE: usize = crate::heartbeat::LEDGER_PER_HEARTBEAT;
+/// The most keys one gone takes (rule 5). At the longest key a ledger keeps ([`crate::heartbeat::MAX_LEDGER_ITEM`]),
+/// that is 8 MiB.
+pub(crate) const GONE_AT_ONCE: usize = 8192;
 
 /// The folder under a worker's state folder that its sources' ledgers are kept in.
 pub(crate) const FOLDER: &str = "ledgers";

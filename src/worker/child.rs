@@ -342,10 +342,6 @@ impl Gathered {
 /// become a supervisor that cannot stop growing.
 const UNDELIVERED_LOGS: usize = 4 * crate::heartbeat::LOGS_PER_HEARTBEAT;
 
-/// How many ledger entries one report carries. A beat's worth at their longest is past what a frame may weigh, so
-/// a quarter of one: the rest ride the reports that follow, one interval apart.
-const LEDGER_PER_REPORT: usize = crate::heartbeat::LEDGER_PER_HEARTBEAT / 4;
-
 /// How much of a report's frame its progress may take, as JSON. Entries escape to several times their length, so
 /// a count alone does not bound it; half a frame leaves the rest to the threads, counts and logs beside it, and a
 /// report refused for its size gives its progress back to the next.
@@ -693,7 +689,7 @@ pub fn run_runtime_child() -> ! {
     let pending = collect_report(&facts, registry, held, spec.memory);
     let _ = send_report(&mut locked, incarnation, pending.report, held);
     loop {
-        let progress = held.take_progress(LEDGER_PER_REPORT, PROGRESS_BYTES_PER_REPORT);
+        let progress = held.take_progress(PROGRESS_BYTES_PER_REPORT);
         if progress.is_empty() {
             break;
         }
@@ -815,7 +811,7 @@ fn collect_report(
         gathered: Gathered {
             metrics,
             logs,
-            progress: held.take_progress(LEDGER_PER_REPORT, PROGRESS_BYTES_PER_REPORT),
+            progress: held.take_progress(PROGRESS_BYTES_PER_REPORT),
             streams: facts.streams.drain(),
         },
     };
