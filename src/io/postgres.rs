@@ -31,14 +31,15 @@ use tokio_postgres::{Client, Column, Config, NoTls, Row};
 use tokio_rustls::TlsConnector;
 
 use super::IoError;
-use super::sql::{Dialect, Statement, quote};
+use super::sql::{Dialect, Statement};
 use super::sql_source::{
-    CALL_TIMEOUT, CONNECT_TIMEOUT, Connection, Described, Driver, DriverGrant, Encrypted, Failure, Rows,
-    STATEMENT_MARGIN, Shell, Verdict, text_at,
+    AsText, CALL_TIMEOUT, CONNECT_TIMEOUT, Connection, Described, Driver, DriverGrant, Encrypted, Failure, Rows,
+    STATEMENT_MARGIN, Shell, Verdict, cast_unreadable, text_at,
 };
 use super::values::Value;
 use crate::core::column::DataType;
 use crate::core::variant::{self, Encoded};
+use crate::format::bytes_text::BytesForm;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{SecretRef, Tls};
 use crate::ops::civil::MICROS_PER_DAY;
@@ -183,7 +184,8 @@ impl Driver for PostgresDriver {
                 // Prepared through the extended protocol, which takes exactly one statement: a second one smuggled
                 // into the query is refused here, before anything runs.
                 let mut prepared = tx.prepare(&sql).await.map_err(failed)?;
-                let cast = cast_unreadable(&sql, prepared.columns());
+                let columns = prepared.columns().iter().map(|c| (c.name().into(), as_text(c.type_())));
+                let cast = cast_unreadable(&sql, Dialect::Postgres, columns);
                 if let Some((cast_sql, _)) = &cast {
                     prepared = tx.prepare(cast_sql).await.map_err(failed)?;
                 }
@@ -557,32 +559,13 @@ fn readable(ty: &Type) -> bool {
     }
 }
 
-/// `sql` reading each column of a type smeltr cannot read as its text, or None when it reads every column. A
-/// query's own types are the user's to choose, and `SELECT *` takes whatever the table holds; text keeps the value.
-fn cast_unreadable(sql: &str, columns: &[Column]) -> Option<(String, Vec<String>)> {
-    let mut names = std::collections::HashSet::new();
-    // Two columns of one name cannot be named apart; the poll refuses them, saying so, without the cast.
-    if columns.iter().all(|c| readable(c.type_())) || !columns.iter().all(|c| names.insert(c.name())) {
-        return None;
+/// How a column of type `ty` is read as its text, when smeltr cannot read the type: as PostgreSQL prints it.
+fn as_text(ty: &Type) -> Option<AsText> {
+    if readable(ty) {
+        None
+    } else {
+        Some(|q| format!("{q}::text"))
     }
-    let rest = sql.strip_prefix("SELECT *")?;
-    let list: Vec<String> = columns
-        .iter()
-        .map(|c| {
-            let name = quote(Dialect::Postgres, c.name());
-            if readable(c.type_()) {
-                format!("q.{name}")
-            } else {
-                format!("q.{name}::text AS {name}")
-            }
-        })
-        .collect();
-    let cast = columns
-        .iter()
-        .filter(|c| !readable(c.type_()))
-        .map(|c| c.name().to_string())
-        .collect();
-    Some((format!("SELECT {}{rest}", list.join(", ")), cast))
 }
 
 /// Types whose binary form is their text.
@@ -911,26 +894,20 @@ fn numeric_bytes(text: &str) -> Result<Vec<u8>, String> {
 }
 
 fn uuid_text(raw: [u8; 16]) -> String {
-    let mut text = String::with_capacity(36);
-    for (i, b) in raw.iter().enumerate() {
-        if matches!(i, 4 | 6 | 8 | 10) {
-            text.push('-');
-        }
-        write!(text, "{b:02x}").expect("writing to a String");
-    }
-    text
+    let hex = BytesForm::Hex.text(&raw);
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    )
 }
 
 fn uuid_bytes(text: &str) -> Option<[u8; 16]> {
     let hex: Vec<u8> = text.bytes().filter(|b| *b != b'-').collect();
-    if hex.len() != 32 {
-        return None;
-    }
-    let mut out = [0u8; 16];
-    for (i, pair) in hex.chunks(2).enumerate() {
-        out[i] = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
-    }
-    Some(out)
+    BytesForm::Hex.bytes(&hex)?.try_into().ok()
 }
 
 /// An inet or cidr as PostgreSQL prints it: the address, and its prefix length where it is not the whole address
@@ -1195,34 +1172,39 @@ fn items(list: Option<Encoded>) -> impl Iterator<Item = Encoded> {
     .flatten()
 }
 
+/// Every node of each plan in `EXPLAIN (FORMAT JSON)` output, each before the nodes under it.
+fn plan_nodes(explained: Encoded) -> Vec<Encoded> {
+    fn walk<'e>(node: Encoded<'e>, nodes: &mut Vec<Encoded<'e>>) {
+        nodes.push(node);
+        for child in items(variant::member(node, "Plans")) {
+            walk(child, nodes);
+        }
+    }
+    let mut nodes = Vec::new();
+    for plan in items(Some(explained)).filter_map(|statement| variant::member(statement, "Plan")) {
+        walk(plan, &mut nodes);
+    }
+    nodes
+}
+
 /// Every sequential scan in `EXPLAIN (FORMAT JSON)` output, at any depth, with the planner's row estimate.
 fn scans(explained: Encoded) -> Vec<Scan> {
-    fn walk(node: Encoded, found: &mut Vec<Scan>) {
-        if text_at(node, "Node Type") == Some("Seq Scan")
-            && let Some(name) = text_at(node, "Relation Name")
-        {
-            found.push(Scan {
+    (plan_nodes(explained).into_iter())
+        .filter(|&node| text_at(node, "Node Type") == Some("Seq Scan"))
+        .filter_map(|node| {
+            Some(Scan {
                 schema: text_at(node, "Schema").map(str::to_string),
-                name: name.to_string(),
+                name: text_at(node, "Relation Name")?.to_string(),
                 rows: number_at(node, "Plan Rows").map_or(0, |r| r as u64),
-            });
-        }
-        for child in items(variant::member(node, "Plans")) {
-            walk(child, found);
-        }
-    }
-    let mut found = Vec::new();
-    for statement in items(Some(explained)) {
-        if let Some(plan) = variant::member(statement, "Plan") {
-            walk(plan, &mut found);
-        }
-    }
-    found
+            })
+        })
+        .collect()
 }
 
 /// Each index `EXPLAIN (FORMAT JSON)` output reads through, by name, in plan order, once.
 fn indexes(explained: Encoded) -> Vec<String> {
-    fn walk(node: Encoded, found: &mut Vec<String>) {
+    let mut found: Vec<String> = Vec::new();
+    for node in plan_nodes(explained) {
         let reads_index = matches!(
             text_at(node, "Node Type"),
             Some("Index Scan" | "Index Only Scan" | "Bitmap Index Scan")
@@ -1232,15 +1214,6 @@ fn indexes(explained: Encoded) -> Vec<String> {
             && !found.iter().any(|f| f == name)
         {
             found.push(name.to_string());
-        }
-        for child in items(variant::member(node, "Plans")) {
-            walk(child, found);
-        }
-    }
-    let mut found = Vec::new();
-    for statement in items(Some(explained)) {
-        if let Some(plan) = variant::member(statement, "Plan") {
-            walk(plan, &mut found);
         }
     }
     found
@@ -1265,6 +1238,22 @@ mod tests {
             Value::Json(plan) => plan,
             other => panic!("not JSON: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_column_smeltr_cannot_read_is_read_as_its_text() {
+        let sql = "SELECT * FROM (\nSELECT * FROM t\n) AS q\nLIMIT 10";
+        let columns = [
+            ("id".into(), as_text(&Type::INT8)),
+            ("spot".into(), as_text(&Type::POINT)),
+        ];
+        let (cast, names) = cast_unreadable(sql, Dialect::Postgres, columns.clone()).unwrap();
+        assert_eq!(
+            cast,
+            "SELECT q.\"id\", q.\"spot\"::text AS \"spot\" FROM (\nSELECT * FROM t\n) AS q\nLIMIT 10"
+        );
+        assert_eq!(names, ["spot"]);
+        assert_eq!(cast_unreadable(sql, Dialect::Postgres, columns[..1].to_vec()), None);
     }
 
     /// A self-signed certificate signed with `algorithm`, as DER.
@@ -1403,6 +1392,8 @@ mod tests {
         let id = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
         let bytes = encode(1, &Type::UUID, &Value::Str(id.into())).unwrap();
         assert_eq!(uuid_text(bytes.try_into().unwrap()), id);
+        let signed = "+a0ebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+        assert!(encode(1, &Type::UUID, &Value::Str(signed.into())).is_err());
         assert!(encode(1, &Type::NUMERIC, &Value::Str("x".into())).is_err());
         assert_eq!(
             numeric_text(&encode(1, &Type::NUMERIC, &Value::Float(0.1)).unwrap()).unwrap(),

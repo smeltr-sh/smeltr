@@ -560,7 +560,18 @@ pub(crate) fn deploy(
         kafka: Arc::new(crate::io::kafka::Clients::with_fill_queues(thread_limit)),
     };
     let depth = lane_depth(thread_limit, system.topology.sources.len());
-    let mut readers = Vec::new();
+    // The deployment fills as its threads start, so a thread that fails to start stops every thread started before it.
+    let mut deployment = Deployment {
+        readers: Vec::new(),
+        pool: Vec::new(),
+        egress,
+        refusals,
+        subjects,
+        streams,
+        memory_warning: None,
+        banks: (egress_bank, source_bank),
+        registry,
+    };
     let mut lanes = Vec::new();
     for source_cfg in &system.topology.sources {
         match spawn_reader(
@@ -575,21 +586,11 @@ pub(crate) fn deploy(
             secrets,
         ) {
             Ok((handle, lane)) => {
-                readers.push(handle);
+                deployment.readers.push(handle);
                 lanes.push(lane);
             }
             Err(e) => {
-                stop_deployment(Deployment {
-                    readers,
-                    pool: Vec::new(),
-                    egress,
-                    refusals,
-                    subjects,
-                    streams: streams.clone(),
-                    memory_warning: None,
-                    banks: (egress_bank.clone(), source_bank.clone()),
-                    registry: registry.clone(),
-                });
+                stop_deployment(deployment);
                 return Err(format!(
                     "the reader for source {:?} did not start: {e}",
                     source_cfg.name
@@ -598,25 +599,14 @@ pub(crate) fn deploy(
         }
     }
 
-    let mut pool = Vec::new();
     // No lanes means nothing authored: a pool over no lanes would spin.
     if !lanes.is_empty() {
         for i in 0..thread_limit {
             let thread_id = format!("transform-{i}");
-            let destinations = match pool_targets(system, &wanted, &egress) {
+            let destinations = match pool_targets(system, &wanted, &deployment.egress) {
                 Ok(t) => t,
                 Err(e) => {
-                    stop_deployment(Deployment {
-                        readers,
-                        pool,
-                        egress,
-                        refusals,
-                        subjects,
-                        streams: streams.clone(),
-                        memory_warning: None,
-                        banks: (egress_bank.clone(), source_bank.clone()),
-                        registry: registry.clone(),
-                    });
+                    stop_deployment(deployment);
                     return Err(e);
                 }
             };
@@ -626,11 +616,11 @@ pub(crate) fn deploy(
                 topology.clone(),
                 destinations,
                 memory.clone(),
-                MetricsHandle::new(registry.clone(), &thread_id),
+                MetricsHandle::new(deployment.registry.clone(), &thread_id),
             )
             .with_captures(captures.clone())
-            .with_refusals(refusals.clone())
-            .with_streams(streams.clone())
+            .with_refusals(deployment.refusals.clone())
+            .with_streams(deployment.streams.clone())
             .with_threads(thread_limit);
             let stop = Arc::new(Stop::default());
             let handle = crate::sync::spawn(format!("smeltr-{thread_id}"), {
@@ -638,33 +628,30 @@ pub(crate) fn deploy(
                 move || run_transform_loop(transform, stop)
             });
             match handle {
-                Ok(h) => pool.push(PoolHandle {
+                Ok(h) => deployment.pool.push(PoolHandle {
                     thread_id,
                     stop,
                     thread: h,
                 }),
                 Err(e) => {
-                    stop_deployment(Deployment {
-                        readers,
-                        pool,
-                        egress,
-                        refusals,
-                        subjects,
-                        streams: streams.clone(),
-                        memory_warning: None,
-                        banks: (egress_bank.clone(), source_bank.clone()),
-                        registry: registry.clone(),
-                    });
+                    stop_deployment(deployment);
                     return Err(format!("transform thread {i} did not start: {e}"));
                 }
             }
         }
     }
 
+    let Deployment {
+        readers,
+        pool,
+        egress,
+        registry,
+        ..
+    } = &deployment;
     tracing::info!(name: "deployed", target: "deploy", readers = readers.len(), transform_threads = pool.len(), egress = egress.len(), "the deployment's threads started");
-    registry_gauge(&registry, "smeltr_worker_readers", readers.len() as f64);
-    registry_gauge(&registry, "smeltr_worker_transform_threads", pool.len() as f64);
-    registry_gauge(&registry, "smeltr_worker_egress_threads", egress.len() as f64);
+    registry_gauge(registry, "smeltr_worker_readers", readers.len() as f64);
+    registry_gauge(registry, "smeltr_worker_transform_threads", pool.len() as f64);
+    registry_gauge(registry, "smeltr_worker_egress_threads", egress.len() as f64);
 
     // A worker is two processes, its supervisor and the runtime running the deployment, as `fit` counts it.
     let mut ceilings: Vec<memory::Part> = ["supervisor", "runtime"]
@@ -702,33 +689,18 @@ pub(crate) fn deploy(
         ));
     }
     registry_gauge(
-        &registry,
+        registry,
         "smeltr_destination_shared_memory_budget_bytes",
         fit.egress as f64,
     );
-    registry_gauge(
-        &registry,
-        "smeltr_source_shared_memory_budget_bytes",
-        fit.sources as f64,
-    );
+    registry_gauge(registry, "smeltr_source_shared_memory_budget_bytes", fit.sources as f64);
     // Only the transform threads spend the columnar budget, and a deployment with no source starts none.
     if let Some(limit) = memory.limit().filter(|_| !pool.is_empty()) {
         ceilings.push(memory::Part::worker("columnar budget", "columnar", limit));
     }
-    record_memory_parts(&registry, &ceilings);
-    let memory_warning = memory::check(ceilings, crate::resources::memory_limit_bytes());
-
-    Ok(Deployment {
-        readers,
-        pool,
-        egress,
-        refusals,
-        subjects,
-        streams,
-        memory_warning,
-        banks: (egress_bank, source_bank),
-        registry,
-    })
+    record_memory_parts(registry, &ceilings);
+    deployment.memory_warning = memory::check(ceilings, crate::resources::memory_limit_bytes());
+    Ok(deployment)
 }
 
 /// Every destination a source of `system` reaches. One no route delivers to is never connected.
@@ -964,6 +936,37 @@ mod tests {
         assert!(
             arrived_unchecked(&std::collections::HashMap::new(), &[delivered(1)]),
             "none was held when checked"
+        );
+    }
+
+    /// A reader that fails to start stops the readers started before it: none keeps running, so none still holds the
+    /// runtime's registry.
+    #[test]
+    fn a_reader_that_fails_to_start_stops_those_started_before_it() {
+        let taken = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let port = taken.local_addr().unwrap().port();
+        let spec = crate::worker::tests::unanswered(
+            "reader-fails-to-start",
+            &format!(
+                r#"[{{"id":"m","type":"metrics","bucketSeconds":1}},
+                    {{"id":"s","type":"socketReceiver","framing":"syslog","port":{port},"allowFrom":["127.0.0.0/8"]}}]"#
+            ),
+            r#"[{"id":"r","source":"m","pipeline":"p","deliver":[{"to":["d"]}]},
+                {"id":"r2","source":"s","pipeline":"p","deliver":[{"to":["d"]}]}]"#,
+        );
+        let runtime = child::Runtime::default();
+
+        let refused = crate::worker::supervisor::start_deployment(&spec, &runtime).err();
+
+        let refused = refused.expect("a port already taken refuses the deployment");
+        assert!(
+            refused.contains("the reader for source \"s\" did not start"),
+            "{refused}"
+        );
+        assert_eq!(
+            Arc::strong_count(&runtime.registry),
+            1,
+            "a thread of the deployment still runs"
         );
     }
 

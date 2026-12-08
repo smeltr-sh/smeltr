@@ -332,22 +332,7 @@ fn java_number(v: f64, plain: String, sci: String) -> String {
 }
 
 fn url_decode(s: &str) -> Option<String> {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => out.push(b' '),
-            b'%' => {
-                let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
-                out.push(u8::from_str_radix(hex, 16).ok()?);
-                i += 2;
-            }
-            b => out.push(b),
-        }
-        i += 1;
-    }
-    String::from_utf8(out).ok()
+    String::from_utf8(crate::ops::webops::percent_decode(s.as_bytes(), true, false)?).ok()
 }
 
 /// Partitions rows by a table's spec: one path segment per spec field, in the spec's order.
@@ -826,6 +811,7 @@ mod tests {
             (P::Timestamptz, Transform::Identity, "2026-10-10T13:05:09.123456"),
             (P::Timestamp, Transform::Identity, "2026-10-10T13:05:09.123456+00:00"),
             (P::String, Transform::Identity, "%zz"),
+            (P::String, Transform::Identity, "%+5"),
             (P::Other("uuid".into()), Transform::Identity, "x"),
         ] {
             assert!(literal_of(&result, &transform, text).is_err(), "{text}");

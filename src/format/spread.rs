@@ -25,6 +25,7 @@ use crate::core::keys::Keys;
 use crate::core::tally::FieldSeen;
 use crate::core::variant::{self, Encoded, Value};
 use crate::format::json::MAX_NESTING;
+use crate::format::json_scan;
 use crate::format::tag::{self, Suggestion, Tag};
 use crate::format::typed::{self, Cell, Slot, TypedBuilder};
 use crate::plan::compile::{Output, ParseObject};
@@ -1129,61 +1130,7 @@ pub fn sniff_scalar(text: &[u8]) -> Tag<'_> {
     let Ok(s) = std::str::from_utf8(text) else {
         return Tag::Str(Cow::Owned(String::from_utf8_lossy(text).into_owned()));
     };
-    if json_shaped_number(s) {
-        if let Ok(i) = s.parse::<i64>() {
-            return Tag::I64(i);
-        }
-        if let Ok(f) = s.parse::<f64>()
-            && f.is_finite()
-        {
-            return Tag::F64(f);
-        }
-    }
-    Tag::Str(Cow::Borrowed(s))
-}
-
-/// Whether `s` is exactly a JSON number: optional `-`, no leading zero unless the integer part is `0`, optional
-/// `.digits`, optional exponent.
-fn json_shaped_number(s: &str) -> bool {
-    let b = s.as_bytes();
-    let mut i = 0;
-    if b.first() == Some(&b'-') {
-        i += 1;
-    }
-    match b.get(i) {
-        Some(b'0') => i += 1,
-        Some(c) if c.is_ascii_digit() => {
-            i += 1;
-            while matches!(b.get(i), Some(c) if c.is_ascii_digit()) {
-                i += 1;
-            }
-        }
-        _ => return false,
-    }
-    if b.get(i) == Some(&b'.') {
-        i += 1;
-        let start = i;
-        while matches!(b.get(i), Some(c) if c.is_ascii_digit()) {
-            i += 1;
-        }
-        if i == start {
-            return false;
-        }
-    }
-    if matches!(b.get(i), Some(b'e' | b'E')) {
-        i += 1;
-        if matches!(b.get(i), Some(b'+' | b'-')) {
-            i += 1;
-        }
-        let start = i;
-        while matches!(b.get(i), Some(c) if c.is_ascii_digit()) {
-            i += 1;
-        }
-        if i == start {
-            return false;
-        }
-    }
-    i == b.len() && !b.is_empty()
+    json_scan::number(s).unwrap_or(Tag::Str(Cow::Borrowed(s)))
 }
 
 #[cfg(test)]
@@ -1203,5 +1150,18 @@ mod scalar_tests {
         assert!(matches!(sniff_scalar(b"00501"), Tag::Str(s) if s == "00501"));
         assert!(matches!(sniff_scalar(b"1.2.3"), Tag::Str(s) if s == "1.2.3"));
         assert!(matches!(sniff_scalar(b"hello world"), Tag::Str(s) if s == "hello world"));
+    }
+
+    #[test]
+    fn sniff_scalar_reads_a_number_only_as_json_writes_it() {
+        for text in [" 1", "1 ", "+1", "1.", ".5", "1e", "-", "", "1e999"] {
+            assert!(
+                matches!(sniff_scalar(text.as_bytes()), Tag::Str(s) if s == text),
+                "{text:?}"
+            );
+        }
+        assert!(matches!(sniff_scalar(b"-0"), Tag::I64(0)));
+        assert!(matches!(sniff_scalar(b"1E+2"), Tag::F64(f) if f == 100.0));
+        assert!(matches!(sniff_scalar(b"99999999999999999999"), Tag::F64(f) if f == 1e20));
     }
 }

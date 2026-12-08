@@ -420,3 +420,20 @@ pub fn check_decoded(
     decoded.batch.reclaim(&mut pool);
     Ok(())
 }
+
+/// How long a Kafka source may take to be assigned its partitions, or to report that the broker refused it.
+pub const ASSIGNED_WITHIN: Duration = Duration::from_secs(60);
+/// How long one poll of a Kafka source waits for records.
+pub const KAFKA_POLL: Duration = Duration::from_millis(100);
+
+/// Polls `source` until it is assigned `partitions` partitions, and panics once [`ASSIGNED_WITHIN`] has passed.
+pub fn wait_assigned(source: &mut smeltr::io::kafka::KafkaSource, partitions: usize) {
+    wait_until(
+        &format!("the source to be assigned {partitions} partitions"),
+        ASSIGNED_WITHIN,
+        || {
+            fake::poll(source, 1, 1 << 20, KAFKA_POLL).unwrap();
+            smeltr::io::Source::assigned_partitions(source).len() == partitions
+        },
+    );
+}

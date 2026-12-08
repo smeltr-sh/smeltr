@@ -86,9 +86,9 @@ pub(crate) fn open_log_analytics(
 ) -> Result<Box<dyn super::Destination>, IoError> {
     let what = "Log Analytics destination";
     let resource = super::entra::monitor_resource(&c.http.address.url);
-    let sign_in: super::http::SharedSignIn = Arc::new(crate::sync::Mutex::new(Box::new(super::entra::Entra::new(
-        &c.sign_in, resource, secrets, what,
-    )?)));
+    let sign_in: super::http::SharedSignIn = Arc::new(crate::sync::Mutex::new(Box::new(
+        super::client_credentials::Bearer::sent_by(super::entra::Entra::new(&c.sign_in, resource, secrets, what)?),
+    )));
     let config = super::http::agent_config(d.tls.as_ref(), secrets)?;
     let made = c.http.clone();
     let make = move || transport(&made, &[], &config).signed_in(sign_in.clone());
@@ -118,11 +118,8 @@ pub(crate) fn destination_of<P: Protocol>(
     account: &Arc<crate::memory_bank::MemoryAccount>,
     metrics: crate::metrics::MetricsHandle,
 ) -> HttpDestination<P, HttpTransport> {
-    HttpDestinationBuilder::new(protocol)
-        .with_subject(&d.name)
-        .with_metrics(metrics, d.id)
+    HttpDestinationBuilder::for_destination(protocol, d, metrics)
         .with_max_request_bytes(config.max_request_bytes)
-        .with_stall_after(d.stall_after)
         .with_senders_from(make, config.in_flight, account)
 }
 

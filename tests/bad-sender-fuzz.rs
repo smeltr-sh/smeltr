@@ -10,6 +10,7 @@
 //! refused; the receiver holds to its connection limits, serves others while some connections idle or stall, never
 //! panics, and serves a fresh connection afterwards.
 
+use smeltr::core::time::now_millis;
 use smeltr::sync::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -189,10 +190,7 @@ fn write_request(marker: &str) -> Vec<u8> {
     let mut label = Vec::new();
     field(&mut label, 1, b"__name__");
     field(&mut label, 2, marker.as_bytes());
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64;
+    let now = u64::try_from(now_millis()).expect("a clock after the epoch");
     let mut sample = vec![0x09];
     sample.extend(1.0f64.to_le_bytes());
     sample.push(0x10);

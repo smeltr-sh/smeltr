@@ -531,7 +531,7 @@
     {:else if shownRoles.length === 0}
       <p class="dim">No roles yet.</p>
     {:else}
-      <table>
+      <table class="readings">
         <thead>
           <tr>
             <th>Role</th>
@@ -684,7 +684,7 @@
       {#if sortedAccounts.length === 0}
         <p class="dim">No account matches.</p>
       {:else}
-        <table>
+        <table class="readings">
           <thead>
             <tr>
               <th aria-sort={accountSort.aria('account')}
@@ -783,24 +783,8 @@
 </SectionShell>
 
 <style>
-  table {
-    width: 100%;
-    border-collapse: collapse;
-    text-align: left;
-  }
-
-  th {
-    color: var(--dim);
-    font-size: var(--text-micro);
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
-    font-weight: 700;
-  }
-
   th,
   td {
-    padding: 0.7rem 0.5rem;
-    border-bottom: 1px solid var(--border);
     vertical-align: top;
   }
 

@@ -1577,7 +1577,7 @@ pub fn store_lookup_file(
         let stored = smeltr::lookup::store::path_of(repo, &pointer.oid);
         smeltr::lookup::store::map(&stored)
             .map_err(|e| smeltr::lookup::LookupError(e.to_string()))
-            .and_then(|map| smeltr::lookup::csv_headers(&unique_name, &map, delimiter))
+            .and_then(|map| smeltr::lookup::csv_columns(&unique_name, &map, delimiter))
             .map_err(|e| Refusal::invalid(format!("couldn't read it as a lookup table: {e}")))?;
     }
 
@@ -1615,11 +1615,9 @@ fn sanitize_filename(name: &str) -> String {
 #[derive(serde::Deserialize)]
 pub struct LookupFileQuery {
     #[serde(flatten)]
-    branch: BranchQuery,
+    read: ConfigQuery,
     path: String,
     ip: Option<String>,
-    /// A commit to read at instead of the branch's tip, as `ConfigQuery`'s.
-    at: Option<String>,
 }
 
 /// A CSV lookup file's text, for the editor to page, search and change, and the commit it was read at. The text is
@@ -1663,11 +1661,7 @@ fn lookup_text_in(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Result<(m
 /// A lookup file at the branch's current commit or at `at`, and that commit. Only a path in `lookups/` is read.
 fn read_lookup_file_in(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Result<(LookupFile, String), Refusal> {
     let path = &config_file::LookupPath::try_from(q.path.clone()).map_err(Refusal::invalid)?;
-    let branch = q.branch.name();
-    let reading = match &q.at {
-        Some(at) => Reading::open_commit_in(data_dir, branch, area, at)?,
-        None => Reading::open_in(data_dir, branch, area)?,
-    };
+    let reading = q.read.open_in(data_dir, area)?;
     let file = reading
         .at()
         .lookup(path)
@@ -1756,7 +1750,7 @@ pub struct LookupColumnsQuery {
 }
 
 /// The columns a lookup step can read from a lookup file: a CSV's header row, or every path an MMDB file's records
-/// give a value at.
+/// give a value at. `guessed` gives each one the type its values are guessed to have, as a table's `fields` would.
 pub async fn get_lookup_columns(
     AxPath(area): AxPath<String>,
     Query(q): Query<LookupColumnsQuery>,
@@ -1772,10 +1766,14 @@ fn columns_in(data_dir: &Path, area: &str, q: &LookupColumnsQuery) -> Result<ser
                 config_file::to_byte(q.delimiter.as_deref().unwrap_or(","), "delimiter").map_err(Refusal::invalid)?;
             let (file, _) = read_lookup_file_in(data_dir, area, &q.file)?;
             let map = file.map().map_err(|e| Refusal::internal(e.to_string()))?;
-            smeltr::lookup::csv_headers(&q.file.path, &map, delimiter).map_err(|e| Refusal::invalid(e.to_string()))?
+            smeltr::lookup::csv_columns(&q.file.path, &map, delimiter).map_err(|e| Refusal::invalid(e.to_string()))?
         }
     };
-    Ok(serde_json::json!({ "columns": columns }))
+    let guessed: Vec<_> = (columns.iter())
+        .map(|c| serde_json::json!({ "name": c.name, "type": c.ty.to_string() }))
+        .collect();
+    let columns: Vec<_> = columns.into_iter().map(|c| c.name).collect();
+    Ok(serde_json::json!({ "columns": columns, "guessed": guessed }))
 }
 
 // -- pipelines --------------------------------------------------------------
@@ -4289,13 +4287,32 @@ mod tests {
         let (path, ip) = (path.to_string(), ip.map(str::to_string));
         LookupFileQuery {
             // Where `a_repo_holding` seeds its files.
-            branch: BranchQuery {
-                branch: Some("work".to_string()),
+            read: ConfigQuery {
+                branch: BranchQuery {
+                    branch: Some("work".to_string()),
+                },
+                at: None,
             },
             path,
             ip,
-            at: None,
         }
+    }
+
+    /// A lookup file's query and its columns' query read `branch` and `at` as any config read does, and `path`; the
+    /// file query also reads `ip`.
+    #[test]
+    fn a_lookup_files_address_names_its_branch_and_commit() {
+        let uri: axum::http::Uri = "/x?branch=work&at=c0ffee&path=lookups%2Fa.csv&ip=10.0.0.1"
+            .parse()
+            .unwrap();
+        let axum::extract::Query(q) = axum::extract::Query::<LookupFileQuery>::try_from_uri(&uri).unwrap();
+        assert_eq!(q.read.branch.name(), "work");
+        assert_eq!(q.read.at.as_deref(), Some("c0ffee"));
+        assert_eq!((q.path.as_str(), q.ip.as_deref()), ("lookups/a.csv", Some("10.0.0.1")));
+        let uri: axum::http::Uri = "/x?at=c0ffee&path=lookups%2Fa.csv&type=csv".parse().unwrap();
+        let axum::extract::Query(q) = axum::extract::Query::<LookupColumnsQuery>::try_from_uri(&uri).unwrap();
+        assert_eq!(q.file.read.at.as_deref(), Some("c0ffee"));
+        assert_eq!(q.file.read.branch.name(), git::MAIN_BRANCH);
     }
 
     /// A review compares a file a change replaced with the one it replaced it with, so the old one is read at the
@@ -4310,9 +4327,10 @@ mod tests {
             content: None,
         };
         writing.commit(vec![removed], "remove", &Actor::system()).unwrap();
-        let work = |at: Option<&str>| LookupFileQuery {
-            at: at.map(str::to_string),
-            ..query("lookups/a.csv", None)
+        let work = |at: Option<&str>| {
+            let mut q = query("lookups/a.csv", None);
+            q.read.at = at.map(str::to_string);
+            q
         };
         lookup_text_in(&data, config_file::SHARED_DIR, &work(None)).expect_err("gone at the tip");
         assert_eq!(
@@ -4406,13 +4424,13 @@ mod tests {
     }
 
     /// A CSV's columns are its header row, read with the table's delimiter; an MMDB's are the paths its survey
-    /// finds. A file that is neither is refused with its reason.
+    /// finds. Each is guessed a type. A file that is neither is refused with its reason.
     #[test]
     fn a_lookup_files_columns_are_read_from_the_file() {
         let data = a_repo_holding(
             "lookup-columns",
             &[
-                ("lookups/hosts.csv", b"ip;host\n10.0.0.1;web\n"),
+                ("lookups/hosts.csv", b"ip;host;port\n10.0.0.1;web;443\n"),
                 (
                     "lookups/city.mmdb",
                     include_bytes!("../../lookup/test-data/test-city.mmdb"),
@@ -4431,16 +4449,29 @@ mod tests {
             )
         };
         let csv = columns("lookups/hosts.csv", LookupFileKind::Csv, Some(";")).unwrap();
-        assert_eq!(csv["columns"], serde_json::json!(["ip", "host"]));
+        assert_eq!(csv["columns"], serde_json::json!(["ip", "host", "port"]));
+        assert_eq!(
+            csv["guessed"],
+            serde_json::json!([
+                { "name": "ip", "type": "str" },
+                { "name": "host", "type": "str" },
+                { "name": "port", "type": "i64" },
+            ])
+        );
         let comma = columns("lookups/hosts.csv", LookupFileKind::Csv, None).unwrap();
         assert_eq!(
             comma["columns"],
-            serde_json::json!(["ip;host"]),
+            serde_json::json!(["ip;host;port"]),
             "a comma when none is named"
         );
         let mmdb = columns("lookups/city.mmdb", LookupFileKind::Mmdb, None).unwrap();
         let paths = mmdb["columns"].as_array().unwrap();
         assert!(paths.contains(&"country.iso_code".into()), "{paths:?}");
+        let guessed = mmdb["guessed"].as_array().unwrap();
+        assert!(
+            guessed.contains(&serde_json::json!({ "name": "country.iso_code", "type": "str" })),
+            "{guessed:?}"
+        );
         assert!(columns("lookups/hosts.csv", LookupFileKind::Mmdb, None).is_err());
         assert!(columns("lookups/nosuch.csv", LookupFileKind::Csv, None).is_err());
         std::fs::remove_dir_all(&data).ok();

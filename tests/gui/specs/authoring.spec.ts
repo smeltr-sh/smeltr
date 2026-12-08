@@ -2861,14 +2861,14 @@ test('a grok pattern added on its page is named by a grok step in a pipeline', a
 });
 
 // A9, reference data. Choosing the file commits it; the Save after it must not read that commit as somebody
-// else's.
+// else's. Each column is saved with the type its cells are guessed to have.
 test('A9: an uploaded CSV lookup table enriches the records of a pipeline that names it', async ({
   admin,
   leader,
   api,
 }, testInfo) => {
   const file = testInfo.outputPath('stores.csv');
-  fs.writeFileSync(file, 'store,region\ns1,west\ns2,east\n');
+  fs.writeFileSync(file, 'store,region,floor\ns1,west,1\ns2,east,2\n');
 
   await goto(admin, leader, '#/build/lookups');
   await admin.getByRole('button', { name: '+ Add table' }).click();
@@ -2889,6 +2889,11 @@ test('A9: an uploaded CSV lookup table enriches the records of a pipeline that n
 
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.lookupTables).toMatchObject([{ id: 'store-regions', type: 'csv' }]);
+  expect(saved.config.lookupTables[0].fields).toEqual([
+    { name: 'store', type: 'str' },
+    { name: 'region', type: 'str' },
+    { name: 'floor', type: 'i64' },
+  ]);
 
   await storesPipeline(api, 'store-regions', 'store', 'region');
   await expectRegions(admin, leader);
@@ -2896,7 +2901,12 @@ test('A9: an uploaded CSV lookup table enriches the records of a pipeline that n
   await openLookupStep(admin);
   const key = admin.getByRole('combobox', { name: 'key / match column' });
   await expect(key).toHaveValue('store');
-  await expect(key.getByRole('option')).toHaveText(['(choose a column)', 'store', 'region']);
+  await expect(key.getByRole('option')).toHaveText([
+    '(choose a column)',
+    'store',
+    'region',
+    'floor',
+  ]);
 
   // A group's pipeline may name the shared table, whose file is read from `shared/`.
   await api.post(`/api/worker-groups${ON}`, { id: 'west', name: 'west', hue: null });
@@ -2928,7 +2938,12 @@ test('A9: an uploaded CSV lookup table enriches the records of a pipeline that n
   await goto(admin, leader, '#/build/pipelines/west-stores');
   await admin.reload();
   await openLookupStep(admin);
-  await expect(key.getByRole('option')).toHaveText(['(choose a column)', 'store', 'region']);
+  await expect(key.getByRole('option')).toHaveText([
+    '(choose a column)',
+    'store',
+    'region',
+    'floor',
+  ]);
 });
 
 /** Opens the pipeline's lookup step, on the page the pipeline is open on. */
@@ -2938,6 +2953,58 @@ async function openLookupStep(page: Page) {
   });
   await card.locator(':scope > .card-head > .expander').click({ position: { x: 8, y: 8 } });
 }
+
+// A9, reference data. A long column name and a long destination each shrink, so neither covers the other and the
+// destination stays inside the list.
+test('A9: a lookup output with a long name and destination keeps both on its row', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  const long = 'a_column_name_long_enough_to_run_past_the_edge_of_the_step_card_on_its_own';
+  await api.put(`/api/areas/shared/lookups${ON}`, [
+    { id: 'users', type: 'inline', headers: ['user', long], rows: [['alice', 'x']] },
+  ]);
+  await api.put(`/api/areas/shared/pipelines/owners${ON}`, {
+    id: 'owners',
+    name: 'owners',
+    steps: [
+      {
+        type: 'parser',
+        id: 'body',
+        input: '_raw',
+        kind: { type: 'json' },
+        declared: [{ name: 'user', type: 'str' }],
+      },
+      {
+        type: 'lookup',
+        id: 'owner',
+        input: 'user',
+        table: 'users',
+        matchKind: 'exact',
+        multiplicity: 'best',
+        keyColumn: 'user',
+        into: 'enrichment.from_the_user_directory.owner_details',
+        outputs: [long],
+      },
+    ],
+  });
+  await goto(admin, leader, '#/build/pipelines/owners');
+  await openLookupStep(admin);
+  const name = (await admin
+    .getByRole('checkbox', { name: long, exact: true })
+    .locator('..')
+    .boundingBox())!;
+  const to = (await admin.getByText(/^→ enrichment\./).boundingBox())!;
+  const list = (await admin.getByRole('group', { name: 'Fields' }).boundingBox())!;
+  expect(name.x + name.width).toBeLessThanOrEqual(to.x);
+  expect(to.x + to.width).toBeLessThanOrEqual(list.x + list.width);
+  // Each carries its full text as a title, so hovering shows it whole.
+  await expect(admin.getByTitle(long, { exact: true })).toBeVisible();
+  await expect(
+    admin.getByTitle(`enrichment.from_the_user_directory.owner_details.${long}`, { exact: true }),
+  ).toBeVisible();
+});
 
 // A9, reference data. An MMDB lookup's outputs are ticked in a tree of the paths the file's records hold, and one
 // the file does not hold says so.
@@ -2956,13 +3023,17 @@ test('A9: an MMDB lookup ticks its outputs in the paths the file holds', async (
   await admin.getByRole('tab', { name: 'File' }).click();
   await admin.getByLabel(/^MMDB file/).setInputFiles(MMDB_FIXTURE);
   await expect(admin.getByText('already committed to the branch')).toBeVisible();
-  // The table types a path its records hold.
+  // Each path its records hold is guessed the type of its values, and a guess can be changed.
   await admin.getByRole('tab', { name: 'Fields' }).click();
-  await admin.getByRole('combobox', { name: 'country.iso_code type' }).selectOption('str');
+  await expect(admin.getByRole('combobox', { name: 'country.iso_code type' })).toHaveValue('str');
+  await admin.getByRole('combobox', { name: 'city.names.en type' }).selectOption('variant');
   await admin.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
   const saved = await api.get(`/api/areas/shared${ON}`);
-  expect(saved.config.lookupTables[0].fields).toEqual([{ name: 'country.iso_code', type: 'str' }]);
+  expect(saved.config.lookupTables[0].fields).toEqual([
+    { name: 'country.iso_code', type: 'str' },
+    { name: 'country.names.en', type: 'str' },
+  ]);
 
   await api.put(`/api/areas/shared/pipelines/geoip${ON}`, {
     id: 'geoip',
@@ -3004,6 +3075,13 @@ test('A9: an MMDB lookup ticks its outputs in the paths the file holds', async (
   await expect(admin.getByRole('checkbox', { name: 'country', exact: true })).not.toBeChecked();
   await expect(admin.getByText('(not in this table)')).toBeVisible();
   await expect(admin.getByText('→ geo.country.iso_code', { exact: true })).toBeVisible();
+  // Each destination starts where the others do, whatever its length.
+  const left = async (text: string) =>
+    (await admin.getByText(text, { exact: true }).boundingBox())?.x;
+  expect(await left('→ geo.country.nosuch')).toBeCloseTo(
+    (await left('→ geo.country.iso_code'))!,
+    0,
+  );
 
   const row = admin
     .getByRole('table')

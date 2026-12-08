@@ -21,6 +21,7 @@ use super::framing::Body;
 use super::pacer::Pacer;
 use super::reads::Reads;
 use super::{BatchId, IoError, PAYLOAD_RESERVE, Progress, ReadAt, Source, SourceRecord};
+use crate::io::http::said;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::ApiSourceConfig;
 use crate::memory_bank::{MemoryAccount, MemoryBank, MemoryGrant};
@@ -31,9 +32,6 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The longest a `Retry-After` is waited out. An API asking for longer is asked again then.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(3600);
-
-/// How much of a refusing answer an error quotes.
-const QUOTED: usize = 200;
 
 /// One API's half of a poll: what to ask, and what each answer says.
 pub(crate) trait Api: Send {
@@ -476,7 +474,7 @@ impl<A: Api, F: Fetch> Poller<A, F> {
                     format!(
                         "{url} refused the credentials ({}): {}{hint}",
                         answer.status,
-                        quoted(&answer.body)
+                        said(&answer.body)
                     ),
                     None,
                 );
@@ -484,7 +482,7 @@ impl<A: Api, F: Fetch> Poller<A, F> {
             status => {
                 return self
                     .pacer
-                    .failed(format!("{url} answered {status}: {}", quoted(&answer.body)), None);
+                    .failed(format!("{url} answered {status}: {}", said(&answer.body)), None);
             }
         }
         let page = match self.api.read(&url, answer) {
@@ -667,17 +665,6 @@ pub(crate) fn http_date(text: &str) -> Option<SystemTime> {
 /// The instant `micros` after the epoch. `None` before it.
 pub(crate) fn at_micros(micros: i64) -> Option<SystemTime> {
     Some(SystemTime::UNIX_EPOCH + Duration::from_micros(u64::try_from(micros).ok()?))
-}
-
-/// The start of `body`, as text, for an error.
-fn quoted(body: &[u8]) -> String {
-    let text = String::from_utf8_lossy(&body[..body.len().min(QUOTED)]);
-    let text = text.trim();
-    if body.len() > QUOTED {
-        format!("{text}...")
-    } else {
-        text.to_string()
-    }
 }
 
 /// The URL of `answer`'s `Link: rel="next"`, resolved against `url`, the address it answered. Refused when it leaves

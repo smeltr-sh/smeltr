@@ -156,7 +156,7 @@
     <!-- The error bar says why. -->
   {:else}
     <div class="card">
-      <table>
+      <table class="readings">
         <thead>
           <tr>
             <th>Commit</th>
@@ -257,25 +257,9 @@
     background: var(--panel);
     overflow-x: auto;
   }
-  table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: var(--text-label);
-  }
   th,
   td {
-    text-align: left;
-    padding: 0.4rem 0.75rem;
-    border-bottom: 1px solid var(--border);
     vertical-align: top;
-  }
-  th {
-    color: var(--dim);
-    font-weight: 700;
-    font-size: var(--text-micro);
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
-    white-space: nowrap;
   }
   tbody tr:last-child td {
     border-bottom: 0;
