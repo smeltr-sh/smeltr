@@ -19,7 +19,7 @@ use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, Transaction};
 
-use super::sqlite_store::{Check, damage, make_private, set_aside};
+use super::sqlite_store::{SetAside, make_private, open_or_set_aside};
 use super::store::StoreError;
 use crate::heartbeat::{LedgerEntry, SourceKey};
 use crate::sync::Mutex;
@@ -60,19 +60,15 @@ impl Ledgers {
     /// Opens `ledgers.db` at `path`, setting a damaged one aside for an empty one. The bool is whether the file
     /// opened had no ledger yet: new, or just set aside.
     pub(crate) fn open(path: &Path) -> Result<(Ledgers, bool), StoreError> {
-        let mut conn = Connection::open(path)?;
-        if let Some(found) = damage(&conn, Check::Quick)? {
-            // Closed first: the sidecars are renamed with the file, and a fresh connection must not find them.
-            drop(conn);
-            let kept = set_aside(path)?;
+        let (mut conn, aside) = open_or_set_aside(path)?;
+        if let Some(SetAside { kept, damage }) = aside {
             tracing::warn!(
                 name: "rebuilt", target: "store",
                 path = %path.display(),
                 kept = %kept.display(),
-                damage = %found,
+                %damage,
                 "ledgers.db was damaged: set it aside and started an empty one, so sources read again what it held"
             );
-            conn = Connection::open(path)?;
         }
         super::steps::say_statements(&mut conn, super::steps::Store::Ledgers)?;
         // Synchronous NORMAL: in WAL it is safe from corruption and from a process crash. Its only cost is that the

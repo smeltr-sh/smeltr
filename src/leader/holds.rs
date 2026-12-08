@@ -266,7 +266,7 @@ fn land(store: &Store, worker: &str, group: &str, progress: Vec<SourceProgress>)
             .is_some_and(|hold| hold.holder == worker)
         {
             let admitted = admitted(worker, &p.key, p.progress);
-            store.apply_source_progress(group, &p.key, &admitted)?;
+            store.apply_source_progress(group, &p.key, worker, &admitted)?;
         }
     }
     Ok(())
