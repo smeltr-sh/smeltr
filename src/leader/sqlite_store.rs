@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, ErrorCode, OptionalExtension};
 
 use super::access::{ADMINISTRATOR, AgentPermissions, Level, Role};
+use super::ledgers::Ledgers;
 use super::secrets::{self, EncryptionKey, Sealed, Secret};
 use super::store::{
     AccountError, AlertTold, ApiKeyRecord, AuthSource, ConversationRecord, Custody, EnrollmentCodeRecord, HeldSource,
@@ -24,13 +25,11 @@ use crate::io::Progress;
 /// The setting that lists the keys a regeneration replaced, comma-separated.
 const RETIRED_KEY_IDS: &str = "secrets.retired_key_ids";
 
-/// The most ledger rows one transaction writes. The store has one connection, so a transaction holds it for as long
-/// as it writes; a full beat's rows held it far longer than this many.
-const LEDGER_ROWS_AT_ONCE: usize = 4096;
-
 /// Blocking. HTTP handlers reach it through `blocking`.
 pub struct Store {
     conn: Mutex<Connection>,
+    /// `ledgers.db`, beside the file `conn` has open.
+    ledgers: Ledgers,
     secret_key: PathBuf,
 }
 
@@ -58,7 +57,7 @@ impl From<secrets::KeyError> for StoreError {
 ///
 /// Unix only. The Windows half below is a no-op, and says why.
 #[cfg(unix)]
-fn make_private(path: &Path) -> Result<(), StoreError> {
+pub(super) fn make_private(path: &Path) -> Result<(), StoreError> {
     // A database with no file behind it, which the tests use. There is nothing to protect and no parent to fix.
     if path.as_os_str() == ":memory:" {
         return Ok(());
@@ -105,7 +104,7 @@ fn set_mode_if_looser(path: &Path, wanted: u32) -> std::io::Result<()> {
 /// point -- the secrets encryption key has the same hole (`secrets.rs`), and neither should read as though it were
 /// handled.
 #[cfg(not(unix))]
-fn make_private(_path: &Path) -> Result<(), StoreError> {
+pub(super) fn make_private(_path: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
@@ -487,9 +486,54 @@ fn conversation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConversationRec
     })
 }
 
+/// A damaged file that [`open_or_set_aside`] set aside.
+pub(super) struct SetAside {
+    /// Where the damaged file is kept.
+    pub(super) kept: PathBuf,
+    /// What [`damage`] found wrong with it.
+    pub(super) damage: String,
+}
+
+/// Opens the store at `path`, one that can be made again: a damaged file is set aside and an empty one opened in its
+/// place. Returns what it set aside, for the caller to say.
+pub(super) fn open_or_set_aside(path: &Path) -> Result<(Connection, Option<SetAside>), StoreError> {
+    let conn = Connection::open(path)?;
+    let Some(found) = damage(&conn, Check::Quick)? else {
+        return Ok((conn, None));
+    };
+    // Closed first: the sidecars are renamed with the file, and a fresh connection must not find them.
+    drop(conn);
+    let kept = set_aside(path)?;
+    Ok((Connection::open(path)?, Some(SetAside { kept, damage: found })))
+}
+
+/// Renames a damaged store that can be made again, and its sidecars, to `<path>.damaged-<unix seconds>`, `-wal` and
+/// `-shm` after that, so SQLite still pairs them when someone opens the kept file to look. Returns the kept file's
+/// path.
+fn set_aside(path: &Path) -> Result<std::path::PathBuf, StoreError> {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let with = |suffix: &str| {
+        let mut p = path.as_os_str().to_owned();
+        p.push(suffix);
+        std::path::PathBuf::from(p)
+    };
+    let kept = with(&format!(".damaged-{secs}"));
+    for sidecar in ["", "-wal", "-shm"] {
+        let (from, to) = (with(sidecar), with(&format!(".damaged-{secs}{sidecar}")));
+        match std::fs::rename(&from, &to) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !sidecar.is_empty() => {}
+            Err(e) => return Err(StoreError::failed(format!("setting aside {}: {e}", from.display()))),
+        }
+    }
+    Ok(kept)
+}
+
 /// How thoroughly [`damage`] reads a file.
-pub(super) enum Check {
-    /// Every page and row, but not whether each index holds what its table does: for a file that can be had again.
+enum Check {
+    /// Every page and row, but not whether each index holds what its table does: for a file that can be made again.
     Quick,
     /// Indexes against their tables as well, at the cost of a sort per index: for a file with no other copy.
     Integrity,
@@ -497,7 +541,7 @@ pub(super) enum Check {
 
 /// What `check` finds wrong with the file `conn` has open, its first few findings joined; `None` when it finds
 /// nothing. A file SQLite cannot read as a database at all is damage too, not an error.
-pub(super) fn damage(conn: &Connection, check: Check) -> Result<Option<String>, rusqlite::Error> {
+fn damage(conn: &Connection, check: Check) -> Result<Option<String>, rusqlite::Error> {
     let pragma = match check {
         Check::Quick => "PRAGMA quick_check(5)",
         Check::Integrity => "PRAGMA integrity_check(5)",
@@ -529,6 +573,14 @@ fn check_for(conn: &Connection) -> Check {
     match applied {
         Ok(applied) if applied >= STEPS.len() as i64 => Check::Quick,
         _ => Check::Integrity,
+    }
+}
+
+/// Where `ledgers.db` is for the `leader.db` at `path`: beside it, or in memory with it.
+fn ledgers_path(path: &Path) -> PathBuf {
+    match path.as_os_str() == ":memory:" {
+        true => path.to_path_buf(),
+        false => path.with_file_name("ledgers.db"),
     }
 }
 
@@ -616,8 +668,23 @@ impl Store {
         // After WAL is on, so the sidecar files it creates are covered too.
         make_private(path)?;
         super::steps::upgrade_sqlite(&mut conn, "leader.db", STEPS).map_err(StoreError::failed)?;
+        let (ledgers, empty) = Ledgers::open(&ledgers_path(path))?;
+        if empty {
+            let copied = ledgers.copy_from(&conn)?;
+            if copied > 0 {
+                tracing::info!(
+                    name: "ledgers_copied", target: "store",
+                    rows = copied,
+                    "copied the ledgers leader.db kept into ledgers.db"
+                );
+            }
+        }
+        // On every start, so a start stopped after the copy still empties the table. A `ledgers.db` set aside later
+        // must not take these ledgers back: they are older than what the file held.
+        conn.execute("DELETE FROM source_ledger", [])?;
         Ok(Store {
             conn: Mutex::new(conn),
+            ledgers,
             secret_key: secret_key.to_path_buf(),
         })
     }
@@ -1778,71 +1845,31 @@ impl Store {
         Ok(())
     }
 
-    /// Records what `key`'s holder has delivered: a cursor replaces the one kept, an added entry replaces its item's,
-    /// and a removed item leaves the ledger. A key nobody holds keeps no cursor.
+    /// Records what `holder` has delivered of `key`: an added entry replaces its item's, a removed item leaves the
+    /// ledger, and a cursor replaces the one kept, but only while `holder` still holds `key`. A key nobody holds keeps
+    /// no cursor.
     ///
-    /// It writes [`LEDGER_ROWS_AT_ONCE`] rows to a transaction, removals first, and the cursor with the last
-    /// transaction, so the store's one connection is free between transactions. An error can leave some rows written
-    /// and the cursor where it was: the holder sends the same progress again, and writing it again has the result of
-    /// writing it once.
+    /// The ledger is written first ([`Ledgers::write`]) and the cursor after it, so an error leaves the cursor where
+    /// it was: the holder sends the same progress again, and writing it again has the result of writing it once.
     pub(crate) fn apply_source_progress(
         &self,
         group: &str,
         key: &SourceKey,
+        holder: &str,
         progress: &Progress,
     ) -> Result<(), StoreError> {
-        let (mut removed, mut added) = (progress.removed.as_slice(), progress.added.as_slice());
-        loop {
-            let (removing, removed_rest) = removed.split_at(removed.len().min(LEDGER_ROWS_AT_ONCE));
-            let (adding, added_rest) = added.split_at(added.len().min(LEDGER_ROWS_AT_ONCE - removing.len()));
-            let last = removed_rest.is_empty() && added_rest.is_empty();
-            let cursor = if last { progress.cursor.as_ref() } else { None };
-            self.write_ledger_part(group, key, removing, adding, cursor)?;
-            if last {
-                return Ok(());
-            }
-            (removed, added) = (removed_rest, added_rest);
-        }
-    }
-
-    /// Writes one transaction of [`Store::apply_source_progress`].
-    fn write_ledger_part(
-        &self,
-        group: &str,
-        key: &SourceKey,
-        removed: &[String],
-        added: &[LedgerEntry],
-        cursor: Option<&String>,
-    ) -> Result<(), StoreError> {
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        if let Some(cursor) = cursor {
-            tx.execute(
-                "UPDATE source_holds SET cursor = ?4 WHERE grp = ?1 AND source = ?2 AND place = ?3",
-                (group, &key.source, &key.place, cursor),
+        self.ledgers.write(group, key, &progress.removed, &progress.added)?;
+        if let Some(cursor) = &progress.cursor {
+            // A hold that moved since the caller checked keeps its new holder's cursor.
+            self.conn().execute(
+                "UPDATE source_holds SET cursor = ?4 WHERE grp = ?1 AND source = ?2 AND place = ?3 AND holder = ?5",
+                (group, &key.source, &key.place, cursor, holder),
             )?;
         }
-        {
-            // Removals first (`Progress`): an item gone and back in one change is held.
-            let mut remove =
-                tx.prepare("DELETE FROM source_ledger WHERE grp = ?1 AND source = ?2 AND place = ?3 AND item = ?4")?;
-            for item in removed {
-                remove.execute((group, &key.source, &key.place, item))?;
-            }
-            let mut add = tx.prepare(
-                "INSERT INTO source_ledger (grp, source, place, item, entry) VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(grp, source, place, item) DO UPDATE SET entry = excluded.entry",
-            )?;
-            for entry in added {
-                add.execute((group, &key.source, &key.place, &entry.item, &entry.entry))?;
-            }
-        }
-        tx.commit()?;
         Ok(())
     }
 
-    /// Up to `limit` of `key`'s ledger entries in item order, starting after the item `after`. Read a page at a
-    /// time, so a ledger of millions of items never holds the store for long.
+    /// Up to `limit` of `key`'s ledger entries in item order, starting after the item `after` ([`Ledgers::page`]).
     pub(crate) fn ledger_page(
         &self,
         group: &str,
@@ -1850,51 +1877,38 @@ impl Store {
         after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<LedgerEntry>, StoreError> {
-        let conn = self.conn();
-        // `?4 IS NULL` rather than two statements: the first page is the one with nothing before it.
-        let mut stmt = conn.prepare(
-            "SELECT item, entry FROM source_ledger
-              WHERE grp = ?1 AND source = ?2 AND place = ?3 AND (?4 IS NULL OR item > ?4)
-              ORDER BY item LIMIT ?5",
-        )?;
-        let rows = stmt
-            .query_map((group, &key.source, &key.place, after, limit as i64), |row| {
-                Ok(LedgerEntry {
-                    item: row.get(0)?,
-                    entry: row.get(1)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        self.ledgers.page(group, key, after, limit)
     }
 
-    /// Every hold, in every group and at every place, with its ledger's size. One read for the whole fleet, so a
-    /// page polling it costs one query however many sources there are. The size is kept as the ledger changes, so
-    /// reading it counts nothing.
+    /// Every hold, in every group and at every place, with its ledger's size. One read of each store for the whole
+    /// fleet, so a page polling it costs two queries however many sources there are. The size is kept as the ledger
+    /// changes, so reading it counts nothing.
     pub fn held_sources(&self) -> Result<Vec<HeldSource>, StoreError> {
+        let sizes = self.ledgers.sizes()?;
         let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT grp, source, place, holder, ledger_entries FROM source_holds ORDER BY grp, source, place",
-        )?;
+        let mut stmt =
+            conn.prepare("SELECT grp, source, place, holder FROM source_holds ORDER BY grp, source, place")?;
         let rows = stmt
             .query_map([], |row| {
+                let name: (String, String, String) = (row.get(0)?, row.get(1)?, row.get(2)?);
+                let ledger_entries = sizes.get(&name).copied().unwrap_or(0);
+                let (group, source, place) = name;
                 Ok(HeldSource {
-                    group: row.get(0)?,
-                    key: SourceKey {
-                        source: row.get(1)?,
-                        place: row.get(2)?,
-                    },
+                    group,
+                    key: SourceKey { source, place },
                     holder: row.get(3)?,
-                    ledger_entries: row.get::<_, i64>(4)? as u64,
+                    ledger_entries,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
 
-    /// Forgets `key` in `group`: its hold, its cursor and its whole ledger, in one transaction. For a source no bundle
-    /// reads any more; one that comes back starts afresh.
+    /// Forgets `key` in `group`: its hold, its cursor and its whole ledger. For a source no bundle reads any more;
+    /// one that comes back starts afresh. The ledger goes first, so an error between the two leaves a hold that reads
+    /// everything again rather than a ledger nobody holds.
     pub(crate) fn forget_source(&self, group: &str, key: &SourceKey) -> Result<(), StoreError> {
+        self.ledgers.forget(group, key)?;
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         // The hold first, so the trigger that counts each removed item finds no hold row left to update.
@@ -6299,6 +6313,7 @@ mod tests {
             .apply_source_progress(
                 "g",
                 &source,
+                "w1",
                 &Progress {
                     cursor: Some("c1".to_string()),
                     added: vec![entry("a", "v1"), entry("b", "v1"), entry("c", "v1")],
@@ -6310,6 +6325,7 @@ mod tests {
             .apply_source_progress(
                 "g",
                 &source,
+                "w1",
                 &Progress {
                     cursor: None,
                     added: vec![entry("a", "v2")],
@@ -6317,8 +6333,15 @@ mod tests {
                 },
             )
             .unwrap();
-        // A new holder keeps what the old one delivered.
+        // A new holder keeps what the old one delivered, and a late beat from the old one leaves the new holder's
+        // cursor.
         first.set_source_holder("g", &source, "w2").unwrap();
+        let late = Progress {
+            cursor: Some("late".to_string()),
+            added: Vec::new(),
+            removed: Vec::new(),
+        };
+        first.apply_source_progress("g", &source, "w1", &late).unwrap();
         drop(first);
 
         let again = Store::open(&db, &key).unwrap();
@@ -6367,7 +6390,7 @@ mod tests {
         };
         for (group, key) in [("g", &here), ("g", &there), ("h", &here)] {
             store.set_source_holder(group, key, "w1").unwrap();
-            store.apply_source_progress(group, key, &progress).unwrap();
+            store.apply_source_progress(group, key, "w1", &progress).unwrap();
         }
 
         store.forget_source("g", &here).unwrap();
@@ -6421,14 +6444,16 @@ mod tests {
         };
         let (logs, moved, cursor) = (key("logs", "s3://b/new"), key("logs", "s3://b/old"), key("tables", "t"));
         store.set_source_holder("g", &logs, "w1").unwrap();
-        store.apply_source_progress("g", &logs, &items(&["a", "b"])).unwrap();
+        store
+            .apply_source_progress("g", &logs, "w1", &items(&["a", "b"]))
+            .unwrap();
         store.set_source_holder("g", &moved, "w0").unwrap();
         store
-            .apply_source_progress("g", &moved, &items(&["a", "b", "c"]))
+            .apply_source_progress("g", &moved, "w0", &items(&["a", "b", "c"]))
             .unwrap();
         store.set_source_holder("g", &cursor, "w2").unwrap();
         store.set_source_holder("h", &logs, "w3").unwrap();
-        store.apply_source_progress("h", &logs, &items(&["z"])).unwrap();
+        store.apply_source_progress("h", &logs, "w3", &items(&["z"])).unwrap();
 
         let held = |group: &str, key: &SourceKey, holder: &str, ledger_entries: u64| HeldSource {
             group: group.to_string(),
@@ -6447,13 +6472,13 @@ mod tests {
         );
 
         // An item read again keeps one entry; an item gone leaves the count.
-        store.apply_source_progress("g", &logs, &items(&["a"])).unwrap();
+        store.apply_source_progress("g", &logs, "w1", &items(&["a"])).unwrap();
         let gone = Progress {
             cursor: None,
             added: Vec::new(),
             removed: vec!["b".to_string(), "never-held".to_string()],
         };
-        store.apply_source_progress("g", &logs, &gone).unwrap();
+        store.apply_source_progress("g", &logs, "w1", &gone).unwrap();
         assert_eq!(store.held_sources().unwrap()[0], held("g", &logs, "w1", 1));
     }
 
@@ -6471,14 +6496,14 @@ mod tests {
             item,
             entry: "v".to_string(),
         };
-        let rows = LEDGER_ROWS_AT_ONCE + 5;
+        let rows = super::super::ledgers::ROWS_AT_ONCE + 5;
         store.set_source_holder("g", &key, "w1").unwrap();
         let first = Progress {
             cursor: Some("c0".to_string()),
             added: (0..rows).map(|i| entry(format!("old-{i}"))).collect(),
             removed: Vec::new(),
         };
-        store.apply_source_progress("g", &key, &first).unwrap();
+        store.apply_source_progress("g", &key, "w1", &first).unwrap();
 
         // Every old item goes, and old-0 comes back last, a transaction after the one that removed it.
         let progress = Progress {
@@ -6489,14 +6514,11 @@ mod tests {
                 .collect(),
             removed: (0..rows).map(|i| format!("old-{i}")).collect(),
         };
-        store
-            .conn()
-            .execute_batch(
-                "CREATE TEMP TRIGGER refuse BEFORE INSERT ON source_ledger WHEN NEW.item = 'old-0'
-                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
-            )
-            .unwrap();
-        store.apply_source_progress("g", &key, &progress).unwrap_err();
+        store.ledgers.run(
+            "CREATE TEMP TRIGGER refuse BEFORE INSERT ON ledger WHEN NEW.item = 'old-0'
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        );
+        store.apply_source_progress("g", &key, "w1", &progress).unwrap_err();
         let cursor = || store.source_hold("g", &key).unwrap().unwrap().cursor;
         assert_eq!(
             cursor().as_deref(),
@@ -6504,8 +6526,8 @@ mod tests {
             "the cursor moved past rows not written"
         );
 
-        store.conn().execute_batch("DROP TRIGGER refuse").unwrap();
-        store.apply_source_progress("g", &key, &progress).unwrap();
+        store.ledgers.run("DROP TRIGGER refuse");
+        store.apply_source_progress("g", &key, "w1", &progress).unwrap();
         assert_eq!(cursor().as_deref(), Some("c1"));
         let mut items: Vec<String> = store
             .ledger_page("g", &key, None, 2 * rows)
@@ -6524,6 +6546,71 @@ mod tests {
             u64::try_from(rows + 1).unwrap(),
             "the ledger's count drifted from its rows"
         );
+    }
+
+    /// The first start with `ledgers.db` copies the ledgers `leader.db` kept for the holds `leader.db` still keeps,
+    /// and `leader.db` keeps none after the copy, so a `ledgers.db` started later starts empty.
+    #[test]
+    fn the_first_start_with_ledgers_db_copies_what_leader_db_kept() {
+        let dir = std::env::temp_dir().join(format!("smeltr-ledgers-copied-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (db, key) = (dir.join("leader.db"), dir.join("sealing.key"));
+        // What a leader from before `ledgers.db` wrote.
+        Store::open(&db, &key)
+            .unwrap()
+            .conn()
+            .execute_batch(
+                "INSERT INTO source_holds (grp, source, place, holder) VALUES ('g', 'logs', 'p', 'w1');
+                 INSERT INTO source_ledger (grp, source, place, item, entry)
+                 VALUES ('g', 'logs', 'p', 'a', 'v'), ('g', 'logs', 'p', 'b', 'v'), ('g', 'forgotten', 'p', 'c', 'v');",
+            )
+            .unwrap();
+        for file in ["ledgers.db", "ledgers.db-wal", "ledgers.db-shm"] {
+            let _ = std::fs::remove_file(dir.join(file));
+        }
+        // A start that stopped after `ledgers.db`'s steps and before the copy.
+        drop(Ledgers::open(&dir.join("ledgers.db")).unwrap());
+        let held = SourceKey {
+            source: "logs".to_string(),
+            place: "p".to_string(),
+        };
+        let items = |store: &Store, key: &SourceKey| -> Vec<String> {
+            let page = store.ledger_page("g", key, None, 10).unwrap();
+            page.into_iter().map(|e| e.item).collect()
+        };
+
+        let store = Store::open(&db, &key).unwrap();
+        assert_eq!(items(&store, &held), ["a", "b"]);
+        let forgotten = SourceKey {
+            source: "forgotten".to_string(),
+            ..held.clone()
+        };
+        assert!(items(&store, &forgotten).is_empty(), "a ledger nobody holds was copied");
+        assert_eq!(store.held_sources().unwrap()[0].ledger_entries, 2);
+
+        let gone = Progress {
+            cursor: None,
+            added: Vec::new(),
+            removed: vec!["b".to_string()],
+        };
+        store.apply_source_progress("g", &held, "w1", &gone).unwrap();
+        drop(store);
+        let store = Store::open(&db, &key).unwrap();
+        assert_eq!(items(&store, &held), ["a"], "a later start copied the old ledger again");
+        let left: i64 = store
+            .conn()
+            .query_row("SELECT count(*) FROM source_ledger", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(left, 0, "leader.db kept the ledgers it copied");
+        drop(store);
+
+        for file in ["ledgers.db", "ledgers.db-wal", "ledgers.db-shm"] {
+            let _ = std::fs::remove_file(dir.join(file));
+        }
+        let store = Store::open(&db, &key).unwrap();
+        assert!(items(&store, &held).is_empty(), "a new ledgers.db took a stale ledger");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // -- keeping the file to its owner -------------------------------------

@@ -40,6 +40,7 @@ mod forget;
 pub mod git;
 pub mod holds;
 pub mod housekeeping;
+pub(crate) mod ledgers;
 pub mod listen;
 pub mod lock;
 pub mod log_levels;
