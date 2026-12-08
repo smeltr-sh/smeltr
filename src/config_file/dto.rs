@@ -2552,7 +2552,7 @@ mod tests {
     fn a_table_change_is_on_unless_turned_off_and_written_only_when_off() {
         let read = |json: &str| serde_json::from_str::<TableChangesDto>(json).unwrap();
         let on = read("{}");
-        assert_eq!(on.to_plan(), crate::io::settings::TableChanges::default());
+        assert_eq!(on.to_plan(), crate::io::settings::TableChanges::ALL);
         assert_eq!(
             serde_json::to_string(&read(r#"{"autoCreate":true,"evolveSchema":true}"#)).unwrap(),
             "{}"

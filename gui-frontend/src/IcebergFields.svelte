@@ -141,27 +141,25 @@
   </Nested>
 {/if}
 <TableSettings value={d} partitionError={partitionError !== undefined}>
-  {#snippet partition()}
-    <Field optional field="partitionBy" label="partition by" group error={partitionError ?? null}>
-      {#snippet help()}
-        How a table it creates is partitioned: a column, or <code>year</code>, <code>month</code>,
-        <code>day</code> or <code>hour</code> of one, or <code>bucket(n, column)</code> or
-        <code>truncate(width, column)</code>. A table that exists keeps its own. Default none: an
-        unpartitioned table.
-      {/snippet}
-      <TokenListInput
-        bind:values={
-          () => d.partitionBy ?? [],
-          (terms) => {
-            if (terms.length > 0) d.partitionBy = terms;
-            else delete d.partitionBy;
-          }
+  <Field optional field="partitionBy" label="partition by" group error={partitionError ?? null}>
+    {#snippet help()}
+      How a table it creates is partitioned: a column, or <code>year</code>, <code>month</code>,
+      <code>day</code> or <code>hour</code> of one, or <code>bucket(n, column)</code> or
+      <code>truncate(width, column)</code>. A table that exists keeps its own. Default none: an
+      unpartitioned table.
+    {/snippet}
+    <TokenListInput
+      bind:values={
+        () => d.partitionBy ?? [],
+        (terms) => {
+          if (terms.length > 0) d.partitionBy = terms;
+          else delete d.partitionBy;
         }
-        comma={false}
-        placeholder="day(ts)"
-      />
-    </Field>
-  {/snippet}
+      }
+      comma={false}
+      placeholder="day(ts)"
+    />
+  </Field>
 </TableSettings>
 <TlsFields value={d} farEnd="destination" />
 <Advanced label="Catalog and storage" modified={catalogStorageModified(d)} bind:open={storageOpen}>

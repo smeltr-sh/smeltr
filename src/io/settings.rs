@@ -681,13 +681,12 @@ pub struct TableChanges {
     pub evolve_schema: bool,
 }
 
-impl Default for TableChanges {
-    fn default() -> Self {
-        TableChanges {
-            auto_create: true,
-            evolve_schema: true,
-        }
-    }
+impl TableChanges {
+    /// Every change allowed: the destination's default.
+    pub const ALL: TableChanges = TableChanges {
+        auto_create: true,
+        evolve_schema: true,
+    };
 }
 
 /// A Delta table at a path in S3, committed by adding the next entry to its `_delta_log` only where none is. The

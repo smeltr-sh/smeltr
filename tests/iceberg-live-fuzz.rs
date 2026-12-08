@@ -590,7 +590,7 @@ fn run(catalog: &str, s3: &str, seed: u64, case: &Case) -> Seen {
     if let Some((columns, batch)) = &case.earlier {
         let unpartitioned = IcebergDestinationConfig {
             partition_by: Vec::new(),
-            changes: TableChanges::default(),
+            changes: TableChanges::ALL,
             ..config.clone()
         };
         let (mut d, plan) = build(&unpartitioned, columns);

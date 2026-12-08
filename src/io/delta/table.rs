@@ -564,7 +564,7 @@ impl DeltaCommitter {
             None,
             variants(&self.snapshot),
         )?;
-        if evolution.changed {
+        if !evolution.changed.is_empty() {
             return Err("another writer dropped a column the record writes".to_string());
         }
         if schema::defaulted(&self.arrow, &schema) != self.defaulted {
@@ -713,11 +713,11 @@ fn evolved(
         if let Some(why) = schema::refused_column(&evolution.schema) {
             return Err(why);
         }
-        if !evolution.changed {
+        if evolution.changed.is_empty() {
             break (current, identities, generated);
         }
         if !changes.evolve_schema {
-            return Err(not_evolved(&evolution.changed_columns));
+            return Err(not_evolved(&evolution.changed));
         }
         if tries > MAX_CONFLICT_RETRIES {
             return Err(format!(
@@ -1492,7 +1492,7 @@ mod tests {
             partition_by: &[&str],
             other_keys: &OtherKeys,
         ) -> Result<DeltaCommitter, String> {
-            self.open_changing(record, partition_by, other_keys, TableChanges::default())
+            self.open_changing(record, partition_by, other_keys, TableChanges::ALL)
         }
 
         /// The table opened for `record`, its other keys as `other_keys` says, changed only as `changes` lets it.

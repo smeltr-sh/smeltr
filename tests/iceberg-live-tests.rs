@@ -18,6 +18,7 @@ use smeltr::io::parquet::Columns;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
     AccessKey, AwsSignIn, CatalogSignIn, Compression, DestinationKind, IcebergDestinationConfig, S3Access, SecretRef,
+    TableChanges,
 };
 use smeltr::io::{Destination, OwnedRecord};
 
@@ -133,7 +134,7 @@ fn live_rows_are_committed_as_snapshots_of_a_table_it_creates() {
     let record = harness::record(&plan);
     let config = IcebergDestinationConfig {
         other_keys: Default::default(),
-        changes: Default::default(),
+        changes: TableChanges::ALL,
         catalog: catalog.clone(),
         warehouse: None,
         sign_in: CatalogSignIn::None,
@@ -290,7 +291,7 @@ fn live_a_table_made_with_narrower_columns_takes_rows_as_its_types() {
     let record = harness::record(&plan);
     let config = IcebergDestinationConfig {
         other_keys: Default::default(),
-        changes: Default::default(),
+        changes: TableChanges::ALL,
         catalog: catalog.clone(),
         warehouse: None,
         sign_in: CatalogSignIn::None,

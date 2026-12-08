@@ -137,30 +137,28 @@
   <ConnectorAccess store="s3" value={d} show="credential" {secrets} />
 {/if}
 <TableSettings value={d} partitionError={partitionRefusal(d.partitionBy ?? []) !== undefined}>
-  {#snippet partition()}
-    <Field
-      optional
-      field="partitionBy"
-      label="partition by"
-      group
-      error={partitionRefusal(d.partitionBy ?? []) ?? null}
-    >
-      {#snippet help()}
-        The columns a table it creates is partitioned by, each a top-level column of the record. A
-        table that exists keeps its own. Default none: an unpartitioned table.
-      {/snippet}
-      <TokenListInput
-        bind:values={
-          () => d.partitionBy ?? [],
-          (columns) => {
-            if (columns.length > 0) d.partitionBy = columns;
-            else delete d.partitionBy;
-          }
+  <Field
+    optional
+    field="partitionBy"
+    label="partition by"
+    group
+    error={partitionRefusal(d.partitionBy ?? []) ?? null}
+  >
+    {#snippet help()}
+      The columns a table it creates is partitioned by, each a top-level column of the record. A
+      table that exists keeps its own. Default none: an unpartitioned table.
+    {/snippet}
+    <TokenListInput
+      bind:values={
+        () => d.partitionBy ?? [],
+        (columns) => {
+          if (columns.length > 0) d.partitionBy = columns;
+          else delete d.partitionBy;
         }
-        placeholder="host"
-      />
-    </Field>
-  {/snippet}
+      }
+      placeholder="host"
+    />
+  </Field>
 </TableSettings>
 <TlsFields value={d} farEnd="destination" />
 <Advanced label="Storage" modified={storageModified(d)} bind:open={storageOpen}>

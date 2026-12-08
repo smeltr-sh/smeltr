@@ -250,13 +250,10 @@ pub(crate) struct Evolution {
     pub(crate) schema: StructType,
     /// The table's mapping with the schema's new columns counted: under `Name`, the highest column id assigned.
     pub(crate) mapping: Mapping,
-    /// Whether `schema` is new to the table: the table is created, a column added or one widened. A commit then sets
-    /// it.
-    pub(crate) changed: bool,
     /// Whether a column was widened.
     pub(crate) widened: bool,
-    /// The columns an existing table gains or widens, by their paths.
-    pub(crate) changed_columns: Vec<String>,
+    /// The columns of the table that `schema` adds or widens, by their paths. When any, a commit sets `schema`.
+    pub(crate) changed: Vec<String>,
 }
 
 /// How a new column of a variant is written: as a `string`, a string variant as itself and any other value as its
@@ -310,9 +307,8 @@ pub(crate) fn table_schema(
     Ok(Evolution {
         schema: StructType { fields },
         mapping: ids.mapping,
-        changed: current.is_none() || !ids.changed.is_empty(),
         widened: ids.widened,
-        changed_columns: ids.changed,
+        changed: ids.changed,
     })
 }
 
@@ -1099,7 +1095,6 @@ mod tests {
             Variants::Json,
         )
         .unwrap();
-        assert!(e.changed);
         assert_eq!(e.mapping, Mapping::name(9));
         let mut got = Vec::new();
         ids(&e.schema.fields, "", &mut got);
@@ -1207,7 +1202,7 @@ mod tests {
         assert_eq!(field(&e.schema, "v").data_type, prim("string"));
         assert_eq!(field(&e.schema, "w").data_type, prim("variant"));
         assert!(
-            !table_schema(
+            table_schema(
                 &grown,
                 &OtherKeys::default(),
                 Some(&e.schema),
@@ -1217,6 +1212,7 @@ mod tests {
             )
             .unwrap()
             .changed
+            .is_empty()
         );
 
         // Its files hold the variant column as Parquet's variant group.
@@ -1269,7 +1265,7 @@ mod tests {
             Variants::Json,
         )
         .unwrap();
-        assert!(!again.changed);
+        assert!(again.changed.is_empty());
         assert_eq!(again.mapping, first.mapping);
         assert_eq!(again.schema, first.schema);
     }
@@ -1325,7 +1321,7 @@ mod tests {
             Variants::Json,
         )
         .unwrap();
-        assert!(e.changed);
+        assert!(!e.changed.is_empty());
         assert_eq!(e.mapping, Mapping::name(23));
         let http = inner(&field(&e.schema, "http").data_type);
         let peer = field(http, "peer");
@@ -1362,7 +1358,7 @@ mod tests {
             Variants::Json,
         )
         .unwrap();
-        assert!(e.changed);
+        assert!(!e.changed.is_empty());
         assert_eq!(e.mapping, Mapping::None);
         let http = inner(&field(&e.schema, "http").data_type);
         assert_eq!(
@@ -1479,7 +1475,10 @@ mod tests {
             Variants::Json,
         )
         .unwrap();
-        assert!(!kept.changed, "a table that does not widen keeps its own types");
+        assert!(
+            kept.changed.is_empty(),
+            "a table that does not widen keeps its own types"
+        );
         let widened = table_schema(
             &record,
             &OtherKeys::default(),
@@ -1489,7 +1488,7 @@ mod tests {
             Variants::Json,
         )
         .unwrap();
-        assert!(widened.changed);
+        assert!(!widened.changed.is_empty());
         let fields = &widened.schema.fields;
         let types: Vec<&Type> = fields.iter().map(|f| &f.data_type).collect();
         let longs = Type::Array {
@@ -1526,7 +1525,7 @@ mod tests {
             Variants::Json,
         )
         .unwrap();
-        assert!(!again.changed, "a widened column widens no further");
+        assert!(again.changed.is_empty(), "a widened column widens no further");
         let partitioned = table_schema(
             &record,
             &OtherKeys::default(),
@@ -1587,7 +1586,7 @@ mod tests {
             Variants::Json,
         )
         .unwrap();
-        assert!(!evolved.changed, "the table keeps its own types");
+        assert!(evolved.changed.is_empty(), "the table keeps its own types");
         let file = crate::io::parquet::Schema::new(&narrow).unwrap();
         let physical = physical(file.named(), &evolved.schema);
         let types: Vec<_> = physical.fields().iter().map(|f| f.data_type().clone()).collect();
@@ -1837,7 +1836,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            !kept.changed,
+            kept.changed.is_empty(),
             "an Iceberg table keeps its date column, written as a date"
         );
 

@@ -33,24 +33,18 @@
   let {
     value: d,
     partitionError = false,
-    partition,
+    children,
   }: {
     value: TableShape;
-    /** Whether `partition` shows a refusal, which opens the section. */
+    /** Whether `children` shows a refusal, which opens the section. */
     partitionError?: boolean;
     /** The destination's own partition by field. */
-    partition: Snippet;
+    children: Snippet;
   } = $props();
-
-  /** On is the default, so on leaves the setting out of the config. */
-  const set = (key: keyof TableChanges) => (on: boolean) => {
-    if (on) delete d[key];
-    else d[key] = false;
-  };
 </script>
 
 <Advanced label="Table" modified={tableModified(d)} errors={partitionError ? 1 : 0}>
-  {@render partition()}
+  {@render children()}
   <OtherKeysField value={d} />
   <Field optional field="autoCreate" label="auto-create">
     {#snippet help()}
@@ -58,7 +52,7 @@
       destination refuses to start until the table exists.
     {/snippet}
     <Toggle
-      bind:checked={() => d.autoCreate !== false, set('autoCreate')}
+      bind:checked={() => d.autoCreate !== false, (on) => (d.autoCreate = on ? undefined : false)}
       ariaLabel="auto-create"
     />
   </Field>
@@ -69,7 +63,9 @@
       field the table lacks.
     {/snippet}
     <Toggle
-      bind:checked={() => d.evolveSchema !== false, set('evolveSchema')}
+      bind:checked={
+        () => d.evolveSchema !== false, (on) => (d.evolveSchema = on ? undefined : false)
+      }
       ariaLabel="evolve schema"
     />
   </Field>

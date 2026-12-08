@@ -14,7 +14,7 @@ use std::time::Duration;
 use smeltr::io::parquet::Columns;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
-    AccessKey, AwsSignIn, Compression, DeltaDestinationConfig, DestinationKind, S3Access, SecretRef,
+    AccessKey, AwsSignIn, Compression, DeltaDestinationConfig, DestinationKind, S3Access, SecretRef, TableChanges,
 };
 use smeltr::io::{Destination, OwnedRecord};
 
@@ -103,7 +103,7 @@ fn live_rows_are_committed_to_a_delta_log_it_creates() {
     let record = harness::record(&plan);
     let config = DeltaDestinationConfig {
         other_keys: Default::default(),
-        changes: Default::default(),
+        changes: TableChanges::ALL,
         location: format!("s3://{BUCKET}/{root}"),
         unity_catalog: None,
         partition_by: vec!["host".to_string()],
@@ -294,7 +294,7 @@ fn live_a_unity_catalog_table_is_written_with_the_credentials_it_vends() {
     let record = harness::record(&plan);
     let config = DeltaDestinationConfig {
         other_keys: Default::default(),
-        changes: Default::default(),
+        changes: TableChanges::ALL,
         location: String::new(),
         unity_catalog: Some(smeltr::io::settings::UnityCatalogTable {
             workspace: workspace(format!("s3://{BUCKET}/{root}")),

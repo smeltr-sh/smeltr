@@ -457,11 +457,11 @@ fn evolve(
             table.format_version,
         )
         .map_err(refused)?;
-        if !evolution.changed {
+        if evolution.changed.is_empty() {
             return Ok((loaded, evolution.schema));
         }
         if !config.changes.evolve_schema {
-            return Err(refused(not_evolved(&evolution.changed_columns)));
+            return Err(refused(not_evolved(&evolution.changed)));
         }
         // Ids of schemas the table no longer uses stay taken.
         evolution.schema.schema_id = table.schemas.iter().map(|s| s.schema_id).max().map_or(0, |id| id + 1);
@@ -1473,7 +1473,7 @@ mod tests {
     fn config(url: &str, partition_by: &[&str]) -> IcebergDestinationConfig {
         IcebergDestinationConfig {
             other_keys: Default::default(),
-            changes: TableChanges::default(),
+            changes: TableChanges::ALL,
             catalog: url.to_string(),
             warehouse: None,
             sign_in: CatalogSignIn::None,

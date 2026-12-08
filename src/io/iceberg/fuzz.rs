@@ -1335,7 +1335,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         }
         let earlier_config = IcebergDestinationConfig {
             partition_by: Vec::new(),
-            changes: TableChanges::default(),
+            changes: TableChanges::ALL,
             ..config.clone()
         };
         let mut catalog = client(&earlier_config, &d, &secrets);
