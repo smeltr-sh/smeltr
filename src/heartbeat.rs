@@ -546,7 +546,7 @@ pub struct HeartbeatRequest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub single_worker: Vec<SourceKey>,
     /// What each source this worker holds has delivered since the leader last acknowledged any, oldest first, up to
-    /// what one beat carries (`worker::report::PROGRESS_BYTES_PER_HEARTBEAT`); the rest ride the next beat.
+    /// `worker::report::PROGRESS_BYTES_PER_HEARTBEAT` bytes of JSON; the rest ride the next beat.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub progress: Vec<SourceProgress>,
     /// What this worker saw of its data since the leader last acknowledged any ([`StreamReport`]). Absent from a

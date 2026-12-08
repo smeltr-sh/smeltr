@@ -24,8 +24,8 @@ use crate::io::Progress;
 /// The setting that lists the keys a regeneration replaced, comma-separated.
 const RETIRED_KEY_IDS: &str = "secrets.retired_key_ids";
 
-/// The most ledger rows one transaction writes. The store has one connection, and a beat can carry a hundred
-/// thousand rows, which would hold it for a second: a few thousand at a time holds it for tens of milliseconds.
+/// The most ledger rows one transaction writes. The store has one connection, so a transaction holds it for as long
+/// as it writes; a full beat's rows held it far longer than this many.
 const LEDGER_ROWS_AT_ONCE: usize = 4096;
 
 /// Blocking. HTTP handlers reach it through `blocking`.
@@ -1781,9 +1781,10 @@ impl Store {
     /// Records what `key`'s holder has delivered: a cursor replaces the one kept, an added entry replaces its item's,
     /// and a removed item leaves the ledger. A key nobody holds keeps no cursor.
     ///
-    /// Written [`LEDGER_ROWS_AT_ONCE`] rows to a transaction, removals first, and the cursor with the last, so the
-    /// store's one connection is free between them. An error can leave some rows written and the cursor where it
-    /// was: the holder sends the same progress again, and writing it again lands where writing it once would.
+    /// It writes [`LEDGER_ROWS_AT_ONCE`] rows to a transaction, removals first, and the cursor with the last
+    /// transaction, so the store's one connection is free between transactions. An error can leave some rows written
+    /// and the cursor where it was: the holder sends the same progress again, and writing it again has the result of
+    /// writing it once.
     pub(crate) fn apply_source_progress(
         &self,
         group: &str,
@@ -1804,7 +1805,7 @@ impl Store {
         }
     }
 
-    /// One transaction of [`Store::apply_source_progress`].
+    /// Writes one transaction of [`Store::apply_source_progress`].
     fn write_ledger_part(
         &self,
         group: &str,
@@ -6456,9 +6457,9 @@ mod tests {
         assert_eq!(store.held_sources().unwrap()[0], held("g", &logs, "w1", 1));
     }
 
-    /// Progress past one transaction's rows lands whole, removals before additions, and its cursor only once every
-    /// row has. A write that fails partway leaves the cursor where it was, and the same progress sent again lands as
-    /// one write would.
+    /// Progress of more rows than one transaction holds is written whole, removals before additions, and its cursor
+    /// only after every row. A write that fails partway leaves the cursor where it was, and the same progress sent
+    /// again has the result of one write.
     #[test]
     fn progress_past_one_transaction_lands_whole_and_again_as_once() {
         let store = store();

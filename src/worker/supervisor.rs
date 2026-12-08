@@ -4086,7 +4086,7 @@ mod tests {
     #[test]
     fn a_beat_carries_progress_up_to_its_cap_and_keeps_what_the_leader_has_not_taken() {
         let supervisor = supervisor_for(temp_dir("progress-cap"));
-        // Entries of about a KiB, a few more than the cap holds.
+        // Entries with 1,000-byte items, more than the cap holds.
         let wide = |entries: usize, cursor: &str| {
             let mut p = progress_of("a", entries, cursor);
             for e in &mut p.progress.added {

@@ -182,7 +182,7 @@ impl Held {
         self.applied.fetch_max(seq, Ordering::Relaxed);
     }
 
-    /// What commits have yielded, oldest first, up to about `bytes` of JSON. See [`take_ledger`].
+    /// What commits have yielded, oldest first, while its JSON fits in `bytes`. See [`take_ledger`].
     pub(crate) fn take_progress(&self, bytes: usize) -> Vec<SourceProgress> {
         take_ledger(&mut self.outbox.pending.lock(), bytes)
     }
@@ -211,8 +211,8 @@ impl Held {
     }
 }
 
-/// How much progress, in [`backlog`]'s weight, may wait for the leader before held sources stop reading: four
-/// beats' worth. A leader briefly away, or a burst past one beat, costs nothing, and a long outage holds the
+/// How much progress, as [`backlog`] weighs it, may wait for the leader before held sources stop reading: four
+/// times the bytes a beat carries. A leader briefly away, or a burst past one beat, costs nothing, and a long outage holds the
 /// worker to this much memory of progress, here and in the supervisor each, rather than all it can read.
 pub(crate) const BACKLOG_FULL: usize = 4 * super::report::PROGRESS_BYTES_PER_HEARTBEAT;
 
@@ -220,8 +220,8 @@ pub(crate) const BACKLOG_FULL: usize = 4 * super::report::PROGRESS_BYTES_PER_HEA
 /// bound does not stop and start the read on every report.
 pub(crate) const BACKLOG_EASED: usize = BACKLOG_FULL / 2;
 
-/// How much `pending` weighs against [`BACKLOG_FULL`]: the bytes it holds in memory, so a source that yields only
-/// cursors is bounded too.
+/// How much `pending` weighs against [`BACKLOG_FULL`]: an estimate of the bytes it holds in memory, so a source that
+/// yields only cursors is bounded too.
 pub(crate) fn backlog(pending: &[SourceProgress]) -> usize {
     use std::mem::size_of;
     pending
@@ -324,9 +324,10 @@ fn read_ledger(file: &std::path::Path, into: &mut Vec<LedgerEntry>) -> std::io::
     }
 }
 
-/// Takes from the front of `pending` up to about `bytes` of its JSON. A progress that does not fit whole is split,
-/// and its cursor rides the remainder, since a cursor says everything before it was delivered. The first entry is
-/// always taken, whatever it weighs, so nothing in `pending` can hold back what is behind it.
+/// Takes from the front of `pending` while its JSON fits in `bytes`, counting a fixed allowance for each progress's
+/// field names and punctuation. A progress that does not fit whole is split, and its cursor rides the remainder,
+/// since a cursor says everything before it was delivered. The first entry is always taken, whatever it weighs, so
+/// nothing in `pending` can hold back what is behind it.
 pub(crate) fn take_ledger(pending: &mut Vec<SourceProgress>, bytes: usize) -> Vec<SourceProgress> {
     let mut bytes_left = bytes;
     let mut whole = 0;

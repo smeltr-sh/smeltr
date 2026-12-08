@@ -287,7 +287,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Progress of `source` with one entry, padded so that it weighs `weight` against the backlog's bound.
+    /// Progress of `source` with one entry, padded so that it weighs `weight` as [`super::held::backlog`] weighs it.
     pub(crate) fn progress_weighing(source: &str, weight: usize) -> heartbeat::SourceProgress {
         let mut p = progress_of(source, 1, "c");
         p.progress.added[0].item.clear();
