@@ -3725,11 +3725,15 @@ mod tests {
     fn small_datagrams_fill_the_inbox_by_what_each_holds() {
         let shared = Shared::default();
         let peer = "10.0.0.1".parse().unwrap();
+        // The first datagram's batch sets the room the next builder reserves, so the second datagram shows what each
+        // datagram holds.
         shared.admit_datagram(lines(b"x".to_vec()), 1, peer);
-        let each = shared.state.lock().queued_bytes;
+        let first = shared.state.lock().queued_bytes;
+        shared.admit_datagram(lines(b"x".to_vec()), 1, peer);
+        let each = shared.state.lock().queued_bytes - first;
         assert!(each > DATAGRAM_COST, "{each}");
-        let held = INBOX_BYTES / each;
-        for _ in 1..held + 10 {
+        let held = 1 + (INBOX_BYTES - first) / each;
+        for _ in 2..held + 10 {
             shared.admit_datagram(lines(b"x".to_vec()), 1, peer);
         }
         assert_eq!(shared.state.lock().queued.len(), held);

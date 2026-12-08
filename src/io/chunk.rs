@@ -133,8 +133,20 @@ pub(crate) fn gather_source<'a>(
     name: &'static str,
     data_type: &DataType,
 ) -> SourceColumn {
+    let records: Vec<&SourceRecord> = records.collect();
+    // Records of one batch, as one poll hands them over, take the batch's column in one gather rather than row by row.
+    if let [first, ..] = records[..]
+        && records.iter().all(|r| Arc::ptr_eq(&r.chunk, &first.chunk))
+        && let Some(from) = first
+            .chunk
+            .source_column(name)
+            .filter(|f| f.column.data_type() == *data_type)
+    {
+        let rows: Vec<u32> = records.iter().map(|r| r.row).collect();
+        return from.gather(pool, &rows);
+    }
     let mut field = FieldBuilder::new(name, data_type.clone());
-    for (at, r) in records.enumerate() {
+    for (at, r) in records.into_iter().enumerate() {
         let Some(from) = r.chunk.source_column(name) else {
             field.push(pool, Meta::Null);
             continue;
@@ -249,6 +261,18 @@ impl SourceColumn {
         let mut field = FieldBuilder::new(name, data_type);
         values.for_each(|value| field.push(&mut home, value));
         field.finish(&mut home)
+    }
+
+    /// Returns the rows `rows` of this column, in that order, noting each row held as lossy text at its new row.
+    fn gather(&self, pool: &mut BufferPool, rows: &[u32]) -> SourceColumn {
+        SourceColumn {
+            name: self.name,
+            column: self.column.gather(pool, rows),
+            repaired: (rows.iter().enumerate())
+                .filter(|(_, row)| self.repaired.binary_search(row).is_ok())
+                .map(|(to, _)| to as u32)
+                .collect(),
+        }
     }
 
     /// Row `row` as a source reads it.
@@ -395,6 +419,9 @@ type Home = crate::sync::Mutex<BufferPool>;
 
 thread_local! {
     static HOME: Arc<Home> = Arc::new(crate::sync::Mutex::new(BufferPool::new()));
+    /// The rows and payload bytes of the last batch this thread built. The next batch reserves room for them, so it
+    /// does not grow by copying.
+    static LAST: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 /// Builds one chunk of a byte source's records: each record's payload, copied once from wherever the source read
@@ -410,7 +437,8 @@ impl RecordChunkBuilder {
     /// bytes the caller expects to push.
     pub fn new(fields: &[(&'static str, DataType)], bytes: usize) -> RecordChunkBuilder {
         let home = HOME.with(Arc::clone);
-        let raw = StrBuilder::growing_with(&mut home.lock(), VarType::Bytes, 0, bytes);
+        let (rows, last) = LAST.get();
+        let raw = StrBuilder::growing_with(&mut home.lock(), VarType::Bytes, rows, bytes.max(last));
         RecordChunkBuilder {
             home,
             raw,
@@ -474,6 +502,7 @@ impl RecordChunkBuilder {
 
     /// The records pushed, in order, as one chunk.
     pub(crate) fn into_chunk(self) -> RecordChunk {
+        LAST.set((self.len(), self.payload_bytes()));
         let mut home = self.home.lock();
         // A thread keeps at most as many idle bytes as this chunk holds, so the buffers its chunks give back beyond
         // that are freed.
@@ -650,12 +679,6 @@ impl RecordChunk {
     /// A chunk of only `rows` of this one, in that order, each failed value and lossy text moved with its row.
     fn take_rows(&self, rows: &[u32]) -> RecordChunk {
         let mut pool = BufferPool::new();
-        let moved = |at: &[u32]| -> Vec<u32> {
-            (rows.iter().enumerate())
-                .filter(|(_, row)| at.binary_search(row).is_ok())
-                .map(|(to, _)| to as u32)
-                .collect()
-        };
         let columns = self.columns.iter().map(|c| c.gather(&mut pool, rows)).collect();
         let failed = rows
             .iter()
@@ -670,11 +693,7 @@ impl RecordChunk {
             .collect();
         let mut chunk = RecordChunk::new(columns, failed);
         for f in &self.source {
-            chunk = chunk.with_source(SourceColumn {
-                name: f.name,
-                column: f.column.gather(&mut pool, rows),
-                repaired: moved(&f.repaired),
-            });
+            chunk = chunk.with_source(f.gather(&mut pool, rows));
         }
         chunk.avro = self.avro.clone();
         chunk
@@ -862,6 +881,41 @@ mod tests {
         );
         assert_eq!(column.len(), 2);
         column.reclaim(&mut pool);
+    }
+
+    /// Records of one batch take the batch's column in one gather: each keeps its value and its repaired mark, in
+    /// order, and a value every row shares stays stored once.
+    #[test]
+    fn records_of_one_chunk_gather_its_column_at_once() {
+        let polled = poll(&[(b"a", b"t", 0), (b"b", b"\xff", 1), (b"c", b"u", 2)]);
+        let records = [polled[1].clone(), polled[2].clone(), polled[0].clone()];
+        let mut pool = BufferPool::new();
+        let SourceColumn { column, repaired, .. } = gather_source(&mut pool, records.iter(), TOPIC, &DataType::Str);
+        let text = column.varlen().unwrap();
+        assert_eq!(
+            (text.get(0), text.get(1), text.get(2)),
+            ("\u{fffd}".as_bytes(), &b"u"[..], &b"t"[..])
+        );
+        assert_eq!(repaired, [0]);
+        column.reclaim(&mut pool);
+
+        let rows: Vec<(&[u8], &[u8], i64)> = (0..1000).map(|i| (&b"x"[..], &b"orders"[..], i)).collect();
+        let polled = poll(&rows);
+        let topic = gather_source(&mut pool, polled.iter(), TOPIC, &DataType::Str).column;
+        assert_eq!(topic.constant_value(), Some(&Scalar::Str("orders".into())));
+        let offsets = gather_source(&mut pool, polled.iter(), OFFSET, &DataType::I64).column;
+        assert_eq!((offsets.int_at(0), offsets.int_at(999)), (Some(0), Some(999)));
+        topic.reclaim(&mut pool);
+        offsets.reclaim(&mut pool);
+    }
+
+    /// A thread's next builder reserves the room its last batch took, so the builder does not grow by copying.
+    #[test]
+    fn a_builder_reserves_what_the_last_chunk_took() {
+        let rows: Vec<(&[u8], &[u8], i64)> = (0..100).map(|i| (&[b'x'; 100][..], &b"t"[..], i)).collect();
+        drop(poll(&rows));
+        let next = RecordChunkBuilder::new(FIELDS, 0);
+        assert!(next.held() >= 100 * 100, "{}", next.held());
     }
 
     /// A chunk's `held` is what its columns' allocations hold, its source fields' among them, and a builder's what
