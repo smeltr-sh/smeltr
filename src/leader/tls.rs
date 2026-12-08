@@ -20,6 +20,7 @@
 //! The authority is written once and kept; losing `ca-key.pem` means a new authority and a visit to every worker.
 
 use crate::core::time::millis;
+use crate::format::bytes_text::BytesForm;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -1990,13 +1991,8 @@ fn from_der(der: &[u8], what: &str) -> Result<Described, String> {
 
 /// SHA-256 over DER, lowercase hex. The form an operator compares by eye and a worker is given out of band.
 pub(crate) fn fingerprint(der: &[u8]) -> String {
-    use std::fmt::Write;
-
     let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, der);
-    digest.as_ref().iter().fold(String::new(), |mut out, byte| {
-        let _ = write!(out, "{byte:02x}");
-        out
-    })
+    BytesForm::Hex.text(digest.as_ref())
 }
 
 /// The first certificate in a PEM file, as DER. `what` names the file for whoever has to fix it.

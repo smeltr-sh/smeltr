@@ -16,6 +16,7 @@ use aws_lc_rs::rand::SecureRandom;
 
 use super::auth;
 use crate::disk::{self, Readers, write_whole};
+use crate::format::bytes_text::BytesForm;
 
 /// A secret's value in memory, in the clear. Its `Debug` prints none of the value, so a log line or a panic
 /// message that carries a `Secret` does not carry the secret. [`Secret::expose`] reads the value.
@@ -89,8 +90,8 @@ impl Sealed {
         format!(
             "{}:{}:{}",
             self.key_id,
-            auth::hex_encode(&self.nonce),
-            auth::hex_encode(&self.ciphertext)
+            BytesForm::Hex.text(&self.nonce),
+            BytesForm::Hex.text(&self.ciphertext)
         )
     }
 
@@ -98,7 +99,8 @@ impl Sealed {
     pub(crate) fn from_text(text: &str) -> Option<Sealed> {
         let mut parts = text.split(':');
         let (key_id, nonce, ciphertext) = (parts.next()?, parts.next()?, parts.next()?);
-        Sealed::from_parts(key_id.to_string(), &hex_decode(nonce)?, hex_decode(ciphertext)?)
+        let hex = |text: &str| BytesForm::Hex.bytes(text.as_bytes());
+        Sealed::from_parts(key_id.to_string(), &hex(nonce)?, hex(ciphertext)?)
     }
 }
 
@@ -212,7 +214,7 @@ fn create(path: &Path) -> Result<EncryptionKey, KeyError> {
 }
 
 fn key_from(material: &str, path: &Path) -> Result<EncryptionKey, KeyError> {
-    let bytes = hex_decode(material).ok_or_else(|| {
+    let bytes = BytesForm::Hex.bytes(material.as_bytes()).ok_or_else(|| {
         KeyError(format!(
             "{}: not a secrets encryption key -- expected {} hex characters",
             path.display(),
@@ -235,16 +237,6 @@ fn key_from(material: &str, path: &Path) -> Result<EncryptionKey, KeyError> {
 
 /// Enough of the digest to tell two keys apart in a row and a log line.
 const KEY_ID_LEN: usize = 16;
-
-fn hex_decode(s: &str) -> Option<Vec<u8>> {
-    if !s.is_ascii() || !s.len().is_multiple_of(2) {
-        return None;
-    }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
-        .collect()
-}
 
 #[cfg(test)]
 mod tests {
@@ -394,11 +386,10 @@ mod tests {
     }
 
     #[test]
-    fn hex_reads_a_key_and_nothing_else() {
-        assert_eq!(hex_decode("00ff10"), Some(vec![0, 255, 16]));
-        assert_eq!(hex_decode(""), Some(vec![]));
-        assert_eq!(hex_decode("abc"), None);
-        assert_eq!(hex_decode("zz"), None);
-        assert_eq!(hex_decode("ké"), None);
+    fn a_sealed_line_reads_back_and_a_signed_digit_does_not() {
+        let line = key().seal("kafka-west-sasl", b"hunter2").to_text();
+        assert!(Sealed::from_text(&line).is_some());
+        let (key_id, rest) = line.split_once(':').expect("a key id");
+        assert_eq!(Sealed::from_text(&format!("{key_id}:+a{}", &rest[2..])), None);
     }
 }

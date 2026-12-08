@@ -19,6 +19,7 @@
 //! else with what the catalog vends, renewed before it expires, else with the host's credentials.
 
 use crate::core::time::millis;
+use crate::format::bytes_text::BytesForm;
 use crate::sync::Mutex;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -758,7 +759,7 @@ impl Committer for IcebergCommitter {
         // A reader takes a file's partition from its manifest entry, never from its path. A partition too long to
         // name in a key goes under its digest, its files still together.
         let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, folder.as_bytes());
-        let hex: String = digest.as_ref()[..16].iter().map(|b| format!("{b:02x}")).collect();
+        let hex = BytesForm::Hex.text(&digest.as_ref()[..16]);
         self.data.key(&format!("partition-{hex}/{file}"))
     }
 

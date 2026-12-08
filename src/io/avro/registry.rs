@@ -195,7 +195,7 @@ fn refused(what: &str, status: u16, answer: &[u8]) -> String {
     }
     let why = match serde_json::from_slice::<Error>(answer) {
         Ok(e) => e.message,
-        Err(_) => String::from_utf8_lossy(&answer[..answer.len().min(200)]).into_owned(),
+        Err(_) => crate::io::http::said(answer),
     };
     format!("the schema registry refused {what} ({status}): {why}")
 }
