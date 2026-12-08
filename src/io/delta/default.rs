@@ -10,7 +10,8 @@ use arrow_array::{
 };
 use arrow_schema::{DataType as Arrow, TimeUnit};
 
-use crate::io::table::{Kind, parse_date, parse_timestamp, unhex};
+use crate::format::bytes_text::BytesForm;
+use crate::io::table::{Kind, parse_date, parse_timestamp};
 
 /// The key of a column's metadata that holds its default.
 pub(crate) const CURRENT_DEFAULT: &str = "CURRENT_DEFAULT";
@@ -152,7 +153,7 @@ fn zone(time: &str) -> Option<(&str, i64)> {
 
 /// The bytes of `X'…'`, in hex.
 fn hex(sql: &str) -> Option<Vec<u8>> {
-    unhex(&sql.strip_prefix(['X', 'x']).and_then(string)?)
+    BytesForm::Hex.bytes(sql.strip_prefix(['X', 'x']).and_then(string)?.as_bytes())
 }
 
 #[cfg(test)]

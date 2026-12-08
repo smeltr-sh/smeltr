@@ -17,10 +17,11 @@
 use crate::harness;
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::live;
+use smeltr::core::time::now_millis;
 use smeltr::io::settings::GzipLevel;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int32Type, Int64Type};
@@ -747,7 +748,7 @@ fn amend(s3: &str, root: &str, interval: Option<u32>, identity: Option<(i64, i64
     }
     let mut features = Vec::new();
     if timestamps {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
+        let now = now_millis();
         actions[0]["commitInfo"]["inCommitTimestamp"] = json!(now);
         metadata["configuration"]["delta.enableInCommitTimestamps"] = json!("true");
         features.push("inCommitTimestamp");
@@ -1181,11 +1182,7 @@ fn workspace(location: String) -> String {
                 }
             }
             reader.read_exact(&mut vec![0; length]).unwrap();
-            let in_an_hour = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_millis()
-                + 3_600_000;
+            let in_an_hour = now_millis() + 3_600_000;
             let body = if line.starts_with("POST /oidc/v1/token") {
                 json!({"access_token": "t", "expires_in": 3600})
             } else if line.starts_with("GET /api/2.1/unity-catalog/tables/catalog.web.access") {
@@ -1198,7 +1195,7 @@ fn workspace(location: String) -> String {
             } else {
                 json!({
                     "aws_temp_credentials": {"access_key_id": "test", "secret_access_key": "test", "session_token": "x"},
-                    "expiration_time": in_an_hour as u64,
+                    "expiration_time": in_an_hour,
                 })
             }
             .to_string();

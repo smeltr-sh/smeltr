@@ -18,6 +18,7 @@ use std::time::Instant;
 use axum::Router;
 use axum::routing::{delete, get, patch, post, put};
 use serde_json::{Value, json};
+use smeltr::core::time::now_millis;
 use smeltr::leader::access::{ADMINISTRATOR, AgentPermissions, ByAgent, Level, Role};
 use smeltr::leader::store::Store;
 use smeltr::leader::store::{Actor, NewApiKey, NewLocalUser, OidcSignIn};
@@ -145,7 +146,7 @@ struct Key {
 
 impl Key {
     fn expired(&self) -> bool {
-        self.expires_at.is_some_and(|at| at <= now())
+        self.expires_at.is_some_and(|at| at <= now_millis())
     }
 }
 
@@ -275,11 +276,6 @@ impl Model {
     fn account_mut(&mut self, id: &str) -> &mut Account {
         self.accounts.iter_mut().find(|a| a.id == id).unwrap()
     }
-}
-
-fn now() -> i64 {
-    let since_epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    smeltr::core::time::millis(since_epoch.unwrap())
 }
 
 /// How a request says who sends it.
@@ -635,7 +631,7 @@ fn oidc_sign_in(leader: &Leader, model: &mut Model, rng: &mut Rng, cov: &mut Cov
                 groups: &groups,
                 login: Some(&login),
                 new_id: &new_id,
-                at: now(),
+                at: now_millis(),
             },
             &created,
         )
@@ -872,7 +868,7 @@ async fn key(leader: &Leader, model: &mut Model, rng: &mut Rng, cov: &mut Covera
         let secret = tokens::generate_secret();
         let key_id = format!("key_expired_{}", model.made);
         model.made += 1;
-        let created_at = now() - 2 * DAY_MILLIS;
+        let created_at = now_millis() - 2 * DAY_MILLIS;
         let event = accounts::event_for(&Actor::system(), "key-create", &key_id, "ok");
         leader
             .store

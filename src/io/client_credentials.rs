@@ -19,6 +19,7 @@ use base64::Engine as _;
 use serde_json::Value;
 
 use crate::io::IoError;
+use crate::io::api::{Answer, Authorize};
 use crate::io::http::percent_encode;
 
 /// How long before it expires a token is replaced, so one never expires on the way.
@@ -79,38 +80,114 @@ pub(crate) const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The `Authorization` value a sign-in last sent, and whether it was new then. A new token refused is a refusal to
 /// show; one used before may have been revoked or expired early, and is worth replacing.
+#[derive(Default)]
 pub(crate) struct LastSent {
     bearer: Option<String>,
-    fresh: bool,
-}
-
-impl Default for LastSent {
-    fn default() -> LastSent {
-        LastSent {
-            bearer: None,
-            fresh: true,
-        }
-    }
+    used: bool,
 }
 
 impl LastSent {
     /// Takes `bearer` as sent: new, unless it is the one last sent.
     pub(crate) fn sent(&mut self, bearer: &str) {
         if self.bearer.as_deref() != Some(bearer) {
-            self.fresh = true;
+            self.used = false;
             self.bearer = Some(bearer.to_string());
         }
     }
 
     /// The service let the last sent through.
     pub(crate) fn used(&mut self) {
-        self.fresh = false;
+        self.used = true;
     }
 
     /// Whether a refusal of the last sent is worth signing in again for.
     pub(crate) fn worth_replacing(&self) -> bool {
-        !self.fresh
+        self.used
     }
+}
+
+/// A sign-in that holds one bearer token at a time.
+pub(crate) trait HoldsToken: Send {
+    /// The `Authorization` header's value, `Bearer {token}`. It signs in first, over `agent` and bounded by `timeout`,
+    /// when no token is held or the one held expires within [`RENEW_BEFORE`].
+    fn bearer(&mut self, agent: &ureq::Agent, timeout: Duration) -> Result<String, IoError>;
+
+    /// Drops the token held, so the next [`HoldsToken::bearer`] signs in again.
+    fn forget(&mut self);
+}
+
+/// Sends the bearer token `sign_in` holds on every request, and notes whether the one last sent was new.
+pub(crate) struct Bearer<S> {
+    sign_in: S,
+    last: LastSent,
+}
+
+impl<S> Bearer<S> {
+    pub(crate) fn sent_by(sign_in: S) -> Bearer<S> {
+        Bearer {
+            sign_in,
+            last: LastSent::default(),
+        }
+    }
+}
+
+impl<S: HoldsToken> Authorize for Bearer<S> {
+    fn authorize(
+        &mut self,
+        agent: &ureq::Agent,
+        timeout: Duration,
+        _url: &str,
+    ) -> Result<Vec<(String, String)>, IoError> {
+        let bearer = self.sign_in.bearer(agent, timeout)?;
+        self.last.sent(&bearer);
+        Ok(vec![("Authorization".to_string(), bearer)])
+    }
+
+    /// Either way the token is dropped, so the next request signs in again rather than sending a token already
+    /// refused.
+    fn refused(&mut self, _answer: &Answer) -> bool {
+        self.sign_in.forget();
+        self.last.worth_replacing()
+    }
+
+    fn used(&mut self, _answer: &Answer) {
+        self.last.used();
+    }
+}
+
+impl HoldsToken for ClientCredentials {
+    fn bearer(&mut self, _agent: &ureq::Agent, _timeout: Duration) -> Result<String, IoError> {
+        ClientCredentials::bearer(self)
+    }
+
+    fn forget(&mut self) {
+        self.token = None;
+    }
+}
+
+/// Posts `form` to the token endpoint at `url` with `header`, when given, beside `Accept`: one sign-in's request,
+/// bounded by `timeout`; the caller reads its status.
+pub(crate) fn ask_token(
+    agent: &ureq::Agent,
+    timeout: Duration,
+    url: &str,
+    header: Option<(&str, String)>,
+    form: Vec<(&str, &str)>,
+) -> Result<ureq::http::Response<ureq::Body>, IoError> {
+    let mut request = agent
+        .post(url)
+        .config()
+        .timeout_global(Some(timeout))
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .build()
+        .header("Accept", "application/json");
+    if let Some((name, value)) = header {
+        request = request.header(name, value);
+    }
+    request
+        .send_form(form)
+        .map_err(|e| IoError::transient(format!("signing in at {url} failed: {e}")))
 }
 
 /// A token endpoint's answer: its status, its body, and the body's fields when it is JSON.
@@ -138,7 +215,7 @@ pub(crate) fn sign_in_refused(url: &str, status: u16, why: &str) -> IoError {
 pub(crate) fn why_refused(body: &[u8], answer: &Value) -> String {
     let text = |field: &str| answer.get(field).and_then(|v| v.as_str()).unwrap_or_default();
     match text("error") {
-        "" => String::from_utf8_lossy(&body[..body.len().min(200)]).trim().to_string(),
+        "" => crate::io::http::said(body),
         error => format!("{error}: {}", text("error_description")),
     }
 }
@@ -218,11 +295,6 @@ impl ClientCredentials {
         Ok(self.token.as_ref().expect("signed in above"))
     }
 
-    /// Drops the token held, for one a call was refused with: the next [`ClientCredentials::bearer`] signs in again.
-    pub(crate) fn forget(&mut self) {
-        self.token = None;
-    }
-
     /// Trades the client's credentials for a token.
     fn sign_in(&self) -> Result<Token, IoError> {
         let url = &self.token_url;
@@ -246,21 +318,9 @@ impl ClientCredentials {
         if let Some(scope) = &self.scope {
             form.push(("scope", scope.as_str()));
         }
-        let mut request = self
-            .agent
-            .post(url)
-            .config()
-            .timeout_global(Some(self.timeout))
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .build()
-            .header("Accept", "application/json");
-        if assertion.is_none() && self.auth == TokenAuth::Basic {
-            request = request.header("Authorization", basic(&self.client_id, &self.client_secret));
-        }
-        let mut response = request
-            .send_form(form)
-            .map_err(|e| IoError::transient(format!("signing in at {url} failed: {e}")))?;
+        let authorization = (assertion.is_none() && self.auth == TokenAuth::Basic)
+            .then(|| ("Authorization", basic(&self.client_id, &self.client_secret)));
+        let mut response = ask_token(&self.agent, self.timeout, url, authorization, form)?;
         let (status, body, answer) = read_answer(url, &mut response)?;
         if !(200..300).contains(&status) {
             return Err(sign_in_refused(url, status, &why_refused(&body, &answer)));

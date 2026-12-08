@@ -273,7 +273,7 @@ impl Nodes {
             _ => {
                 return Err(format!(
                     "GET _nodes/http answered {status}: {}",
-                    super::discovery::said(body.as_bytes())
+                    super::http::said(body.as_bytes())
                 ));
             }
         }

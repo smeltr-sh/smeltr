@@ -750,15 +750,12 @@
     );
   });
   /** The paths each schema recommends and the run's rows lack, by the schema's title: no warning, told. */
-  let recommendedBySchema = $derived.by(() => {
-    const out = new Map<string, string[]>();
-    if (!result?.ok) return out;
-    for (const m of result.missing ?? []) {
-      if (m.requirement === 'recommended')
-        out.set(m.schema, [...(out.get(m.schema) ?? []), m.path]);
-    }
-    return out;
-  });
+  let recommendedBySchema = $derived(
+    Map.groupBy(
+      (result?.ok ? (result.missing ?? []) : []).filter((m) => m.requirement === 'recommended'),
+      (m) => m.schema,
+    ),
+  );
   let running = $state(false);
   let autoRun = $state(true);
   let requestError = $state('');
@@ -1719,7 +1716,10 @@
 
         <PipelineFindings
           warnings={unplacedWarnings.map((w) => w.message)}
-          recommended={[...recommendedBySchema].map(([schema, fields]) => ({ schema, fields }))}
+          recommended={[...recommendedBySchema].map(([schema, missing]) => ({
+            schema,
+            fields: missing.map((m) => m.path),
+          }))}
         />
 
         {#if !readOnly}

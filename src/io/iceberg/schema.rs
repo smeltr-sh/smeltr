@@ -26,8 +26,9 @@ use parquet::basic::LogicalType;
 
 use super::metadata::{ListType, NestedField, Primitive, Schema, StructTag, StructType, Type, VARIANT_VERSION};
 use crate::core::column::DataType;
+use crate::format::bytes_text::BytesForm;
 use crate::io::parquet::{WriteDefault, at, columns, narrows, variant_group, written_type};
-use crate::io::table::{Kind, parse_date, parse_timestamp, unhex};
+use crate::io::table::{Kind, parse_date, parse_timestamp};
 use crate::plan::config::OtherKeys;
 
 /// The table's schema for a record, and whether it differs from the table's current one.
@@ -271,7 +272,7 @@ fn primitive_default(p: &Primitive, default: &serde_json::Value, arrow: &Arrow) 
             Arc::new(TimestampMicrosecondArray::from(vec![micros]).with_data_type(arrow.clone()))
         }
         Primitive::String => Arc::new(StringArray::from(vec![text?])),
-        Primitive::Binary => Arc::new(BinaryArray::from_vec(vec![&unhex(text?)?])),
+        Primitive::Binary => Arc::new(BinaryArray::from_vec(vec![&BytesForm::Hex.bytes(text?.as_bytes())?])),
         Primitive::Other(name) => match (name.as_str(), arrow) {
             ("timestamp_ns", _) => Arc::new(TimestampNanosecondArray::from(vec![parse_timestamp_ns(text?)?])),
             ("timestamptz_ns", _) => {
@@ -285,10 +286,10 @@ fn primitive_default(p: &Primitive, default: &serde_json::Value, arrow: &Arrow) 
             ("uuid", _) => {
                 let hex: String = text?.split('-').collect();
                 (text?.len() == 36).then_some(())?;
-                Arc::new(FixedSizeBinaryArray::try_from_iter([unhex(&hex)?].into_iter()).ok()?)
+                Arc::new(FixedSizeBinaryArray::try_from_iter([BytesForm::Hex.bytes(hex.as_bytes())?].into_iter()).ok()?)
             }
             (_, Arrow::FixedSizeBinary(n)) => {
-                let bytes = unhex(text?)?;
+                let bytes = BytesForm::Hex.bytes(text?.as_bytes())?;
                 (bytes.len() == *n as usize).then_some(())?;
                 Arc::new(FixedSizeBinaryArray::try_from_iter([bytes].into_iter()).ok()?)
             }

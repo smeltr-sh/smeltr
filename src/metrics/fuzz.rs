@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 
 use super::*;
+use crate::core::time::now_millis;
 use crate::fuzz::{self, Coverage, Rng};
 use crate::worker::capture::cold::CAPTURE_LABEL;
 
@@ -522,10 +523,10 @@ fn every_poll_carries_what_its_source_owes_moved_samples_first_within_its_batch(
                     if !inside && near {
                         continue;
                     }
-                    let from = millis(SystemTime::now());
+                    let from = now_millis();
                     let batch = crate::fake::poll(&mut reader.source, max_rows, max_bytes, timeout)
                         .map_err(|e| format!("{what}: {e}"))?;
-                    let to = millis(SystemTime::now());
+                    let to = now_millis();
                     // A poll held up past its bucket's end may have read it, and did if it took anything.
                     let held_up = reader.last_drain.is_some_and(|at| at.elapsed() >= reader.bucket);
                     let inside = inside && !(held_up && !batch.is_empty());
@@ -681,10 +682,4 @@ fn every_poll_carries_what_its_source_owes_moved_samples_first_within_its_batch(
         Ok(())
     });
     cov.assert_complete();
-}
-
-fn millis(at: SystemTime) -> i64 {
-    at.duration_since(UNIX_EPOCH)
-        .map(crate::core::time::millis)
-        .unwrap_or_default()
 }

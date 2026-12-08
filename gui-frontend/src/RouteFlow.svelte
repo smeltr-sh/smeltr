@@ -231,13 +231,12 @@
   const ruleErrors = $derived.by(() => {
     void validation?.answered;
     return untrack(() => {
-      const byRule = new Map<DeliverRuleDto, Placed[]>();
-      for (const e of validation?.placed ?? []) {
-        const rule =
-          e.rule === null ? undefined : routes.find((r) => r.id === e.item.id)?.deliver?.[e.rule];
-        if (rule && e.field === 'deliver.when') byRule.set(rule, [...(byRule.get(rule) ?? []), e]);
-      }
-      return byRule;
+      const ruleOf = (e: Placed) =>
+        e.rule === null ? undefined : routes.find((r) => r.id === e.item.id)?.deliver?.[e.rule];
+      const placed = (validation?.placed ?? []).filter(
+        (e) => e.field === 'deliver.when' && ruleOf(e),
+      );
+      return Map.groupBy(placed, (e) => ruleOf(e)!);
     });
   });
   /** What a rule's `when` was refused for, or null. */

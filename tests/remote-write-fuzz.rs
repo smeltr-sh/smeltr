@@ -9,6 +9,7 @@
 //! The last fuzzer runs the destination against a real Prometheus, where what it sends is read back by a query.
 
 use smeltr::core::id::DestId;
+use smeltr::core::time::now_millis;
 use smeltr::core::variant;
 use smeltr::sync::Mutex;
 use std::collections::HashMap;
@@ -889,7 +890,8 @@ fn side(rng: &mut Rng) -> (Value, Vec<Value>) {
 /// doubles. None where one is no count.
 fn total(counts: &[Value]) -> Option<Value> {
     let counts: Vec<f64> = (counts.iter())
-        .map(|c| c.as_f64().filter(|c| *c >= 0.0))
+        // A count may be written as text, and the destination reads text as a count.
+        .map(|c| (c.as_f64().or_else(|| c.as_str()?.parse().ok())).filter(|c| *c >= 0.0 && c.is_finite()))
         .collect::<Option<_>>()?;
     if counts.iter().all(|c| c.fract() == 0.0 && *c <= 9_007_199_254_740_992.0) {
         return Some(json!(counts.iter().map(|c| *c as u64).sum::<u64>()));
@@ -1533,10 +1535,7 @@ fn live_run(seed: u64, base: &str, out_of_order: bool, coverage: &mut Coverage) 
     let mut expected: std::collections::BTreeMap<String, Expected> = Default::default();
     // Every point lies in the ten minutes before now, each series' a second or more apart, so Prometheus holds all
     // of them and none is another's duplicate.
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64;
+    let now = now_millis();
     let mut clock = now - 600_000;
     // Every point's series and time, so no two points of a series share a millisecond.
     let mut taken: std::collections::HashSet<(String, i64)> = Default::default();

@@ -9,6 +9,7 @@
 //! last failures known stand, so a test still failing after a deploy is not reported as having started again.
 
 use crate::sync::Mutex;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -36,10 +37,15 @@ pub(crate) struct NotLoading {
 }
 
 /// What the checks found: groups that do not load at `commit`, what breaks a schema there, and tests that fail at
-/// `tests_at`.
+/// `tests_at`. It also holds what `commit` holds, so a reader takes every answer about the deployed commit from one
+/// reading of it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Findings {
     pub(crate) commit: String,
+    /// The groups `commit` holds.
+    pub(crate) groups: HashSet<String>,
+    /// The pipelines `commit` declares in `shared/`.
+    pub(crate) shared_pipelines: HashSet<String>,
     pub(crate) not_loading: Vec<NotLoading>,
     /// Each group's schema findings (`LoadedSystem::schema_findings`), with the group.
     pub(crate) schemas: Vec<(String, SchemaFinding)>,
@@ -103,7 +109,7 @@ impl DeployChecks {
             state.loading = Some(commit.clone());
         }
 
-        let listed = checked(&repo, &commit);
+        let read = read(&repo, &commit);
         let mut state = self.state.lock();
         // A reader that started on another commit since owns the next answer; this one's is already old.
         if state.loading.as_deref() != Some(commit.as_str()) {
@@ -111,12 +117,14 @@ impl DeployChecks {
         }
         state.loading = None;
         // A commit whose groups could not be listed is not known to be clean, so the next reader tries again.
-        let Ok((not_loading, schemas)) = listed else {
+        let Ok(read) = read else {
             return state.known.clone();
         };
-        state.known.commit = commit.clone();
-        state.known.not_loading = not_loading;
-        state.known.schemas = schemas;
+        state.known = Findings {
+            tests_at: std::mem::take(&mut state.known.tests_at),
+            failing: std::mem::take(&mut state.known.failing),
+            ..read
+        };
         if let Some(runner) = self.runner.get() {
             state.wanted = Some(commit);
             if !state.running {
@@ -128,14 +136,13 @@ impl DeployChecks {
     }
 }
 
-/// Each schema finding, with the group it is in.
-type GroupFindings = Vec<(String, SchemaFinding)>;
-
-/// The groups that do not load at `commit`, and the schema findings of each that does.
-fn checked(repo: &Path, commit: &str) -> Result<(Vec<NotLoading>, GroupFindings), git::GitError> {
+/// Reads `commit`: what it holds, the groups that do not load there and the schema findings of each that does. It
+/// runs no test.
+fn read(repo: &Path, commit: &str) -> Result<Findings, git::GitError> {
     let mut not_loading = Vec::new();
     let mut schemas = Vec::new();
-    for group in super::tree::groups_at(repo, commit)? {
+    let groups = super::tree::groups_at(repo, commit)?;
+    for group in groups.iter().cloned() {
         match super::tree::load_group_at(repo, commit, &group) {
             Err(e) => not_loading.push(NotLoading {
                 group,
@@ -150,7 +157,21 @@ fn checked(repo: &Path, commit: &str) -> Result<(Vec<NotLoading>, GroupFindings)
             }
         }
     }
-    Ok((not_loading, schemas))
+    let mut shared = super::tree::TreeFiles::new(repo, commit, crate::config_file::SHARED_DIR);
+    let shared_pipelines = (crate::config_file::read_raw_from(&mut shared)
+        .file
+        .pipelines
+        .into_iter())
+    .map(|p| p.id)
+    .collect();
+    Ok(Findings {
+        commit: commit.to_string(),
+        groups: groups.into_iter().collect(),
+        shared_pipelines,
+        not_loading,
+        schemas,
+        ..Findings::default()
+    })
 }
 
 /// Run the wanted commit's tests until no commit is wanted, keeping each answer only while it is still the deployed
@@ -223,6 +244,30 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// One reading of the deployed commit answers what it holds as well as what is wrong with it.
+    #[test]
+    fn the_deployed_commit_s_groups_and_shared_pipelines_come_with_its_findings() {
+        let data = std::env::temp_dir().join(format!("smeltr-deploy-checks-holds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        let edits = [
+            ("groups/east/system.json", r#"{"version":1}"#),
+            ("groups/west/system.json", "not json"),
+            (
+                "shared/pipelines/enrich.json",
+                r#"{"id":"enrich","name":"enrich","steps":[]}"#,
+            ),
+        ]
+        .map(|(path, content)| git::FileEdit {
+            path: path.to_string(),
+            content: Some(content.as_bytes().to_vec()),
+        });
+        assert!(git::seed_first_commit(&git::repo_path(&data), &edits, "seed").unwrap());
+
+        let found = DeployChecks::default().findings(&data);
+        assert_eq!(found.groups, HashSet::from(["east".to_string(), "west".to_string()]));
+        assert_eq!(found.shared_pipelines, HashSet::from(["enrich".to_string()]));
     }
 
     #[test]

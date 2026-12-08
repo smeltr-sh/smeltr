@@ -5,6 +5,7 @@
 //! moved from Elastic keeps its field names. Text that does not read is a null row with a `CoercionRefused`, as
 //! `parseInt` gives one; a blank text is null and clean.
 
+use super::helpers::map_i64;
 use super::stdfuncs::{Field, object_type};
 use crate::core::column::{Column, DataType, StrBuilder, VarLen, VarType};
 use crate::core::ctx::Ctx;
@@ -313,81 +314,80 @@ fn named_reference(name: &str) -> Option<char> {
 // Objects
 // ---------------------------------------------------------------------------
 
-/// One `str` field per leaf of a flat object, and the `i64` ones apart, filled a row at a time.
-struct ObjectBuilder {
+/// Builds an object column from a table of fields, one row at a time: each field is built as its `Field` says.
+pub(super) struct ObjectBuilder {
     fields: &'static [(&'static str, Field)],
-    strs: Vec<Option<StrBuilder>>,
-    ints: Vec<Option<Column>>,
-    row: usize,
+    builders: Vec<FieldBuilder>,
+    len: usize,
+}
+
+enum FieldBuilder {
+    Str(StrBuilder),
+    Int(Vec<Option<i64>>),
+    Object(ObjectBuilder),
 }
 
 impl ObjectBuilder {
-    fn new(ctx: &mut Ctx, fields: &'static [(&'static str, Field)], len: usize) -> Self {
-        let mut strs = Vec::new();
-        let mut ints = Vec::new();
-        for (_, f) in fields {
-            let is_int = *f == Field::Leaf(DataType::I64);
-            strs.push((!is_int).then(|| StrBuilder::new(ctx.pool, VarType::Str, len)));
-            ints.push(is_int.then(|| {
-                let mut c = Column::alloc(ctx.pool, &DataType::I64, len);
-                let v = c.i64_mut().unwrap();
-                v.values.fill(0);
-                for i in 0..len {
-                    v.validity.set_valid(i, false);
-                }
-                c
-            }));
-        }
-        ObjectBuilder {
-            fields,
-            strs,
-            ints,
-            row: 0,
-        }
+    pub(super) fn new(ctx: &mut Ctx, fields: &'static [(&'static str, Field)], len: usize) -> Self {
+        let builders = fields
+            .iter()
+            .map(|(_, f)| match f {
+                Field::Leaf(DataType::I64) => FieldBuilder::Int(Vec::with_capacity(len)),
+                Field::Leaf(_) => FieldBuilder::Str(StrBuilder::new(ctx.pool, VarType::Str, len)),
+                Field::Object(inner) => FieldBuilder::Object(ObjectBuilder::new(ctx, inner, len)),
+            })
+            .collect();
+        ObjectBuilder { fields, builders, len }
     }
 
-    /// Write the row, each field taking what `value` gives its name.
-    fn push(&mut self, ctx: &mut Ctx, value: impl Fn(&str) -> Option<Value>) {
-        for (k, (name, _)) in self.fields.iter().enumerate() {
-            match (value(name), &mut self.strs[k], &mut self.ints[k]) {
-                (Some(Value::Str(s)), Some(b), _) => b.push_grow(ctx.pool, s.as_bytes()),
-                (_, Some(b), _) => b.push_null(),
-                (Some(Value::Int(n)), _, Some(c)) => {
-                    let v = c.i64_mut().unwrap();
-                    v.values[self.row] = n;
-                    v.validity.set_valid(self.row, true);
-                }
-                _ => {}
+    /// Writes one row: each leaf takes the value `value` returns for the leaf's path of names from the top object, such
+    /// as `["os", "name"]`, and is null when `value` returns `None`.
+    pub(super) fn push<'v>(&mut self, ctx: &mut Ctx, value: &impl Fn(&[&str]) -> Option<Value<'v>>) {
+        self.push_at(ctx, &mut Vec::new(), value);
+    }
+
+    fn push_at<'v>(
+        &mut self,
+        ctx: &mut Ctx,
+        path: &mut Vec<&'static str>,
+        value: &impl Fn(&[&str]) -> Option<Value<'v>>,
+    ) {
+        for ((name, _), b) in self.fields.iter().zip(&mut self.builders) {
+            path.push(name);
+            match b {
+                FieldBuilder::Object(o) => o.push_at(ctx, path, value),
+                FieldBuilder::Str(b) => match value(path) {
+                    Some(Value::Str(s)) => b.push_grow(ctx.pool, s.as_bytes()),
+                    _ => b.push_null(),
+                },
+                FieldBuilder::Int(v) => v.push(match value(path) {
+                    Some(Value::Int(n)) => Some(n),
+                    _ => None,
+                }),
             }
+            path.pop();
         }
-        self.row += 1;
     }
 
-    fn finish(self) -> Column {
-        let len = self.row;
+    pub(super) fn finish(self, ctx: &mut Ctx) -> Column {
         let columns = self
             .fields
             .iter()
-            .zip(self.strs.into_iter().zip(self.ints))
-            .map(|((name, _), pair)| {
-                let col = match pair {
-                    (Some(b), _) => b.finish(),
-                    (None, Some(c)) => c,
-                    (None, None) => unreachable!("each field is a str or an i64"),
+            .zip(self.builders)
+            .map(|((name, _), b)| {
+                let col = match b {
+                    FieldBuilder::Str(b) => b.finish(),
+                    FieldBuilder::Int(v) => map_i64(ctx, &DataType::I64, self.len, &[], |i| v[i]),
+                    FieldBuilder::Object(o) => o.finish(ctx),
                 };
                 (name.to_string(), col)
-            });
-        let mut columns: Vec<(String, Column)> = columns.collect();
-        for (_, c) in &mut columns {
-            if let Ok(v) = c.i64_mut() {
-                v.validity.recount();
-            }
-        }
-        Column::struct_from_parts(columns, len)
+            })
+            .collect();
+        Column::struct_from_parts(columns, self.len)
     }
 }
 
-enum Value<'a> {
+pub(super) enum Value<'a> {
     Str(std::borrow::Cow<'a, str>),
     Int(i64),
 }
@@ -404,16 +404,19 @@ where
     for i in 0..len {
         let text = v.validity.is_valid(i).then(|| String::from_utf8_lossy(v.get(i)));
         match text.as_deref().and_then(&parse) {
-            Some(get) => b.push(ctx, |name| get(name)),
+            Some(get) => b.push(ctx, &|path| match path {
+                [name] => get(name),
+                _ => None,
+            }),
             None => {
-                b.push(ctx, |_| None);
+                b.push(ctx, &|_| None);
                 if text.is_some_and(|t| !blank(t.as_bytes())) {
                     ctx.raise(i, ExceptionKind::CoercionRefused { to: ty.clone() });
                 }
             }
         }
     }
-    b.finish()
+    b.finish(ctx)
 }
 
 // ---------------------------------------------------------------------------
@@ -681,5 +684,41 @@ fn icann_suffix_len(host: &str) -> Option<usize> {
             }
             None => return None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::buffer::BufferPool;
+    use crate::core::error::ErrorSink;
+    use crate::format::json::write_value;
+
+    const INNER: &[(&str, Field)] = &[("port", Field::Leaf(DataType::I64))];
+    const OUTER: &[(&str, Field)] = &[("name", Field::Leaf(DataType::Str)), ("inner", Field::Object(INNER))];
+
+    /// Each leaf of a nested object gets the value for its path from the top object, and a row given no values is null
+    /// in every leaf.
+    #[test]
+    fn a_nested_leaf_is_asked_for_by_its_path() {
+        let mut pool = BufferPool::new();
+        let mut errors = ErrorSink::new();
+        let mut ctx = Ctx::new(&mut pool, &mut errors);
+        let mut b = ObjectBuilder::new(&mut ctx, OUTER, 2);
+        b.push(&mut ctx, &|path| match path {
+            ["name"] => Some(Value::Str("a".into())),
+            ["inner", "port"] => Some(Value::Int(80)),
+            _ => None,
+        });
+        b.push(&mut ctx, &|_| None);
+        let out = b.finish(&mut ctx);
+        assert_eq!(out.data_type(), object_type(OUTER));
+        let row = |i| {
+            let mut buf = Vec::new();
+            write_value(&out, &out.data_type(), i, &mut buf).then(|| String::from_utf8(buf).unwrap())
+        };
+        assert_eq!(row(0).as_deref(), Some(r#"{"name":"a","inner":{"port":80}}"#));
+        assert_eq!(row(1), None);
+        out.reclaim(ctx.pool);
     }
 }

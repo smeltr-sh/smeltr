@@ -18,7 +18,8 @@
 //! Only tables in S3, or a store that speaks its API, are written. Storage is signed with what the destination names,
 //! else with what the catalog vends, renewed before it expires, else with the host's credentials.
 
-use crate::core::time::millis;
+use crate::core::time::now_millis;
+use crate::format::bytes_text::BytesForm;
 use crate::sync::Mutex;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -770,7 +771,7 @@ impl Committer for IcebergCommitter {
         // A reader takes a file's partition from its manifest entry, never from its path. A partition too long to
         // name in a key goes under its digest, its files still together.
         let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, folder.as_bytes());
-        let hex: String = digest.as_ref()[..16].iter().map(|b| format!("{b:02x}")).collect();
+        let hex = BytesForm::Hex.text(&digest.as_ref()[..16]);
         self.data.key(&format!("partition-{hex}/{file}"))
     }
 
@@ -968,7 +969,7 @@ impl IcebergCommitter {
             snapshot_id,
             parent_snapshot_id: parent.map(|p| p.snapshot_id),
             sequence_number,
-            timestamp_ms: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, millis),
+            timestamp_ms: now_millis(),
             manifest_list: self.meta.uri(&list_name),
             summary: summary(files, &entries, parent),
             schema_id: Some(self.schema.schema_id),
