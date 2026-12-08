@@ -14,10 +14,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 
 use smeltr::core::time::now_millis;
+use smeltr::leader::certificates::{CertificateRequest, NewCertificate};
 use smeltr::leader::envelope::{Envelope, Refusal};
 use smeltr::leader::resolver::Resolver;
 use smeltr::leader::store::Actor;
-use smeltr::leader::{CertificateRequest, NewCertificate, accounts, acme, blocking, tls};
+use smeltr::leader::{accounts, acme, blocking, tls};
 
 use crate::gate::{Auth, refuse};
 
@@ -347,10 +348,11 @@ async fn serve_newest(
     let unavailable = |e: String| Refusal::unavailable(e);
     let store = state.auth.store.clone();
     let wanted = name.to_string();
-    let (version, certificate, key) = blocking(move || smeltr::leader::newest_certificate(store.as_ref(), &wanted))
-        .await
-        .map_err(|e| unavailable(e.to_string()))?
-        .ok_or_else(|| Refusal::not_found(format!("there is no certificate named {name:?}")))?;
+    let (version, certificate, key) =
+        blocking(move || smeltr::leader::certificates::newest_certificate(store.as_ref(), &wanted))
+            .await
+            .map_err(|e| unavailable(e.to_string()))?
+            .ok_or_else(|| Refusal::not_found(format!("there is no certificate named {name:?}")))?;
     let Checked {
         ca,
         required,
@@ -390,7 +392,7 @@ async fn serve_newest(
 }
 
 /// Keeps what this leader issues and orders up to date, for as long as it runs. Each hour, and at once after the
-/// encryption key is regenerated ([`smeltr::leader::RENEW_NOW`]), it renews each certificate it issued that is due,
+/// encryption key is regenerated ([`smeltr::leader::certificates::RENEW_NOW`]), it renews each certificate it issued that is due,
 /// serving the new version where it serves that one, then orders over ACME where that is due.
 /// A new version reaches the workers presenting it on their next heartbeat (`leader::heartbeat`).
 pub async fn keep_renewed(auth: Auth, serving: Arc<Tls>, leader: smeltr::leader::AppState) {
@@ -402,7 +404,7 @@ pub async fn keep_renewed(auth: Auth, serving: Arc<Tls>, leader: smeltr::leader:
     loop {
         tokio::select! {
             _ = tokio::time::sleep(crate::acme_api::RENEWAL_TICK) => {}
-            _ = smeltr::leader::RENEW_NOW.notified() => {}
+            _ = smeltr::leader::certificates::RENEW_NOW.notified() => {}
         }
         let _pass = tracing::trace_span!(target: "certificates", "a background pass", task = "renew certificates");
         renew_issued(&state, &serving).await;
@@ -414,14 +416,14 @@ pub async fn keep_renewed(auth: Auth, serving: Arc<Tls>, leader: smeltr::leader:
 async fn renew_issued(state: &Certificates, serving: &Arc<Tls>) {
     let _ordered = state.auth.settings_writes.lock().await;
     let now_ms = now_millis();
-    let tried = match smeltr::leader::renew_issued(&state.leader, now_ms).await {
+    let tried = match smeltr::leader::certificates::renew_issued(&state.leader, now_ms).await {
         Ok(tried) => tried,
         Err(e) => {
             tracing::warn!(name: "renewal_failed", target: "certificates", error = %e, "could not read the certificates to renew");
             return;
         }
     };
-    let served = smeltr::leader::served_names(&serving.dir).unwrap_or_else(|e| {
+    let served = smeltr::leader::certificates::served_names(&serving.dir).unwrap_or_else(|e| {
         tracing::warn!(name: "served_list_unreadable", target: "heartbeats", error = %e, "which certificates the socket serves could not be read, so a renewed one is not put on it until the next pass");
         Default::default()
     });
@@ -449,7 +451,7 @@ async fn renew_issued(state: &Certificates, serving: &Arc<Tls>) {
 
 /// `GET /api/certificates`: the certificates in the list.
 async fn list(State(state): State<Certificates>) -> Response {
-    smeltr::leader::list_certificates(State(state.leader))
+    smeltr::leader::certificates::list_certificates(State(state.leader))
         .await
         .into_response()
 }
@@ -460,7 +462,7 @@ async fn create(
     actor: axum::Extension<Actor>,
     request: Json<NewCertificate>,
 ) -> Response {
-    smeltr::leader::create_certificate(State(state.leader), Some(actor), request)
+    smeltr::leader::certificates::create_certificate(State(state.leader), Some(actor), request)
         .await
         .into_response()
 }
@@ -475,7 +477,7 @@ async fn replace(
     Json(request): Json<CertificateRequest>,
 ) -> Response {
     let store = |request| {
-        smeltr::leader::replace_certificate(
+        smeltr::leader::certificates::replace_certificate(
             State(state.leader.clone()),
             Some(actor.clone()),
             Path(name.clone()),
@@ -486,7 +488,7 @@ async fn replace(
         return store(request).await.into_response();
     };
     let _ordered = state.auth.settings_writes.lock().await;
-    match smeltr::leader::served_names(&serving.dir) {
+    match smeltr::leader::certificates::served_names(&serving.dir) {
         Ok(served) if served.contains(&name) => {}
         Ok(_) => return store(request).await.into_response(),
         Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, &e),
