@@ -38,11 +38,12 @@
   import InlineError from './InlineError.svelte';
   import JsonEditPage from './JsonEditPage.svelte';
   import { RESOURCES_TABS } from './nav';
-  import { parseCsv, serializeCsv, stepsReading } from './lookups';
+  import { parseCsv, serializeCsv, stepsReading, withGuesses } from './lookups';
   import {
     currentScope,
     SHARED_SCOPE,
     sharedConfig,
+    getLookupColumns,
     getLookupFile,
     getLookupMmdb,
     putLookupTables,
@@ -298,6 +299,9 @@
         delete t.contents;
         grids.delete(t);
       }
+      // When the file cannot be read, nothing is guessed and the types stay unset; the Rows or Fields tab says why.
+      const columns = await getLookupColumns(t).catch(() => null);
+      if (columns?.ok && columns.guessed) t.fields = withGuesses(t.fields, columns.guessed);
     } catch (e) {
       uploadError = unreported(e);
     } finally {

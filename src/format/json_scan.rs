@@ -75,12 +75,7 @@ pub fn parse_object<'d>(bytes: &'d [u8], scratch: &mut Scratch<'d>, sink: &mut i
         scratch.lost = Lost::default();
         return false;
     };
-    let mut s = Scanner {
-        b: bytes,
-        t: text,
-        i: 0,
-        lost: Lost::default(),
-    };
+    let mut s = Scanner::of(text);
     s.skip_ws();
     let ok = s.peek() == Some(b'{') && scan_object(&mut s, scratch, sink, 0).is_ok() && {
         s.skip_ws();
@@ -100,6 +95,15 @@ struct Scanner<'a> {
 }
 
 impl<'a> Scanner<'a> {
+    fn of(t: &'a str) -> Scanner<'a> {
+        Scanner {
+            b: t.as_bytes(),
+            t,
+            i: 0,
+            lost: Lost::default(),
+        }
+    }
+
     #[inline]
     fn peek(&self) -> Option<u8> {
         self.b.get(self.i).copied()
@@ -603,6 +607,13 @@ fn scan_number<'d>(s: &mut Scanner<'d>) -> Result<Tag<'d>, ()> {
     }
 }
 
+/// Returns the tag of `text` when the whole of `text` is one JSON number, with nothing around it, not even whitespace;
+/// otherwise `None`.
+pub(crate) fn number(text: &str) -> Option<Tag<'_>> {
+    let mut s = Scanner::of(text);
+    scan_number(&mut s).ok().filter(|_| s.i == text.len())
+}
+
 /// The number `s` is at, `-` or a digit, as its text, and whether it is float-shaped: a `.` or an exponent.
 fn number_text<'d>(s: &mut Scanner<'d>) -> Result<(&'d str, bool), ()> {
     let start = s.i;
@@ -692,12 +703,7 @@ impl<'d> Reader<'d> {
     /// `text`, at its first value: for a document read in parts, each part from where the last one ended, without
     /// checking the whole again.
     pub(crate) fn of_str(text: &'d str) -> Reader<'d> {
-        let s = Scanner {
-            b: text.as_bytes(),
-            t: text,
-            i: 0,
-            lost: Lost::default(),
-        };
+        let s = Scanner::of(text);
         Reader {
             s,
             depth: 0,
@@ -1209,12 +1215,7 @@ mod tests {
     #[test]
     fn a_string_with_no_escapes_borrows_from_the_input() {
         let borrowed = |text: &str| {
-            let mut s = Scanner {
-                b: text.as_bytes(),
-                t: text,
-                i: 0,
-                lost: Lost::default(),
-            };
+            let mut s = Scanner::of(text);
             matches!(scan_string(&mut s), Ok(Cow::Borrowed(_)))
         };
         assert_eq!(
