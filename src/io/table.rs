@@ -219,15 +219,6 @@ pub(crate) fn parse_timestamp(s: &str) -> Option<i64> {
         .checked_add(((h * 60 + m) * 60 + sec) * 1_000_000 + micros)
 }
 
-/// The bytes of `s`, two hex digits for each.
-pub(crate) fn unhex(s: &str) -> Option<Vec<u8>> {
-    (s.len().is_multiple_of(2) && s.is_ascii()).then_some(())?;
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
-        .collect()
-}
-
 /// Row `at` of `column` as a value of the table's `kind`; None when null.
 pub(crate) fn read(column: &ArrayRef, at: usize, kind: &Kind, names: &[String]) -> Result<Option<Literal>, String> {
     // A field that never holds a value is a null column, which keeps no null buffer.

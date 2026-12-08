@@ -34,6 +34,7 @@ use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::message::{Header, OwnedHeaders};
 use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
 use rdkafka::util::Timeout;
+use smeltr::core::time::now_millis;
 use smeltr::format::encoding::Encoding;
 use smeltr::io::kafka::{Clients, KafkaSource};
 use smeltr::io::settings::{KafkaService, KafkaSourceConfig, SourceConfig, SourceKind, StartPosition, StopPosition};
@@ -455,11 +456,7 @@ struct Broker {
 
 impl Broker {
     fn new(brokers: &str) -> Broker {
-        let base = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as i64
-            - 3_600_000;
+        let base = now_millis() - 3_600_000;
         Broker {
             // Idempotent, so each record lands at the offset written for it.
             producer: ClientConfig::new()
@@ -1310,10 +1307,7 @@ impl HubPlan {
 
 fn hub_execute(plan: &HubPlan, namespace: &str) -> Result<BTreeSet<&'static str>, String> {
     let mut reached: BTreeSet<&'static str> = BTreeSet::new();
-    let sent_at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64;
+    let sent_at = now_millis();
     let mut source_json = serde_json::json!({
         "id": "hub", "type": "eventHubs", "namespace": namespace, "eventHubs": [HUB],
         "consumerGroup": HUB_GROUP, "connectionString": {"secret": "event-hubs", "version": 1},
@@ -1382,10 +1376,7 @@ fn hub_execute(plan: &HubPlan, namespace: &str) -> Result<BTreeSet<&'static str>
     }
     let stop_at = plan.stop.map(|_| {
         std::thread::sleep(HUB_CLOCK_MOVES);
-        let at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as i64;
+        let at = now_millis();
         std::thread::sleep(HUB_CLOCK_MOVES);
         at
     });

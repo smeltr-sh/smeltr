@@ -82,19 +82,27 @@ cmp_fixed!(ge_dur_dur, duration, duration, i64, i64, |x: i64, y: i64| x >= y);
 macro_rules! cmp_bool {
     ($name:ident, $f:expr) => {
         pub fn $name(ctx: &mut Ctx, ins: &[&Column]) -> Column {
-            let len = ins[0].len();
-            let a = ins[0].bool().unwrap();
-            let b = ins[1].bool().unwrap();
-            let mut out = alloc_with_merged_validity(ctx, &DataType::Bool, len, &[Some(a.validity), Some(b.validity)]);
-            {
-                let o = out.bool_mut().unwrap();
-                let f = $f;
-                for i in 0..o.values.len() {
-                    o.values[i] = f(a.values[i], b.values[i]);
+            fn run<A: Operand<u64>, B: Operand<u64>>(
+                ctx: &mut Ctx,
+                a: A,
+                b: B,
+                va: Option<&Validity>,
+                vb: Option<&Validity>,
+                len: usize,
+            ) -> Column {
+                let mut out = alloc_with_merged_validity(ctx, &DataType::Bool, len, &[va, vb]);
+                {
+                    let o = out.bool_mut().unwrap();
+                    let f = $f;
+                    for w in 0..o.values.len() {
+                        o.values[w] = f(a.at(w), b.at(w));
+                    }
+                    bits::mask_tail(o.values, len);
                 }
-                bits::mask_tail(o.values, len);
+                out
             }
-            out
+            let len = ins[0].len();
+            two_sides!(ctx, ins, len, bool, bool, run)
         }
     };
 }

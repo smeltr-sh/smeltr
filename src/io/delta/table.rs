@@ -18,6 +18,7 @@
 //! a count of its commits, so a commit whose answer was lost is found in the log and not made twice. Only tables in
 //! S3, or a store that speaks its API, are written.
 
+use crate::core::time::now_millis;
 use crate::sync::Mutex;
 use std::sync::Arc;
 
@@ -28,9 +29,7 @@ use serde_json::{Map, Value, json};
 
 use super::checkpoint;
 use super::identity::{self, Identity, Sequences};
-use super::log::{
-    Action, DomainMetadata, Format, Log, Metadata, Protocol, Snapshot, Txn, commit_name, line, now_ms, uuid,
-};
+use super::log::{Action, DomainMetadata, Format, Log, Metadata, Protocol, Snapshot, Txn, commit_name, line, uuid};
 use super::schema::{self, Defaulted, Mapping, StructField, StructType, Type, Variants};
 use super::unity::UnityCatalog;
 use crate::core::column::DataType;
@@ -308,7 +307,7 @@ impl Committer for DeltaCommitter {
             return Err(CommitError::Transient(why.clone()));
         }
         self.txn_version += 1;
-        let now = now_ms();
+        let now = now_millis();
         let version = self.snapshot.version + 1;
         let mut high_water_mark = high_water_mark(&self.snapshot).map_err(CommitError::Transient)?;
         let mut commit_info = self.snapshot.commit_info(now, "WRITE");
@@ -709,7 +708,7 @@ fn evolved(
         } else {
             "ADD COLUMNS"
         };
-        let info = line("commitInfo", &snapshot.commit_info(now_ms(), operation));
+        let info = line("commitInfo", &snapshot.commit_info(now_millis(), operation));
         let committed = Action::parse(&info)?;
         let body = [info, line("metaData", &metadata)].join("\n");
         // Whether another writer took this version or the answer was lost, the log is read again, and the columns are
@@ -810,7 +809,7 @@ fn create(record: &DataType, other_keys: &OtherKeys, partition_by: &[String]) ->
         reader_features: None,
         writer_features: None,
     };
-    let now = now_ms();
+    let now = now_millis();
     let metadata = Metadata {
         id: uuid(),
         name: None,
@@ -2688,7 +2687,7 @@ mod tests {
             None
         );
         // Another writer enables the feature at a time ahead of this writer's clock.
-        let ahead = now_ms() + 1_000_000_000;
+        let ahead = now_millis() + 1_000_000_000;
         let mut meta = first.snapshot.metadata.clone();
         (meta.configuration).insert("delta.enableInCommitTimestamps".into(), "true".into());
         (meta.configuration).insert("delta.checkpointInterval".into(), "3".into());
