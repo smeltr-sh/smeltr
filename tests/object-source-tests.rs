@@ -785,6 +785,7 @@ fn a_listed_object_is_read_and_its_progress_taken_once_committed() {
             settings,
             s.runtime.clone(),
             &smeltr::memory_bank::MemoryBank::new(1 << 30),
+            &crate::harness::ledgers(),
         )
         .unwrap()
     };

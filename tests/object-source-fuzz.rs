@@ -1986,6 +1986,7 @@ fn offline_seed(seed: u64, reached: &mut Reached, runtime: &Arc<tokio::runtime::
             config.tls.as_ref(),
             &secrets,
             &smeltr::memory_bank::MemoryBank::new(0),
+            &crate::harness::ledgers(),
         ),
         unheld,
     ) {
@@ -2031,6 +2032,7 @@ fn offline_seed(seed: u64, reached: &mut Reached, runtime: &Arc<tokio::runtime::
                 settings,
                 runtime.clone(),
                 &MemoryBank::new(1 << 30),
+                &crate::harness::ledgers(),
             )
             .map_err(|e| format!("no listing: {e:?}"))?;
             in_memory(Arc::new(listing), store.clone(), c, runtime)
@@ -2151,6 +2153,7 @@ fn live_fuzz(
                 config.tls.as_ref(),
                 &secrets,
                 &smeltr::memory_bank::MemoryBank::new(0),
+                &crate::harness::ledgers(),
             )
             .map_err(|e| format!("does not build: {e:?}"))
         };

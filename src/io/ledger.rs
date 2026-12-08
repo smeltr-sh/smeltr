@@ -6,28 +6,44 @@
 //!   a read's keys ──► stamp(key, entry, generation) ──► New / Changed: to keep once read
 //!                                                       Same: nothing to read
 //!                                                       Again: the read named the key twice
-//!   keep(entries, grant) ── grant grown first ──► entries
-//!   gone(generation) ──► every key that generation did not stamp, removed, its bytes given back
+//!   keep(entries, generation) ──► entries
+//!   gone(generation) ──► at most GONE_AT_ONCE keys last stamped before that generation, removed
 //! ```
 //!
 //! The rules:
 //!
 //! 1. A ledger holds, for each key, the entry last kept for it and the last generation that stamped it.
-//! 2. The ledger measures what it takes: every key, every entry and the table they sit in, and holds that much of its
-//!    owner's grant. The owner's grant also holds what the owner reads, so the bank sees both as one grant: a read
-//!    that could never fit beside the ledger is [`TooLarge`] at once.
-//! 3. An entry is kept only once room for it is held. If the room is refused, nothing is kept.
-//! 4. A removed entry gives its bytes back, and so does each entry a generation did not stamp, when `gone` runs for that
-//!    generation.
+//! 2. A ledger is a file on the worker's disk, read through a page cache of fixed size. The cache is all the memory it
+//!    holds: its own account's reserve, [`RESERVE`], whatever the number of keys. So a ledger borrows nothing of the
+//!    sources' bank.
+//! 3. The file needs no crash safety: what a ledger keeps goes to the leader as its owner's progress, and the next
+//!    owner rebuilds it from there. It is deleted when the ledger is dropped, and the folder it is in is emptied when
+//!    a worker's runtime starts. A write that fails rolls back.
+//! 4. Stamps and removals share one open transaction, so a listing or a poll is not a write per key. A keep, a settle
+//!    or a gone commits it first, and runs in a transaction of its own.
+//! 5. A gone takes at most [`GONE_AT_ONCE`] keys, and its owner hands them to the leader as progress, so the progress
+//!    waiting for the leader is bounded. A key last stamped before a generation is still gone at any later generation,
+//!    so the next gone takes the rest.
 
-use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::memory_bank::{MemoryGrant, TooLarge};
+use rusqlite::{Connection, OptionalExtension, params};
 
-/// Grows `grant` by `bytes` for [`Ledger::keep`], waiting on this thread while the bank has no room.
-pub(crate) fn wait(grant: &mut MemoryGrant, bytes: usize) -> Result<bool, TooLarge> {
-    grant.grow_blocking(bytes).map(|()| true)
-}
+use crate::memory_bank::{MemoryBank, MemoryGrant};
+
+/// The page cache a ledger reads its file through, in KiB.
+const CACHE_KIB: usize = 8 * 1024;
+
+/// What a ledger holds of the sources' bank: its page cache, and what SQLite takes besides it.
+pub(crate) const RESERVE: usize = CACHE_KIB * 1024 + 2 * 1024 * 1024;
+
+/// The most keys one gone takes (rule 5): the most ledger entries one heartbeat carries.
+pub(crate) const GONE_AT_ONCE: usize = crate::heartbeat::LEDGER_PER_HEARTBEAT;
+
+/// The folder under a worker's state folder that its sources' ledgers are kept in.
+pub(crate) const FOLDER: &str = "ledgers";
 
 /// Names one read of a source: it stamps each key it finds.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -37,6 +53,11 @@ impl Generation {
     /// The generation after this one.
     pub(crate) fn next(self) -> Generation {
         Generation(self.0 + 1)
+    }
+
+    /// As SQLite stores it. A generation counts reads, so it never nears `i64::MAX`.
+    fn stored(self) -> i64 {
+        i64::try_from(self.0).expect("a generation counts reads")
     }
 }
 
@@ -53,371 +74,415 @@ pub(crate) enum Seen {
     Again,
 }
 
-/// One key's entry, and the last generation that stamped it.
-struct Kept {
-    entry: String,
-    stamped: Generation,
+/// What a source has read, by key; see the module doc. Its file is made when it first keeps a key, so a source that
+/// never keeps a key holds no reserve and no file.
+pub(crate) struct Ledger {
+    /// The folder its file is made in, and the bank its reserve is held of.
+    folder: PathBuf,
+    sources: Arc<MemoryBank>,
+    file: Option<File>,
 }
 
-/// The bytes one slot of the table takes: the key's and the entry's `String`s, the generation, and the table's control
-/// byte.
-const SLOT: usize = std::mem::size_of::<(String, Kept)>() + 1;
+/// A ledger's file, open.
+struct File {
+    db: Connection,
+    /// Declared after `db`, so the connection is closed before this deletes the file; Windows cannot delete an open
+    /// file.
+    path: Deleted,
+    /// Its reserve, held for as long as the file is open (rule 2).
+    _held: MemoryGrant,
+}
 
-/// What a source has read, by key; see the module doc.
-pub(crate) struct Ledger {
-    entries: HashMap<String, Kept>,
-    /// The capacity in bytes of every key and entry it holds.
-    strings: usize,
-    /// The most slots its table has had. The table keeps them allocated after removals, though the capacity it reports
-    /// then falls.
-    slots: usize,
-    /// The bytes of its owner's grant that it holds: what [`Ledger::measured`] counts.
-    held: usize,
+/// A file's path. The file is deleted when the path is dropped.
+struct Deleted(PathBuf);
+
+impl Drop for Deleted {
+    fn drop(&mut self) {
+        drop(std::fs::remove_file(&self.0));
+    }
+}
+
+impl File {
+    /// Opens an empty ledger file in `folder` and holds [`RESERVE`] of `sources` on an account of its own for as long
+    /// as the file is open.
+    fn open(folder: &Path, sources: &Arc<MemoryBank>) -> Result<File, String> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let held = sources
+            .open(RESERVE)
+            .try_take(RESERVE)
+            .map_err(|e| e.to_string())?
+            .expect("a ledger's own reserve always has room for it");
+        crate::disk::create_private_dir(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+        let name = format!("{}-{}.sqlite", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let path = Deleted(folder.join(name));
+        let failed = |e: rusqlite::Error| format!("the ledger file {}: {e}", path.0.display());
+        let db = Connection::open(&path.0).map_err(failed)?;
+        db.execute_batch(&format!(
+            // No syncing: the file is rebuilt from the leader rather than recovered. The journal stays, so a write that
+            // fails rolls back (rule 3).
+            "PRAGMA journal_mode = TRUNCATE;
+             PRAGMA synchronous = OFF;
+             PRAGMA cache_size = -{CACHE_KIB};
+             PRAGMA temp_store = FILE;
+             CREATE TABLE ledger (key TEXT PRIMARY KEY, entry TEXT NOT NULL, stamped INTEGER NOT NULL) WITHOUT ROWID;"
+        ))
+        .map_err(failed)?;
+        Ok(File { db, path, _held: held })
+    }
+
+    fn failed(&self, e: &rusqlite::Error) -> String {
+        format!("the ledger file {}: {e}", self.path.0.display())
+    }
+
+    /// Opens the transaction stamps and removals share, when it is not open (rule 4).
+    fn begin(&self) -> Result<(), String> {
+        match self.db.is_autocommit() {
+            true => self.db.execute_batch("BEGIN").map_err(|e| self.failed(&e)),
+            false => Ok(()),
+        }
+    }
+
+    /// Commits the transaction stamps and removals share, if it is open (rule 4).
+    fn commit(&self) -> Result<(), String> {
+        match self.db.is_autocommit() {
+            true => Ok(()),
+            false => self.db.execute_batch("COMMIT").map_err(|e| self.failed(&e)),
+        }
+    }
+
+    /// Returns `key`'s entry and the generation that last stamped it.
+    fn get(&self, key: &str) -> Result<Option<(String, i64)>, String> {
+        self.db
+            .prepare_cached("SELECT entry, stamped FROM ledger WHERE key = ?1")
+            .and_then(|mut s| s.query_row(params![key], |r| Ok((r.get(0)?, r.get(1)?))).optional())
+            .map_err(|e| self.failed(&e))
+    }
 }
 
 impl Ledger {
-    /// An empty ledger, holding nothing yet of its owner's grant.
-    pub(crate) fn new() -> Ledger {
+    /// Returns an empty ledger. Its file is made in `folder`, and its reserve is held of `sources`, the sources' bank,
+    /// when it first keeps a key.
+    pub(crate) fn new(folder: &Path, sources: &Arc<MemoryBank>) -> Ledger {
         Ledger {
-            entries: HashMap::new(),
-            strings: 0,
-            slots: 0,
-            held: 0,
+            folder: folder.to_path_buf(),
+            sources: sources.clone(),
+            file: None,
         }
     }
 
-    /// The bytes of its owner's grant that it holds.
-    pub(crate) fn held(&self) -> usize {
-        self.held
-    }
-
-    /// Whether the ledger keeps `entry` for `key`.
-    pub(crate) fn holds(&self, key: &str, entry: &str) -> bool {
-        self.entries.get(key).is_some_and(|kept| kept.entry == entry)
-    }
-
-    /// What a read that finds `key` with `entry` finds against the ledger. Stamps `key` with `generation` if the ledger
-    /// has an entry for it, so a key the ledger lacks is New each time it is found.
-    pub(crate) fn stamp(&mut self, key: &str, entry: &str, generation: Generation) -> Seen {
-        let Some(kept) = self.entries.get_mut(key) else {
-            return Seen::New;
+    /// Returns whether the ledger keeps `entry` for `key`.
+    pub(crate) fn holds(&self, key: &str, entry: &str) -> Result<bool, String> {
+        let Some(file) = &self.file else {
+            return Ok(false);
         };
-        if kept.stamped == generation {
-            return Seen::Again;
+        Ok(file.get(key)?.is_some_and(|(kept, _)| kept == entry))
+    }
+
+    /// Returns what a read that finds `key` with `entry` finds against the ledger. Stamps `key` with `generation` when
+    /// the ledger has an entry for the key, so a key the ledger lacks is New each time it is found.
+    pub(crate) fn stamp(&mut self, key: &str, entry: &str, generation: Generation) -> Result<Seen, String> {
+        let Some(file) = &self.file else {
+            return Ok(Seen::New);
+        };
+        let Some((kept, stamped)) = file.get(key)? else {
+            return Ok(Seen::New);
+        };
+        if stamped == generation.stored() {
+            return Ok(Seen::Again);
         }
-        kept.stamped = generation;
-        match kept.entry == entry {
+        file.begin()?;
+        file.db
+            .prepare_cached("UPDATE ledger SET stamped = ?2 WHERE key = ?1")
+            .and_then(|mut s| s.execute(params![key, generation.stored()]))
+            .map_err(|e| file.failed(&e))?;
+        Ok(match kept == entry {
             true => Seen::Same,
             false => Seen::Changed,
-        }
+        })
     }
 
-    /// Keeps each of `entries`, a key and its entry, stamped with `generation`, once `grow` has grown `grant`, the grant
-    /// of the ledger's owner, by the bytes they add. `grow` is [`wait`], which waits on this thread while the bank has no
-    /// room, or [`MemoryGrant::try_grow`], which takes the bytes only if it has room now. A key given twice keeps its
-    /// last entry. Ok(false), and nothing kept, when `grow` could not grow `grant`; Err(`TooLarge`) keeps nothing.
+    /// Keeps each of `entries`, a key and its entry, stamped with `generation`, all or none. A key given twice keeps its
+    /// last entry.
     pub(crate) fn keep<'e>(
         &mut self,
-        entries: impl Iterator<Item = (&'e str, &'e str)> + Clone,
+        entries: impl Iterator<Item = (&'e str, &'e str)>,
         generation: Generation,
-        grant: &mut MemoryGrant,
-        grow: impl FnOnce(&mut MemoryGrant, usize) -> Result<bool, TooLarge>,
-    ) -> Result<bool, TooLarge> {
-        // At most what they add: an entry replaced gives its bytes back once kept. The strings are copied exactly, so
-        // their lengths are their capacities.
-        let mut most = self.strings;
-        let mut added = 0;
-        for (key, entry) in entries.clone() {
-            most += entry.len();
-            if !self.entries.contains_key(key) {
-                most += key.len();
-                added += 1;
-            }
+    ) -> Result<(), String> {
+        let mut entries = entries.peekable();
+        if entries.peek().is_none() {
+            return Ok(());
         }
-        // The table is not grown before its bytes are held, so what it takes is bounded, not measured: a table that
-        // grows takes at most twice the larger of the slots it needs and one more than it had, and never fewer than
-        // four. It keeps its old slots until it has moved the entries.
-        let needed = self.entries.len() + added;
-        let tables = match needed <= self.entries.capacity() {
-            true => Self::measure(self.slots, 0),
-            false => Self::measure((2 * needed.max(self.slots + 1)).max(4), 0) + Self::measure(self.slots, 0),
+        let file = self.file()?;
+        file.commit()?;
+        let kept = (|| {
+            let tx = file.db.transaction()?;
+            put(&tx, entries, generation)?;
+            tx.commit()
+        })();
+        kept.map_err(|e| file.failed(&e))
+    }
+
+    /// Keeps `entries` as [`keep`](Self::keep) does, and removes what [`gone`](Self::gone) does, returning those keys,
+    /// all or none: for a read that finds every key at once, so a failure leaves no key kept that was not sent.
+    pub(crate) fn settle<'e>(
+        &mut self,
+        entries: impl Iterator<Item = (&'e str, &'e str)>,
+        generation: Generation,
+    ) -> Result<Vec<String>, String> {
+        let mut entries = entries.peekable();
+        if entries.peek().is_none() && self.file.is_none() {
+            return Ok(Vec::new());
+        }
+        let file = self.file()?;
+        file.commit()?;
+        let settled = (|| {
+            let tx = file.db.transaction()?;
+            put(&tx, entries, generation)?;
+            let gone = gone(&tx, generation)?;
+            tx.commit()?;
+            Ok(gone)
+        })();
+        settled.map_err(|e| file.failed(&e))
+    }
+
+    /// Removes `key`'s entry, if it has one.
+    pub(crate) fn remove(&mut self, key: &str) -> Result<(), String> {
+        let Some(file) = &self.file else {
+            return Ok(());
         };
-        let more = (tables + most).saturating_sub(self.held);
-        if !grow(grant, more)? {
-            return Ok(false);
+        file.begin()?;
+        file.db
+            .prepare_cached("DELETE FROM ledger WHERE key = ?1")
+            .and_then(|mut s| s.execute(params![key]))
+            .map(drop)
+            .map_err(|e| file.failed(&e))
+    }
+
+    /// Removes at most [`GONE_AT_ONCE`] keys last stamped before `generation`, and returns them (rule 5).
+    pub(crate) fn gone(&mut self, generation: Generation) -> Result<Vec<String>, String> {
+        let Some(file) = &self.file else {
+            return Ok(Vec::new());
+        };
+        file.commit()?;
+        gone(&file.db, generation).map_err(|e| file.failed(&e))
+    }
+
+    /// Returns whether the ledger has made its file.
+    #[cfg(test)]
+    pub(crate) fn opened(&self) -> bool {
+        self.file.is_some()
+    }
+
+    /// Returns the ledger's file, made if it has none yet.
+    fn file(&mut self) -> Result<&mut File, String> {
+        if self.file.is_none() {
+            self.file = Some(File::open(&self.folder, &self.sources)?);
         }
-        self.held += more;
-        self.entries.reserve(added);
-        for (key, entry) in entries {
-            let kept = Kept {
-                entry: entry.to_string(),
-                stamped: generation,
-            };
-            let bytes = kept.entry.capacity();
-            match self.entries.get_mut(key) {
-                Some(was) => {
-                    self.strings = self.strings - was.entry.capacity() + bytes;
-                    *was = kept;
-                }
-                None => {
-                    let key = key.to_string();
-                    self.strings += key.capacity() + bytes;
-                    self.entries.insert(key, kept);
-                }
-            }
-        }
-        self.settle(grant);
-        Ok(true)
+        Ok(self.file.as_mut().expect("opened above"))
     }
+}
 
-    /// Removes `key`'s entry, if it has one, and gives its bytes back from `grant`, its owner's grant.
-    pub(crate) fn remove(&mut self, key: &str, grant: &mut MemoryGrant) {
-        if let Some((key, kept)) = self.entries.remove_entry(key) {
-            self.strings -= key.capacity() + kept.entry.capacity();
-            self.settle(grant);
-        }
+/// Puts each of `entries` in `db`, stamped with `generation`.
+fn put<'e>(
+    db: &Connection,
+    entries: impl Iterator<Item = (&'e str, &'e str)>,
+    generation: Generation,
+) -> rusqlite::Result<()> {
+    let mut put = db.prepare_cached(
+        "INSERT INTO ledger (key, entry, stamped) VALUES (?1, ?2, ?3)
+         ON CONFLICT (key) DO UPDATE SET entry = excluded.entry, stamped = excluded.stamped",
+    )?;
+    for (key, entry) in entries {
+        put.execute(params![key, entry, generation.stored()])?;
     }
+    Ok(())
+}
 
-    /// Removes every key `generation` did not stamp, gives their bytes back from `grant`, its owner's grant, and
-    /// returns them.
-    pub(crate) fn gone(&mut self, generation: Generation, grant: &mut MemoryGrant) -> Vec<String> {
-        let mut gone = Vec::new();
-        let mut freed = 0;
-        self.entries.retain(|key, kept| {
-            let stamped = kept.stamped == generation;
-            if !stamped {
-                freed += key.capacity() + kept.entry.capacity();
-                gone.push(key.clone());
-            }
-            stamped
-        });
-        self.strings -= freed;
-        self.settle(grant);
-        gone
-    }
+/// Deletes from `db` at most [`GONE_AT_ONCE`] keys last stamped before `generation`, and returns them.
+fn gone(db: &Connection, generation: Generation) -> rusqlite::Result<Vec<String>> {
+    // A cast that loses nothing: [`GONE_AT_ONCE`] is far below the range of the type.
+    let at_most = GONE_AT_ONCE as i64;
+    db.prepare_cached(
+        "DELETE FROM ledger WHERE key IN (SELECT key FROM ledger WHERE stamped < ?1 LIMIT ?2) RETURNING key",
+    )?
+    .query_map(params![generation.stored(), at_most], |r| r.get(0))?
+    .collect()
+}
 
-    /// The bytes a table and its keys and entries take. `capacity` is what the table fills before it grows, seven
-    /// eighths of its slots, so it has a seventh more slots than `capacity`; `strings` is the bytes of its keys and
-    /// entries.
-    fn measure(capacity: usize, strings: usize) -> usize {
-        (capacity + capacity / 7) * SLOT + strings
-    }
-
-    /// The bytes the ledger takes now.
-    fn measured(&self) -> usize {
-        Self::measure(self.slots, self.strings)
-    }
-
-    /// Gives back from `grant` the bytes it holds past [`Ledger::measured`].
-    fn settle(&mut self, grant: &mut MemoryGrant) {
-        self.slots = self.slots.max(self.entries.capacity());
-        debug_assert!(self.held >= self.measured(), "a ledger took bytes it had not held");
-        let surplus = self.held - self.measured();
-        drop(grant.split(surplus));
-        self.held -= surplus;
+/// Empties `folder` of what earlier runtimes' ledgers left, when a runtime starts with `folder` as its ledgers' folder.
+pub(crate) fn clear(folder: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(folder) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::memory_bank::MemoryBank;
 
-    const MIB: usize = 1024 * 1024;
+    /// Makes every read of `ledger`'s open file fail, until [`mend`] is called on it.
+    pub(crate) fn break_reads(ledger: &Ledger) {
+        let file = ledger.file.as_ref().expect("an open ledger");
+        file.db.execute_batch("ALTER TABLE ledger RENAME TO broken").unwrap();
+    }
+
+    /// Undoes [`break_reads`].
+    pub(crate) fn mend(ledger: &Ledger) {
+        let file = ledger.file.as_ref().expect("an open ledger");
+        file.db.execute_batch("ALTER TABLE broken RENAME TO ledger").unwrap();
+    }
+
+    /// A folder of its own for a test's ledgers, emptied first.
+    pub(crate) fn folder(tag: &str) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let folder = std::env::temp_dir().join(format!("smeltr-ledgers-{}-{tag}-{n}", std::process::id()));
+        clear(&folder).unwrap();
+        folder
+    }
+
+    fn ledger(tag: &str) -> (Ledger, Arc<MemoryBank>) {
+        let bank = MemoryBank::new(RESERVE);
+        (Ledger::new(&folder(tag), &bank), bank)
+    }
 
     fn entries(n: usize, entry: &str) -> Vec<(String, String)> {
         (0..n).map(|i| (format!("key-{i}"), entry.to_string())).collect()
     }
 
-    fn pairs(entries: &[(String, String)]) -> impl Iterator<Item = (&str, &str)> + Clone {
+    fn pairs(entries: &[(String, String)]) -> impl Iterator<Item = (&str, &str)> {
         entries.iter().map(|(key, entry)| (key.as_str(), entry.as_str()))
     }
 
+    /// Rule 2: a ledger holds its reserve and no more, however many keys it keeps, and holds nothing before it first keeps a key.
     #[test]
-    fn a_ledger_holds_what_it_measures_of_its_account() {
-        let account = MemoryBank::new(MIB).open(0);
-        let mut ledger = Ledger::new();
-        let mut grant = account.grant();
-        ledger
-            .keep(pairs(&entries(1000, "abc")), Generation::default(), &mut grant, wait)
-            .unwrap();
-        assert_eq!(
-            grant.bytes(),
-            ledger.held(),
-            "the ledger's bytes are in its owner's grant"
-        );
-        assert_eq!(ledger.held(), ledger.measured());
-        assert_eq!(account.held(), ledger.held());
-        let strings: usize = (0..1000).map(|i| format!("key-{i}").len() + 3).sum();
+    fn a_ledger_holds_its_reserve_whatever_it_keeps() {
+        let bank = MemoryBank::new(RESERVE + 1024);
+        let mut ledger = Ledger::new(&folder("reserve"), &bank);
         assert!(
-            ledger.held() >= strings + 1000 * SLOT,
-            "every key, entry and slot: {}",
-            ledger.held()
+            bank.open(0).try_take(RESERVE + 1024).unwrap().is_some(),
+            "nothing kept, nothing held"
         );
-    }
-
-    /// The ledger's bytes and what its owner reads are one grant, so a read that could never fit beside the ledger is
-    /// refused at once rather than waiting for room the ledger will not give back.
-    #[test]
-    fn a_read_that_could_never_fit_beside_the_ledger_is_too_large() {
-        let account = MemoryBank::new(MIB).open(0);
-        let mut ledger = Ledger::new();
-        let mut grant = account.grant();
         ledger
-            .keep(pairs(&entries(1000, "a")), Generation::default(), &mut grant, wait)
+            .keep(pairs(&entries(100_000, "abc")), Generation::default())
             .unwrap();
-        let alone = MIB - ledger.held() / 2;
-        let refused = grant.try_grow(alone).unwrap_err();
-        assert_eq!((refused.bytes, refused.most), (ledger.held() + alone, MIB));
+        assert_eq!(bank.borrowed(), 0, "a hundred thousand keys borrow nothing");
+        assert!(bank.open(0).try_take(1025).is_err(), "the reserve is its own");
+        assert!(ledger.holds("key-99999", "abc").unwrap());
     }
 
     #[test]
     fn a_stamp_tells_new_same_changed_and_again() {
-        let account = MemoryBank::new(MIB).open(0);
-        let mut ledger = Ledger::new();
-        let mut grant = account.grant();
+        let (mut ledger, _bank) = ledger("stamp");
         let first = Generation::default();
-        ledger.keep(pairs(&entries(2, "a")), first, &mut grant, wait).unwrap();
+        ledger.keep(pairs(&entries(2, "a")), first).unwrap();
         let next = first.next();
-        assert_eq!(ledger.stamp("key-0", "a", next), Seen::Same);
-        assert_eq!(ledger.stamp("key-1", "b", next), Seen::Changed);
-        assert_eq!(ledger.stamp("key-2", "a", next), Seen::New);
-        assert_eq!(ledger.stamp("key-0", "a", next), Seen::Again);
+        assert_eq!(ledger.stamp("key-0", "a", next), Ok(Seen::Same));
+        assert_eq!(ledger.stamp("key-1", "b", next), Ok(Seen::Changed));
+        assert_eq!(ledger.stamp("key-2", "a", next), Ok(Seen::New));
+        assert_eq!(ledger.stamp("key-0", "a", next), Ok(Seen::Again));
     }
 
     #[test]
-    fn keys_a_generation_did_not_stamp_are_gone_and_give_their_bytes_back() {
-        let account = MemoryBank::new(MIB).open(0);
-        let mut ledger = Ledger::new();
-        let mut grant = account.grant();
+    fn keys_a_generation_did_not_stamp_are_gone() {
+        let (mut ledger, _bank) = ledger("gone");
         let first = Generation::default();
-        ledger
-            .keep(pairs(&entries(1000, "a")), first, &mut grant, wait)
-            .unwrap();
-        let full = ledger.held();
+        ledger.keep(pairs(&entries(3, "a")), first).unwrap();
         let next = first.next();
-        assert_eq!(ledger.stamp("key-7", "a", next), Seen::Same);
-        let mut gone = ledger.gone(next, &mut grant);
+        assert_eq!(ledger.stamp("key-1", "a", next), Ok(Seen::Same));
+        let mut gone = ledger.gone(next).unwrap();
         gone.sort();
-        let mut expected: Vec<String> = (0..1000).filter(|i| *i != 7).map(|i| format!("key-{i}")).collect();
-        expected.sort();
-        assert_eq!(gone, expected);
-        assert_eq!(
-            ledger.stamp("key-7", "a", next.next()),
-            Seen::Same,
-            "a stamped key stays"
-        );
-        assert!(ledger.held() < full, "{} of {full}", ledger.held());
-        assert_eq!(ledger.held(), ledger.measured());
-        assert_eq!(account.held(), ledger.held());
+        assert_eq!(gone, ["key-0", "key-2"]);
+        assert!(ledger.holds("key-1", "a").unwrap());
+        assert!(!ledger.holds("key-0", "a").unwrap());
+        assert!(ledger.gone(next).unwrap().is_empty(), "each is gone once");
     }
 
+    /// Rule 5: a gone takes at most [`GONE_AT_ONCE`] keys, and a later gone takes the rest, even once a later
+    /// generation has stamped other keys.
     #[test]
-    fn a_tables_slots_stay_held_after_removals() {
-        let account = MemoryBank::new(MIB).open(0);
-        let mut ledger = Ledger::new();
-        let mut grant = account.grant();
+    fn a_gone_takes_a_bounded_batch_and_the_next_the_rest() {
+        let (mut ledger, _bank) = ledger("batches");
         let first = Generation::default();
-        ledger
-            .keep(pairs(&entries(1000, "a")), first, &mut grant, wait)
-            .unwrap();
-        let slots = ledger.entries.capacity();
-        for i in 0..990 {
-            ledger.remove(&format!("key-{i}"), &mut grant);
-        }
-        assert_eq!(ledger.slots, slots, "removed entries leave their slots allocated");
-        let more: Vec<(String, String)> = (0..2000).map(|i| (format!("new-{i}"), "b".to_string())).collect();
-        ledger.keep(pairs(&more), first.next(), &mut grant, wait).unwrap();
-        assert!(ledger.slots >= 2010, "the slots fit the 2,010 entries held");
-        assert_eq!(account.held(), ledger.measured());
+        ledger.keep(pairs(&entries(GONE_AT_ONCE + 10, "a")), first).unwrap();
+        let next = first.next();
+        assert_eq!(ledger.gone(next).unwrap().len(), GONE_AT_ONCE);
+        let later = next.next();
+        ledger.keep([("new", "a")].into_iter(), later).unwrap();
+        assert_eq!(ledger.gone(next).unwrap().len(), 10, "the rest");
+        assert!(ledger.holds("new", "a").unwrap(), "stamped since");
+        assert!(ledger.gone(next).unwrap().is_empty());
     }
 
     #[test]
-    fn a_removed_entry_gives_its_bytes_back() {
-        let account = MemoryBank::new(MIB).open(0);
-        let mut ledger = Ledger::new();
-        let mut grant = account.grant();
-        ledger
-            .keep(
-                pairs(&entries(1, &"e".repeat(1000))),
-                Generation::default(),
-                &mut grant,
-                wait,
-            )
-            .unwrap();
-        let full = ledger.held();
-        ledger.remove("key-0", &mut grant);
-        ledger.remove("never kept", &mut grant);
-        assert!(
-            full - ledger.held() >= 1000 + "key-0".len(),
-            "{} of {full}",
-            ledger.held()
-        );
-        assert_eq!(account.held(), ledger.measured());
-    }
-
-    #[test]
-    fn a_replaced_entry_is_measured_at_its_new_size() {
-        let account = MemoryBank::new(MIB).open(0);
-        let mut ledger = Ledger::new();
-        let mut grant = account.grant();
+    fn a_kept_key_takes_its_last_entry() {
+        let (mut ledger, _bank) = ledger("last");
         let first = Generation::default();
-        ledger
-            .keep(pairs(&entries(1, &"e".repeat(1000))), first, &mut grant, wait)
-            .unwrap();
-        let long = ledger.held();
-        ledger
-            .keep(pairs(&entries(1, "e")), first.next(), &mut grant, wait)
-            .unwrap();
-        assert_eq!(long - ledger.held(), 999);
-        assert_eq!(account.held(), ledger.measured());
-    }
-
-    #[test]
-    fn a_key_kept_twice_at_once_is_measured_once() {
-        let account = MemoryBank::new(MIB).open(0);
-        let mut ledger = Ledger::new();
-        let mut grant = account.grant();
-        let mut twice = entries(1, "a");
-        twice.extend(entries(1, "b"));
-        ledger
-            .keep(pairs(&twice), Generation::default(), &mut grant, wait)
-            .unwrap();
+        ledger.keep([("k", "a"), ("k", "b")].into_iter(), first).unwrap();
+        assert!(ledger.holds("k", "b").unwrap());
+        ledger.keep([("k", "c")].into_iter(), first.next()).unwrap();
+        assert!(ledger.holds("k", "c").unwrap());
         assert_eq!(
-            ledger.stamp("key-0", "b", Generation::default().next()),
-            Seen::Same,
-            "the last one kept"
+            ledger.stamp("k", "c", first.next()),
+            Ok(Seen::Again),
+            "keeping stamps it"
         );
-        assert_eq!(account.held(), ledger.measured());
     }
 
     #[test]
-    fn a_ledger_that_could_never_be_held_keeps_nothing() {
-        let account = MemoryBank::new(64 * 1024).open(0);
-        let mut ledger = Ledger::new();
-        let mut grant = account.grant();
+    fn a_removed_key_is_new_again() {
+        let (mut ledger, _bank) = ledger("remove");
         let first = Generation::default();
-        ledger.keep(pairs(&entries(10, "a")), first, &mut grant, wait).unwrap();
-        let before = ledger.held();
-        let capacity = ledger.entries.capacity();
-        assert!(
-            ledger
-                .keep(pairs(&entries(10_000, "b")), first.next(), &mut grant, wait)
-                .is_err()
-        );
-        assert_eq!(grant.bytes(), before);
-        assert_eq!(ledger.held(), before);
-        assert_eq!(account.held(), before);
-        assert_eq!(
-            ledger.entries.capacity(),
-            capacity,
-            "the table did not grow before its room was held"
-        );
-        assert_eq!(
-            ledger.stamp("key-0", "a", first.next().next()),
-            Seen::Same,
-            "the entry kept before stays"
-        );
-        assert_eq!(ledger.stamp("key-11", "b", first.next().next()), Seen::New);
+        ledger.keep(pairs(&entries(1, "a")), first).unwrap();
+        ledger.remove("key-0").unwrap();
+        ledger.remove("never kept").unwrap();
+        assert_eq!(ledger.stamp("key-0", "a", first.next()), Ok(Seen::New));
+    }
+
+    /// Rule 3: a dropped ledger's file is deleted, and clearing the folder removes what is left.
+    #[test]
+    fn a_dropped_ledgers_file_is_deleted() {
+        let folder = folder("drop");
+        let bank = MemoryBank::new(2 * RESERVE);
+        let mut ledger = Ledger::new(&folder, &bank);
+        ledger.keep([("k", "a")].into_iter(), Generation::default()).unwrap();
+        let path = ledger.file.as_ref().unwrap().path.0.clone();
+        assert!(path.exists());
+        drop(ledger);
+        assert!(!path.exists());
+        assert_eq!(bank.borrowed(), 0);
+        clear(&folder).unwrap();
+        assert!(!folder.exists());
+    }
+
+    /// Rule 3: a settle that fails partway keeps none of its entries and removes nothing.
+    #[test]
+    fn a_settle_that_fails_partway_keeps_nothing() {
+        let (mut ledger, _bank) = ledger("rollback");
+        let first = Generation::default().next();
+        ledger.keep(pairs(&entries(10, "a")), first).unwrap();
+        let file = ledger.file.as_ref().unwrap();
+        let pages: i64 = file.db.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
+        file.db
+            .execute_batch(&format!("PRAGMA max_page_count = {pages}"))
+            .unwrap();
+        let more: Vec<(String, String)> = (0..10_000).map(|i| (format!("more-{i}"), "b".repeat(100))).collect();
+        assert!(ledger.settle(pairs(&more), first.next()).is_err(), "the file is full");
+        assert!(!ledger.holds("more-0", &"b".repeat(100)).unwrap(), "none kept");
+        assert!(ledger.holds("key-0", "a").unwrap(), "none removed");
+    }
+
+    /// Rule 4: stamps share one transaction, which the next gone commits.
+    #[test]
+    fn stamps_share_one_transaction_that_a_gone_commits() {
+        let (mut ledger, _bank) = ledger("shared");
+        ledger.keep(pairs(&entries(3, "a")), Generation::default()).unwrap();
+        let next = Generation::default().next();
+        assert_eq!(ledger.stamp("key-0", "a", next).unwrap(), Seen::Same);
+        assert_eq!(ledger.stamp("key-1", "b", next).unwrap(), Seen::Changed);
+        assert!(!ledger.file.as_ref().unwrap().db.is_autocommit(), "open");
+        assert_eq!(ledger.gone(next).unwrap(), ["key-2"]);
+        assert!(ledger.file.as_ref().unwrap().db.is_autocommit(), "committed");
     }
 }

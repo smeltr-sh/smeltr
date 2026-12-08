@@ -84,6 +84,11 @@ pub fn queue_account() -> std::sync::Arc<smeltr::memory_bank::MemoryAccount> {
     account(tick::QUEUE_BYTES)
 }
 
+/// The folder this test process's sources keep their ledgers in.
+pub fn ledgers() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("smeltr-ledgers-{}", std::process::id()))
+}
+
 /// Captures charged to a bank that always has room, for a test that is not about memory.
 pub fn captures() -> std::sync::Arc<smeltr::worker::capture::session::Captures> {
     let captures = smeltr::worker::capture::session::Captures::default();

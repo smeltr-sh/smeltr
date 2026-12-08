@@ -277,8 +277,8 @@
             "prs": [1350]
           },
           {
-            "text": "Amazon S3, Google Cloud Storage, Azure Blob Storage and SFTP sources that read by listing, with `afterCommit` set to `keep`, count their record of the objects they have read against the shared memory for sources. One whose record cannot fit there reads what its last listing found, then lists no more and shows a Source error on the Issues page. Before, the record was not counted and grew without limit.",
-            "prs": [1372]
+            "text": "Amazon S3, Google Cloud Storage, Azure Blob Storage and SFTP sources that read by listing with `afterCommit` set to `keep`, and SQL sources with mode “By comparing values”, keep their ledger of what they have read in a file on the worker's disk. The ledger uses 10 MiB of the worker's memory, however large it grows. Before, they kept it in memory, outside the worker's memory limit.",
+            "prs": [1304, 1372, 1424]
           },
           {
             "text": "A Prometheus destination now takes a number written as text, such as `\"1.5\"` or `\"NaN\"`, as an OTLP destination does. It also takes `aggregationTemporality` by name, such as `AGGREGATION_TEMPORALITY_CUMULATIVE`. Before, it refused both. Where an OTLP destination expects a number, it now takes a `duration` and reads its microseconds, as a Prometheus destination does. Before, it refused the row.",
@@ -539,8 +539,8 @@
             "prs": [1186]
           },
           {
-            "text": "An SQL source with mode “By comparing values” now counts the keys it keeps between polls in the shared memory for sources. Before, it kept the key and a hash of up to 1,000,000 rows outside it, and a large table could take a worker past its memory limit. A table whose keys could never fit fails its poll with an error that says they do not fit.",
-            "prs": [1304]
+            "text": "An Amazon S3, Google Cloud Storage, Azure Blob Storage or SFTP source whose `afterCommit` is changed from `keep` to `delete` or `move` reads the objects it had already read again, sending their records a second time. Then it deletes or moves them. Before, it skipped them and left them in place.",
+            "prs": [1424]
           }
         ]
       },
