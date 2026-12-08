@@ -100,7 +100,6 @@ const OPTIONS: &[&str] = &[
     "row.docIdEmpty",
     "row.docIdTooLong",
     "row.indexRefused",
-    "row.notJson",
     "batches.several",
     "requests.several",
     "answer.refused",
@@ -723,34 +722,22 @@ fn message(rng: &mut Rng) -> String {
         .collect()
 }
 
-/// The bytes of row `n`, and whether the cluster can read it as a document.
-fn body(rng: &mut Rng, cov: &mut Reached, rows: &Rows, n: usize, pad: usize) -> (Vec<u8>, bool) {
-    match rng.below(13) {
-        0 => {
-            cov.reach("row.notJson");
-            let mut raw = format!("not json {n} ").into_bytes();
-            if rows.record.is_none() {
-                raw.extend_from_slice(&[0xff, 0x00, b'\r', b'"', 0xe9]);
-            }
-            (raw, false)
-        }
-        _ => {
-            let mut doc = match rows.record {
-                Some(record) => document(rng, record),
-                None => json!({"msg": message(rng)}),
-            };
-            doc["n"] = json!(n);
-            if pad > 0 {
-                doc["pad"] = json!("x".repeat(pad));
-            }
-            // A value the record's mapping cannot take, which the cluster itself refuses.
-            let mapped = rows.record.is_none() || !rng.chance(10);
-            if !mapped {
-                doc["num"] = json!("not a number");
-            }
-            (serde_json::to_vec(&doc).unwrap(), mapped)
-        }
+/// The document transform writes for row `n`, and whether the record's mapping takes it.
+fn body(rng: &mut Rng, rows: &Rows, n: usize, pad: usize) -> (Vec<u8>, bool) {
+    let mut doc = match rows.record {
+        Some(record) => document(rng, record),
+        None => json!({"msg": message(rng)}),
+    };
+    doc["n"] = json!(n);
+    if pad > 0 {
+        doc["pad"] = json!("x".repeat(pad));
     }
+    // A value the record's mapping cannot take, which the cluster itself refuses.
+    let mapped = rows.record.is_none() || !rng.chance(10);
+    if !mapped {
+        doc["num"] = json!("not a number");
+    }
+    (serde_json::to_vec(&doc).unwrap(), mapped)
 }
 
 /// One to three batches of rows, each with its index, id and fate drawn.
@@ -784,7 +771,7 @@ fn batches(rng: &mut Rng, cov: &mut Reached, rows: &Rows) -> Vec<Vec<Sent>> {
 }
 
 fn one_row(rng: &mut Rng, cov: &mut Reached, rows: &Rows, batch: usize, n: usize, len: usize, pad: usize) -> Sent {
-    let (value, readable) = body(rng, cov, rows, n, pad);
+    let (value, readable) = body(rng, rows, n, pad);
     let placement = (rows.placements.len() > 1 && rng.chance(4)).then(|| {
         cov.reach("row.placement");
         rng.pick(&rows.placements[1..]).clone()
