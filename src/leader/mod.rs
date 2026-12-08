@@ -1129,7 +1129,7 @@ async fn catalog(state: &AppState) -> Result<Vec<warnings::Warning>, StoreError>
     })
     .await
     .unwrap_or_default();
-    let mut active_facts = warnings::currently_active_facts(&snapshot, now_ms, heartbeat_interval, &deployed);
+    let mut active_facts: std::collections::HashSet<FactKey> = warnings::not_deploying_facts(&snapshot).collect();
     active_facts.extend(warnings::deploy_facts(&findings, &state.registry));
     let readings = throughput::readings(state, now_ms, heartbeat_interval, true).await;
     active_facts.extend(warnings::outside_normal_facts(&readings, &snapshot, heartbeat_interval));
@@ -1271,7 +1271,7 @@ async fn catalog(state: &AppState) -> Result<Vec<warnings::Warning>, StoreError>
     }
     let issues = warnings::issue_facts(&out, &active_facts);
     active_facts.extend(issues);
-    state.registry.observe_facts(&active_facts, now_ms);
+    warnings::date_by_clock(&mut out, &state.registry.observe_facts(&active_facts, now_ms));
     Ok(out)
 }
 
@@ -5388,6 +5388,10 @@ mod warnings_endpoint_tests {
         let second = warnings_snapshot(&state).await.unwrap();
 
         assert_eq!(first.len(), 1);
+        assert!(
+            first[0].since_millis.is_some(),
+            "the warning was not dated by the clock"
+        );
         assert_eq!(
             first[0].since_millis, second[0].since_millis,
             "the same occurrence, not a new one"
