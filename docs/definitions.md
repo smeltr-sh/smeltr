@@ -70,7 +70,8 @@ The five stages a batch passes through, as [runtime stages](architecture/runtime
 |---|---|
 | memory bank | The memory that one stage's sources or queues share: one bank for sources, one for egress queues. A worker sizes each bank to the memory it may use when a deployment starts. Each source or queue borrows only from its own stage's bank, so a source waits only on its reader and a queue only on its destination. |
 | memory account | What one source, one source's ledger or one destination's egress queue holds: its reserve, plus whatever it borrows from its stage's memory bank. It waits when the bank has no room. A source gives its bytes back once its reader takes them, and a queue once its destination acknowledges them. A destination's queue takes what sending a delivery unit holds, such as the copies a Kafka destination's client keeps, with the delivery unit's rows, so a delivery unit is queued only with room for its own sending. |
-| reserve | The bytes a memory account keeps for its source or queue alone, whatever the others hold, so that it can always take one payload or delivery unit. A source's reserve is the largest payload every worker takes, and a larger payload borrows the rest from the bank. A destination's reserve is one batch. A ledger's reserve covers its page cache, and it borrows nothing. |
+| ledger | What a source has read, by key, each key with the entry last kept for it: a file on the worker's disk, read through a page cache that is its memory account's reserve. |
+| reserve | The bytes a memory account keeps for its source or queue alone, whatever the others hold, so that it can always take one payload or delivery unit. A source's reserve is the largest payload every worker takes, and a larger payload borrows the rest from the bank. A destination's reserve is one batch. A ledger's reserve is its page cache and what SQLite takes besides it, and a ledger borrows nothing. |
 
 ## Formats
 

@@ -1081,7 +1081,7 @@ mod tests {
         std::fs::remove_file(folder).unwrap();
     }
 
-    /// A ledger holds no memory of the sources' bank, so it keeps however many objects are read.
+    /// A ledger holds its reserve of the sources' bank and borrows nothing, so it keeps however many objects are read.
     #[test]
     fn a_ledger_keeps_more_than_the_sources_bank_could_hold() {
         let s = Setup::new();

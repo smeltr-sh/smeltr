@@ -17,7 +17,7 @@
 //!    holds: its own account's reserve, [`RESERVE`], whatever the number of keys. So a ledger borrows nothing of the
 //!    sources' bank.
 //! 3. The file needs no crash safety: what a ledger keeps goes to the leader as its owner's progress, and the next
-//!    holder rebuilds it from there. It is deleted when the ledger is dropped, and the folder it is in is emptied when
+//!    owner rebuilds it from there. It is deleted when the ledger is dropped, and the folder it is in is emptied when
 //!    a worker's runtime starts.
 
 use std::path::{Path, PathBuf};
@@ -31,8 +31,7 @@ use crate::memory_bank::{MemoryBank, MemoryGrant};
 /// The page cache a ledger reads its file through, in KiB.
 const CACHE_KIB: usize = 8 * 1024;
 
-/// What a ledger holds of the sources' bank: its page cache, and what SQLite takes besides it. One ledger of a million
-/// keys took 8.3 MiB at most with this cache.
+/// What a ledger holds of the sources' bank: its page cache, and what SQLite takes besides it.
 pub(crate) const RESERVE: usize = CACHE_KIB * 1024 + 2 * 1024 * 1024;
 
 /// The folder under a worker's state folder that its sources' ledgers are kept in.
@@ -68,9 +67,9 @@ pub(crate) enum Seen {
 }
 
 /// What a source has read, by key; see the module doc. Its file is made when it first keeps a key, so a source that
-/// never keeps one holds no reserve and no file.
+/// never keeps a key holds no reserve and no file.
 pub(crate) struct Ledger {
-    /// Where its file is made, and the bank it holds its reserve of.
+    /// The folder its file is made in, and the bank its reserve is held of.
     folder: PathBuf,
     sources: Arc<MemoryBank>,
     file: Option<File>,
@@ -85,7 +84,8 @@ struct File {
 }
 
 impl File {
-    /// An empty ledger file in `folder`, holding [`RESERVE`] of `sources` on an account of its own.
+    /// Opens an empty ledger file in `folder` and holds [`RESERVE`] of `sources` on an account of its own for as long
+    /// as the file is open.
     fn open(folder: &Path, sources: &Arc<MemoryBank>) -> Result<File, String> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let held = sources
@@ -114,7 +114,7 @@ impl File {
         format!("the ledger file {}: {e}", self.path.display())
     }
 
-    /// `key`'s entry and the generation that last stamped it.
+    /// Returns `key`'s entry and the generation that last stamped it.
     fn get(&self, key: &str) -> Result<Option<(String, i64)>, String> {
         self.db
             .prepare_cached("SELECT entry, stamped FROM ledger WHERE key = ?1")
@@ -125,15 +125,15 @@ impl File {
 
 impl Drop for File {
     fn drop(&mut self) {
-        // The connection is still open here; on Unix the file goes once it closes, and elsewhere the next runtime's
-        // start empties the folder (rule 3).
+        // The connection is still open here: on Unix the file goes once the connection closes, and on other platforms
+        // the next runtime's start empties the folder (rule 3).
         drop(std::fs::remove_file(&self.path));
     }
 }
 
 impl Ledger {
-    /// An empty ledger, its file to be made in `folder` and its reserve held of `sources`, the sources' bank, once it
-    /// first keeps a key.
+    /// Returns an empty ledger. Its file is made in `folder`, and its reserve is held of `sources`, the sources' bank,
+    /// when it first keeps a key.
     pub(crate) fn new(folder: &Path, sources: &Arc<MemoryBank>) -> Ledger {
         Ledger {
             folder: folder.to_path_buf(),
@@ -142,7 +142,7 @@ impl Ledger {
         }
     }
 
-    /// Whether the ledger keeps `entry` for `key`.
+    /// Returns whether the ledger keeps `entry` for `key`.
     pub(crate) fn holds(&self, key: &str, entry: &str) -> Result<bool, String> {
         let Some(file) = &self.file else {
             return Ok(false);
@@ -150,8 +150,8 @@ impl Ledger {
         Ok(file.get(key)?.is_some_and(|(kept, _)| kept == entry))
     }
 
-    /// What a read that finds `key` with `entry` finds against the ledger. Stamps `key` with `generation` if the ledger
-    /// has an entry for it, so a key the ledger lacks is New each time it is found.
+    /// Returns what a read that finds `key` with `entry` finds against the ledger. Stamps `key` with `generation` when
+    /// the ledger has an entry for the key, so a key the ledger lacks is New each time it is found.
     pub(crate) fn stamp(&mut self, key: &str, entry: &str, generation: Generation) -> Result<Seen, String> {
         let Some(file) = &self.file else {
             return Ok(Seen::New);
@@ -193,7 +193,7 @@ impl Ledger {
     }
 
     /// Keeps `entries` as [`keep`](Self::keep) does, and removes every key `generation` did not stamp, returning them,
-    /// all or none: for a read that finds every key at once, so a failure leaves no key kept unsent.
+    /// all or none: for a read that finds every key at once, so a failure leaves no key kept that was not sent.
     pub(crate) fn settle<'e>(
         &mut self,
         entries: impl Iterator<Item = (&'e str, &'e str)>,
@@ -234,13 +234,13 @@ impl Ledger {
         gone(&file.db, generation).map_err(|e| file.failed(&e))
     }
 
-    /// Whether the ledger has made its file.
+    /// Returns whether the ledger has made its file.
     #[cfg(test)]
     pub(crate) fn opened(&self) -> bool {
         self.file.is_some()
     }
 
-    /// The ledger's file, made if it has none yet.
+    /// Returns the ledger's file, made if it has none yet.
     fn file(&mut self) -> Result<&mut File, String> {
         if self.file.is_none() {
             self.file = Some(File::open(&self.folder, &self.sources)?);
@@ -272,7 +272,7 @@ fn gone(db: &Connection, generation: Generation) -> rusqlite::Result<Vec<String>
         .collect()
 }
 
-/// Empties `folder` of what earlier runtimes' ledgers left, for a runtime starting with it as its ledgers' folder.
+/// Empties `folder` of what earlier runtimes' ledgers left, when a runtime starts with `folder` as its ledgers' folder.
 pub(crate) fn clear(folder: &Path) -> std::io::Result<()> {
     match std::fs::remove_dir_all(folder) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
@@ -306,7 +306,7 @@ pub(crate) mod tests {
         entries.iter().map(|(key, entry)| (key.as_str(), entry.as_str()))
     }
 
-    /// Rule 2: a ledger holds its reserve and no more, however many keys it keeps, and nothing before it keeps one.
+    /// Rule 2: a ledger holds its reserve and no more, however many keys it keeps, and holds nothing before it first keeps a key.
     #[test]
     fn a_ledger_holds_its_reserve_whatever_it_keeps() {
         let bank = MemoryBank::new(RESERVE + 1024);

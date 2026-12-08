@@ -273,8 +273,8 @@
             "prs": [1350]
           },
           {
-            "text": "Amazon S3, Google Cloud Storage, Azure Blob Storage and SFTP sources that read by listing with `afterCommit` set to `keep`, and SQL sources in “By comparing values”, keep their record of what they have read in a file on the worker's disk. The record takes a fixed 10 MiB of the worker's memory however large it grows. Before, a listing's record was held in memory and grew without limit, and a comparing source whose keys could not fit in memory failed its poll.",
-            "prs": [1372]
+            "text": "Amazon S3, Google Cloud Storage, Azure Blob Storage and SFTP sources that read by listing with `afterCommit` set to `keep`, and SQL sources with mode “By comparing values”, keep their ledger of what they have read in a file on the worker's disk. The ledger uses 10 MiB of the worker's memory, however large it grows. Before, they kept it in memory, outside the worker's memory limit.",
+            "prs": [1304, 1372]
           }
         ]
       },
@@ -525,10 +525,6 @@
           {
             "text": "A Prometheus remote_write destination refuses a histogram with no time. Routes → Exceptions → `Refused` decides what happens to it. Before, it sent only the histogram's metadata and dropped its counts.",
             "prs": [1186]
-          },
-          {
-            "text": "An SQL source with mode “By comparing values” now counts the keys it keeps between polls in the shared memory for sources. Before, it kept the key and a hash of up to 1,000,000 rows outside it, and a large table could take a worker past its memory limit. A table whose keys could never fit fails its poll with an error that says they do not fit.",
-            "prs": [1304]
           }
         ]
       },
