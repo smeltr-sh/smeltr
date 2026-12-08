@@ -27,6 +27,8 @@ use crate::core::buffer::BufferPool;
 use crate::core::column::{Column, DataType, StrBuilder, Validity, VarType};
 use crate::core::id::SlotId;
 use crate::format::csv_scan;
+use crate::format::spread::sniff_scalar;
+use crate::format::tag::{Suggestion, Tag};
 use crate::ops::convert::{parse_bool, parse_f64, parse_i64};
 use crate::ops::timeparse;
 use crate::plan::compile::Output;
@@ -82,6 +84,69 @@ const SECTIONS: usize = 7;
 /// it with, so it is checked cell by cell.
 const FITS: [(u32, DataType); 3] = [(1, DataType::I64), (2, DataType::F64), (4, DataType::Bool)];
 const ALL_FIT: u32 = 1 | 2 | 4;
+
+/// Clears from `fit` the bit of each `FITS` type `cell` does not read as.
+fn narrow(fit: &mut u32, cell: &str) {
+    for (bit, ty) in &FITS {
+        if *fit & bit != 0 && !fits(cell, ty, None) {
+            *fit &= !bit;
+        }
+    }
+}
+
+/// Whether `ty` is one of the `FITS` types `fit` holds.
+fn fits_all(fit: u32, ty: &DataType) -> bool {
+    FITS.iter().any(|(bit, t)| t == ty && fit & bit != 0)
+}
+
+/// A column's or path's guessed type, built from every value it holds: the type the values suggest, as a preview
+/// suggests one (`tag::Suggestion`), when every value reads as it, so a compile never refuses a guess; otherwise `str`.
+/// A guess is never a datetime, whose fit depends on the format a lookup reads it with.
+pub(crate) struct Guess {
+    seen: Suggestion,
+    fit: u32,
+}
+
+impl Default for Guess {
+    fn default() -> Guess {
+        Guess {
+            seen: Suggestion::default(),
+            fit: ALL_FIT,
+        }
+    }
+}
+
+impl Guess {
+    /// Adds a CSV cell, whose text suggests the type it reads as.
+    fn saw_text(&mut self, cell: &str) {
+        // No type is left that every cell reads as, so the guess is `str` and no later cell can change it.
+        if self.fit == 0 {
+            return;
+        }
+        narrow(&mut self.fit, cell);
+        self.seen.saw(&sniff_scalar(cell.trim().as_bytes()));
+    }
+
+    /// Adds an MMDB value, which has a type of its own.
+    pub(crate) fn saw(&mut self, value: &Tag<'_>) {
+        self.seen.saw(value);
+    }
+
+    /// The guessed type.
+    pub(crate) fn ty(&self) -> DataType {
+        match self.seen.suggest() {
+            ty if fits_all(self.fit, &ty) => ty,
+            _ => DataType::Str,
+        }
+    }
+}
+
+/// A column of a lookup file, or a path in its records, and the type its values are guessed to have.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Guessed {
+    pub name: String,
+    pub ty: DataType,
+}
 /// Magic, match kind, key column, width, rows, text length, each section's length, the 64-bit ones as two words,
 /// then the CRC-32 of everything after the header: damage that stays in bounds still changes it.
 const HEADER_WORDS: usize = 2 + 4 + 2 + 2 * SECTIONS + 1;
@@ -438,8 +503,7 @@ impl RowTable {
 
     /// Whether every cell of column `col` is known to read as `ty`, without reading them. `false` says nothing.
     pub(crate) fn all_fit(&self, col: usize, ty: &DataType) -> bool {
-        let fit = self.view().types[col];
-        FITS.iter().any(|(bit, t)| t == ty && fit & bit != 0)
+        fits_all(self.view().types[col], ty)
     }
 }
 
@@ -637,12 +701,7 @@ fn index(
         .map(|col| {
             let mut fit = ALL_FIT;
             for row in 0..rows as usize {
-                let cell = std::str::from_utf8(view.get(row, col)).unwrap_or_default();
-                for (bit, ty) in &FITS {
-                    if fit & bit != 0 && !fits(cell, ty, None) {
-                        fit &= !bit;
-                    }
-                }
+                narrow(&mut fit, std::str::from_utf8(view.get(row, col)).unwrap_or_default());
                 if fit == 0 {
                     break;
                 }
@@ -751,14 +810,21 @@ pub(crate) fn resolve_lookup_path(path: &LookupPath, at: &Path) -> Result<PathBu
     )))
 }
 
-/// A lookup table file's headers, every row checked and none kept: what an upload needs to know of a table that may
-/// be gigabytes.
-pub fn csv_headers(shown: &str, bytes: &[u8], delimiter: u8) -> Result<Vec<String>, LookupError> {
+/// A lookup table file's columns, each with the type its cells are guessed to have, every row checked and none kept:
+/// what an upload needs to know of a table that may be gigabytes.
+pub fn csv_columns(shown: &str, bytes: &[u8], delimiter: u8) -> Result<Vec<Guessed>, LookupError> {
     let (headers, rest) = csv_header(shown, bytes, delimiter)?;
+    let mut guesses: Vec<Guess> = headers.iter().map(|_| Guess::default()).collect();
     for line in csv_rows(shown, bytes, rest, delimiter)? {
-        line?;
+        for (guess, field) in guesses.iter_mut().zip(&line?) {
+            guess.saw_text(&field.text);
+        }
     }
-    Ok(headers)
+    Ok(headers
+        .into_iter()
+        .zip(guesses)
+        .map(|(name, guess)| Guessed { name, ty: guess.ty() })
+        .collect())
 }
 
 /// A lookup file's headers, from its first record that is not blank, and where the rest begins: the byte, and the
@@ -1165,7 +1231,11 @@ mod tests {
         let t = RowTable::from_csv("t.csv", mapped(text), None, b',', "ip", MatchKind::Exact).unwrap();
         assert_eq!(t.headers, vec!["ip", "region"]);
         assert_eq!(
-            csv_headers("t.csv", b"\xEF\xBB\xBFip,region\n", b',').unwrap(),
+            csv_columns("t.csv", b"\xEF\xBB\xBFip,region\n", b',')
+                .unwrap()
+                .into_iter()
+                .map(|c| c.name)
+                .collect::<Vec<_>>(),
             vec!["ip", "region"]
         );
     }
@@ -1175,8 +1245,32 @@ mod tests {
     fn a_quoted_cell_may_hold_a_line_end() {
         let t = csv("t.csv", b"k,note\r\na,\"line one\r\nline two\"\r\nb,x\r\n").unwrap();
         assert_eq!(rows_of(&t), vec![vec!["a", "line one\r\nline two"], vec!["b", "x"]]);
-        let err = csv_headers("t.csv", b"k,v\n\n\"a\nb\",1\n\nc,\"open\n", b',').unwrap_err();
+        let err = csv_columns("t.csv", b"k,v\n\n\"a\nb\",1\n\nc,\"open\n", b',').unwrap_err();
         assert_eq!(err.0, "lookup file `t.csv` line 6: malformed quoting");
+    }
+
+    /// A column is guessed the type all its cells read as, and `str` when any cell, a blank one included, does not
+    /// read as it, or when no cell suggests a type.
+    #[test]
+    fn a_csv_column_is_guessed_the_type_every_cell_reads_as() {
+        let text = b"s,i,f,b,zip,gap,mixed\na,1,1.5,true,00501,1,1\nb,-2,2,false,12345,,x\n";
+        let guessed: Vec<(String, DataType)> = csv_columns("t.csv", text, b',')
+            .unwrap()
+            .into_iter()
+            .map(|c| (c.name, c.ty))
+            .collect();
+        let want = [
+            ("s", DataType::Str),
+            ("i", DataType::I64),
+            ("f", DataType::F64),
+            ("b", DataType::Bool),
+            ("zip", DataType::Str),
+            ("gap", DataType::Str),
+            ("mixed", DataType::Str),
+        ];
+        assert_eq!(guessed, want.map(|(n, t)| (n.to_string(), t)));
+        let only_header = csv_columns("t.csv", b"k\n", b',').unwrap();
+        assert_eq!(only_header[0].ty, DataType::Str, "no cell suggests nothing");
     }
 
     #[test]
