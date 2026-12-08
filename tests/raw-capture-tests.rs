@@ -108,6 +108,7 @@ fn tapped(config: SourceConfig, secrets: &HeldSecrets) -> (Box<dyn Source>, Arc<
         &subjects,
         secrets,
         &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
     )
     .expect("opens");
     let kept = Arc::new(Kept::default());

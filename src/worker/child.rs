@@ -167,6 +167,8 @@ pub(crate) struct Runtime {
     pub(crate) registry: Arc<crate::metrics::Metrics>,
     pub(crate) held: Arc<super::held::Held>,
     pub(crate) sender_fields: crate::runtime::streams::SenderEdits,
+    /// The folder its sources keep their ledgers in, under the worker's state folder.
+    pub(crate) ledgers: std::path::PathBuf,
 }
 
 /// Everything a runtime needs to become one. No path to a working tree: a commit is read out of the object store.
@@ -547,7 +549,15 @@ pub fn run_runtime_child() -> ! {
         }
     };
 
-    let mut runtime = Runtime::default();
+    let mut runtime = Runtime {
+        ledgers: spec.state_dir.join(crate::io::ledger::FOLDER),
+        ..Runtime::default()
+    };
+    // Held by the lock above, so no other runtime's ledgers are in it: what is left is an ended runtime's.
+    if let Err(e) = crate::io::ledger::clear(&runtime.ledgers) {
+        tracing::warn!(name: "ledgers_not_cleared", target: "worker", folder = %runtime.ledgers.display(), error = %e,
+            "the ledgers an ended runtime left could not be removed, so they stay on the disk");
+    }
     runtime.secrets.take(spec.secrets.clone());
     let Runtime {
         captures,
@@ -714,6 +724,7 @@ fn obey(frame: ToRuntime, runtime: &Runtime) -> bool {
         registry,
         held,
         sender_fields,
+        ..
     } = runtime;
     match frame {
         ToRuntime::Stop => {

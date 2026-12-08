@@ -165,6 +165,8 @@ pub fn run_cold_capture(
         &secrets,
         // A capture's source holds only its reserve.
         &crate::memory_bank::MemoryBank::new(0),
+        // A capture commits nothing, so its source keeps no ledger.
+        &std::env::temp_dir(),
     ) {
         Ok(source) => source,
         Err(e) => {
@@ -384,7 +386,13 @@ fn run_sql_capture_on<D: crate::io::sql_source::Driver + 'static>(
             start: crate::io::sql_source::Start::Beginning,
         });
     }
-    let mut source = SqlSource::new(driver, config, &crate::memory_bank::MemoryBank::new(0));
+    // A capture commits nothing, so its source keeps no ledger.
+    let mut source = SqlSource::new(
+        driver,
+        config,
+        &crate::memory_bank::MemoryBank::new(0),
+        &std::env::temp_dir(),
+    );
     // Only a mode that reads past the last row can be served by an index; the others read the whole result by design.
     let verdict = match reads_past.then(|| source.plan()).flatten() {
         Some(Ok(crate::io::sql_source::Verdict::Indexed { indexes, rows })) => {
