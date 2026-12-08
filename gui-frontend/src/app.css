@@ -81,7 +81,7 @@ body {
 }
 
 /* A head, or a `.bandrow` that heads the rows under it. */
-:where(table.readings > * > tr > th, table.readings > * > tr.bandrow > td) {
+:where(table.readings > thead > tr > th, table.readings > * > tr.bandrow > td) {
   white-space: nowrap;
   color: var(--dim);
   font-size: var(--text-micro);

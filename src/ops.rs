@@ -352,6 +352,14 @@ pub(crate) mod helpers {
                 },
             )
         }
+        /// A `Bool` column's value words, 64 rows each: a constant is a word whose 64 bits all hold its value.
+        pub(crate) fn bool(c: &Column) -> Option<Side<'_, &[u64], u64>> {
+            match (c.bool(), c.constant_value()) {
+                (Ok(b), _) => Some(Side::Rows(b.values, b.validity)),
+                (Err(_), Some(Scalar::Bool(b))) => Some(Side::One(if *b { !0 } else { 0 })),
+                (Err(_), _) => None,
+            }
+        }
         pub(crate) fn datetime(c: &Column) -> Option<Side<'_, &[i64], i64>> {
             fixed(
                 c.datetime(),
@@ -497,16 +505,6 @@ pub(crate) mod helpers {
     pub(crate) fn short_circuit_empty(ins: &[&Column], out_ty: &DataType, len: usize) -> Option<Column> {
         if ins.iter().any(|c| c.is_unbound()) {
             Some(Column::empty(out_ty.clone(), len))
-        } else {
-            None
-        }
-    }
-
-    /// A numeric column's values as `f64`, widening `I64`. This is the one place the I64 -> F64 widening is written.
-    /// `None` for a non-numeric column.
-    pub(crate) fn f64_values(c: &Column) -> Option<Cow<'_, [f64]>> {
-        if let Ok(f) = c.f64() {
-            Some(Cow::Borrowed(f.values))
         } else {
             None
         }

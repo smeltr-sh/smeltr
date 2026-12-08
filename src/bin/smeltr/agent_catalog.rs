@@ -403,7 +403,7 @@ pub const CATALOG: &[Route] = &[
     Route {
         method: "GET",
         path: "/api/areas/:area/lookups/columns",
-        what: "The columns a lookup step can read from a lookup file: a CSV's header row, or the paths an MMDB file's records give a value at. Query: branch, path, type (csv | mmdb), delimiter (csv, default ','), at.",
+        what: "The columns a lookup step can read from a lookup file: a CSV's header row, or the paths an MMDB file's records give a value at, and in `guessed` the type each one's values are guessed to have. Query: branch, path, type (csv | mmdb), delimiter (csv, default ','), at.",
         body: "",
     },
     // -- tests --

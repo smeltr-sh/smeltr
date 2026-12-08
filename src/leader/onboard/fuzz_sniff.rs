@@ -317,7 +317,7 @@ fn damage(rng: &mut Rng, records: &mut [String], cov: &mut Coverage) {
             0 => {
                 cov.reach("cut short");
                 let at = rng.below(r.len() + 1);
-                let at = (0..=at).rev().find(|i| r.is_char_boundary(*i)).unwrap_or(0);
+                let at = r.floor_char_boundary(at);
                 r.truncate(at);
             }
             1 => {

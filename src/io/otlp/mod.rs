@@ -28,7 +28,7 @@ pub mod export;
 mod json;
 mod logs;
 mod metrics;
-mod rows;
+pub(crate) mod rows;
 mod traces;
 
 /// The keys of [`Filed`] this module fills, each by the `__source` field it is read as, and each left out when empty.

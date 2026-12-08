@@ -103,7 +103,7 @@ fn start_leader_tls_following(follow: bool) -> (String, Vec<u8>, std::path::Path
                 throughput: Default::default(),
                 captures: Arc::new(smeltr::leader::capture::Captures::default()),
                 entitlements: Arc::new(smeltr::leader::Entitlements::default()),
-                verify_limiter: Arc::new(smeltr::leader::secrets::VerifyLimiter::default()),
+                verify_limiter: Arc::new(smeltr::leader::VerifyLimiter::default()),
                 expiries: Default::default(),
                 deploy_checks: Default::default(),
                 origin_hosts: Vec::new(),

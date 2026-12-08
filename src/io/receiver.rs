@@ -184,7 +184,6 @@ pub(crate) fn open(
             }));
         }
         Receiver::S2s(s2s) => {
-            let tokens = tokens.into_iter().map(|admits| admits.token).collect();
             let handler = Arc::new(s2s_receiver::Handler::new(s2s, tokens, config.max_request_bytes));
             let handle = move |connection| handler.clone().serve(connection);
             return open_streams(config, tls, secrets, shared, Vec::new(), handle);
@@ -1432,10 +1431,25 @@ struct Server {
 }
 
 /// A token a receiver admits.
-struct Admits {
+pub(super) struct Admits {
     token: Vec<u8>,
     /// Whether its senders name a channel and are given an `ackId` there, rather than held.
     acknowledges: bool,
+}
+
+/// Returns `None` when no presented form is one of `tokens`, otherwise whether a token it matches acknowledges. Every
+/// token is compared with every presented form, so the time taken does not show which token matched, only whether a
+/// presented form is as long as a token.
+pub(super) fn admitted(tokens: &[Admits], presented: &[impl AsRef<[u8]>]) -> Option<bool> {
+    let (found, acknowledges) = (tokens.iter())
+        .flat_map(|admits| presented.iter().map(move |p| (admits, p)))
+        .fold((false, false), |(found, acknowledges), (admits, presented)| {
+            // An unequal length is refused at once, so timing tells whether the presented token is as long as a
+            // configured one, and nothing of the configured one's bytes.
+            let matches = verify_slices_are_equal(presented.as_ref(), &admits.token).is_ok();
+            (found | matches, acknowledges | (matches & admits.acknowledges))
+        });
+    found.then_some(acknowledges)
 }
 
 /// The protocol a receiver speaks: how a sender presents its token, how a body becomes records, and the words of
@@ -1501,19 +1515,9 @@ impl Server {
         else {
             return Token::Malformed;
         };
-        // Every token is compared with every way it is presented, so the time taken says nothing about which one
-        // nearly matched.
-        let (found, acknowledges) = (self.tokens.iter())
-            .flat_map(|admits| presented.iter().map(move |p| (admits, p)))
-            .fold((false, false), |(found, acknowledges), (admits, presented)| {
-                // An unequal length is refused at once, so timing tells whether the presented token is as long as a
-                // configured one, and nothing of the configured one's bytes.
-                let matches = verify_slices_are_equal(presented, &admits.token).is_ok();
-                (found | matches, acknowledges | (matches & admits.acknowledges))
-            });
-        match found {
-            true => Token::Admitted { acknowledges },
-            false => Token::Unknown,
+        match admitted(&self.tokens, &presented) {
+            Some(acknowledges) => Token::Admitted { acknowledges },
+            None => Token::Unknown,
         }
     }
 
@@ -1541,20 +1545,33 @@ impl Server {
 
     fn answer(&self, outcome: Outcome) -> Response {
         match self.speaks {
-            Speaks::Http(_) => match outcome {
-                // An HTTP receiver names no channel, so gives no `ackId`.
-                Outcome::Delivered | Outcome::Acked(_) => StatusCode::OK.into_response(),
-                Outcome::Refused(_) => {
-                    bearer((StatusCode::UNAUTHORIZED, "a receiver token is required\n").into_response())
+            Speaks::Http(_) | Speaks::Prometheus => {
+                let prometheus = matches!(self.speaks, Speaks::Prometheus);
+                match outcome {
+                    // Neither names a channel, so neither gives an `ackId`.
+                    Outcome::Delivered | Outcome::Acked(_) if prometheus => StatusCode::ACCEPTED.into_response(),
+                    Outcome::Delivered | Outcome::Acked(_) => StatusCode::OK.into_response(),
+                    Outcome::Refused(_) => {
+                        bearer((StatusCode::UNAUTHORIZED, "a receiver token is required\n").into_response())
+                    }
+                    Outcome::TooLarge => {
+                        (StatusCode::PAYLOAD_TOO_LARGE, format!("{}\n", self.too_large())).into_response()
+                    }
+                    // A Prometheus sender sends again on 5xx and 429 and drops a request on any other 4xx, so a
+                    // request sent too slowly, which was never taken, is answered busy.
+                    Outcome::Late if prometheus => {
+                        retry_after((StatusCode::SERVICE_UNAVAILABLE, format!("{}\n", late())).into_response())
+                    }
+                    Outcome::Late => (StatusCode::REQUEST_TIMEOUT, format!("{}\n", late())).into_response(),
+                    Outcome::Unreadable(why) => (StatusCode::BAD_REQUEST, format!("{why}\n")).into_response(),
+                    Outcome::Unsupported(why) => {
+                        (StatusCode::UNSUPPORTED_MEDIA_TYPE, format!("{why}\n")).into_response()
+                    }
+                    Outcome::Busy => {
+                        retry_after((StatusCode::SERVICE_UNAVAILABLE, "busy; send it again\n").into_response())
+                    }
                 }
-                Outcome::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, format!("{}\n", self.too_large())).into_response(),
-                Outcome::Late => (StatusCode::REQUEST_TIMEOUT, format!("{}\n", late())).into_response(),
-                Outcome::Unreadable(why) => (StatusCode::BAD_REQUEST, format!("{why}\n")).into_response(),
-                Outcome::Unsupported(why) => (StatusCode::UNSUPPORTED_MEDIA_TYPE, format!("{why}\n")).into_response(),
-                Outcome::Busy => {
-                    retry_after((StatusCode::SERVICE_UNAVAILABLE, "busy; send it again\n").into_response())
-                }
-            },
+            }
             Speaks::Hec(_) => match outcome {
                 Outcome::Delivered => hec_answer(StatusCode::OK, Some(0), "Success"),
                 Outcome::Acked(id) => json(
@@ -1574,23 +1591,6 @@ impl Server {
             },
             // Protobuf is OTLP/HTTP's default encoding; an export's own handler answers in the encoding it was sent.
             Speaks::Otlp => otlp_answer(self, outcome, Wire::Http(otlp::Encoding::Protobuf)),
-            // A sender sends again on 5xx and 429 and drops a request on any other 4xx, so a request sent too slowly,
-            // which was never taken, is answered busy.
-            Speaks::Prometheus => match outcome {
-                Outcome::Delivered | Outcome::Acked(_) => StatusCode::ACCEPTED.into_response(),
-                Outcome::Refused(_) => {
-                    bearer((StatusCode::UNAUTHORIZED, "a receiver token is required\n").into_response())
-                }
-                Outcome::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, format!("{}\n", self.too_large())).into_response(),
-                Outcome::Unreadable(why) => (StatusCode::BAD_REQUEST, format!("{why}\n")).into_response(),
-                Outcome::Unsupported(why) => (StatusCode::UNSUPPORTED_MEDIA_TYPE, format!("{why}\n")).into_response(),
-                Outcome::Late => {
-                    retry_after((StatusCode::SERVICE_UNAVAILABLE, format!("{}\n", late())).into_response())
-                }
-                Outcome::Busy => {
-                    retry_after((StatusCode::SERVICE_UNAVAILABLE, "busy; send it again\n").into_response())
-                }
-            },
             Speaks::Elastic => match outcome {
                 // A bulk request's own handler answers each of its actions.
                 Outcome::Delivered | Outcome::Acked(_) => unreachable!("a bulk request is answered by its handler"),
@@ -2469,18 +2469,22 @@ async fn read_body(
     encoding: Option<&str>,
     server: &Server,
 ) -> Result<(Vec<u8>, MemoryGrant), Outcome> {
-    let gzip = match encoding.map(str::trim) {
-        None | Some("") => false,
-        Some(e) if e.eq_ignore_ascii_case("identity") => false,
-        Some(e) if e.eq_ignore_ascii_case("gzip") => true,
-        Some(other) => {
-            return Err(Outcome::Unsupported(format!(
-                "a request body is sent as it is or as gzip, not as {other}"
-            )));
-        }
-    };
+    let gzip = gzip_named(encoding, "a request body")?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(BODY_READ_SECS);
     read_into(body.into_data_stream(), Bytes::new(), gzip, None, deadline, server).await
+}
+
+/// Returns whether `encoding` names gzip. No encoding, an empty value and `identity` name the bytes as they are; `gzip`
+/// in any case names gzip; any other encoding is refused, saying that `what` is sent as it is or as gzip.
+fn gzip_named(encoding: Option<&str>, what: &str) -> Result<bool, Outcome> {
+    match encoding.map(str::trim) {
+        None | Some("") => Ok(false),
+        Some(e) if e.eq_ignore_ascii_case("identity") => Ok(false),
+        Some(e) if e.eq_ignore_ascii_case("gzip") => Ok(true),
+        Some(other) => Err(Outcome::Unsupported(format!(
+            "{what} is sent as it is or as gzip, not as {other}"
+        ))),
+    }
 }
 
 /// A gRPC request's one message, inflated where its prefix marks it compressed and its `grpc-encoding` is gzip, and
@@ -2490,20 +2494,8 @@ async fn read_grpc(
     headers: &HeaderMap,
     server: &Server,
 ) -> Result<(Vec<u8>, MemoryGrant), Outcome> {
-    let named = headers
-        .get("grpc-encoding")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim);
-    let gzip_named = match named {
-        None | Some("") => false,
-        Some(e) if e.eq_ignore_ascii_case("identity") => false,
-        Some(e) if e.eq_ignore_ascii_case("gzip") => true,
-        Some(other) => {
-            return Err(Outcome::Unsupported(format!(
-                "a gRPC message is sent as it is or as gzip, not as {other}"
-            )));
-        }
-    };
+    let named = headers.get("grpc-encoding").and_then(|v| v.to_str().ok());
+    let header_says_gzip = gzip_named(named, "a gRPC message")?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(BODY_READ_SECS);
     let mut chunks = body.into_data_stream();
     let mut prefix = Vec::with_capacity(otlp::GRPC_PREFIX);
@@ -2520,7 +2512,7 @@ async fn read_grpc(
     }
     let gzip = match prefix[0] {
         0 => false,
-        1 if gzip_named => true,
+        1 if header_says_gzip => true,
         1 => {
             let why = "a gRPC message marked compressed names no grpc-encoding".to_string();
             return Err(Outcome::Unreadable(why));
@@ -3392,6 +3384,67 @@ mod tests {
     /// The batch every take in these tests is, unless a test names its own.
     const BATCH: BatchId = 1;
     use crate::io::batch_wait::SMALL_BATCH_WAIT;
+
+    /// A plain HTTP receiver and a Prometheus one answer alike, except to a delivery (200 and 202) and to a request
+    /// sent too slowly (408, and 503 with a `Retry-After`, which a Prometheus sender sends again on).
+    #[test]
+    fn http_and_prometheus_differ_only_in_delivered_and_late() {
+        let http = server(Speaks::Http(Framing::Object), &[], 1024);
+        let prometheus = server(Speaks::Prometheus, &[], 1024);
+        let answered = |s: &Server, outcome| {
+            let r = s.answer(outcome);
+            (r.status(), r.headers().contains_key(header::RETRY_AFTER))
+        };
+        assert_eq!(answered(&http, Outcome::Delivered), (StatusCode::OK, false));
+        assert_eq!(answered(&prometheus, Outcome::Delivered), (StatusCode::ACCEPTED, false));
+        assert_eq!(answered(&http, Outcome::Late), (StatusCode::REQUEST_TIMEOUT, false));
+        assert_eq!(
+            answered(&prometheus, Outcome::Late),
+            (StatusCode::SERVICE_UNAVAILABLE, true)
+        );
+        for s in [&http, &prometheus] {
+            assert_eq!(answered(s, Outcome::TooLarge), (StatusCode::PAYLOAD_TOO_LARGE, false));
+            assert_eq!(answered(s, Outcome::Busy), (StatusCode::SERVICE_UNAVAILABLE, true));
+            assert_eq!(
+                answered(s, Outcome::Refused(Token::Unknown)).0,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+    }
+
+    /// No encoding, an empty value and `identity`, in any case and with spaces around, are the bytes as they are;
+    /// `gzip` in any case is gzip; any other encoding is refused, naming `what` and the encoding.
+    #[test]
+    fn gzip_is_named_in_any_case_and_other_encodings_are_refused() {
+        for plain in [None, Some(""), Some(" identity "), Some("IDENTITY")] {
+            assert!(matches!(gzip_named(plain, "a body"), Ok(false)), "{plain:?}");
+        }
+        assert!(matches!(gzip_named(Some("GZip"), "a body"), Ok(true)));
+        let Err(Outcome::Unsupported(why)) = gzip_named(Some("br"), "a gRPC message") else {
+            panic!("br was taken");
+        };
+        assert_eq!(why, "a gRPC message is sent as it is or as gzip, not as br");
+    }
+
+    /// A presented form is admitted when it equals any configured token, and acknowledges when a token it equals does.
+    /// A form that only begins or contains a token is not admitted.
+    #[test]
+    fn a_token_is_admitted_by_any_match_and_acknowledges_by_its_own() {
+        let tokens = [
+            Admits {
+                token: b"a".to_vec(),
+                acknowledges: false,
+            },
+            Admits {
+                token: b"b".to_vec(),
+                acknowledges: true,
+            },
+        ];
+        assert_eq!(admitted(&tokens, &[b"a"]), Some(false));
+        assert_eq!(admitted(&tokens, &[b"x".as_slice(), b"b"]), Some(true));
+        assert_eq!(admitted(&tokens, &[b"x"]), None);
+        assert_eq!(admitted(&tokens, &[b"ab"]), None);
+    }
 
     #[test]
     fn allow_from_admits_only_its_networks() {

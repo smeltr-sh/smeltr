@@ -34,8 +34,9 @@ use super::secrets::Secret;
 pub(crate) use crate::io::client_credentials::TokenAuth;
 use crate::io::client_credentials::basic;
 pub use crate::io::discovery::check_issuer;
-use crate::io::discovery::{self, MAX_DISCOVERY, check_url, said};
+use crate::io::discovery::{self, MAX_DISCOVERY, check_url};
 use crate::io::http::percent_encode;
+use crate::io::http::said;
 
 /// How long any one request to the provider may take.
 /// The setting that holds the client secret, sealed.
