@@ -207,7 +207,7 @@
         {/if}
       </div>
 
-      <table class="list">
+      <table class="readings">
         <thead>
           <tr>
             <th class="name">Name</th>
@@ -277,8 +277,10 @@
           {/if}
 
           {#if sharedSchemas.length > 0}
-            <tr class="band"
-              ><th colspan="4">from shared/ &mdash; every worker group may name these</th></tr
+            <tr class="bandrow"
+              ><td class="whole" colspan="4"
+                >from shared/ &mdash; every worker group may name these</td
+              ></tr
             >
             {#each sharedSchemas as s (s.id)}
               {#if shown(s.id)}
@@ -388,32 +390,6 @@
 {/snippet}
 
 <style>
-  .list {
-    width: 100%;
-    border-collapse: collapse;
-  }
-
-  th,
-  td {
-    padding: 0.25rem 0.5rem;
-    border-bottom: 1px solid var(--border);
-    text-align: left;
-    vertical-align: middle;
-  }
-
-  thead th,
-  .band th {
-    font-size: var(--text-micro);
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
-    color: var(--dim);
-  }
-
-  .band th {
-    padding-top: 1rem;
-  }
-
   .name {
     width: 16rem;
   }

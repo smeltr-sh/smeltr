@@ -16,6 +16,7 @@
 //! A statement runs on a thread of its own, which holds the driver until it answers, so a poll that outlasts the
 //! reader's timeout leaves the reader free and is picked up by a later one.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::future::Future;
@@ -30,11 +31,12 @@ use super::PAYLOAD_RESERVE;
 use super::ledger::{Generation, Ledger, Seen};
 use super::pacer::Pacer;
 use super::reads::Reads;
-use super::sql::{Bind, Dialect, Poll, Query, ReadFrom, Statement};
+use super::sql::{Bind, Dialect, Poll, Query, ReadFrom, Statement, quote};
 use super::values::{Value, column, spell, stored, unbuilt};
 use super::{BatchId, IoError, Progress, RecordChunk, Source, SourceRecord};
 use crate::core::column::DataType;
 use crate::core::variant;
+use crate::format::bytes_text::BytesForm;
 use crate::heartbeat::{LedgerEntry, MAX_CURSOR, MAX_LEDGER_ENTRY, MAX_LEDGER_ITEM};
 use crate::memory_bank::{MemoryAccount, MemoryBank, MemoryGrant, TooLarge};
 
@@ -1229,13 +1231,9 @@ fn stored_row<'v>(values: impl IntoIterator<Item = &'v Value>) -> Vec<u8> {
 
 /// A row's values, hashed: SHA-256 of their JSON, which is canonical for one order of fields.
 fn hash(row: &[&Value]) -> String {
-    use std::fmt::Write;
     let text = stored_row(row.iter().copied());
     let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &text);
-    digest.as_ref().iter().fold(String::with_capacity(64), |mut out, b| {
-        let _ = write!(out, "{b:02x}");
-        out
-    })
+    BytesForm::Hex.text(digest.as_ref())
 }
 
 /// `rows` as a chunk with a column per field the record declares, each read from result column `columns[i]`: a field
@@ -1280,6 +1278,41 @@ fn chunk(fields: &[(String, DataType)], columns: &[usize], rows: &[Vec<Value>]) 
         }
     }
     RecordChunk::new(out, failed)
+}
+
+/// The SQL that reads a column smeltr cannot read as its text: an expression over the column's quoted name, with `q.`
+/// before the name.
+pub(crate) type AsText = fn(&str) -> String;
+
+/// `sql` rebuilt to read each column smeltr cannot read as its text, with those columns' names; None when smeltr reads
+/// every column. `columns` are the statement's, each by name, with how it is read as text when smeltr cannot read its
+/// type. A query's own types are the user's to choose, and `SELECT *` takes whatever the table holds; text keeps the
+/// value.
+pub(crate) fn cast_unreadable<'c>(
+    sql: &str,
+    dialect: Dialect,
+    columns: impl IntoIterator<Item = (Cow<'c, str>, Option<AsText>)>,
+) -> Option<(String, Vec<String>)> {
+    let columns: Vec<_> = columns.into_iter().collect();
+    let mut names = HashSet::new();
+    // Two columns of one name cannot be named apart; the poll refuses them, saying so, without the cast.
+    if columns.iter().all(|(_, text)| text.is_none()) || !columns.iter().all(|(name, _)| names.insert(name)) {
+        return None;
+    }
+    let rest = sql.strip_prefix("SELECT *")?;
+    let list: Vec<String> = (columns.iter())
+        .map(|(name, text)| {
+            let name = quote(dialect, name);
+            match text {
+                None => format!("q.{name}"),
+                Some(text) => format!("{} AS {name}", text(&format!("q.{name}"))),
+            }
+        })
+        .collect();
+    let cast = (columns.iter().filter(|(_, text)| text.is_some()))
+        .map(|(name, _)| name.to_string())
+        .collect();
+    Some((format!("SELECT {}{rest}", list.join(", ")), cast))
 }
 
 #[cfg(test)]

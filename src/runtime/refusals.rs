@@ -1,4 +1,4 @@
-use crate::core::time::millis;
+use crate::core::time::now_millis;
 use crate::sync::Mutex;
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -17,13 +17,6 @@ pub(crate) fn truncate(s: &str, max: usize) -> String {
         None => s.to_string(),
         Some((cut, _)) => format!("{}…", &s[..cut]),
     }
-}
-
-fn now_millis() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(millis)
-        .unwrap_or(0)
 }
 
 /// One destination's refusal, kept as it worded it -- an operator's diagnosis, not smeltr's paraphrase.

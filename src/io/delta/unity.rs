@@ -21,7 +21,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::io::IoError;
-use crate::io::client_credentials::{ClientCredentials, TokenAuth};
+use crate::io::client_credentials::{ClientCredentials, HoldsToken, TokenAuth};
 use crate::io::http::percent_encode;
 
 /// The most one answer may hold.
@@ -221,7 +221,7 @@ fn refused(what: &str, status: u16, body: &[u8]) -> IoError {
     let why = match (answer["error_code"].as_str(), answer["message"].as_str()) {
         (Some(code), Some(message)) => format!("{code}: {message}"),
         (None, Some(message)) => message.to_string(),
-        _ => String::from_utf8_lossy(&body[..body.len().min(200)]).trim().to_string(),
+        _ => crate::io::http::said(body),
     };
     IoError::transient(format!("Unity Catalog refused {what} ({status}): {why}"))
 }
@@ -661,10 +661,7 @@ mod tests {
             match (rng.below(10), twice) {
                 (0, _) => {
                     cov.reach("body truncated");
-                    let mut end = rng.below(whole.len());
-                    while !whole.is_char_boundary(end) {
-                        end -= 1;
-                    }
+                    let end = whole.floor_char_boundary(rng.below(whole.len()));
                     (whole[..end].to_string(), false)
                 }
                 (1, _) => {
@@ -763,10 +760,7 @@ mod tests {
                 }
                 2 => {
                     cov.reach("arn character put in");
-                    let mut cut = rng.below(fields[at].len() + 1);
-                    while !fields[at].is_char_boundary(cut) {
-                        cut -= 1;
-                    }
+                    let cut = fields[at].floor_char_boundary(rng.below(fields[at].len() + 1));
                     fields[at].insert(
                         cut,
                         *rng.pick(&['#', '?', '@', '/', '%', ' ', '\0', 'é', '.', 'A', '\n']),
@@ -774,10 +768,7 @@ mod tests {
                 }
                 _ => {
                     cov.reach("arn cut short");
-                    let mut cut = rng.below(arn.len());
-                    while !arn.is_char_boundary(cut) {
-                        cut -= 1;
-                    }
+                    let cut = arn.floor_char_boundary(rng.below(arn.len()));
                     return arn[..cut].to_string();
                 }
             }

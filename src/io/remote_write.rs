@@ -74,6 +74,7 @@ use super::prometheus::{
     MetricType, NAME_LABEL, ResetHint, Sample, TimeSeries, TimeSeriesV2,
 };
 use crate::format::row_value::{Read, RowValue};
+use crate::io::otlp::rows::{integer, micros, number, temporality};
 use crate::io::settings::{PrometheusDestinationConfig, RemoteWriteVersion};
 
 /// The `WriteRequest` this destination sends: its series, and each family's metadata once.
@@ -275,30 +276,10 @@ pub(crate) fn open(
     let made = c.clone();
     let make = move || transport(&made, &credentials, &config);
     Ok(Box::new(
-        super::http::HttpDestinationBuilder::new(protocol)
-            .with_subject(&d.name)
-            .with_metrics(metrics, d.id)
+        super::http::HttpDestinationBuilder::for_destination(protocol, d, metrics)
             .with_max_request_bytes(c.max_request_bytes)
-            .with_stall_after(d.stall_after)
             .with_senders_from(make, c.in_flight, account),
     ))
-}
-
-/// A number: an int, a double, or a duration's microseconds. A NaN keeps its bits, so a staleness marker stays one.
-fn number(v: RowValue) -> Option<f64> {
-    match v.read() {
-        Read::F64(f) => Some(f),
-        Read::I64(i) | Read::Duration(i) => Some(i as f64),
-        _ => None,
-    }
-}
-
-/// A whole number, as the record's JSON shows one: an int, or a duration's microseconds.
-fn whole(v: RowValue) -> Option<i64> {
-    match v.read() {
-        Read::I64(i) | Read::Duration(i) => Some(i),
-        _ => None,
-    }
 }
 
 /// Text, as the record's JSON shows it: a string, a datetime or bytes.
@@ -306,14 +287,9 @@ fn string(v: RowValue<'_>) -> Option<Cow<'_, str>> {
     v.read().text()
 }
 
-/// A datetime in milliseconds since the epoch: a time, or text in a form a datetime is written in.
+/// Reads a datetime as milliseconds since the epoch.
 fn datetime(v: RowValue) -> Option<i64> {
-    let micros = match v.read() {
-        Read::DateTime(micros) => micros,
-        Read::Str(text) => crate::ops::timeparse::parse_auto(&text)?,
-        _ => return None,
-    };
-    Some(micros.div_euclid(1000))
+    Some(micros(v)?.div_euclid(1000))
 }
 
 /// An object's members that have a value.
@@ -402,7 +378,7 @@ fn metric_type(fields: &Fields) -> Result<MetricType, String> {
         None => return Ok(MetricType::Unknown),
         Some(kind) => string(kind).ok_or("a record's type is a string in the field type")?,
     };
-    let cumulative = fields.aggregation_temporality.and_then(whole) == Some(2);
+    let cumulative = fields.aggregation_temporality.and_then(temporality) == Some(2);
     Ok(match &*kind {
         "gauge" => MetricType::Gauge,
         "sum"
@@ -566,7 +542,7 @@ fn counts(value: Option<RowValue<'_>>, field: &str) -> Result<Vec<f64>, String> 
 /// Whether a sum or histogram is cumulative, as its `aggregationTemporality` says: it is when that is 2. A gauge
 /// histogram, or a sum that does not say, has none, and is not cumulative.
 fn cumulative(fields: &Fields) -> Result<bool, String> {
-    match fields.aggregation_temporality.map(whole) {
+    match fields.aggregation_temporality.map(temporality) {
         None => Ok(false),
         Some(Some(2)) => Ok(true),
         Some(Some(1)) => Err(
@@ -640,8 +616,8 @@ fn histogram(fields: &Fields) -> Result<Histogram, String> {
 /// An exponential histogram, its schema `scale` downscaled to the finest Prometheus takes.
 fn exponential(fields: &Fields) -> Result<Histogram, String> {
     let mut h = histogram(fields)?;
-    let scale =
-        (fields.scale.and_then(whole)).ok_or("an exponential histogram's scale is an integer in the field scale")?;
+    let scale = (fields.scale.and_then(integer::<i64>))
+        .ok_or("an exponential histogram's scale is an integer in the field scale")?;
     if scale < COARSEST_SCHEMA {
         return Err(format!(
             "this histogram's scale is {scale}, and the destination sends none coarser than {COARSEST_SCHEMA}"
@@ -665,10 +641,10 @@ fn side(value: Option<RowValue<'_>>, field: &str, by: u32) -> Result<(Vec<Bucket
                 .ok_or_else(|| format!("a histogram's {field} is an object of offset and bucketCounts"))?;
             let offset = match member(&side, "offset") {
                 None => 0,
-                Some(offset) => whole(offset)
-                    // OTLP's offset is 32 bits, which keeps each index within an i64.
-                    .filter(|offset| i32::try_from(*offset).is_ok())
-                    .ok_or_else(|| format!("a histogram's {field}.offset is a 32-bit integer"))?,
+                // OTLP's offset is 32 bits, which keeps each index within an i64.
+                Some(offset) => integer::<i32>(offset)
+                    .ok_or_else(|| format!("a histogram's {field}.offset is a 32-bit integer"))?
+                    .into(),
             };
             (
                 offset,
@@ -1572,7 +1548,7 @@ mod tests {
                     .to_string(),
                 "field time",
             ),
-            (format!(r#"{{{t},"name":"x","value":"1"}}"#), "value"),
+            (format!(r#"{{{t},"name":"x","value":"one"}}"#), "value"),
             (r#"{"name":"x","value":1,"time":17}"#.to_string(), "time"),
             (
                 format!(r#"{{{t},"name":"x","value":1,"attributes":{{"a":[1]}}}}"#),
@@ -2239,6 +2215,25 @@ mod tests {
         );
     }
 
+    /// The Prometheus destination reads a row as the OTLP destination does: a number as text, an enum by its name, an
+    /// integer as text.
+    #[test]
+    fn a_row_reads_as_the_otlp_destination_reads_it() {
+        let sample = read(&format!(r#"{{{T},"name":"x","value":"Infinity"}}"#)).unwrap();
+        assert_eq!(sample.points[0].point, Some(Point::Sample(f64::INFINITY)));
+        let histogram = |temporality: &str, scale: &str| {
+            item(&format!(
+                r#"{{{T},"name":"x","type":"exponentialHistogram","aggregationTemporality":{temporality},"count":1,"sum":1,"scale":{scale}}}"#
+            ))
+            .unwrap()
+            .payload
+        };
+        assert_eq!(
+            histogram(r#""AGGREGATION_TEMPORALITY_CUMULATIVE""#, r#""0""#),
+            histogram("2", "0")
+        );
+    }
+
     #[test]
     fn an_exemplar_prometheus_would_not_store_is_left_out_and_its_row_sent() {
         let e = |exemplars: &str| format!(r#"{{{T},"name":"x","value":1,"exemplars":{exemplars}}}"#);
@@ -2247,7 +2242,7 @@ mod tests {
             e("[1]"),
             e("[{}]"),
             e(r#"[{"value":null}]"#),
-            e(r#"[{"value":"1"}]"#),
+            e(r#"[{"value":"one"}]"#),
             e(r#"[{"value":1,"time":17}]"#),
             e(r#"[{"value":1,"time":"soon"}]"#),
             e(&format!(r#"[{{"value":1,"traceId":"{}"}}]"#, "a".repeat(121))),

@@ -1238,6 +1238,7 @@ fn read_from_runtime_frames(from: impl std::io::Read, inbox: &Arc<RuntimeInbox>,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::time::now_millis;
 
     #[test]
     fn a_frame_round_trips_through_the_wire() {
@@ -1784,10 +1785,7 @@ mod tests {
                 logs: vec![LogDto {
                     seq: 3,
                     // Said after the reader opened, which is all a reader is handed.
-                    timestamp_ms: std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| crate::core::time::millis(d) + 1_000)
-                        .unwrap_or_default(),
+                    timestamp_ms: now_millis() + 1_000,
                     level: "info".into(),
                     class: Some("logs".into()),
                     r#type: "mirror_obey_test".into(),

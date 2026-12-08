@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use super::IoError;
 use super::http::{HttpTransport, Outcome, Protocol, Response, Sent, Transport, percent_encode, push_json_string};
+use crate::format::bytes_text::BytesForm;
 use crate::format::json_scan::{Next, Reader};
 use crate::format::row_value::{Read, RowValue};
 use crate::io::settings::{Acknowledgement, Endpoint, SplunkHecDestinationConfig};
@@ -126,11 +127,8 @@ pub(crate) fn open(
     let made = c.clone();
     let make = move || transport(&made, &token, &config);
     Ok(Box::new(
-        super::http::HttpDestinationBuilder::new(Hec::new(c))
-            .with_subject(&d.name)
-            .with_metrics(metrics, d.id)
+        super::http::HttpDestinationBuilder::for_destination(Hec::new(c), d, metrics)
             .with_max_request_bytes(c.max_request_bytes)
-            .with_stall_after(d.stall_after)
             .with_senders_from(make, c.in_flight, account),
     ))
 }
@@ -186,10 +184,7 @@ impl<T: Transport> Transport for Collector<T> {
 
 /// A fresh GUID.
 fn channel() -> String {
-    let hex: String = crate::crypto::random_bytes(16)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let hex = BytesForm::Hex.text(&crate::crypto::random_bytes(16));
     format!(
         "{}-{}-{}-{}-{}",
         &hex[..8],

@@ -1,6 +1,6 @@
 //! S3: how it is reached and signed, how its buckets are named, and its SQS queue.
 
-use super::super::{ItemErrors, blank, check_queue, to_s3_access};
+use super::super::{ItemErrors, blank, check_not_blank, check_queue, to_s3_access};
 use super::{AccessDto, AnnouncedDto, BucketDto, EncryptionDto, NameRule, QueueDto, plain_name};
 use crate::config_file::dto::{S3_ENDPOINT, S3AccessDto, SecretRefDto, VisibilitySecs};
 use crate::io::settings::{Cloud, ListPlace, ObjectQueue, S3Store};
@@ -18,11 +18,7 @@ pub struct KmsKeyDto {
 
 impl EncryptionDto for KmsKeyDto {
     fn check(&self, what: &str, errors: &mut ItemErrors<'_>) {
-        if self.kms_key_id.as_deref().is_some_and(blank) {
-            errors
-                .at("kmsKeyId")
-                .push(format!("{what} has an empty `KMS key id`; name one, or leave it out"));
-        }
+        check_not_blank(self.kms_key_id.as_deref(), "kmsKeyId", "KMS key id", what, errors);
     }
 }
 
@@ -84,11 +80,7 @@ impl AccessDto for S3AccessDto {
             ("trustAnchorArn", "trust anchor ARN", &self.trust_anchor_arn),
             ("profileArn", "profile ARN", &self.profile_arn),
         ] {
-            if value.as_deref().is_some_and(|v| v.trim().is_empty()) {
-                errors
-                    .at(field)
-                    .push(format!("{what} has an empty `{label}`; name one, or leave it out"));
-            }
+            check_not_blank(value.as_deref(), field, label, what, errors);
         }
     }
 

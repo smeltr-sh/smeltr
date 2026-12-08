@@ -10,11 +10,12 @@
 use axum::Json;
 use axum::extract::{Path, State};
 
+use crate::core::time::now_millis;
 use crate::enrollment_code::{Authority, EnrollmentCode};
 use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::secrets::Secret;
 use crate::leader::store::{Actor, EnrollmentCodeRecord, NewEnrollmentCode, WorkerKind};
-use crate::leader::{AppState, auth, run_store, tls, warnings};
+use crate::leader::{AppState, auth, run_store, tls};
 
 /// What a permanent enrollment code brings in and how long it lasts, where the operator says nothing: the one machine
 /// they are walking to, and a day to get there. There is no ceiling; how far an enrollment code reaches is the
@@ -146,7 +147,7 @@ pub(crate) async fn mint(
     // Named independently of what it holds. An id derived from the secret's hash would be a public prefix of it,
     // and an id is shown, logged and put in a URL.
     let id = format!("ec_{}", &auth::generate_secret()[..24]);
-    let now_ms = warnings::now_millis();
+    let now_ms = now_millis();
     // Never past the authority it pins to, whatever kind it is. A worker taking this enrollment code keeps that one
     // certificate and accepts no other, so beyond that date the enrollment code buys a credential for a leader the
     // worker can no longer verify.
@@ -443,7 +444,7 @@ pub(crate) struct EnrollmentCodes {
 /// `GET /api/enrollment-codes`: what is outstanding, and what brought a worker in.
 pub(crate) async fn list(State(state): State<AppState>) -> Envelope<EnrollmentCodes> {
     let presenting = Presenting::read(&tls::dir_of(&state.data_dir));
-    let now_ms = warnings::now_millis();
+    let now_ms = now_millis();
     let listed = match run_store(state.store, move |s| {
         let codes = s.list_enrollment_codes(now_ms)?;
         // Resolved here rather than on the page: the page has no roster, and an account id names nobody.
@@ -546,7 +547,7 @@ pub async fn withdraw_off_authority(state: &AppState, actor: &Actor) {
         return;
     };
     let may_have_named: Vec<String> = may_have_named.into_iter().map(str::to_string).collect();
-    let now_ms = warnings::now_millis();
+    let now_ms = now_millis();
     let actor = actor.clone();
     let withdrawn = run_store(state.store.clone(), move |s| {
         let may: Vec<&str> = may_have_named.iter().map(String::as_str).collect();

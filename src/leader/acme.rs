@@ -19,6 +19,7 @@
 //! given the root that signed it and nothing about serving it is new. What this module keeps is under `tls/acme/`:
 //! the account, and when the next order is due.
 
+use crate::core::time::now_millis;
 use crate::sync::Mutex;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -479,7 +480,7 @@ pub struct Progress(Mutex<Option<(Step, i64)>>);
 
 impl Progress {
     pub fn set(&self, step: Step) {
-        *self.0.lock() = Some((step, crate::leader::warnings::now_millis()));
+        *self.0.lock() = Some((step, now_millis()));
     }
 
     pub fn clear(&self) {
@@ -826,7 +827,7 @@ mod tests {
 
     /// The clock, where a date on a certificate issued now is compared with it.
     fn now() -> i64 {
-        crate::leader::warnings::now_millis()
+        now_millis()
     }
 
     fn names() -> Vec<String> {

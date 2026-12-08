@@ -13,6 +13,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 
+use smeltr::core::time::now_millis;
 use smeltr::leader::envelope::{Envelope, Refusal};
 use smeltr::leader::resolver::Resolver;
 use smeltr::leader::store::Actor;
@@ -217,7 +218,7 @@ async fn show(State(state): State<Certificates>) -> Response {
     // Before reading, so a rotation whose deadline has passed is over by the time this answers rather than one
     // refresh later. Cheap where nothing is rotating, which is almost always.
     if let Some(serving) = &state.tls {
-        smeltr::leader::cut_over_if_due(&serving.leader, smeltr::leader::warnings::now_millis()).await;
+        smeltr::leader::cut_over_if_due(&serving.leader, now_millis()).await;
     }
     answer(&state).await
 }
@@ -375,7 +376,7 @@ async fn serve_newest(
     record(&state.auth, actor, subject.0, &subject.1).await;
 
     if rotates {
-        let now_ms = smeltr::leader::warnings::now_millis();
+        let now_ms = now_millis();
         // The socket is untouched: what is served has not moved, and the intent that did is what `/api/worker/authority`
         // and the heartbeat read afresh. A fleet with nobody in it to wait for cuts over on the next read.
         tls::begin_supplied_rotation(&serving.dir, &entry, &serving.names, &required, now_ms)
@@ -410,7 +411,7 @@ pub async fn keep_renewed(auth: Auth, serving: Arc<Tls>, leader: smeltr::leader:
 /// One pass of [`keep_renewed`] over the certificates this leader issued.
 async fn renew_issued(state: &Certificates, serving: &Arc<Tls>) {
     let _ordered = state.auth.settings_writes.lock().await;
-    let now_ms = smeltr::leader::warnings::now_millis();
+    let now_ms = now_millis();
     let tried = match smeltr::leader::renew_issued(&state.leader, now_ms).await {
         Ok(tried) => tried,
         Err(e) => {
@@ -579,7 +580,7 @@ async fn begin_rotation(
         Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, &e),
     };
     record(&state.auth, &actor, "authority-rotation-begun", &current).await;
-    let now_ms = smeltr::leader::warnings::now_millis();
+    let now_ms = now_millis();
     let deadline = now_ms + req.wait_hours * 60 * 60 * 1000;
     // Older GUI builds did not send this field. Keep their established
     // configured lifetime rather than turning a UI addition into an API break.
@@ -652,7 +653,7 @@ async fn move_deadline(
         Err(response) => return *response,
     };
     let _ordered = state.auth.settings_writes.lock().await;
-    let now_ms = smeltr::leader::warnings::now_millis();
+    let now_ms = now_millis();
     if let Err(e) = tls::deadline_may_move(&serving.dir, &req.incoming, req.deadline_millis, now_ms) {
         return refused(e);
     }

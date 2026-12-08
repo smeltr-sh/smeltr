@@ -58,12 +58,8 @@ pub fn classify_response(body: &[u8], count: usize, action: BulkAction) -> Resul
 /// [`classify_response`]'s outcome, and how many documents a data stream's failure store took: each answered as
 /// written, though not to the index it was sent to.
 fn classify(body: &[u8], count: usize, action: BulkAction) -> Result<(Outcome, usize), IoError> {
-    let Bulk { errors, items } = bulk(body).map_err(|_| {
-        IoError::transient(format!(
-            "bulk response was not JSON: {}",
-            String::from_utf8_lossy(&body[..body.len().min(200)])
-        ))
-    })?;
+    let Bulk { errors, items } = bulk(body)
+        .map_err(|_| IoError::transient(format!("bulk response was not JSON: {}", crate::io::http::said(body))))?;
     let failure_stored = items.iter().flatten().flatten().filter(|a| a.failure_stored).count();
 
     if errors == Some(false) {
@@ -412,11 +408,8 @@ fn sending<T: Transport + 'static>(
     metrics: MetricsHandle,
 ) -> Box<dyn Destination> {
     Box::new(
-        http::HttpDestinationBuilder::new(protocol)
-            .with_subject(&d.name)
-            .with_metrics(metrics, d.id)
+        http::HttpDestinationBuilder::for_destination(protocol, d, metrics)
             .with_max_request_bytes(c.max_bulk_bytes)
-            .with_stall_after(d.stall_after)
             .with_senders_from(make, c.in_flight, account),
     )
 }

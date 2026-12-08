@@ -5,6 +5,7 @@
 -->
 
 <script lang="ts">
+  import { Baseline } from './baseline.svelte';
   import { Busy } from './busy.svelte';
   import Button, { BUSY, INCOMPLETE } from './Button.svelte';
   import WorkerGroupIcon from './WorkerGroupIcon.svelte';
@@ -77,7 +78,6 @@
   let sharedHue: number | null = $state(null);
   let workerRows: WorkerRow[] = $state([]);
   let codes = $state<EnrollmentCodeDto[]>([]);
-  let workerSettings = $state<WorkerSettingsDto | null>(null);
   let loading = $state(true);
 
   /** The groups, the workers and their threads: what a worker's state is drawn from. */
@@ -99,7 +99,7 @@
       ]);
       adoptRoster(roster);
       codes = outstanding.codes;
-      if (settings.settings) adoptWorkerSettings(settings.settings);
+      if (settings.settings) forgetForm.adopt(settings.settings);
     } catch (e) {
       reported(e);
     } finally {
@@ -502,10 +502,11 @@
   const forgetSaving = new Busy();
   let forgetSaved = $state(false);
 
-  function adoptWorkerSettings(next: WorkerSettingsDto) {
-    workerSettings = next;
-    forgetMinutes = next.ephemeralForgetAfterSeconds / 60;
-  }
+  const forgetForm = new Baseline<WorkerSettingsDto>(
+    (next) => (forgetMinutes = next.ephemeralForgetAfterSeconds / 60),
+    () => String(forgetSeconds),
+  );
+  const workerSettings = $derived(forgetForm.value);
 
   const forgetSeconds = $derived(Math.round(forgetMinutes * 60));
   const forgetReady = $derived(
@@ -513,7 +514,7 @@
       Number.isFinite(forgetMinutes) &&
       forgetSeconds >= workerSettings.minSeconds &&
       forgetSeconds <= workerSettings.maxSeconds &&
-      forgetSeconds !== workerSettings.ephemeralForgetAfterSeconds,
+      forgetForm.isDirty,
   );
 
   async function saveForgetAfter(event: SubmitEvent) {
@@ -523,7 +524,7 @@
     await forgetSaving.run(async () => {
       const result = await putWorkerSettings(forgetSeconds);
       if (!result.ok || !result.settings) return;
-      adoptWorkerSettings(result.settings);
+      forgetForm.adopt(result.settings);
       forgetSaved = true;
     });
   }
@@ -675,7 +676,7 @@
         <p>No worker has ever enrolled.</p>
       {:else}
         <div class="table-wrap">
-          <table>
+          <table class="readings">
             <thead>
               <tr>
                 <th aria-sort={workerSort.aria('worker')}
@@ -704,17 +705,17 @@
                   class:attention={w.status === 'silent' || w.status === 'neverHeartbeated'}
                 >
                   <td class="mono">{w.workerId}</td>
-                  <td class="mono dim">{w.groupId ?? '—'}</td>
-                  <td class="dim">{w.kind ?? '—'}</td>
-                  <td class="state-{w.status}"
+                  <td class="mono dim" data-label="Group">{w.groupId ?? '—'}</td>
+                  <td class="dim" data-label="Kind">{w.kind ?? '—'}</td>
+                  <td class="state-{w.status}" data-label="State"
                     >{w.asked ? ASKED_LABEL[w.asked] : STATE_LABEL[w.status]}</td
                   >
-                  <td class="dim">
+                  <td class="dim" data-label="Last seen">
                     {w.lastSeenMillisAgo === null
                       ? 'never'
                       : ago(Date.now() / 1000 - w.lastSeenMillisAgo / 1000)}
                   </td>
-                  <td class="right">
+                  <td class="row-actions">
                     <ChipPicker
                       kind="row"
                       align="right"
@@ -888,7 +889,7 @@
         <p>No enrollment code is waiting to be used, and none has brought a worker in.</p>
       {:else}
         <div class="table-wrap">
-          <table>
+          <table class="readings">
             <thead>
               <tr>
                 <th aria-sort={codeSort.aria('group')}
@@ -913,16 +914,16 @@
               {#each sortedCodes as code (code.id)}
                 <tr>
                   <td>{code.groupId || '—'}</td>
-                  <td>{code.kind}</td>
-                  <td>{code.mintedBy}</td>
-                  <td>
+                  <td data-label="Kind">{code.kind}</td>
+                  <td data-label="Minted by">{code.mintedBy}</td>
+                  <td data-label="Used">
                     {code.maxUses === null ? code.uses : `${code.uses} of ${code.maxUses}`}
                     {#if code.usedBy.length > 0}
                       <span class="dim">· {code.usedBy.join(', ')}</span>
                     {/if}
                   </td>
-                  <td>{codeState(code)}</td>
-                  <td class="right">
+                  <td data-label="State">{codeState(code)}</td>
+                  <td class="row-actions">
                     {#if usable(code)}
                       <Button
                         type="button"
@@ -936,7 +937,7 @@
                 </tr>
                 {#if usable(code) && code.namesAuthority === 'untilCutover'}
                   <tr>
-                    <td colspan="6" class="warnrow">
+                    <td colspan="6" class="whole warnrow">
                       This enrollment code names the certificate authority this leader is rotating
                       away from. It still brings a worker in, until the cutover withdraws it. Spend
                       it before then, or mint another once the rotation is over.
@@ -944,7 +945,7 @@
                   </tr>
                 {:else if usable(code) && code.namesAuthority === 'replaced'}
                   <tr>
-                    <td colspan="6" class="warnrow">
+                    <td colspan="6" class="whole warnrow">
                       This enrollment code names a certificate authority this leader no longer
                       serves under. A worker given it will refuse to enroll. Withdraw it and mint
                       another.
@@ -1031,7 +1032,7 @@
         <p>Loading…</p>
       {:else}
         <div class="table-wrap">
-          <table>
+          <table class="readings">
             <thead>
               <tr>
                 <th aria-sort={groupSort.aria('name')}
@@ -1049,7 +1050,7 @@
                 <th class="num" aria-sort={groupSort.aria('workers')}
                   ><SortButton sort={groupSort} key="workers">Workers</SortButton></th
                 >
-                <th class="right"></th>
+                <th></th>
               </tr>
             </thead>
             <tbody>
@@ -1061,9 +1062,9 @@
                     in a group, not both. Shared has no workers of its own.</Help
                   ></td
                 >
-                <td class="mono dim">{SHARED_SCOPE}</td>
-                <td class="dim">&mdash;</td>
-                <td>
+                <td class="mono dim" data-label="Id">{SHARED_SCOPE}</td>
+                <td class="dim" data-label="State">&mdash;</td>
+                <td data-label="Color">
                   <button
                     type="button"
                     class="swatch"
@@ -1076,12 +1077,12 @@
                     <span class="mono">{sharedHue ?? '--'}&deg;</span>
                   </button>
                 </td>
-                <td class="num dim">&mdash;</td>
+                <td class="num dim" data-label="Workers">&mdash;</td>
                 <td></td>
               </tr>
               {#if hueEditing === SHARED_SCOPE}
                 <tr>
-                  <td colspan="6">
+                  <td colspan="6" class="whole">
                     <div class="hue-edit">
                       <HueWheel bind:value={hueValue} label="Shared" />
                       <div class="actions">
@@ -1102,11 +1103,11 @@
               {#each sortedGroups as g (g.id)}
                 <tr>
                   <td>{g.name}</td>
-                  <td class="mono dim">{g.id}</td>
-                  <td class="state-{g.deployed ? 'live' : 'pending'}"
+                  <td class="mono dim" data-label="Id">{g.id}</td>
+                  <td class="state-{g.deployed ? 'live' : 'pending'}" data-label="State"
                     >{g.deployed ? 'Live' : 'Pending'}</td
                   >
-                  <td>
+                  <td data-label="Color">
                     <button
                       type="button"
                       class="swatch"
@@ -1123,8 +1124,8 @@
                       <span class="mono">{scopeHue(g.id, groups, sharedHue) ?? '--'}&deg;</span>
                     </button>
                   </td>
-                  <td class="num">{groupCounts[g.id] ?? 0}</td>
-                  <td class="right">
+                  <td class="num" data-label="Workers">{groupCounts[g.id] ?? 0}</td>
+                  <td class="row-actions">
                     <ChipPicker
                       kind="row"
                       align="right"
@@ -1163,7 +1164,7 @@
                 </tr>
                 {#if renaming === g.id}
                   <tr>
-                    <td colspan="6">
+                    <td colspan="6" class="whole">
                       <div class="hue-edit">
                         <Field required label="Name">
                           <!-- svelte-ignore a11y_autofocus -->
@@ -1340,43 +1341,8 @@
     flex-grow: 1;
   }
 
-  .table-wrap {
-    overflow-x: auto;
-  }
-
-  table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: var(--text-body);
-  }
-
-  th {
-    text-align: left;
-    font-size: var(--text-micro);
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
-    color: var(--dim);
-    border-bottom: 1px solid var(--border);
-    padding: 0.4rem 0.6rem;
-  }
-
-  td {
-    padding: 0.5rem 0.6rem;
-    border-bottom: 1px solid var(--border);
-  }
-
   tbody tr:last-child td {
     border-bottom: none;
-  }
-
-  .num {
-    text-align: right;
-    font-variant-numeric: tabular-nums;
-  }
-
-  .right {
-    text-align: right;
   }
 
   tr.attention {

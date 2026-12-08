@@ -541,13 +541,18 @@ pub(crate) mod tests {
     /// Starts a deployment of a metrics source, routed by `routes`, with a Kafka destination nobody answers for, and
     /// returns it three seconds later: long enough for the source to hand over a batch.
     pub(crate) fn started_unanswered(name: &str, routes: &str) -> Deployment {
+        let spec = unanswered(name, r#"[{"id":"m","type":"metrics","bucketSeconds":1}]"#, routes);
+        let deployment = start_deployment(&spec, &child::Runtime::default()).unwrap();
+        std::thread::sleep(Duration::from_secs(3));
+        deployment
+    }
+
+    /// What starts group `west` of a new repository `name`: `sources` routed by `routes` through an empty pipeline `p`
+    /// to a Kafka destination `d` nobody answers for.
+    pub(crate) fn unanswered(name: &str, sources: &str, routes: &str) -> child::StartSpec {
         let dir = repo(name);
         write(&dir, "groups/west/system.json", r#"{"version":1}"#);
-        write(
-            &dir,
-            "groups/west/sources.json",
-            r#"[{"id":"m","type":"metrics","bucketSeconds":1}]"#,
-        );
+        write(&dir, "groups/west/sources.json", sources);
         write(
             &dir,
             "groups/west/destinations.json",
@@ -559,11 +564,10 @@ pub(crate) mod tests {
             r#"{"id":"p","name":"p","steps":[]}"#,
         );
         write(&dir, "groups/west/routes.json", routes);
-        let head = commit(&dir, name);
-        let spec = child::StartSpec {
+        child::StartSpec {
+            commit: commit(&dir, name),
             state_dir: dir.clone(),
-            repo_dir: dir.clone(),
-            commit: head,
+            repo_dir: dir,
             group_id: "west".to_string(),
             thread_limit: 1,
             memory: 4 << 30,
@@ -571,10 +575,7 @@ pub(crate) mod tests {
             worker_id: "w1".to_string(),
             secrets: vec![],
             incarnation: 1,
-        };
-        let deployment = start_deployment(&spec, &child::Runtime::default()).unwrap();
-        std::thread::sleep(Duration::from_secs(3));
-        deployment
+        }
     }
 
     pub(crate) fn capture_invitation(session: &str) -> crate::heartbeat::CaptureInvitation {

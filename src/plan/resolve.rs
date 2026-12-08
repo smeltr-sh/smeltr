@@ -1187,6 +1187,20 @@ fn check_ir(ir: Ir, e: &Expr, to: &DataType, site: &Site, span: Span, syms: &Sym
 /// Whether a value of `from` may stand where `to` is declared, by `check_ir`'s rule. A closed value has no unclaimed
 /// fields, so it fits an open object, which may have some; an open one does not fit a closed object.
 pub(crate) fn fits(from: &DataType, to: &DataType) -> bool {
+    fits_with(from, to, Unnamed::Refused)
+}
+
+/// What [`fits_with`] does with a field of `from` that `to` has no name for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unnamed {
+    /// `from` does not fit `to`.
+    Refused,
+    /// The field joins the unclaimed fields of `to`, an open object.
+    JoinsUnclaimed,
+}
+
+/// [`fits`], where `unnamed` decides what happens to a field of `from` that `to` has no name for.
+pub(crate) fn fits_with(from: &DataType, to: &DataType, unnamed: Unnamed) -> bool {
     use DataType::*;
     match (from, to) {
         _ if from == to => true,
@@ -1194,12 +1208,12 @@ pub(crate) fn fits(from: &DataType, to: &DataType) -> bool {
         // A variant holds any value as it is.
         (_, Variant) => true,
         (I64, F64) => true,
-        (Array(f), Array(t)) => fits(f, t),
+        (Array(f), Array(t)) => fits_with(f, t, unnamed),
         (Struct(have, open), Struct(want, wanted)) => {
             (!*open || *wanted)
                 && have.iter().all(|(n, f)| match want.iter().find(|(m, _)| m == n) {
-                    Some((_, t)) => fits(f, t),
-                    None => false,
+                    Some((_, t)) => fits_with(f, t, unnamed),
+                    None => *wanted && unnamed == Unnamed::JoinsUnclaimed,
                 })
         }
         _ => false,
@@ -1738,7 +1752,7 @@ pub(crate) fn member_ir(name: &str, span: Span, syms: &SymbolTable) -> Result<Op
 /// `keys` read in turn under `ir`, the value at `receiver`: a variant gives a member, a variant; a struct its field,
 /// or where it is open and has no such field, the key's value in its unclaimed fields. A path under a scalar is a
 /// compile error, and so is a key a closed struct lacks.
-fn path_under<'k>(
+pub(crate) fn path_under<'k>(
     mut ir: Ir,
     receiver: &str,
     keys: impl Iterator<Item = Cow<'k, str>>,
@@ -2161,6 +2175,32 @@ mod tests {
     use crate::ops::BinOp;
     use crate::ops::stdfuncs::{Arg, ROWS, StdFunc};
     use crate::ops::testing::rows_of;
+
+    /// A field that `to`, an open object, has no name for fits only as one that joins its unclaimed fields; a field it
+    /// names fits by its type either way, and a closed object takes no field it has no name for.
+    #[test]
+    fn an_unnamed_field_fits_an_open_object_only_where_it_joins_the_unclaimed_fields() {
+        let object = |fields: &[(&str, DataType)], open| {
+            DataType::Struct(fields.iter().map(|(n, t)| (n.to_string(), t.clone())).collect(), open)
+        };
+        let from = object(&[("a", DataType::I64), ("b", DataType::Str)], false);
+        let open = object(&[("a", DataType::F64)], true);
+        let closed = object(&[("a", DataType::F64)], false);
+        assert!(!fits_with(&from, &open, Unnamed::Refused));
+        assert!(fits_with(&from, &open, Unnamed::JoinsUnclaimed));
+        assert!(!fits_with(&from, &closed, Unnamed::JoinsUnclaimed));
+        let wrong = object(&[("a", DataType::Bool)], true);
+        assert!(!fits_with(
+            &object(&[("a", DataType::I64)], false),
+            &wrong,
+            Unnamed::JoinsUnclaimed
+        ));
+        assert!(fits_with(
+            &DataType::Array(Box::new(from)),
+            &DataType::Array(Box::new(open)),
+            Unnamed::JoinsUnclaimed
+        ));
+    }
 
     fn table() -> SymbolTable {
         let leaf = |name: &str, ty| (Place::Leaf(name.to_string()), ty);

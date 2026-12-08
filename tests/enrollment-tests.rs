@@ -8,6 +8,7 @@ use std::sync::{Arc, Once, mpsc};
 use std::time::Duration;
 
 use crate::harness::wait_for;
+use smeltr::core::time::now_millis;
 use smeltr::leader::registry::Registry;
 use smeltr::leader::store::Store;
 use smeltr::leader::{AppState, router};
@@ -723,7 +724,7 @@ fn a_worker_takes_a_rotated_authority_without_being_restarted() {
     let child = spawn_worker(&base, code["value"].as_str().unwrap(), &state_dir);
     assert!(heartbeating(&base, &ca_pem, Duration::from_secs(20)), "never enrolled");
 
-    let now_ms = smeltr::leader::warnings::now_millis();
+    let now_ms = now_millis();
     // A deadline far enough out that nothing here can pass it: what ends this rotation has to be the worker
     // reporting the incoming root, not the clock running out.
     let state =
@@ -772,7 +773,7 @@ fn a_rotation_cuts_over_at_its_deadline_without_a_beat() {
     // Enrolled and silent: the fleet never holds the incoming root, so only the deadline can end the rotation.
     stop(child);
 
-    let now_ms = smeltr::leader::warnings::now_millis();
+    let now_ms = now_millis();
     smeltr::leader::tls::begin_rotation(&dir, Duration::from_secs(60 * 60), now_ms - 1000, now_ms).expect("a rotation");
 
     assert!(
@@ -995,7 +996,7 @@ fn a_rotation_neither_starts_nor_finishes_while_the_socket_and_the_disk_disagree
     smeltr::leader::tls::ensure(&dir, names.clone(), a_year, &[]).expect("an authority");
     socket_caught_up(&dir);
 
-    let now_ms = smeltr::leader::warnings::now_millis();
+    let now_ms = now_millis();
     let deadline = now_ms + 60 * 1000;
     let rotation = smeltr::leader::tls::begin_rotation(&dir, a_year, deadline, now_ms).expect("a rotation");
 
@@ -1095,7 +1096,7 @@ fn a_cutover_withdraws_the_enrollment_codes_that_named_the_authority_it_retired(
     );
 
     let tls_dir = smeltr::leader::tls::dir_of(&data_dir);
-    let now_ms = smeltr::leader::warnings::now_millis();
+    let now_ms = now_millis();
     smeltr::leader::tls::begin_rotation(&tls_dir, Duration::from_secs(60 * 60), now_ms, now_ms).expect("a rotation");
 
     // What the Enrollment codes page says about it during the overlap. The outgoing root still verifies this leader, so
@@ -1145,7 +1146,7 @@ fn a_worker_follows_the_certificate_to_an_uploaded_one_and_back() {
 
     let own = smeltr::leader::tls::served(&dir).unwrap().expect("the leader's own");
     let (chain, key, theirs) = external_pki("follows-theirs");
-    let now_ms = smeltr::leader::warnings::now_millis();
+    let now_ms = now_millis();
     let entry = listed(&dir, &chain, &key, &theirs);
     let state = smeltr::leader::tls::begin_supplied_rotation(&dir, &entry, &names, &[], now_ms).expect("a switch");
     assert!(
@@ -1169,7 +1170,7 @@ fn a_worker_follows_the_certificate_to_an_uploaded_one_and_back() {
     );
 
     // And back to the leader's own.
-    let now_ms = smeltr::leader::warnings::now_millis();
+    let now_ms = now_millis();
     let back = smeltr::leader::tls::begin_supplied_rotation(&dir, &own, &names, &[], now_ms).expect("a switch back");
     assert!(
         holds(&state_dir, &back.incoming, Duration::from_secs(20)),
