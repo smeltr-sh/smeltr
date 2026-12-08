@@ -17,8 +17,8 @@ use std::time::Duration;
 use serde::Serialize;
 
 use super::{
-    AppState, SOURCE_LAG_METRIC, acme, deployed_configs, deployed_groups, deployed_shared_pipelines, enrollment_codes,
-    git, marks, newest_chain, run_store, tls, tree,
+    AppState, SOURCE_LAG_METRIC, acme, deployed_configs, enrollment_codes, git, marks, newest_chain, run_store, tls,
+    tree,
 };
 use crate::core::time::now_millis;
 use crate::heartbeat::{MetricValueDto, ThreadKind};
@@ -3225,14 +3225,9 @@ pub(crate) async fn catalog(state: &AppState) -> Result<Vec<Warning>, StoreError
     let snapshot = state.registry.snapshot();
     let data_dir = state.data_dir.clone();
     let checks = state.deploy_checks.clone();
-    let (deployed, held, findings, shared_pipelines) = tokio::task::spawn_blocking(move || {
+    let (held, findings) = tokio::task::spawn_blocking(move || {
         let hold = git::hold(&git::repo_path(&data_dir)).ok().flatten();
-        (
-            deployed_groups(&data_dir),
-            hold,
-            checks.findings(&data_dir),
-            deployed_shared_pipelines(&data_dir),
-        )
+        (hold, checks.findings(&data_dir))
     })
     .await
     .unwrap_or_default();
@@ -3313,6 +3308,7 @@ pub(crate) async fn catalog(state: &AppState) -> Result<Vec<Warning>, StoreError
     let newer_release = state.updates.newer();
     let deploy_warnings = deploy_checked(&findings, &starts);
     let data_dir = state.data_dir.clone();
+    let (commit, groups) = (findings.commit.clone(), findings.groups.clone());
     let mut out = tokio::task::spawn_blocking(move || {
         derive(
             &snapshot,
@@ -3321,7 +3317,7 @@ pub(crate) async fn catalog(state: &AppState) -> Result<Vec<Warning>, StoreError
             now_ms,
             heartbeat_interval,
             registry.series(),
-            &deployed_configs(&data_dir, &deployed),
+            &deployed_configs(&data_dir, &commit, &groups),
         )
     })
     .await
@@ -3350,7 +3346,7 @@ pub(crate) async fn catalog(state: &AppState) -> Result<Vec<Warning>, StoreError
     out.extend(super::issued_certificates_not_renewed(state, now_ms).await?);
     out.extend(serving.map(|s| leader_certificate(&s, now_ms)).unwrap_or_default());
     for w in out.iter_mut().filter(|w| w.subject_kind == SubjectKind::Pipeline) {
-        w.area = match shared_pipelines.contains(&w.subject_id) {
+        w.area = match findings.shared_pipelines.contains(&w.subject_id) {
             true => Some(crate::config_file::SHARED_DIR.to_string()),
             false => w.group.clone(),
         };
@@ -3639,6 +3635,7 @@ mod tests {
                     recommended: None,
                 },
             )],
+            ..Findings::default()
         };
         let registry = crate::leader::registry::Registry::default();
         let starts: HashMap<FactKey, i64> = deploy_facts(&checks, &registry).into_iter().zip(1..).collect();
