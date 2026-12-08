@@ -13,7 +13,7 @@
 //! ([`repack`]).
 
 use crate::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -442,9 +442,8 @@ pub fn create_branch(data_dir: &Path, branch: &str) -> Result<String, GitError> 
 /// is so the refusal names the branch in the way.
 fn name_collision(repo_path: &Path, branch: &str) -> Result<Option<String>, GitError> {
     let inside = format!("{branch}/");
-    Ok(list_branches(repo_path)?
-        .into_iter()
-        .map(|b| b.name)
+    Ok(branch_tips(repo_path)?
+        .into_keys()
         .find(|name| name.starts_with(&inside) || branch.starts_with(&format!("{name}/"))))
 }
 
@@ -2730,25 +2729,15 @@ pub fn list_branches(repo_path: &Path) -> Result<Vec<BranchSummary>, GitError> {
     let repo = open(repo_path)?;
     let failed = |e: String| GitError::failed(format!("listing branches: {e}"));
     let mut branches = Vec::new();
-    for reference in repo
-        .references()
-        .map_err(|e| failed(e.to_string()))?
-        .prefixed("refs/heads/")
-        .map_err(|e| failed(e.to_string()))?
-    {
-        let mut reference = reference.map_err(|e| failed(e.to_string()))?;
-        let name = reference.name().shorten().to_string();
-        let head = reference.peel_to_id().map_err(|e| failed(e.to_string()))?.detach();
-        let last_save = repo
-            .find_commit(head)
-            .map_err(|e| failed(e.to_string()))?
-            .time()
+    for (name, head) in branch_tips(repo_path)? {
+        let tip = gix::ObjectId::from_hex(head.as_bytes()).map_err(|e| failed(e.to_string()))?;
+        let last_save = (repo.find_commit(tip).map_err(|e| failed(e.to_string()))?.time())
             .map_err(|e| failed(e.to_string()))?
             .seconds;
         let (ahead, behind) = ahead_behind_in(&repo, &name)?;
         branches.push(BranchSummary {
             name,
-            head: head.to_string(),
+            head,
             last_save,
             ahead,
             behind,
@@ -2786,6 +2775,11 @@ fn ahead_behind_in(repo: &gix::Repository, branch: &str) -> Result<(u32, u32), G
 /// What `branch` changes, against the `main` it branched from rather than against `main`'s tip: a commit that landed
 /// on `main` afterward is not this branch's doing.
 pub fn changed_files(repo_path: &Path, branch: &str) -> Result<Vec<FileChange>, GitError> {
+    branch_changes(repo_path, branch).map(|(_, files)| files)
+}
+
+/// [`branch_base`] and [`changed_files`] of `branch`, finding where it left `main` once for both.
+pub fn branch_changes(repo_path: &Path, branch: &str) -> Result<(String, Vec<FileChange>), GitError> {
     check_branch_name(branch)?;
     diff_files(repo_path, branch)
 }
@@ -2794,7 +2788,7 @@ pub fn changed_files(repo_path: &Path, branch: &str) -> Result<Vec<FileChange>, 
 /// since the branch can move between the two.
 pub fn changed_files_at(repo_path: &Path, tip: &str) -> Result<Vec<FileChange>, GitError> {
     check_commit_id(tip)?;
-    diff_files(repo_path, tip)
+    diff_files(repo_path, tip).map(|(_, files)| files)
 }
 
 /// The commit `branch` left `main` at: what its changes are measured against ([`changed_files`]).
@@ -2901,10 +2895,11 @@ fn line_diff<'a>(
     (diff, input)
 }
 
-fn diff_files(repo_path: &Path, branch: &str) -> Result<Vec<FileChange>, GitError> {
+/// Where `branch` left `main`, and what it has changed since.
+fn diff_files(repo_path: &Path, branch: &str) -> Result<(String, Vec<FileChange>), GitError> {
     let repo = open(repo_path)?;
     let (base, tip) = since_main(&repo, branch)?;
-    files_between(&repo, base, tip)
+    Ok((base.to_string(), files_between(&repo, base, tip)?))
 }
 
 /// What two commits differ in, as one entry per file.
@@ -3626,20 +3621,20 @@ pub(crate) fn packs_in(dir: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 /// Every branch the leader knows the host to have, `main` among them, and where.
-pub fn host_branches(repo_path: &Path) -> Result<std::collections::HashMap<String, String>, GitError> {
+pub fn host_branches(repo_path: &Path) -> Result<BTreeMap<String, String>, GitError> {
     tips_under(repo_path, HOST_REFS)
 }
 
 /// Every branch here, `main` among them, and where: [`list_branches`] without the walks that count commits.
-pub(crate) fn branch_tips(repo_path: &Path) -> Result<std::collections::HashMap<String, String>, GitError> {
+pub(crate) fn branch_tips(repo_path: &Path) -> Result<BTreeMap<String, String>, GitError> {
     tips_under(repo_path, "refs/heads/")
 }
 
-/// Every ref under `prefix`, by the rest of its name, and the commit it names.
-fn tips_under(repo_path: &Path, prefix: &str) -> Result<std::collections::HashMap<String, String>, GitError> {
+/// Every ref under `prefix`, by the rest of its name in name order, and the commit it names.
+fn tips_under(repo_path: &Path, prefix: &str) -> Result<BTreeMap<String, String>, GitError> {
     let repo = open(repo_path)?;
     let failed = |e: String| GitError::failed(format!("listing {prefix}: {e}"));
-    let mut out = std::collections::HashMap::new();
+    let mut out = BTreeMap::new();
     for reference in repo
         .references()
         .map_err(|e| failed(e.to_string()))?
@@ -4642,6 +4637,22 @@ mod tests {
         let changed = changed_files(&repo_path(&data), "work").unwrap();
         let paths: Vec<&str> = changed.iter().map(|c| c.path.as_str()).collect();
         assert_eq!(paths, vec!["sources.json"], "not destinations.json, which main gained");
+    }
+
+    /// `branch_changes` gives a branch's base and its changes together, as `branch_base` and `changed_files` each do.
+    #[test]
+    fn a_branch_s_changes_come_with_its_base() {
+        let data = data_with_branch("branch-changes", "work");
+        save(&data, MAIN_BRANCH, &[("destinations.json", "[]")], "somebody deployed");
+        let repo = repo_path(&data);
+
+        let (base, changed) = branch_changes(&repo, "work").unwrap();
+        assert_eq!(base, branch_base(&repo, "work").unwrap());
+        assert_eq!(changed, changed_files(&repo, "work").unwrap());
+        assert_eq!(
+            changed.iter().map(|c| c.path.as_str()).collect::<Vec<_>>(),
+            ["sources.json"]
+        );
     }
 
     /// A branch's base stays where it left `main` while `main` moves on, and is in the history of both.
