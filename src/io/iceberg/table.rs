@@ -77,7 +77,7 @@ pub(crate) fn destination(
     secrets: &HeldSecrets,
 ) -> Result<FileDestination, IoError> {
     let refused = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
-    let record = &one_record(records).map_err(refused)?;
+    let record = one_record(records).map_err(refused)?;
     let runtime = objects::runtime()?;
     let mut catalog = catalog(config, d, secrets, &runtime)?;
     let (loaded, schema) = open(&mut catalog, &d.name, config, record)?;
@@ -2367,7 +2367,7 @@ mod tests {
         let records: Records = [(RecordOf::Route(1), a.clone()), (RecordOf::Route(2), a.clone())]
             .into_iter()
             .collect();
-        assert_eq!(one_record(Some(&records)), Ok(a.clone()));
+        assert_eq!(one_record(Some(&records)), Ok(&a));
         let records: Records = [(RecordOf::Route(1), a), (RecordOf::Route(2), b)].into_iter().collect();
         assert!(one_record(Some(&records)).is_err());
         assert!(one_record(None).is_err());

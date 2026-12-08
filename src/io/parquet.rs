@@ -32,7 +32,7 @@ use std::sync::Arc;
 use arrow_array::builder::StringBuilder;
 use arrow_array::{
     Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Float32Array, Float64Array, Int8Array, Int16Array,
-    Int32Array, Int64Array, ListArray, NullArray, RecordBatch, StringArray, StructArray, TimestampMicrosecondArray,
+    Int32Array, Int64Array, ListArray, RecordBatch, StringArray, StructArray, TimestampMicrosecondArray,
     new_null_array,
 };
 use arrow_buffer::{NullBuffer, OffsetBuffer};
@@ -131,7 +131,6 @@ struct Node {
 
 #[derive(Debug)]
 enum Kind {
-    Null,
     Bool,
     Int,
     Float,
@@ -148,13 +147,17 @@ enum Kind {
 #[derive(Debug)]
 struct Struct {
     fields: Vec<(String, Node)>,
+    /// The record's fields that never hold a value. They are not columns (`columns`).
+    valueless: Vec<String>,
     open: bool,
     arrow: Fields,
 }
 
 impl Struct {
+    /// Returns whether the record names `key` in this struct, a field that never holds a value included, so a row's
+    /// value at `key` is not counted among the other keys.
     fn names(&self, key: &str) -> bool {
-        self.fields.iter().any(|(name, _)| name == key)
+        self.fields.iter().any(|(name, _)| name == key) || self.valueless.iter().any(|name| name == key)
     }
 
     /// The struct of `children`, valid on a row where any child is, its other keys included.
@@ -253,10 +256,11 @@ impl Schema {
         let own = match written {
             // Under `each`, before any key arrives: a record that writes nothing yet, and refuses every row
             // (`writes_nothing`).
-            DataType::Struct(fields, _) if fields.is_empty() => Node {
+            DataType::Struct(fields, _) if !fields.iter().any(|(_, t)| holds_values(t)) => Node {
                 ty: DataType::Struct(Vec::new(), false),
                 kind: Kind::Struct(Struct {
                     fields: Vec::new(),
+                    valueless: Vec::new(),
                     open: false,
                     arrow: Fields::empty(),
                 }),
@@ -737,8 +741,6 @@ fn expanded_array(
 ) -> (ArrayRef, Option<ArrayRef>) {
     use arrow_array::cast::AsArray;
     match to {
-        // An open struct no key has reached yet.
-        Arrow::Null => (new_null_array(&Arrow::Null, array.len()), None),
         Arrow::Struct(fields) if array.data_type() != &Arrow::Utf8 => {
             let s = array.as_struct();
             let variants = variants.map(|v| v.as_struct());
@@ -1482,8 +1484,18 @@ fn default_names(fields: &Fields) -> Fields {
 }
 
 fn node(ty: &DataType, path: &str) -> Result<Node, String> {
+    let (valueless, held): (Vec<_>, Vec<_>) = match ty {
+        DataType::Struct(fields, _) => fields.iter().partition(|(_, t)| !holds_values(t)),
+        _ => Default::default(),
+    };
+    // A field that never holds a value is not a column, so a table's column of that name is a column the record
+    // lacks.
+    let ty = &match ty {
+        DataType::Struct(_, open) => DataType::Struct(held.into_iter().cloned().collect(), *open),
+        other => other.clone(),
+    };
     let (kind, arrow) = match ty {
-        DataType::Null => (Kind::Null, Arrow::Null),
+        DataType::Null => unreachable!("a field that never holds a value reached `node`, which strips them"),
         DataType::Bool => (Kind::Bool, Arrow::Boolean),
         DataType::I64 | DataType::Duration => (Kind::Int, Arrow::Int64),
         DataType::F64 => (Kind::Float, Arrow::Float64),
@@ -1516,6 +1528,7 @@ fn node(ty: &DataType, path: &str) -> Result<Node, String> {
             (
                 Kind::Struct(Struct {
                     fields,
+                    valueless: valueless.into_iter().map(|(name, _)| name.clone()).collect(),
                     open: *open,
                     arrow: arrow.clone(),
                 }),
@@ -1602,7 +1615,7 @@ pub(crate) fn columns(fields: &[(String, DataType)]) -> Vec<(String, DataType)> 
 }
 
 /// Whether a column of `t` can hold a value: it is not `Null`, nor a list or a closed struct of nothing else.
-fn holds_values(t: &DataType) -> bool {
+pub(crate) fn holds_values(t: &DataType) -> bool {
     match t {
         DataType::Null => false,
         DataType::Array(element) => holds_values(element),
@@ -1802,7 +1815,6 @@ fn direct(col: &Column, node: &Node, rows: &[u32]) -> ArrayRef {
     }
     let valid = |r: &u32| col.is_valid(*r as usize);
     match &node.kind {
-        Kind::Null => Arc::new(NullArray::new(rows.len())),
         Kind::Bool => {
             let b = col.bool().expect("a bool column");
             Arc::new(
@@ -1924,6 +1936,7 @@ fn variant_bytes(node: &Node) -> Option<Node> {
                 .collect();
             let s = Struct {
                 fields,
+                valueless: Vec::new(),
                 open: false,
                 arrow: arrow.clone(),
             };
@@ -2989,6 +3002,56 @@ mod tests {
         for column in read[0].columns().iter().skip(1) {
             assert_eq!(column.null_count(), 2);
         }
+    }
+
+    /// A field that never holds a value, at any depth, is not a column of the rows, as it is not a column of a table's
+    /// (`columns`). A row's value at the field's name is still not one of the other keys.
+    #[test]
+    fn a_field_that_never_holds_a_value_is_no_column_and_none_of_the_other_keys() {
+        use crate::format::tag::{self, Tag};
+        use crate::plan::tree::Place;
+        use arrow_array::cast::AsArray;
+        use std::borrow::Cow;
+        let null = || DataType::Null;
+        let e = st(&[("k", DataType::I64), ("m", null())], false);
+        let record = st(
+            &[
+                ("a", DataType::Str),
+                ("n", null()),
+                ("l", DataType::Array(Box::new(null()))),
+                ("s", st(&[("x", null())], false)),
+                ("e", DataType::Array(Box::new(e))),
+            ],
+            true,
+        );
+        let schema = Schema::route(&record).unwrap();
+        let names = |fields: &Fields| fields.iter().map(|f| f.name().clone()).collect::<Vec<_>>();
+        assert_eq!(names(schema.arrow().fields()), ["a", "e", OTHER_KEYS]);
+        let Arrow::List(e) = schema.arrow().field(1).data_type() else {
+            panic!("e is a list")
+        };
+        let Arrow::Struct(e) = e.data_type() else {
+            panic!("of structs")
+        };
+        assert_eq!(names(e), ["k"]);
+
+        let mut pool = BufferPool::new();
+        let a = crate::io::columns::str_column(&mut pool, [Some(b"x".as_slice())].into_iter());
+        let own = Tag::Object(vec![
+            (Cow::Borrowed("n"), Tag::I64(5)),
+            (Cow::Borrowed("q"), Tag::I64(1)),
+        ]);
+        let unclaimed = tag::encode_column(&[Some(own)], &mut pool);
+        let view = RecordView::from_places([
+            (Place::Leaf("a".into()), &a),
+            (Place::Unclaimed(String::new()), &unclaimed),
+        ]);
+        let chunk = Chunk::cut(&schema, &[(&view, &[0])], 0, &mut pool);
+        drop(view);
+        a.reclaim(&mut pool);
+        unclaimed.reclaim(&mut pool);
+        let others = chunk.batch.column_by_name(OTHER_KEYS).unwrap().as_string::<i32>();
+        assert_eq!(others.value(0), r#"{"q":1}"#);
     }
 
     #[test]

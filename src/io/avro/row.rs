@@ -20,6 +20,7 @@ pub(crate) struct RowSchema {
 /// One type of the record, as Avro writes it.
 #[derive(Debug)]
 enum Node {
+    /// A field that never holds a value: the schema's text leaves it out.
     Null,
     /// A bool, a long (an `i64`, a duration's microseconds or a datetime's microseconds since the epoch), a double, a
     /// string or bytes.
@@ -64,7 +65,8 @@ impl RowSchema {
 /// `ty` as Avro writes it, each open struct writing its other keys when `other_keys` is true.
 fn node(ty: &DataType, other_keys: bool) -> Node {
     match ty {
-        DataType::Null => Node::Null,
+        // Parquet has no column for it (`parquet::columns`), so the schema's text has none.
+        ty if !crate::io::parquet::holds_values(ty) => Node::Null,
         DataType::Variant => Node::Json,
         DataType::Array(item) => Node::Array(Box::new(node(item, other_keys))),
         DataType::Struct(fields, open) => Node::Record(
@@ -348,8 +350,8 @@ mod tests {
         );
     }
 
-    /// Under `each`, an open struct no key has reached yet is a field that is always null, as the schema's text
-    /// says, so it writes nothing and the fields after it read as written.
+    /// Under `each`, an open struct no key has reached yet, and a list of them, never hold a value: the schema's text
+    /// leaves them out, so they write nothing and the fields after them read back as written.
     #[test]
     fn under_each_a_struct_no_key_reached_writes_nothing() {
         let ty = of(
@@ -365,8 +367,6 @@ mod tests {
             written_with(&ty, &OtherKeys::Each, r#"{"a":"b","l":[{},null],"z":"y"}"#).unwrap(),
             record(vec![
                 ("a", some(Avro::String("b".into()))),
-                ("o", Avro::Null),
-                ("l", some(Avro::Array(vec![Avro::Null, Avro::Null]))),
                 ("z", some(Avro::String("y".into()))),
             ])
         );
