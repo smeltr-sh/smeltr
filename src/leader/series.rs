@@ -900,45 +900,18 @@ pub(crate) struct LogFilter<'a> {
     pub(crate) after_id: Option<i64>,
 }
 
-/// Renames a damaged registry file and its sidecars to `<path>.damaged-<unix seconds>`, `-wal` and `-shm` after
-/// that, so SQLite still pairs them when someone opens the kept file to look. Returns the kept file's path.
-fn set_aside(path: &Path) -> Result<std::path::PathBuf, StoreError> {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let with = |suffix: &str| {
-        let mut p = path.as_os_str().to_owned();
-        p.push(suffix);
-        std::path::PathBuf::from(p)
-    };
-    let kept = with(&format!(".damaged-{secs}"));
-    for sidecar in ["", "-wal", "-shm"] {
-        let (from, to) = (with(sidecar), with(&format!(".damaged-{secs}{sidecar}")));
-        match std::fs::rename(&from, &to) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !sidecar.is_empty() => {}
-            Err(e) => return Err(StoreError::failed(format!("setting aside {}: {e}", from.display()))),
-        }
-    }
-    Ok(kept)
-}
-
 impl RegistryStore {
     /// A damaged file is set aside and a fresh one started: what it held comes back with the next heartbeats.
     pub fn open(path: &Path) -> Result<RegistryStore, StoreError> {
-        let mut conn = Connection::open(path)?;
-        if let Some(found) = super::sqlite_store::damage(&conn, super::sqlite_store::Check::Quick)? {
-            // Closed first: the sidecars are renamed with the file, and a fresh connection must not find them.
-            drop(conn);
-            let kept = set_aside(path)?;
+        let (mut conn, aside) = super::sqlite_store::open_or_set_aside(path)?;
+        if let Some(super::sqlite_store::SetAside { kept, damage }) = aside {
             tracing::warn!(
                 name: "rebuilt", target: "heartbeats",
                 path = %path.display(),
                 kept = %kept.display(),
-                damage = %found,
+                %damage,
                 "registry.db was damaged: set it aside and started a fresh one"
             );
-            conn = Connection::open(path)?;
         }
         // Synchronous NORMAL rather than the default: in WAL that is safe from corruption and from a process
         // crash, and gives up only that the most recent commits may roll back after a power loss or a hard reset.
