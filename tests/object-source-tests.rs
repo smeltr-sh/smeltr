@@ -30,6 +30,10 @@ struct Calls {
     deletes_wait: bool,
     /// How many deletes fail before one succeeds.
     deletes_failing: usize,
+    /// How many deletes were asked for.
+    deletes: usize,
+    /// Messages whose every delete fails.
+    never_deleted: Vec<String>,
     /// Each message recorded; while `keeps` is set, none is left to delete, as under a listing's `keep`.
     recorded: Vec<String>,
     keeps: bool,
@@ -78,12 +82,15 @@ impl Queue for FakeQueue {
             (!self.0.lock().deletes_wait).then_some(())
         });
         let mut calls = self.0.lock();
+        calls.deletes += 1;
         if calls.deletes_failing > 0 {
             calls.deletes_failing -= 1;
             return handles.iter().map(|h| (h.clone(), "refused".to_string())).collect();
         }
-        calls.deleted.extend_from_slice(handles);
-        Vec::new()
+        let (failed, deleted): (Vec<String>, Vec<String>) =
+            handles.iter().cloned().partition(|h| calls.never_deleted.contains(h));
+        calls.deleted.extend(deleted);
+        failed.into_iter().map(|h| (h, "refused".to_string())).collect()
     }
 
     fn depth(&self) -> Option<Result<PartitionLag, Unread>> {
@@ -760,26 +767,84 @@ fn a_failed_delete_is_tried_again_and_never_shown_again() {
     );
 }
 
+/// Less than the first backoff after a failed delete, so no delete is tried again within it.
+const WITHIN_BACKOFF: Duration = Duration::from_millis(500);
+
+/// A delete that keeps failing is tried again only once its backoff has passed, however often the source is tended.
+#[test]
+fn a_failing_delete_waits_its_backoff_before_it_is_tried_again() {
+    let s = Setup::new();
+    s.put("a", b"1\n");
+    s.announce("m", &["a"]);
+    let mut source = s.source(Framing::Lines, HOUR);
+    let records = poll(&mut source);
+    s.queue.0.lock().deletes_failing = usize::MAX;
+    commit(&mut source, &records);
+    crate::harness::wait_for("the first delete", WAIT, || {
+        (s.queue.0.lock().deletes > 0).then_some(())
+    })
+    .unwrap();
+    let started = Instant::now();
+    while started.elapsed() < WITHIN_BACKOFF {
+        source.keep_membership(Duration::ZERO).unwrap();
+        std::thread::sleep(POLL);
+    }
+    assert_eq!(s.queue.0.lock().deletes, 1, "not tried again within its backoff");
+    s.queue.0.lock().deletes_failing = 0;
+    assert_eq!(s.deleted_once(&mut source, 1), ["m"], "tried again once it passed");
+}
+
+/// A message whose delete keeps failing waits its own backoff, and a message finished later is deleted at once.
+#[test]
+fn a_message_whose_delete_keeps_failing_holds_back_no_other() {
+    let s = Setup::new();
+    s.put("a", b"1\n");
+    s.put("b", b"2\n");
+    s.announce("bad", &["a"]);
+    s.announce("m", &["b"]);
+    let mut source = s.source(Framing::Lines, HOUR);
+    s.queue.0.lock().never_deleted.push("bad".to_string());
+    let records = poll(&mut source);
+    commit(&mut source, &records);
+    assert_eq!(s.deleted_once(&mut source, 1), ["m"]);
+    s.put("c", b"3\n");
+    s.announce("n", &["c"]);
+    let records = poll(&mut source);
+    commit(&mut source, &records);
+    let started = Instant::now();
+    assert_eq!(s.deleted_once(&mut source, 2), ["m", "n"]);
+    assert!(
+        started.elapsed() < WITHIN_BACKOFF,
+        "a message finished later waited out the failing one's backoff"
+    );
+}
+
 /// A bucket's listing as the queue: each object is read once, and once committed is in the progress a later holder
 /// resumes from.
 #[test]
 fn a_listed_object_is_read_and_its_progress_taken_once_committed() {
-    use smeltr::io::listing::Listing;
-    use smeltr::io::settings::{AfterCommit, ListStart};
+    use smeltr::io::listing::{Listing, Settings};
+    use smeltr::io::settings::{AfterCommit, ListStart, ReadWhen};
 
     let s = Setup::new();
     s.put("in/a.log", b"one\ntwo\n");
     s.put("in/b.log", b"three\n");
     s.put("out/c.log", b"elsewhere\n");
     let listing = |s: &Setup| {
+        let settings = Settings {
+            poll_interval: Duration::ZERO,
+            start: ListStart::Everything,
+            after_commit: AfterCommit::Keep,
+            read_when: ReadWhen::Immediately,
+        };
         Listing::new(
             s.store.clone(),
             "logs",
             "in/",
-            Duration::ZERO,
-            ListStart::Everything,
-            AfterCommit::Keep,
+            settings,
             s.runtime.clone(),
+            &smeltr::memory_bank::MemoryBank::new(1 << 30),
+            &crate::harness::ledgers(),
         )
         .unwrap()
     };

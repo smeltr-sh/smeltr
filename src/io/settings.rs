@@ -1335,6 +1335,13 @@ pub enum AfterCommit {
     Move { prefix: String },
 }
 
+impl AfterCommit {
+    /// Returns whether a listing with this `AfterCommit` keeps a ledger of what it has read.
+    pub(crate) fn keeps_ledger(&self) -> bool {
+        *self == AfterCommit::Keep
+    }
+}
+
 /// A Google Cloud Storage bucket. Objects take the bucket's default encryption.
 #[derive(Clone, Debug)]
 pub struct GcsStore {
