@@ -722,7 +722,8 @@ impl Queue for Listing {
         let added: HashMap<String, String> = (from.added.into_iter())
             .map(|LedgerEntry { item, entry }| (item, stored_version(entry)))
             .collect();
-        // A source switched to a mode that keeps no ledger leaves its old one behind, and reads again what it held.
+        // A source switched to a mode that keeps no ledger ignores the ledger it resumed with. It reads again what the
+        // ledger held.
         if self.settings.after_commit.keeps_ledger() {
             let mut ledger = self.ledger.lock();
             for item in &from.removed {

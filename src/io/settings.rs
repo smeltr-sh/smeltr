@@ -1319,7 +1319,7 @@ pub enum AfterCommit {
 }
 
 impl AfterCommit {
-    /// Whether a listing that does this keeps a ledger of what it has read.
+    /// Returns whether a listing with this `AfterCommit` keeps a ledger of what it has read.
     pub(crate) fn keeps_ledger(&self) -> bool {
         *self == AfterCommit::Keep
     }

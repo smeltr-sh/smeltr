@@ -392,7 +392,7 @@ pub enum Mode {
 }
 
 impl Mode {
-    /// Whether a source reading by this mode keeps a ledger of what it has read.
+    /// Returns whether a source reading by this mode keeps a ledger of what it has read.
     pub(crate) fn keeps_ledger(&self) -> bool {
         matches!(self, Mode::Comparing { .. })
     }
@@ -1172,7 +1172,7 @@ impl<D: Driver + 'static> Source for SqlSource<D> {
                  it was stored under another position"
             )));
         }
-        // A source switched to a mode that keeps no ledger leaves its old one behind, and reads again what it held.
+        // A source switched to a mode that keeps no ledger ignores the ledger it resumed with.
         if !self.config.mode.keeps_ledger() {
             return Ok(());
         }
@@ -1764,7 +1764,7 @@ mod tests {
         assert!(poll(&mut second, 10).is_empty(), "an unchanged row is not sent again");
     }
 
-    /// A source switched from comparing values to a position reads again what its old ledger held, and keeps no ledger.
+    /// A source switched from comparing values to a position ignores its old ledger, and keeps no ledger.
     #[test]
     fn a_source_switched_from_comparing_leaves_its_old_ledger_behind() {
         let driver = Scripted::default();
