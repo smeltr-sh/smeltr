@@ -13,6 +13,12 @@ use crate::fuzz::{Coverage, Rng};
 /// Each pool pairs a value, as JSON text, with whether the loader must refuse it at its own field.
 pub(crate) type Pool = &'static [(&'static str, bool)];
 
+/// A table destination's switches (`TableChangesDto`), each of which takes either value.
+pub(crate) const TABLE_CHANGES: [(&str, Pool); 2] = [
+    ("autoCreate", &[("true", false), ("false", false)]),
+    ("evolveSchema", &[("true", false), ("false", false)]),
+];
+
 pub(crate) fn parse(json: &str) -> Value {
     serde_json::from_str(json).unwrap()
 }

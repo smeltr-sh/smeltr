@@ -51,7 +51,7 @@ use crate::io::iceberg::metadata::{
 };
 use crate::io::parquet::{Chunk, Columns};
 use crate::io::parquet_variant::tests::read as read_variant;
-use crate::io::settings::{Compression, DestinationConfig, SecretRef};
+use crate::io::settings::{Compression, DestinationConfig, SecretRef, TableChanges};
 use crate::io::{Destination, OwnedRecord};
 use crate::plan::config::OtherKeys;
 
@@ -96,6 +96,10 @@ const COVERED: &[&str] = &[
     "new table",
     "existing table",
     "existing table evolved",
+    "auto-create off",
+    "auto-create refused",
+    "evolve schema off",
+    "evolve schema refused",
     "narrowed int",
     "narrowed float",
     "narrowed date",
@@ -1269,6 +1273,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     } else {
         Duration::from_secs(60)
     };
+    let each = matches!(other_keys, OtherKeys::Each);
     let mut config = IcebergDestinationConfig {
         other_keys,
         catalog: url.clone(),
@@ -1282,6 +1287,13 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         in_flight,
         max_object_bytes,
         file_interval,
+        // By the seed, not a draw, so the seeds' other draws stay as they were. Under `each` a row's new key adds a
+        // column, which a table that may not change refuses row by row
+        // (`a_new_key_is_refused_where_the_schema_may_not_change`).
+        changes: TableChanges {
+            auto_create: seed % 7 != 3,
+            evolve_schema: each || seed % 6 != 2,
+        },
     };
     let mut d = DestinationConfig {
         id: crate::core::id::DestId::new(0),
@@ -1295,6 +1307,8 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     // An earlier writer's table: its record a part of this one's, maybe with a column of another type, and no
     // partitioning.
     let mut evolution_refused = None;
+    // Whether the earlier table lacks a column of the record.
+    let mut evolve_needed = false;
     // The leaves the earlier table holds narrower, and as what.
     let mut narrow: BTreeMap<String, &'static str> = BTreeMap::new();
     // The ids of the columns the earlier table has and the record lacks, and whether each has a write default.
@@ -1302,7 +1316,6 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     let mut version_3 = false;
     // Under `each` an earlier table is drawn more often: it may hold a column the record lacks, which a row's key
     // fills.
-    let each = matches!(config.other_keys, OtherKeys::Each);
     let existing = rng.chance(3) || (each && rng.chance(2));
     // Whether each batch gets a commit of its own, so the table has the manifests a merge takes.
     let mut commit_each = false;
@@ -1316,11 +1329,13 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
             first.1 = if first.1 == "str" { "i64" } else { "str" };
             evolution_refused = Some(first.0);
         }
-        if earlier.len() < columns.len() {
+        evolve_needed = earlier.len() < columns.len();
+        if evolve_needed {
             reached.push("existing table evolved".into());
         }
         let earlier_config = IcebergDestinationConfig {
             partition_by: Vec::new(),
+            changes: TableChanges::default(),
             ..config.clone()
         };
         let mut catalog = client(&earlier_config, &d, &secrets);
@@ -1538,8 +1553,23 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     } else {
         reached.push("new table".into());
     }
+    if !config.changes.auto_create {
+        reached.push("auto-create off".into());
+    }
+    if !config.changes.evolve_schema {
+        reached.push("evolve schema off".into());
+    }
+    // Whether the table may not take what the record needs: created, or its columns added. A column of another type
+    // is refused first.
+    let refused_change = match () {
+        _ if !existing && !config.changes.auto_create => Some(("auto-create refused", "auto-create is off")),
+        _ if existing && evolve_needed && evolution_refused.is_none() && !config.changes.evolve_schema => {
+            Some(("evolve schema refused", "evolve schema is off"))
+        }
+        _ => None,
+    };
     // A table that exists keeps its own partitioning.
-    let refused_by_terms = !existing && !fits;
+    let refused_by_terms = !existing && !fits && refused_change.is_none();
     if !existing && fits {
         for t in &partition_by {
             let (transform, path) = partition_term(t).map_err(|e| format!("drew an unreadable term: {e}"))?;
@@ -1565,11 +1595,12 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     for _ in 0..writers {
         match writer(&config, &d, &secrets, &record, &store, &runtime) {
             Ok(d) => built.push(d),
-            Err(e) if refused_by_terms || evolution_refused.is_some() => {
+            Err(e) if refused_by_terms || evolution_refused.is_some() || refused_change.is_some() => {
                 // Refused for what was drawn, and not for anything else that went wrong.
-                let (why, named) = match evolution_refused {
-                    Some(column) => ("evolution refused", e.message.contains(column)),
-                    None => ("partitioning refused", e.message.contains("`partition by`")),
+                let (why, named) = match (evolution_refused, refused_change) {
+                    (Some(column), _) => ("evolution refused", e.message.contains(column)),
+                    (None, Some((why, says))) => (why, e.message.contains(says)),
+                    (None, None) => ("partitioning refused", e.message.contains("`partition by`")),
                 };
                 if !named {
                     return Err(format!("expected {why}, and the writer was refused for: {e:?}"));
@@ -1584,9 +1615,10 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
             Err(e) => return Err(format!("does not build: {e:?}")),
         }
     }
-    if refused_by_terms || evolution_refused.is_some() {
+    if refused_by_terms || evolution_refused.is_some() || refused_change.is_some() {
         return Err(format!(
-            "built a writer for {partition_by:?}, which the record cannot fill, or over a column of another type"
+            "built a writer for {partition_by:?}, which the record cannot fill, or over a column of another type, or \
+             a table it may not change: {refused_change:?}"
         ));
     }
     if writers == 2 {

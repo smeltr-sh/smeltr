@@ -255,6 +255,8 @@ pub(crate) struct Evolution {
     pub(crate) changed: bool,
     /// Whether a column was widened.
     pub(crate) widened: bool,
+    /// The columns an existing table gains or widens, by their paths.
+    pub(crate) changed_columns: Vec<String>,
 }
 
 /// How a new column of a variant is written: as a `string`, a string variant as itself and any other value as its
@@ -297,7 +299,7 @@ pub(crate) fn table_schema(
         mapping,
         widen: widen.map(<[String]>::to_vec),
         variants,
-        changed: false,
+        changed: Vec::new(),
         widened: false,
         type_changes: Vec::new(),
     };
@@ -308,8 +310,9 @@ pub(crate) fn table_schema(
     Ok(Evolution {
         schema: StructType { fields },
         mapping: ids.mapping,
-        changed: current.is_none() || ids.changed,
+        changed: current.is_none() || !ids.changed.is_empty(),
         widened: ids.widened,
+        changed_columns: ids.changed,
     })
 }
 
@@ -716,8 +719,8 @@ struct Ids {
     widen: Option<Vec<String>>,
     /// How a new column of a variant is written.
     variants: Variants,
-    /// Whether a column was added or widened.
-    changed: bool,
+    /// The paths of the columns added to or widened in an existing table.
+    changed: Vec<String>,
     widened: bool,
     /// The type changes of the field being evolved, as `delta.typeChanges` records them, not yet recorded.
     type_changes: Vec<Value>,
@@ -725,7 +728,6 @@ struct Ids {
 
 impl Ids {
     fn new_field(&mut self, name: &str) -> Result<StructField, String> {
-        self.changed = true;
         let mut metadata = Map::new();
         if let Mapping::Name { max_column_id, .. } = &mut self.mapping {
             *max_column_id += 1;
@@ -844,6 +846,7 @@ impl Ids {
         }
         for (name, t) in columns {
             if !table.iter().any(|f| f.name == *name) {
+                self.changed.push(at(path, name));
                 let mut field = self.new_field(name)?;
                 field.data_type = self.fresh_type(t, &at(path, name))?;
                 self.nest(&mut field);
@@ -869,7 +872,7 @@ impl Ids {
                             change["fieldPath"] = json!(within);
                         }
                         self.type_changes.push(change);
-                        self.changed = true;
+                        self.changed.push(path.to_string());
                         self.widened = true;
                         Ok(Type::Primitive(to.to_string()))
                     }

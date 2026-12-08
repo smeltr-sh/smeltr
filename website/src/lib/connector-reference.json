@@ -7105,6 +7105,20 @@
             "what": "The column the other keys are written in, when `otherKeys` is `column`. It cannot be a field the record type declares, or start with `__`."
           },
           {
+            "name": "autoCreate",
+            "type": "bool",
+            "default": true,
+            "examples": [false],
+            "what": "Whether a missing table is created from the route's record. `false` refuses to start until the table exists."
+          },
+          {
+            "name": "evolveSchema",
+            "type": "bool",
+            "default": true,
+            "examples": [false],
+            "what": "Whether a column is added to the table for each field of the record that the table lacks. `false` never changes the table's columns: the destination refuses to start while the record has a field the table lacks, and under `otherKeys` `each` refuses a row whose key the table has no column for."
+          },
+          {
             "name": "token",
             "type": "credential",
             "absent": "none",
@@ -7345,16 +7359,23 @@
               "catalog",
               "namespace",
               "table",
-              "partitionBy",
               "token",
               "clientId",
               "clientSecret",
               "signingName",
-              "otherKeys",
-              "otherKeysColumn",
               "certificate",
               "trustedAuthorities",
               "trustPublic"
+            ]
+          },
+          {
+            "section": "Table",
+            "settings": [
+              "partitionBy",
+              "otherKeys",
+              "otherKeysColumn",
+              "autoCreate",
+              "evolveSchema"
             ]
           },
           {
@@ -7460,6 +7481,20 @@
             "absent": "`rest`",
             "examples": ["extra"],
             "what": "The column the other keys are written in, when `otherKeys` is `column`. It cannot be a field the record type declares, or start with `__`."
+          },
+          {
+            "name": "autoCreate",
+            "type": "bool",
+            "default": true,
+            "examples": [false],
+            "what": "Whether a missing table is created from the route's record. `false` refuses to start until the table exists."
+          },
+          {
+            "name": "evolveSchema",
+            "type": "bool",
+            "default": true,
+            "examples": [false],
+            "what": "Whether a column is added to the table for each field of the record that the table lacks. `false` never changes the table's columns: the destination refuses to start while the record has a field the table lacks, and under `otherKeys` `each` refuses a row whose key the table has no column for."
           },
           {
             "name": "accessKeyId",
@@ -7647,7 +7682,6 @@
             "settings": [
               "location",
               "unityCatalog",
-              "partitionBy",
               "accessKeyId",
               "secretAccessKey",
 
@@ -7656,11 +7690,19 @@
               "trustAnchorArn",
 
               "profileArn",
-              "otherKeys",
-              "otherKeysColumn",
               "certificate",
               "trustedAuthorities",
               "trustPublic"
+            ]
+          },
+          {
+            "section": "Table",
+            "settings": [
+              "partitionBy",
+              "otherKeys",
+              "otherKeysColumn",
+              "autoCreate",
+              "evolveSchema"
             ]
           },
           {

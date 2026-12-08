@@ -4054,18 +4054,30 @@ test('A10: a Delta destination is added from its form and saved as the leader ac
   await expect(dialog.getByText("Give the table's root in S3, as s3://bucket/path.")).toBeVisible();
   await location.fill('s3://lake/tables/web');
   await expect(dialog.getByText("Give the table's root in S3, as s3://bucket/path.")).toBeHidden();
+  await dialog.getByRole('button', { name: /^Table\b/ }).click();
   const partitions = dialog.getByRole('group', { name: /^partition by/ }).getByRole('textbox');
   await partitions.fill('host');
   await partitions.press('Enter');
+  await expect(dialog.getByRole('switch', { name: 'auto-create' })).toBeChecked();
+  const evolve = dialog.getByRole('switch', { name: 'evolve schema' });
+  await expect(evolve).toBeChecked();
+  await evolve.click();
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
   await admin.getByRole('button', { name: 'Save', exact: true }).click();
   // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
   await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
 
+  // A switch left on stays out of the file; one turned off is named.
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.destinations).toEqual([
-    { id: 'lake-web', type: 'delta', location: 's3://lake/tables/web', partitionBy: ['host'] },
+    {
+      id: 'lake-web',
+      type: 'delta',
+      location: 's3://lake/tables/web',
+      partitionBy: ['host'],
+      evolveSchema: false,
+    },
   ]);
 
   await admin.reload();

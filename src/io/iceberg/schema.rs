@@ -38,6 +38,8 @@ pub(crate) struct Evolution {
     pub(crate) last_column_id: i32,
     /// Whether `schema` is new to the table: the table is created, or a column added. A commit then sets it.
     pub(crate) changed: bool,
+    /// The columns an existing table gains, by their paths.
+    pub(crate) changed_columns: Vec<String>,
 }
 
 /// The schema a table of format `version` must have for `record` to be written to it, its other keys as `other_keys`
@@ -66,7 +68,11 @@ pub(crate) fn table_schema(
     let columns = columns(fields);
     match current {
         None => {
-            let mut ids = Ids { last: 0, version };
+            let mut ids = Ids {
+                last: 0,
+                version,
+                added: Vec::new(),
+            };
             let fields = ids.fresh_fields(&columns);
             Ok(Evolution {
                 schema: Schema {
@@ -77,12 +83,14 @@ pub(crate) fn table_schema(
                 },
                 last_column_id: ids.last,
                 changed: true,
+                changed_columns: Vec::new(),
             })
         }
         Some(current) => {
             let mut ids = Ids {
                 last: last_column_id,
                 version,
+                added: Vec::new(),
             };
             let fields = ids.evolve_fields(&current.fields, &columns, "")?;
             let changed = ids.last != last_column_id;
@@ -95,6 +103,7 @@ pub(crate) fn table_schema(
                 },
                 last_column_id: ids.last,
                 changed,
+                changed_columns: ids.added,
             })
         }
     }
@@ -482,6 +491,8 @@ fn primitive(t: &DataType) -> Primitive {
 struct Ids {
     last: i32,
     version: u8,
+    /// The paths of the columns `evolve_fields` added.
+    added: Vec<String>,
 }
 
 impl Ids {
@@ -561,6 +572,7 @@ impl Ids {
         }
         for (name, t) in columns {
             if !table.iter().any(|f| f.name == *name) {
+                self.added.push(at(path, name));
                 let id = self.next();
                 fields.push(NestedField {
                     id,

@@ -30,7 +30,8 @@ use serde_json::{Map, Value, json};
 use smeltr::io::parquet::Columns;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
-    AccessKey, AwsSignIn, Compression, DeltaDestinationConfig, DestinationKind, S3Access, SecretRef, UnityCatalogTable,
+    AccessKey, AwsSignIn, Compression, DeltaDestinationConfig, DestinationKind, S3Access, SecretRef, TableChanges,
+    UnityCatalogTable,
 };
 use smeltr::io::{Destination, OwnedRecord};
 use tokio_util::bytes::Bytes;
@@ -286,6 +287,8 @@ struct Case {
     identity: Option<(i64, i64)>,
     /// Whether another writer enables in-commit timestamps before any row is written.
     in_commit_timestamps: bool,
+    /// Whether the writers may add columns. The table they create needs none.
+    evolve_schema: bool,
     writers: Vec<Vec<Batch>>,
     /// Each row's partition values by its id, in `partition_by`'s order.
     rows: BTreeMap<i64, Vec<Option<String>>>,
@@ -471,6 +474,12 @@ fn case(seed: u64, rng: &mut Rng, coverage: &mut Coverage) -> Case {
     } else {
         "no in-commit timestamps"
     });
+    let evolve_schema = rng.chance(2);
+    coverage.reach(if evolve_schema {
+        "evolve schema on"
+    } else {
+        "evolve schema off"
+    });
     Case {
         fields,
         partition_by,
@@ -481,6 +490,7 @@ fn case(seed: u64, rng: &mut Rng, coverage: &mut Coverage) -> Case {
         checkpoint_interval,
         identity,
         in_commit_timestamps,
+        evolve_schema,
         writers,
         rows,
     }
@@ -537,6 +547,8 @@ fn live_generated_tables_hold_every_row_once_in_a_consistent_log() {
             "no identity column",
             "in-commit timestamps",
             "no in-commit timestamps",
+            "evolve schema on",
+            "evolve schema off",
             "writers 1",
             "writers 2",
             "then Nothing",
@@ -626,6 +638,11 @@ fn run(s3: &str, seed: u64, case: &Case) -> Seen {
         in_flight: 2,
         max_object_bytes: case.max_object_bytes,
         file_interval: case.file_interval,
+        changes: TableChanges {
+            // Opened first with auto-create off, which the missing table refuses.
+            auto_create: false,
+            evolve_schema: case.evolve_schema,
+        },
     };
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([
@@ -635,6 +652,23 @@ fn run(s3: &str, seed: u64, case: &Case) -> Seen {
     ]);
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
     let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), record)]);
+    let refused = smeltr::io::build_destination(
+        &crate::harness::destination(DestinationKind::Delta(config.clone())),
+        &crate::harness::queue_account(),
+        metrics.clone(),
+        &secrets,
+        Some(&records),
+    )
+    .err()
+    .expect("a missing table is refused with auto-create off");
+    assert!(refused.to_string().contains("auto-create is off"), "{refused}");
+    let config = DeltaDestinationConfig {
+        changes: TableChanges {
+            auto_create: true,
+            ..config.changes
+        },
+        ..config
+    };
     let build = || {
         smeltr::io::build_destination(
             &crate::harness::destination(DestinationKind::Delta(config.clone())),

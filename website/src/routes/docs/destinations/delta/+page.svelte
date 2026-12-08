@@ -87,8 +87,9 @@
       with <code>If-None-Match: *</code> must succeed only when no object is at its key.
     </li>
     <li>
-      The table is the one at <code>location</code>, and the destination creates a missing one
-      there. Or it is the external table <code>unityCatalog</code> names, which must exist: see
+      The table is the one at <code>location</code>, and the destination creates a missing one there
+      unless <code>autoCreate</code> is off. Or it is the external table <code>unityCatalog</code>
+      names, which must exist: see
       <a href="#unity-catalog">Unity Catalog</a>. A table that Unity Catalog manages is not written.
     </li>
     <li>
@@ -237,8 +238,12 @@
     its columns and its partitioning: a field it lacks, at any depth, is added as a nullable column
     before any file is written, and a column the record lacks reads as null in the rows written. A
     field that can hold no value,
-    <code>null</code> or a list or closed struct of nothing else, has no column. Each field is
-    written as the Delta type of its
+    <code>null</code> or a list or closed struct of nothing else, has no column. With
+    <code>autoCreate</code> off, the destination refuses to start until the table exists. With
+    <code>evolveSchema</code> off, it never changes the table's columns: it refuses to start while
+    the record has a field the table lacks, and under <code>otherKeys</code> <code>each</code> it
+    refuses a row whose key the table has no column for. Each field is written as the Delta type of
+    its
     <a href="/docs/code-reference#types">record type</a>:
   </p>
   <div class="table-scroll">
@@ -310,8 +315,8 @@
   <h2 id="how-it-works">How it works</h2>
   <p>
     When it starts, the destination reads the table, or creates it, and adds the record's new
-    columns. It writes records as Parquet files under the table's root, in a directory per partition
-    value:
+    columns, as <code>autoCreate</code> and <code>evolveSchema</code> let it. It writes records as Parquet
+    files under the table's root, in a directory per partition value:
   </p>
   <pre><code>{layout}</code></pre>
   <p>
@@ -364,6 +369,13 @@
     <dd>
       Two routes feeding the destination write records of different types. Make them write the same
       record, or give each table a destination of its own.
+    </dd>
+    <dt><strong>the table does not exist, and auto-create is off …</strong></dt>
+    <dd>Create the table, or turn on <code>autoCreate</code>.</dd>
+    <dt><strong>the table lacks the record's columns …, and evolve schema is off …</strong></dt>
+    <dd>
+      Remove those fields from the pipeline, add the columns to the table, or turn on
+      <code>evolveSchema</code>.
     </dd>
     <dt><strong>… is … in the table, and the record writes … there as …</strong></dt>
     <dd>

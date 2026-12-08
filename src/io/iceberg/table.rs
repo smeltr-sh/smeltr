@@ -49,7 +49,7 @@ use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{
     AwsSignIn, CatalogSignIn, Compression, DestinationConfig, IcebergDestinationConfig, Records, S3Access,
 };
-use crate::io::table::{ROW_GROUP_BYTES, one_record};
+use crate::io::table::{NOT_CREATED, ROW_GROUP_BYTES, not_evolved, one_record};
 use crate::io::vended::Vended;
 use crate::plan::config::OtherKeys;
 
@@ -259,12 +259,13 @@ fn open(
     config: &IcebergDestinationConfig,
     record: &DataType,
 ) -> Result<(Loaded, Schema), IoError> {
+    let refused = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
     let loaded = match catalog.load_table(&config.namespace, &config.table)? {
         Some(loaded) => loaded,
-        None => create(catalog, subject, config, record)?,
+        None if config.changes.auto_create => create(catalog, subject, config, record)?,
+        None => return Err(refused(NOT_CREATED.into())),
     };
     let table = &loaded.metadata;
-    let refused = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
     // A version 1 table upgrades in place, no file rewritten.
     if table.format_version == 1 {
         return Err(refused(format!(
@@ -458,6 +459,9 @@ fn evolve(
         .map_err(refused)?;
         if !evolution.changed {
             return Ok((loaded, evolution.schema));
+        }
+        if !config.changes.evolve_schema {
+            return Err(refused(not_evolved(&evolution.changed_columns)));
         }
         // Ids of schemas the table no longer uses stay taken.
         evolution.schema.schema_id = table.schemas.iter().map(|s| s.schema_id).max().map_or(0, |id| id + 1);
@@ -1169,7 +1173,7 @@ mod tests {
     use object_store::memory::InMemory;
     use serde_json::{Value, json};
 
-    use crate::io::settings::{RecordOf, SecretRef};
+    use crate::io::settings::{RecordOf, SecretRef, TableChanges};
 
     use super::*;
     use crate::io::files::Partition;
@@ -1469,6 +1473,7 @@ mod tests {
     fn config(url: &str, partition_by: &[&str]) -> IcebergDestinationConfig {
         IcebergDestinationConfig {
             other_keys: Default::default(),
+            changes: TableChanges::default(),
             catalog: url.to_string(),
             warehouse: None,
             sign_in: CatalogSignIn::None,
@@ -1657,6 +1662,62 @@ mod tests {
             panic!("a column of another type must be refused");
         };
         assert!(e.message.contains('a'), "{e}");
+    }
+
+    #[test]
+    fn a_table_it_may_not_change_is_refused_before_anything_is_committed() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let store = Arc::new(InMemory::new());
+        let config = config(&url, &[]);
+        let fixed = |auto_create, evolve_schema| IcebergDestinationConfig {
+            changes: TableChanges {
+                auto_create,
+                evolve_schema,
+            },
+            ..config.clone()
+        };
+        let record = st(&[("a", DataType::Str)]);
+        let Err(e) = open(&mut client(&url), "d", &fixed(false, true), &record) else {
+            panic!("a missing table must be refused with auto-create off");
+        };
+        assert!(e.message.contains("auto-create is off"), "{e}");
+        assert!(fake.lock().table.is_none(), "no table is created");
+
+        committer(&url, &config, &record, &store);
+        let wider = st(&[("a", DataType::Str), ("b", DataType::I64), ("c", DataType::Bool)]);
+        let Err(e) = open(&mut client(&url), "d", &fixed(true, false), &wider) else {
+            panic!("a record the table lacks columns of must be refused with evolve schema off");
+        };
+        assert!(e.message.contains("lacks the record's columns b, c"), "{e}");
+        assert_eq!(
+            fake.lock().table.as_ref().unwrap().schemas.len(),
+            1,
+            "no column is added"
+        );
+        // A record the table holds every column of is written as before.
+        committer(&url, &fixed(false, false), &record, &store);
+    }
+
+    #[test]
+    fn a_new_key_is_refused_where_the_schema_may_not_change() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let config = IcebergDestinationConfig {
+            other_keys: OtherKeys::Each,
+            changes: TableChanges {
+                auto_create: true,
+                evolve_schema: false,
+            },
+            ..config(&url, &[])
+        };
+        let route = DataType::Struct(vec![("a".into(), DataType::Str)], true);
+        let mut committer = committer(&url, &config, &route, &Arc::new(InMemory::new()));
+
+        let widened = DataType::Struct(vec![("a".into(), DataType::Str), ("k".into(), DataType::Variant)], true);
+        let why = committer.widen(&config, &route, &widened).unwrap_err();
+        assert!(why.contains("lacks the record's columns k"), "{why}");
+        assert_eq!(fake.lock().table.as_ref().unwrap().schemas.len(), 1);
     }
 
     #[test]

@@ -643,7 +643,7 @@ impl SplunkHecDestinationConfig {
     }
 }
 
-/// An Iceberg table in a REST catalog. The route's record is the table's schema; a missing table is created.
+/// An Iceberg table in a REST catalog. The route's record is the table's schema.
 #[derive(Clone, Debug)]
 pub struct IcebergDestinationConfig {
     /// The catalog's base address, before `/v1`.
@@ -668,10 +668,30 @@ pub struct IcebergDestinationConfig {
     pub file_interval: std::time::Duration,
     /// What the table holds of an object's other keys.
     pub other_keys: OtherKeys,
+    pub changes: TableChanges,
+}
+
+/// What a table destination may change of its table. Where one it may not make is needed, the destination refuses to
+/// start and says what the table lacks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TableChanges {
+    /// Create the table from the route's record when it is missing.
+    pub auto_create: bool,
+    /// Add a column for each field of the record the table lacks.
+    pub evolve_schema: bool,
+}
+
+impl Default for TableChanges {
+    fn default() -> Self {
+        TableChanges {
+            auto_create: true,
+            evolve_schema: true,
+        }
+    }
 }
 
 /// A Delta table at a path in S3, committed by adding the next entry to its `_delta_log` only where none is. The
-/// route's record is the table's schema; a missing table is created.
+/// route's record is the table's schema.
 #[derive(Clone, Debug)]
 pub struct DeltaDestinationConfig {
     /// The table's root, `s3://bucket/path`. Empty when the table is reached through `unity_catalog`, which gives its
@@ -694,6 +714,7 @@ pub struct DeltaDestinationConfig {
     pub file_interval: std::time::Duration,
     /// What the table holds of an object's other keys.
     pub other_keys: OtherKeys,
+    pub changes: TableChanges,
 }
 
 /// A Databricks Unity Catalog external table, signed in to as a service principal with OAuth client credentials.

@@ -34,6 +34,7 @@ use smeltr::io::parquet::Columns;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
     AccessKey, AwsSignIn, CatalogSignIn, Compression, DestinationKind, IcebergDestinationConfig, S3Access, SecretRef,
+    TableChanges,
 };
 use smeltr::io::{Destination, OwnedRecord};
 use smeltr::ops::civil::{MICROS_PER_DAY, civil_from_days, days_from_civil};
@@ -218,6 +219,9 @@ struct Case {
     max_object_bytes: usize,
     /// Short, so a writer commits while its batches are still coming.
     file_interval: Duration,
+    /// Off only where nothing needs it, so the writers build; a missing table is first opened with auto-create off,
+    /// which is refused.
+    changes: TableChanges,
     writers: Vec<Vec<Batch>>,
 }
 
@@ -265,7 +269,21 @@ fn case(rng: &mut Rng, coverage: &mut Coverage) -> Case {
         earlier
     });
     if earlier.is_none() {
+        // `run` opens it first with auto-create off.
         coverage.reach("new table");
+        coverage.reach("auto-create refused");
+    }
+    let changes = TableChanges {
+        auto_create: earlier.is_none() || rng.chance(2),
+        evolve_schema: earlier.as_ref().is_some_and(|e| e.len() < columns.len()) || rng.chance(2),
+    };
+    for (off, name) in [
+        (changes.auto_create, "auto-create off"),
+        (changes.evolve_schema, "evolve schema off"),
+    ] {
+        if !off {
+            coverage.reach(name);
+        }
     }
     let mut partition_by = Vec::new();
     let mut names = Vec::new();
@@ -387,6 +405,7 @@ fn case(rng: &mut Rng, coverage: &mut Coverage) -> Case {
         in_flight,
         max_object_bytes,
         file_interval,
+        changes,
         writers,
     }
 }
@@ -430,6 +449,9 @@ fn live_generated_tables_hold_every_row_once() {
             "new table",
             "existing table",
             "existing table evolved",
+            "auto-create off",
+            "auto-create refused",
+            "evolve schema off",
             "namespace nested",
             "inFlight 1",
             "inFlight several",
@@ -519,6 +541,7 @@ fn run(catalog: &str, s3: &str, seed: u64, case: &Case) -> Seen {
         in_flight: case.in_flight,
         max_object_bytes: case.max_object_bytes,
         file_interval: case.file_interval,
+        changes: case.changes,
     };
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([
@@ -541,9 +564,33 @@ fn run(catalog: &str, s3: &str, seed: u64, case: &Case) -> Seen {
     };
 
     let mut sent: BTreeMap<i64, BTreeMap<String, Val>> = BTreeMap::new();
+    if case.earlier.is_none() {
+        let records = smeltr::io::settings::Records::from([(
+            smeltr::io::RecordOf::Route(0),
+            harness::record(&plan(&case.columns)),
+        )]);
+        let uncreated = IcebergDestinationConfig {
+            changes: TableChanges {
+                auto_create: false,
+                ..case.changes
+            },
+            ..config.clone()
+        };
+        let refused = smeltr::io::build_destination(
+            &crate::harness::destination(DestinationKind::Iceberg(uncreated)),
+            &crate::harness::queue_account(),
+            metrics.clone(),
+            &secrets,
+            Some(&records),
+        )
+        .err()
+        .expect("a missing table is refused with auto-create off");
+        assert!(refused.to_string().contains("auto-create is off"), "{refused}");
+    }
     if let Some((columns, batch)) = &case.earlier {
         let unpartitioned = IcebergDestinationConfig {
             partition_by: Vec::new(),
+            changes: TableChanges::default(),
             ..config.clone()
         };
         let (mut d, plan) = build(&unpartitioned, columns);
