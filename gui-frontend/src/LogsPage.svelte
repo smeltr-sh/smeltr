@@ -315,7 +315,7 @@
               {#if row.class}
                 <button
                   type="button"
-                  class="link-button"
+                  class="link"
                   onclick={() => go({ ...resetCursor(filters), class: row.class ?? undefined })}
                 >
                   {row.class}
@@ -325,7 +325,7 @@
             <td class="mono type">
               <button
                 type="button"
-                class="link-button"
+                class="link"
                 onclick={() =>
                   go({
                     ...resetCursor(filters),
@@ -341,7 +341,7 @@
               {#if row.service}
                 <button
                   type="button"
-                  class="link-button"
+                  class="link"
                   onclick={() => go({ ...resetCursor(filters), service: row.service ?? undefined })}
                 >
                   {row.service}
@@ -376,7 +376,7 @@
             <td class="mono who">
               <button
                 type="button"
-                class="link-button"
+                class="link"
                 onclick={() => go({ ...resetCursor(filters), worker: row.workerId })}
               >
                 {row.workerId}
