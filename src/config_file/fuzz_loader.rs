@@ -243,6 +243,28 @@ fn messages(errors: &[ValidationError]) -> Vec<String> {
     errors.iter().map(|e| format!("{:?}: {}", e.field, e.message)).collect()
 }
 
+/// The example bundle with the table destination `dest` in it and, when `routed`, a route delivering it a record
+/// with every column the table fuzzers partition by.
+pub(crate) fn table_bundle(dest: &Value, routed: bool) -> String {
+    let mut file = parse(super::test_fixtures::example_json());
+    file["destinations"].as_array_mut().unwrap().push(dest.clone());
+    if routed {
+        let body = r#"$.host = "h"; $.day = "d"; $.region = "r"; $.ts = now(); $.ts_day = "d"; $.id = 1; $.name = "n";
+                      $.http.host = "h"; $.event.ts = now();"#;
+        file["pipelines"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": "table", "name": "table",
+            "steps": [{"id": "columns", "type": "code", "body": body}]}));
+        file["routes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": "table", "source": "kafka-main", "pipeline": "table",
+            "deliver": [{"to": [dest["id"]]}]}));
+    }
+    file.to_string()
+}
+
 /// Every refusal names the generated item and one of its fields: nothing else in the bundle is wrong.
 fn check_refusals<C: Fuzzed>(errors: &[ValidationError]) -> Result<(), String> {
     for e in errors {

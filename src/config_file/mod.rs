@@ -212,10 +212,9 @@ impl LoadedSystem {
             step: self.step_id_for(e.pipeline, e.function),
             function: e.function,
             assignment_index: e.assignment_index,
-            item: route.map(|r| load::ItemRef {
-                section: "routes",
-                id: r.id.clone(),
-            }),
+            item: (route.map(|r| ("routes", r.id.clone())))
+                .or_else(|| Some(("destinations", self.destination_name(e.destination?).to_string())))
+                .map(|(section, id)| load::ItemRef { section, id }),
             field: match route {
                 Some(_) if e.rule.is_some() => Some("deliver.when"),
                 Some(_) => Some("condition"),
@@ -481,19 +480,21 @@ impl LoadedSystem {
                     Ok(_) => return None,
                     Err(why) => why,
                 };
-                Some(CompileError::new(
-                    None,
-                    format!("destination `{}` cannot write its rows as {format}: {why}", d.name),
-                ))
+                Some(
+                    CompileError::new(
+                        None,
+                        format!("destination `{}` cannot write its rows as {format}: {why}", d.name),
+                    )
+                    .on_destination(d.id, None),
+                )
             })
             .collect::<Vec<_>>();
-        // A table has one schema, so every route writing to one must write the same record (`io::table::one_record`).
-        let mixed = |r: &Records| r.values().any(|t| Some(t) != r.values().next());
-        let tables =
-            (parquet.iter()).filter(|d| matches!(d.kind, DestinationKind::Iceberg(_) | DestinationKind::Delta(_)));
-        for d in tables.filter(|d| records.get(&d.id).is_some_and(mixed)) {
-            let why = format!("destination `{}`: {}", d.name, crate::io::table::MIXED_RECORDS);
-            errors.push(CompileError::new(None, why));
+        for d in &parquet {
+            if let Some((field, why)) = records.get(&d.id).and_then(|r| d.kind.table_refusal(r)) {
+                errors.push(
+                    CompileError::new(None, format!("destination `{}`: {why}", d.name)).on_destination(d.id, field),
+                );
+            }
         }
         (records, errors)
     }
@@ -756,6 +757,50 @@ mod tests {
                     .any(|e| e.message == format!("destination `table`: {}", crate::io::table::MIXED_RECORDS)),
                 "{errors:?}"
             );
+        }
+    }
+
+    /// A table is created partitioned by `partitionBy`, so a save is refused when a term of it is one the record
+    /// cannot take: a field it lacks, or a transform that does not fit the field's type.
+    #[test]
+    fn a_table_is_partitioned_by_what_its_record_holds() {
+        let iceberg =
+            r#""type": "iceberg", "catalog": "https://catalog.example/api", "namespace": "logs", "table": "t""#;
+        let delta = r#""type": "delta", "location": "s3://bucket/t""#;
+        let cases = [
+            (iceberg, r#"["a"]"#, None),
+            (
+                iceberg,
+                r#"["missing"]"#,
+                Some("`partition by` names missing, which the record lacks"),
+            ),
+            (iceberg, r#"["day(a)"]"#, Some("`partition by` term \"day(a)\"")),
+            (delta, r#"["a"]"#, None),
+            (
+                delta,
+                r#"["missing"]"#,
+                Some("the table is partitioned by missing, which is no column of its schema"),
+            ),
+        ];
+        for (table, partition_by, refused) in cases {
+            let system = load_str(&format!(
+                r#"{{
+                  "version": 1,
+                  "sources": [{{ "id": "k", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g" }}],
+                  "destinations": [{{ "id": "table", {table}, "partitionBy": {partition_by} }}],
+                  "pipelines": [{{ "id": "p", "name": "p", "steps": [{{ "id": "s", "type": "code", "body": "$.a = \"x\";" }}] }}],
+                  "routes": [{{ "id": "r", "source": "k", "pipeline": "p", "deliver": [{{ "to": ["table"] }}] }}]
+                }}"#
+            ))
+            .unwrap();
+            match (system.compile_topology(), refused) {
+                (Ok(_), None) => {}
+                (Err(errors), Some(why)) => assert!(
+                    (errors.iter()).any(|e| e.message.starts_with("destination `table`: ") && e.message.contains(why)),
+                    "{errors:?}"
+                ),
+                (got, _) => panic!("{table} {partition_by}: {:?}", got.err()),
+            }
         }
     }
 

@@ -944,6 +944,14 @@ fn partition_columns(metadata: &Metadata, schema: &StructType) -> Result<Vec<Par
         .collect()
 }
 
+/// Why a table created for `record` could not be partitioned by `partitionBy`; `None` when it could. Compile asks for
+/// it, so a save is refused whenever a creation would be. `None` too when the record makes no table at all, which
+/// compile reports on its own.
+pub(crate) fn partition_refusal(config: &DeltaDestinationConfig, record: &DataType) -> Option<String> {
+    let evolution = schema::table_schema(record, &config.other_keys, None, Mapping::None, None, Variants::Json).ok()?;
+    (config.partition_by.iter()).find_map(|name| written_partition_column(&evolution.schema, name).err())
+}
+
 /// `name`'s physical name and kind, where it is a partition column this writer writes values of.
 fn written_partition_column(schema: &StructType, name: &str) -> Result<(String, Kind), String> {
     let (physical, kind) = schema::partition_column(schema, name)?;
