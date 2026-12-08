@@ -212,8 +212,8 @@ impl Held {
 }
 
 /// How much progress, as [`backlog`] weighs it, may wait for the leader before held sources stop reading: four
-/// times the bytes a beat carries. A leader briefly away, or a burst past one beat, costs nothing, and a long outage holds the
-/// worker to this much memory of progress, here and in the supervisor each, rather than all it can read.
+/// times the bytes a beat carries. A leader briefly away, or a burst past one beat, costs nothing, and a long outage
+/// holds the worker to this much memory of progress, here and in the supervisor each, rather than all it can read.
 pub(crate) const BACKLOG_FULL: usize = 4 * super::report::PROGRESS_BYTES_PER_HEARTBEAT;
 
 /// Where a full backlog has drained far enough for reading to resume: half the bound, so a backlog hovering at the
@@ -334,7 +334,7 @@ pub(crate) fn take_ledger(pending: &mut Vec<SourceProgress>, bytes: usize) -> Ve
     let mut part = None;
     for p in pending.iter() {
         let taken_any = whole > 0;
-        let head = json_len(&p.key) + p.progress.cursor.as_ref().map_or(0, json_len) + PROGRESS_FRAMING;
+        let head = head_len(p);
         if head > bytes_left && taken_any {
             break;
         }
@@ -388,6 +388,11 @@ pub(crate) fn take_ledger(pending: &mut Vec<SourceProgress>, bytes: usize) -> Ve
 
 /// What one progress costs on the wire beyond its key, its cursor and its entries: field names and punctuation.
 const PROGRESS_FRAMING: usize = 64;
+
+/// What `p` costs on the wire before its entries.
+fn head_len(p: &SourceProgress) -> usize {
+    json_len(&p.key) + p.progress.cursor.as_ref().map_or(0, json_len) + PROGRESS_FRAMING
+}
 
 fn json_len(value: &impl serde::Serialize) -> usize {
     serde_json::to_vec(value).map_or(0, |v| v.len())
@@ -922,11 +927,9 @@ mod tests {
             progress(1, 0, None),
         ];
         // Bytes for the first progress whole and three entries of the second.
-        let head =
-            |p: &SourceProgress| json_len(&p.key) + p.progress.cursor.as_ref().map_or(0, json_len) + PROGRESS_FRAMING;
         let added = json_len(&pending[0].progress.added[0]) + 1;
         let removed = json_len(&pending[1].progress.removed[0]) + 1;
-        let bytes = head(&pending[0]) + 2 * added + head(&pending[1]) + 2 * removed + added;
+        let bytes = head_len(&pending[0]) + 2 * added + head_len(&pending[1]) + 2 * removed + added;
         let taken = take_ledger(&mut pending, bytes);
         assert_eq!(taken.len(), 2, "{taken:?}");
         assert_eq!(taken[0], progress(2, 0, Some("c1")));
