@@ -335,6 +335,8 @@ struct Shared {
     held: Arc<held::Held>,
     /// What the deployment's sources borrow from above their reserves (`memory::fit`).
     sources: Arc<MemoryBank>,
+    /// The folder the deployment's sources keep their ledgers in.
+    ledgers: std::path::PathBuf,
     /// The Kafka clients the deployment's Kafka sources share: one for each client configuration.
     kafka: Arc<crate::io::kafka::Clients>,
 }
@@ -355,16 +357,17 @@ fn spawn_reader(
                 source: source_name.to_string(),
                 place,
             };
-            let (config, registry, subjects, secrets, sources) = (
+            let (config, registry, subjects, secrets, sources, ledgers) = (
                 config.clone(),
                 shared.registry.clone(),
                 shared.subjects.clone(),
                 secrets.clone(),
                 shared.sources.clone(),
+                shared.ledgers.clone(),
             );
             Box::new(shared.held.source(
                 key,
-                Box::new(move || crate::io::build_source(&config, &registry, &subjects, &secrets, &sources)),
+                Box::new(move || crate::io::build_source(&config, &registry, &subjects, &secrets, &sources, &ledgers)),
             ))
         }
         None => match kind {
@@ -372,8 +375,15 @@ fn spawn_reader(
                 crate::io::kafka::KafkaSource::open(kafka, config.tls.as_ref(), secrets, &shared.kafka)
                     .map_err(|e| e.to_string())?,
             ),
-            _ => crate::io::build_source(config, &shared.registry, &shared.subjects, secrets, &shared.sources)
-                .map_err(|e| e.to_string())?,
+            _ => crate::io::build_source(
+                config,
+                &shared.registry,
+                &shared.subjects,
+                secrets,
+                &shared.sources,
+                &shared.ledgers,
+            )
+            .map_err(|e| e.to_string())?,
         },
     };
     source.tap_raw(shared.captures.raw_tap(source_name));
@@ -435,6 +445,7 @@ pub(crate) fn deploy(
         registry,
         held,
         sender_fields,
+        ledgers,
     } = runtime;
     let registry = registry.clone();
     let refusals = Arc::new(crate::runtime::refusals::RefusalRing::default());
@@ -556,6 +567,7 @@ pub(crate) fn deploy(
         subjects: subjects.clone(),
         held: held.clone(),
         sources: source_bank.clone(),
+        ledgers: ledgers.clone(),
         // Each Kafka source has a fill queue for each transform thread that fills its batches.
         kafka: Arc::new(crate::io::kafka::Clients::with_fill_queues(thread_limit)),
     };

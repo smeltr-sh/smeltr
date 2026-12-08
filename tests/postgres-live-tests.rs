@@ -145,6 +145,7 @@ fn source(host: &str, port: u16, config: SqlSourceConfig) -> SqlSource<PostgresD
         driver(host, port, READER),
         config,
         &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
     )
 }
 
@@ -741,6 +742,7 @@ fn a_postgres_source_from_a_bundle_reads_its_record_and_resumes() {
             &Arc::new(smeltr::metrics::Subjects::default()),
             &secrets,
             &smeltr::memory_bank::MemoryBank::new(0),
+            &crate::harness::ledgers(),
         )
         .expect("opens")
     };

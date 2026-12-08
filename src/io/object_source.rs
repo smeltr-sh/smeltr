@@ -36,7 +36,7 @@ use crate::io::{
     SourceRecord, TopicPartition,
 };
 use crate::logs::Relog;
-use crate::memory_bank::{MemoryAccount, MemoryBank, MemoryGrant, TooLarge};
+use crate::memory_bank::{MemoryAccount, MemoryBank, MemoryGrant};
 
 /// How much of an object one GET fetches: what the source holds of an object at most, before decompression.
 const CHUNK: u64 = 8 * 1024 * 1024;
@@ -97,11 +97,6 @@ fn longest_record(bytes: u64) -> u64 {
     (bytes.saturating_sub(CHUNK + QUEUED + LARGEST_DECODER) / 2).saturating_sub(READ_AHEAD as u64)
 }
 
-/// The most the object being read can hold of `account`: all it could ever hold, less what its queue keeps.
-fn largest(account: &MemoryAccount, kept: Option<&MemoryAccount>) -> usize {
-    account.largest().saturating_sub(kept.map_or(0, MemoryAccount::held))
-}
-
 /// What a queue announces and is told: received messages, kept hidden while held, deleted when done.
 /// Shared, because a receive waits on a thread of its own while the source extends and deletes.
 pub trait Queue: Send + Sync {
@@ -132,12 +127,6 @@ pub trait Queue: Send + Sync {
     /// Resume from what an earlier holder's [`Queue::take_progress`] gave, before the first receive.
     fn resume(&self, _from: Progress) -> Result<(), IoError> {
         Ok(())
-    }
-
-    /// The account of what this queue keeps of the sources' bank for as long as it runs, such as a listing's ledger, which
-    /// the object being read can never hold. None when it keeps none.
-    fn kept(&self) -> Option<Arc<MemoryAccount>> {
-        None
     }
 
     /// The source is closing: a receive under way, or made after this, ends early, with the messages it already has
@@ -217,6 +206,7 @@ pub fn open(
     tls: Option<&Tls>,
     secrets: &HeldSecrets,
     sources: &Arc<MemoryBank>,
+    ledgers: &std::path::Path,
 ) -> Result<Box<dyn Source>, IoError> {
     let runtime = crate::io::objects::runtime()?;
     let entered = runtime.clone();
@@ -276,8 +266,15 @@ pub fn open(
                 after_commit: after_commit.clone(),
                 read_when: *read_when,
             };
-            let queue =
-                crate::io::listing::Listing::new(store.clone(), bucket, prefix, settings, runtime.clone(), sources)?;
+            let queue = crate::io::listing::Listing::new(
+                store.clone(),
+                bucket,
+                prefix,
+                settings,
+                runtime.clone(),
+                sources,
+                ledgers,
+            )?;
             let stores = move |_: &str| Ok(store.clone());
             (Arc::new(queue), Box::new(stores))
         }
@@ -411,8 +408,6 @@ pub struct ObjectSource {
     room: Arc<MemoryAccount>,
     /// What the object being read holds: its reserve, and what it borrows of the sources' bank.
     account: Arc<MemoryAccount>,
-    /// What its queue keeps of the sources' bank: [`Queue::kept`].
-    kept: Option<Arc<MemoryAccount>>,
     /// How many objects to fetch ahead, from 1 to [`AHEAD`]. When an object is opened it doubles if that object had
     /// nothing ready for the reader, and falls by one if its fetch had to wait for the reader.
     ahead_target: usize,
@@ -461,7 +456,6 @@ impl ObjectSource {
         crate::sync::spawn("object-source-lag", move || sample_lag(&*q, &l, &stopped))
             .map_err(|e| IoError::transient(format!("could not start sampling the queue's depth: {e}")))?;
         Ok(ObjectSource {
-            kept: queue.kept(),
             queue,
             stores,
             built: HashMap::new(),
@@ -665,7 +659,7 @@ impl ObjectSource {
             }
         };
         let path = Path::parse(&object.key).map_err(|e| format!("the key is no path the store can read: {e}"))?;
-        let longest = longest_record(largest(&self.account, self.kept.as_deref()) as u64);
+        let longest = longest_record(self.account.largest() as u64);
         let cutting = match &mut self.avro {
             Some(next) => {
                 let id = SchemaId::new(*next);
@@ -678,7 +672,7 @@ impl ObjectSource {
             )),
         };
         let (tx, blocks) = std::sync::mpsc::channel();
-        let shared = Arc::new(Shared::new(self.room.clone(), self.account.clone(), self.kept.clone()));
+        let shared = Arc::new(Shared::new(self.room.clone(), self.account.clone()));
         let (runtime, version, counted) = (self.runtime.clone(), object.version.clone(), shared.clone());
         std::thread::Builder::new()
             .name("object-source-fetch".to_string())
@@ -1279,8 +1273,6 @@ struct Shared {
     ahead: Arc<MemoryAccount>,
     /// What the object being read takes of the sources' bank, above its reserve.
     reading: Arc<MemoryAccount>,
-    /// What its queue keeps of the sources' bank: [`Queue::kept`].
-    kept: Option<Arc<MemoryAccount>>,
 }
 
 struct Waiting {
@@ -1310,7 +1302,7 @@ impl Waiting {
 }
 
 impl Shared {
-    fn new(ahead: Arc<MemoryAccount>, reading: Arc<MemoryAccount>, kept: Option<Arc<MemoryAccount>>) -> Shared {
+    fn new(ahead: Arc<MemoryAccount>, reading: Arc<MemoryAccount>) -> Shared {
         Shared {
             waiting: Mutex::new(Waiting {
                 bytes: 0,
@@ -1324,7 +1316,6 @@ impl Shared {
             current: AtomicBool::default(),
             ahead,
             reading,
-            kept,
         }
     }
 
@@ -1357,15 +1348,6 @@ impl Shared {
                     let mut waiting = self.waiting();
                     if waiting.gone {
                         return Err(Stop::ReaderGone);
-                    }
-                    // A read past what fits beside what its queue keeps would wait for room that is never given back, so it is
-                    // refused.
-                    let (total, most) = (
-                        waiting.reading.bytes() + bytes,
-                        largest(&self.reading, self.kept.as_deref()),
-                    );
-                    if total > most {
-                        return Err(Stop::from(TooLarge { bytes: total, most }.to_string()));
                     }
                     if waiting.reading.try_grow(bytes).map_err(|e| Stop::from(e.to_string()))? {
                         return Ok(());
@@ -1791,8 +1773,8 @@ mod tests {
             .unwrap();
         (
             Accounts(room.clone(), account.clone()),
-            Arc::new(Shared::new(room.clone(), account.clone(), None)),
-            Arc::new(Shared::new(room, account, None)),
+            Arc::new(Shared::new(room.clone(), account.clone())),
+            Arc::new(Shared::new(room, account)),
             Arc::new(runtime),
         )
     }
@@ -1845,8 +1827,8 @@ mod tests {
         let bank = MemoryBank::new(2 * RESERVE + 100);
         let room = MemoryBank::new(0).open(0);
         let (a, b) = (bank.open(RESERVE), bank.open(RESERVE));
-        let first = Arc::new(Shared::new(room.clone(), a, None));
-        let second = Arc::new(Shared::new(room, b, None));
+        let first = Arc::new(Shared::new(room.clone(), a));
+        let second = Arc::new(Shared::new(room, b));
         let runtime = Arc::new(tokio::runtime::Builder::new_current_thread().build().unwrap());
         first.make_current();
         second.make_current();
@@ -1864,29 +1846,6 @@ mod tests {
         waiter.join().unwrap().unwrap();
         second.release();
         assert_eq!(bank.borrowed(), 0);
-    }
-
-    /// What its queue keeps is never given back while it runs, so a read that fits only without that ends rather than
-    /// waits.
-    #[test]
-    fn a_fetch_that_could_never_hold_what_it_needs_beside_what_its_queue_keeps_ends() {
-        const RESERVE: usize = 10;
-        let bank = MemoryBank::new(RESERVE + 100);
-        let (reading, kept) = (bank.open(RESERVE), bank.open(0));
-        let mut ledger = kept.grant();
-        assert!(ledger.try_grow(50).unwrap());
-        // Held as a listing holds its ledger: grown, then joined into a fresh grant that holds back no other grant.
-        let grown = std::mem::replace(&mut ledger, kept.grant());
-        ledger.join(grown);
-        let fetch = Shared::new(MemoryBank::new(0).open(0), reading, Some(kept));
-        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        fetch.make_current();
-        assert!(
-            fetch.hold(RESERVE as u64 + 51, &runtime).is_err(),
-            "it would wait forever"
-        );
-        fetch.hold(RESERVE as u64 + 50, &runtime).unwrap();
-        fetch.release();
     }
 
     #[test]

@@ -19,6 +19,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::future::Future;
+use std::path::Path;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -26,7 +27,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use super::PAYLOAD_RESERVE;
-use super::ledger::{Generation, Ledger, Seen, wait};
+use super::ledger::{Generation, Ledger, Seen};
 use super::pacer::Pacer;
 use super::reads::Reads;
 use super::sql::{Bind, Dialect, Poll, Query, ReadFrom, Statement};
@@ -71,8 +72,8 @@ pub(crate) fn held_whole(held: &DriverGrant, rows: Rows) -> Result<Rows, String>
     }
 }
 
-/// The source's grant, handed to the driver while a statement runs: the source's ledger and the rows the statement
-/// reads are held of the one grant, so a result that could never fit beside the ledger is [`TooLarge`] at once.
+/// The source's grant, handed to the driver while a statement runs: the rows the statement reads are held of it, so a
+/// result that could never fit is [`TooLarge`] at once.
 pub struct DriverGrant(Rc<RefCell<Handed>>);
 
 /// What a [`DriverGrant`] carries between the source and the driver's attempts.
@@ -498,7 +499,7 @@ type Answer = Result<Rows, Failed>;
 enum Failed {
     /// The database's own message, or the driver's.
     Said(String),
-    /// The source's grant could never hold the rows read beside the ledger.
+    /// The source's grant could never hold the rows read.
     TooLarge(TooLarge),
 }
 
@@ -519,7 +520,7 @@ pub struct SqlSource<D: Driver> {
     running: Option<Receiver<(D, MemoryGrant, Answer)>>,
     /// The source's account of the sources' bank: its reserve, and what it borrows.
     account: Arc<MemoryAccount>,
-    /// The grant of `account` that holds the ledger and the pending rows. `None` while a statement runs: it is handed
+    /// The grant of `account` that holds the pending rows. `None` while a statement runs: it is handed
     /// to the driver and comes back with the answer.
     held: Option<MemoryGrant>,
     config: SqlSourceConfig,
@@ -555,7 +556,8 @@ pub struct SqlSource<D: Driver> {
 
 impl<D: Driver + 'static> SqlSource<D> {
     /// A source reading through `driver`, its results held of an account in `sources`.
-    pub fn new(driver: D, config: SqlSourceConfig, sources: &Arc<MemoryBank>) -> SqlSource<D> {
+    /// Its ledger, when comparing values, is a file in `ledgers`.
+    pub fn new(driver: D, config: SqlSourceConfig, sources: &Arc<MemoryBank>, ledgers: &Path) -> SqlSource<D> {
         let (from, from_known) = match &config.mode {
             Mode::Incrementing(p) | Mode::UpdatedAt(p) => match &p.start {
                 Start::Beginning => (None, true),
@@ -569,7 +571,7 @@ impl<D: Driver + 'static> SqlSource<D> {
         SqlSource {
             driver: Some(driver),
             running: None,
-            ledger: Ledger::new(),
+            ledger: Ledger::new(ledgers, sources),
             generation: Generation::default(),
             held: Some(account.grant()),
             account,
@@ -829,7 +831,7 @@ impl<D: Driver + 'static> SqlSource<D> {
                     // Only what the record carries: a column no field reads cannot make a row new.
                     let entry = hash(&declared.iter().map(|i| &row[*i]).collect::<Vec<_>>());
                     debug_assert!(entry.len() <= MAX_LEDGER_ENTRY);
-                    match self.ledger.stamp(&item, &entry, generation) {
+                    match self.ledger.stamp(&item, &entry, generation)? {
                         Seen::Same => {}
                         Seen::Again => return Err(twice(&item)),
                         Seen::New | Seen::Changed => {
@@ -855,10 +857,7 @@ impl<D: Driver + 'static> SqlSource<D> {
                 drop(self.held.as_mut().expect(NOT_RUNNING).split(sorting));
                 // The ledger changes only once nothing above can fail the poll, or a changed row would match it unsent.
                 let kept = pending.entries.iter().map(|e| (e.item.as_str(), e.entry.as_str()));
-                self.ledger
-                    .keep(kept, generation, self.held.as_mut().expect(NOT_RUNNING), wait)
-                    .map_err(|e| too_many(&e))?;
-                pending.removed = self.ledger.gone(generation, self.held.as_mut().expect(NOT_RUNNING));
+                pending.removed = self.ledger.settle(kept, generation)?;
             }
             Mode::EveryPoll => {
                 if result.rows.len() > self.config.batch as usize {
@@ -1011,14 +1010,13 @@ impl<D: Driver + 'static> SqlSource<D> {
             .collect()
     }
 
-    /// Gives back what its grant holds past its ledger and pending rows, such as rows a poll left out or read before it
+    /// Gives back what its grant holds past its pending rows, such as rows a poll left out or read before it
     /// failed, and lets go of the grant's turns: the grant grows past its reserve only while a statement runs.
     fn trim(&mut self) {
-        let pending = self
+        let keep = self
             .pending
             .as_ref()
             .map_or(0, |p| p.rows.iter().map(|row| held(row)).sum());
-        let keep = self.ledger.held() + pending;
         let held = self.held.as_mut().expect(NOT_RUNNING);
         drop(held.split(held.bytes().saturating_sub(keep)));
         let grown = std::mem::replace(held, self.account.grant());
@@ -1136,7 +1134,7 @@ impl<D: Driver + 'static> Source for SqlSource<D> {
 
     fn held_bytes(&self) -> Option<u64> {
         // While a statement runs, its driver holds the grant.
-        Some(self.held.as_ref().map_or(0, MemoryGrant::bytes).max(self.ledger.held()) as u64)
+        Some(self.held.as_ref().map_or(0, MemoryGrant::bytes) as u64)
     }
 
     fn take_progress(&mut self) -> Option<Progress> {
@@ -1168,19 +1166,14 @@ impl<D: Driver + 'static> Source for SqlSource<D> {
             )));
         }
         for item in from.removed {
-            self.ledger.remove(&item, self.held.as_mut().expect(NOT_RUNNING));
+            self.ledger.remove(&item).map_err(IoError::transient)?;
         }
         let added = from.added.iter().map(|e| (e.item.as_str(), e.entry.as_str()));
-        let kept = self
-            .ledger
-            .keep(added, self.generation, self.held.as_mut().expect(NOT_RUNNING), wait);
-        self.trim();
-        kept.map(|_| ()).map_err(|e| IoError::rejected(too_many(&e)))
+        self.ledger.keep(added, self.generation).map_err(IoError::transient)
     }
 }
 
-/// The error for a source comparing values whose rows, with what it remembers of earlier ones, the memory bank refused
-/// as [`TooLarge`].
+/// The error for a source comparing values whose rows the memory bank refused as [`TooLarge`].
 fn too_many(e: &TooLarge) -> String {
     format!(
         "`By comparing values` has too many rows to remember in the {} this worker gives this source, so this poll \
@@ -1378,6 +1371,7 @@ mod tests {
                 place: Arc::from("postgres://db/t"),
             },
             &MemoryBank::new(0),
+            &crate::io::ledger::tests::folder("sql"),
         )
     }
 
@@ -1780,44 +1774,42 @@ mod tests {
         assert!(s.connection_error().unwrap().contains("must be unique"));
     }
 
+    /// The ledger is a file of its own, holding its own reserve: the source's account holds only rows not yet handed
+    /// out.
     #[test]
-    fn comparing_holds_its_ledger_of_the_sources_account() {
+    fn comparing_keeps_its_ledger_off_the_sources_account() {
         let driver = Scripted::default();
         driver.answer(COLUMNS, vec![row(1, "a"), row(2, "b"), row(3, "c")]);
         driver.answer(COLUMNS, vec![row(3, "c")]);
         let mut s = source(&driver, Mode::Comparing { key: vec!["id".into()] }, 100);
         let first = poll(&mut s, 10);
         commit(&mut s, &first);
-        let three = s.ledger.held();
-        assert!(three > 0);
         assert_eq!(
-            s.held_bytes(),
-            Some(three as u64),
-            "every row is handed out; the ledger stays"
+            (s.held_bytes(), s.account.held()),
+            (Some(0), 0),
+            "every row is handed out"
         );
-        assert_eq!(s.account.held(), three);
         assert!(poll(&mut s, 10).is_empty());
-        assert!(s.ledger.held() < three, "the gone keys gave theirs back");
-        assert_eq!(s.account.held(), s.ledger.held());
+        assert_eq!(s.take_progress().unwrap().removed.len(), 2, "the gone keys are found");
     }
 
     #[test]
-    fn a_resumed_ledger_is_held_of_the_sources_account() {
+    fn a_resumed_ledger_is_kept_off_the_sources_account() {
         let driver = Scripted::default();
+        driver.answer(COLUMNS, vec![row(1, "a")]);
         let mut s = source(&driver, Mode::Comparing { key: vec!["id".into()] }, 100);
-        s.resume(Progress {
-            added: (0..100)
-                .map(|i| LedgerEntry {
-                    item: format!(r#"[{{"int":{i}}}]"#),
-                    entry: "e".repeat(64),
-                })
-                .collect(),
-            ..Default::default()
-        })
-        .unwrap();
-        assert!(s.ledger.held() > 100 * (64 + 10));
-        assert_eq!(s.held_bytes(), Some(s.ledger.held() as u64));
-        assert_eq!(s.account.held(), s.ledger.held());
+        let mut first = source(&driver, Mode::Comparing { key: vec!["id".into()] }, 100);
+        let records = poll(&mut first, 10);
+        commit(&mut first, &records);
+        let mut progress = first.take_progress().unwrap();
+        progress.added.extend((2..100).map(|i| LedgerEntry {
+            item: format!(r#"[{{"int":{i}}}]"#),
+            entry: "e".repeat(64),
+        }));
+        s.resume(progress).unwrap();
+        assert_eq!((s.held_bytes(), s.account.held()), (Some(0), 0));
+        driver.answer(COLUMNS, vec![row(1, "a")]);
+        assert!(poll(&mut s, 10).is_empty(), "the resumed ledger has the row");
     }
 
     #[test]
@@ -1832,53 +1824,6 @@ mod tests {
              poll sends none. Return fewer rows in the query, give the worker more memory, or choose `By an \
              incrementing column` or `By updated at`."
         );
-    }
-
-    /// How many rows make a result that fits the source's reserve, while the ledger held with it does not.
-    const PAST_THE_RESERVE: i64 = 400_000;
-
-    #[test]
-    fn a_ledger_past_what_its_source_could_hold_fails_the_poll_and_keeps_nothing() {
-        let driver = Scripted::default();
-        driver.answer(COLUMNS, (0..PAST_THE_RESERVE).map(|i| row(i, "")).collect());
-        driver.answer(COLUMNS, vec![row(1, "a")]);
-        let mut s = source(&driver, Mode::Comparing { key: vec!["id".into()] }, 100);
-        assert!(poll(&mut s, 10).is_empty());
-        let error = s.connection_error().unwrap();
-        assert!(error.contains("has too many rows to remember"), "{error}");
-        assert_eq!((s.ledger.held(), s.account.held()), (0, 0));
-        s.pacer.retry_now();
-        s.next_poll = Instant::now();
-        assert_eq!(ids(&poll(&mut s, 10)), [1], "a later poll that fits goes on");
-    }
-
-    /// How many rows the ledger keeps first, leaving too little beside it for [`BESIDE_THE_LEDGER`] rows.
-    const KEPT_BEFORE: i64 = 100_000;
-    /// How many rows make a result that fits the source's reserve alone, but not beside a ledger of [`KEPT_BEFORE`]
-    /// rows.
-    const BESIDE_THE_LEDGER: i64 = 600_000;
-
-    /// The ledger and the rows a poll reads are held of one grant, so a result that could never fit beside the ledger
-    /// fails the poll at once, rather than waiting for room the ledger never gives back.
-    #[test]
-    fn a_result_past_what_fits_beside_the_ledger_fails_the_poll_and_keeps_the_ledger() {
-        let driver = Scripted::default();
-        driver.answer(COLUMNS, (0..KEPT_BEFORE).map(|i| row(i, "")).collect());
-        driver.answer(
-            COLUMNS,
-            (KEPT_BEFORE..KEPT_BEFORE + BESIDE_THE_LEDGER)
-                .map(|i| row(i, ""))
-                .collect(),
-        );
-        let mut s = source(&driver, Mode::Comparing { key: vec!["id".into()] }, 100);
-        assert_eq!(poll(&mut s, usize::MAX).len(), KEPT_BEFORE as usize);
-        let kept = s.ledger.held();
-        let alone = BESIDE_THE_LEDGER as usize * held(&row(0, ""));
-        assert!(alone <= s.account.largest() && kept + alone > s.account.largest());
-        assert!(poll(&mut s, usize::MAX).is_empty());
-        let error = s.connection_error().unwrap();
-        assert!(error.contains("has too many rows to remember"), "{error}");
-        assert_eq!((s.ledger.held(), s.account.held()), (kept, kept));
     }
 
     /// A source reading by position remembers no ledger, so a result it could never hold says to make `batch` smaller.
@@ -2256,6 +2201,7 @@ mod tests {
                 ..source(&driver, by_id_from(Start::From(Value::Int(7))), 100).config
             },
             &MemoryBank::new(0),
+            &crate::io::ledger::tests::folder("sql"),
         );
         poll(&mut s, 10);
         assert_eq!(
