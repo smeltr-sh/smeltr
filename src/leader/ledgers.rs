@@ -2,7 +2,7 @@
 //! (`docs/architecture/control-plane.md`, Holds).
 //!
 //! It is a file of its own beside `leader.db`, on a connection of its own, so the rows a beat carries never make
-//! anything in `leader.db` wait. A ledger can be had again, by reading its items again, so a damaged file is set aside
+//! anything in `leader.db` wait. A ledger can be made again by reading its items again, so a damaged file is set aside
 //! and an empty one started, and a power loss may roll back its last commits: either costs duplicates, never lost
 //! records.
 //!
@@ -44,8 +44,8 @@ pub(crate) const STEPS: &[&str] = &[
 ];
 
 /// The most ledger rows one transaction writes. A transaction holds the connection for as long as it writes, and each
-/// commit writes again the pages it touched, so fewer rows to a transaction cost more for each: this many cost about
-/// what a whole beat's rows in one transaction do, and hold the connection a fraction as long.
+/// commit writes again the pages it touched, so fewer rows to a transaction cost more in total. This many cost little
+/// more in total than one transaction for a whole beat, and hold the connection for a sixth as long.
 pub(super) const ROWS_AT_ONCE: usize = 16_384;
 
 /// The leader's ledgers; see the module doc. Blocking.
@@ -75,8 +75,8 @@ impl Ledgers {
             conn = Connection::open(path)?;
         }
         super::steps::say_statements(&mut conn, super::steps::Store::Ledgers)?;
-        // Synchronous NORMAL: in WAL that is safe from corruption and from a process crash, and gives up only that
-        // the last commits may roll back after a power loss, which costs reading those items again.
+        // Synchronous NORMAL: in WAL it is safe from corruption and from a process crash. Its only cost is that the
+        // last commits may roll back after a power loss, which costs reading those items again.
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
         make_private(path)?;
         let applied: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -110,7 +110,7 @@ impl Ledgers {
                 for item in removing {
                     change -= i64::from(remove.execute((hold, item))? > 0);
                 }
-                // An insert, then an update where the item was there: only the insert changes the count, and an item
+                // An insert, then an update when the item was there: only the insert changes the count, and an item
                 // read for the first time, the usual one, takes one statement.
                 let mut insert = tx.prepare_cached(
                     "INSERT INTO ledger (hold, item, entry) VALUES (?1, ?2, ?3) ON CONFLICT (hold, item) DO NOTHING",
@@ -131,8 +131,8 @@ impl Ledgers {
         Ok(())
     }
 
-    /// Up to `limit` of `key`'s ledger entries in `group`, in item order, starting after the item `after`. Read a
-    /// page at a time, so a ledger of millions of items never holds the connection for long.
+    /// Up to `limit` of `key`'s ledger entries in `group`, in item order, starting after the item `after`. A caller
+    /// reads a page at a time, so a ledger of any size never holds the connection for long.
     pub(crate) fn page(
         &self,
         group: &str,
@@ -159,7 +159,7 @@ impl Ledgers {
         Ok(rows)
     }
 
-    /// How many items each hold's ledger keeps. A hold with no ledger is not named.
+    /// Returns how many items each hold's ledger keeps. A hold with no ledger is not named.
     pub(crate) fn sizes(&self) -> Result<HashMap<HoldName, u64>, StoreError> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare_cached("SELECT grp, source, place, entries FROM holds")?;
@@ -194,8 +194,8 @@ impl Ledgers {
         Ok(())
     }
 
-    /// Copies, in one transaction, the ledgers `leader.db` kept before this file, of the holds it still keeps.
-    /// Returns how many rows it copied.
+    /// Copies, in one transaction, the ledgers `leader.db` kept for the holds that `leader.db` still keeps. Returns
+    /// how many rows it copied.
     pub(crate) fn copy_from(&self, leader: &Connection) -> Result<usize, StoreError> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
@@ -243,7 +243,7 @@ impl Ledgers {
     }
 }
 
-/// `key`'s hold id in `group`, made if it has none.
+/// Returns `key`'s hold id in `group`, made if it has none.
 fn hold_id(tx: &Transaction<'_>, group: &str, key: &SourceKey) -> rusqlite::Result<i64> {
     tx.execute(
         "INSERT INTO holds (grp, source, place) VALUES (?1, ?2, ?3) ON CONFLICT (grp, source, place) DO NOTHING",

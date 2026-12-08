@@ -290,7 +290,7 @@ struct NewStep {
 }
 
 /// Every step since the last release. An SQLite store's first step is breaking, since no build without it can use the
-/// store, unless no release has shipped the store at all: no older build opens it.
+/// store. A store no release has shipped has no such build, so its first step is additive.
 fn new_steps() -> Vec<NewStep> {
     let ledger = std::fs::read_to_string(releases_dir().join("released-steps.txt")).unwrap_or_default();
     let shipped = |store: &str| {

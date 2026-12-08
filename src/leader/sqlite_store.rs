@@ -486,8 +486,9 @@ fn conversation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConversationRec
     })
 }
 
-/// Renames a damaged store that can be had again, and its sidecars, to `<path>.damaged-<unix seconds>`, `-wal` and `-shm` after
-/// that, so SQLite still pairs them when someone opens the kept file to look. Returns the kept file's path.
+/// Renames a damaged store that can be made again, and its sidecars, to `<path>.damaged-<unix seconds>`, `-wal` and
+/// `-shm` after that, so SQLite still pairs them when someone opens the kept file to look. Returns the kept file's
+/// path.
 pub(super) fn set_aside(path: &Path) -> Result<std::path::PathBuf, StoreError> {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -511,7 +512,7 @@ pub(super) fn set_aside(path: &Path) -> Result<std::path::PathBuf, StoreError> {
 
 /// How thoroughly [`damage`] reads a file.
 pub(super) enum Check {
-    /// Every page and row, but not whether each index holds what its table does: for a file that can be had again.
+    /// Every page and row, but not whether each index holds what its table does: for a file that can be made again.
     Quick,
     /// Indexes against their tables as well, at the cost of a sort per index: for a file with no other copy.
     Integrity,

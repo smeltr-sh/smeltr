@@ -37,8 +37,9 @@ use super::store::{HeldSource, Store, StoreError};
 #[derive(Default)]
 pub struct Holds {
     workers: Mutex<Workers>,
-    /// Shared while a beat's progress lands, and taken alone while [`Holds::forget_unread`] forgets: beats land their
-    /// progress side by side, outside the lock on `workers`, and none lands on a source while it is being forgotten.
+    /// A lock held shared while a beat's progress is recorded and alone while [`Holds::forget_unread`] forgets: beats
+    /// record their progress side by side, outside the lock on `workers`, and none is recorded for a source while it
+    /// is being forgotten.
     landing: RwLock<()>,
 }
 
@@ -132,7 +133,7 @@ impl Holds {
     ///
     /// An error is a beat whose progress may not all be recorded: the worker sends it again on its next beat.
     ///
-    /// The progress lands first, and beats land theirs side by side. The rest is serialised across workers, so two
+    /// Records the progress first, and beats record theirs side by side. The rest is serialised across workers, so two
     /// beats never both take one free source. Blocking: it reads and writes the store, the rest under the lock every
     /// other call here takes.
     pub(crate) fn beat(&self, store: &Store, mut beat: Beat<'_>, clock: Clock) -> Result<Vec<Hold>, StoreError> {
@@ -225,7 +226,7 @@ impl Holds {
     /// within its hold time listed: nothing reads it, so nothing would resume from it. Returns what was forgotten.
     ///
     /// Nothing until the leader has been up for [`FORGET_AFTER_UP`], since a worker it has not heard from yet may still
-    /// be reading. No beat lands progress while it runs, so none lands on a source being forgotten. Blocking.
+    /// be reading. No beat records progress while it runs, so none is recorded for a source being forgotten. Blocking.
     pub(crate) fn forget_unread(
         &self,
         store: &Store,
@@ -255,9 +256,9 @@ impl Holds {
     }
 }
 
-/// Records `progress` from `worker` for every source the store names it the holder of in `group`. Before anything is
-/// settled, and whether or not the beat lists the source: a worker between two runtimes lists nothing and still
-/// carries what the last one delivered, which it counts as recorded once answered.
+/// Records `progress` from `worker` for every source the store names it the holder of in `group`. It runs before
+/// anything is settled, and whether or not the beat lists the source: a worker between two runtimes lists nothing and
+/// still carries what the last one delivered, which it counts as recorded once answered.
 fn land(store: &Store, worker: &str, group: &str, progress: Vec<SourceProgress>) -> Result<(), StoreError> {
     for p in progress {
         if store
@@ -451,13 +452,13 @@ mod tests {
         );
     }
 
-    /// How long a test waits for progress to land.
+    /// How long a test waits for progress to be recorded.
     const LANDS_WITHIN: Duration = Duration::from_secs(10);
 
-    /// How long a test watches progress not land.
+    /// How long a test watches for progress that must not be recorded.
     const STAYS_UNLANDED_FOR: Duration = Duration::from_millis(300);
 
-    /// A beat's progress lands while another beat settles, and none lands while the forget pass runs.
+    /// A beat's progress is recorded while another beat settles, and none is recorded while the forget pass runs.
     #[test]
     fn progress_lands_beside_other_beats_and_never_during_a_forget() {
         let (s, holds, t) = (store("landing"), Holds::default(), Instant::now());

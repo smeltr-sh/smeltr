@@ -581,7 +581,7 @@ flowchart TD
     L -->|no| refuseL[refuse to start, naming the file and the copy to restore]
     L -->|yes| LS[keep a copy of leader.db, then its steps]
     LS --> D{ledgers.db reads back whole}
-    D -->|no| asideD[set it aside and start an empty one]
+    D -->|no| asideD[set it aside and start an empty one, which takes leader.db's old ledgers]
     D -->|yes| DS[ledgers.db's steps]
     asideD --> DS
     DS --> R{registry.db reads back whole}
@@ -608,8 +608,8 @@ A worker removes a damaged clone or lookup file and fetches it again.
   build, so an earlier build may refuse it. Going back to an earlier build
   means restoring the copy kept before the steps, before any build starts
   again, because each start that finds `leader.db` sound replaces that copy.
-- **`ledgers.db` is set aside, not rebuilt.** A source whose ledger it held
-  reads again what it had read: duplicates, never lost records. The damaged file
+- **`ledgers.db` is set aside, not rebuilt.** A source whose ledger the file
+  held reads again what the source had read: duplicates, never lost records. The damaged file
   stays beside it, named with the time it was set aside. An empty `ledgers.db`,
   new or set aside, takes the ledgers `leader.db` kept before `ledgers.db`
   existed.
