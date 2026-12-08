@@ -4,6 +4,7 @@
 //! The secrets encryption key is not in this file and not in the leader's data directory (`secrets`). It is read per
 //! operation rather than held: operator actions are rare, and a key that is not resident is not in a core dump.
 
+use crate::core::time::now_millis;
 use crate::sync::{Mutex, MutexGuard};
 use std::path::{Path, PathBuf};
 
@@ -724,7 +725,7 @@ impl Store {
             rusqlite::params![
                 name,
                 version,
-                super::warnings::now_millis(),
+                now_millis(),
                 sealed.key_id(),
                 sealed.nonce(),
                 sealed.ciphertext(),
@@ -1693,7 +1694,7 @@ impl Store {
             ));
         }
         if let KeyState::Mismatched { .. } = standing.key {
-            let now = super::warnings::now_millis() / 1000;
+            let now = now_millis() / 1000;
             let aside = PathBuf::from(format!("{}.replaced-{now}", self.secret_key.display()));
             std::fs::rename(&self.secret_key, &aside)
                 .map_err(|e| StoreError::failed(format!("{}: {e}", self.secret_key.display())))?;
@@ -2119,7 +2120,7 @@ impl Store {
         }
         tx.execute(
             "UPDATE users SET enabled = ?2, updated_at = ?3 WHERE id = ?1",
-            rusqlite::params![user_id, enabled as i64, super::warnings::now_millis()],
+            rusqlite::params![user_id, enabled as i64, now_millis()],
         )?;
         // Disabling moves the generation in the same transaction. Ending the in-memory sessions is a separate
         // step, so a login that passed verification just before the disable could issue one afterward: refused
@@ -2204,7 +2205,7 @@ impl Store {
         let mut tx = Audited(conn.transaction()?, Vec::new());
         let renamed = tx.execute(
             "UPDATE users SET display_name = ?2, updated_at = ?3 WHERE id = ?1",
-            rusqlite::params![user_id, display_name, super::warnings::now_millis()],
+            rusqlite::params![user_id, display_name, now_millis()],
         )? > 0;
         if !renamed {
             return Ok(Err(AccountError::NoSuchUser));
@@ -2329,7 +2330,7 @@ impl Store {
         // account it cannot sign in with is not recovered.
         tx.execute(
             "UPDATE users SET enabled = 1, updated_at = ?2 WHERE id = ?1",
-            rusqlite::params![&user_id, super::warnings::now_millis()],
+            rusqlite::params![&user_id, now_millis()],
         )?;
         let mut roles = given_roles_in(&tx, &user_id)?;
         if !roles.iter().any(|role| role == ADMINISTRATOR) {
@@ -2911,7 +2912,7 @@ fn read_user(row: &rusqlite::Row<'_>) -> rusqlite::Result<UserRecord> {
 }
 
 fn insert_local_user(tx: &rusqlite::Transaction<'_>, user: &NewLocalUser<'_>) -> Result<(), StoreError> {
-    let now = super::warnings::now_millis();
+    let now = now_millis();
     tx.execute(
         "INSERT INTO users (id, auth_source, display_name, enabled, generation, created_at, updated_at)
          VALUES (?1, 'local', ?2, 1, 1, ?3, ?3)",
@@ -3028,7 +3029,7 @@ fn encode_roles(roles: &[String]) -> Result<String, StoreError> {
 fn bump_generation(conn: &Connection, user_id: &str) -> Result<usize, StoreError> {
     Ok(conn.execute(
         "UPDATE users SET generation = generation + 1, updated_at = ?2 WHERE id = ?1",
-        rusqlite::params![user_id, super::warnings::now_millis()],
+        rusqlite::params![user_id, now_millis()],
     )?)
 }
 
@@ -3835,7 +3836,7 @@ mod tests {
     #[test]
     fn a_stored_secret_starts_at_one_version() {
         let s = store();
-        let before = super::super::warnings::now_millis();
+        let before = now_millis();
         leader_stored(&s, "kafka-west-sasl", "hunter2");
 
         let r = record(&s, "kafka-west-sasl");

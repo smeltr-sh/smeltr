@@ -1,4 +1,5 @@
-//! Forgetting an ephemeral worker once it is gone.
+//! Taking a worker out of the fleet: revoking or removing one an operator names, and forgetting an ephemeral one
+//! once it is gone.
 //!
 //! An ephemeral worker's identity lives and dies with the pod or process holding it, so once it is gone it does not
 //! come back as itself: whatever replaces it enrolls as a new worker. Kept, it would grow the roster by every pod an
@@ -22,12 +23,13 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Path, State};
 
+use crate::core::time::now_millis;
 use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::registry::ThreadHealth;
 use crate::leader::store::{Actor, Store, WorkerCredentialRecord, WorkerKind};
-use crate::leader::{AppState, run_store};
+use crate::leader::{AppState, accounts, asked_by, heartbeat_window, run_store, store};
 
 /// Where the setting is kept. Seconds, as the session deadlines are.
 const FORGET_AFTER_KEY: &str = "workers.ephemeral_forget_after_seconds";
@@ -294,6 +296,71 @@ pub(crate) async fn put_settings(
     })
     .await;
     WorkerSettings::answer(written.map(|()| forget_after).map_err(Refusal::from))
+}
+
+/// Removes a worker that is not heartbeating, or is revoked, for good: revoked, and gone from every list. Its id
+/// stays refused, so the enrollment code that brought it in cannot bring it back. A heartbeating worker is refused,
+/// since removing it would leave a process nobody can see still moving data. A revoked one is not: this leader
+/// already refuses its heartbeats, so the beats still inside the window are from before the revocation, and it can
+/// no longer be asked to shut down.
+pub(crate) async fn remove_worker(
+    State(state): State<AppState>,
+    actor: Option<axum::Extension<store::Actor>>,
+    Path(worker_id): Path<String>,
+) -> Envelope {
+    let event = accounts::event_for(&asked_by(actor), "worker-remove", &worker_id, "ok");
+    let id = worker_id.clone();
+    let revoked = run_store(state.store.clone(), move |s| {
+        Ok(s.list_worker_credentials()?
+            .into_iter()
+            .any(|c| c.worker_id == id && c.revoked))
+    })
+    .await;
+    match revoked {
+        Ok(true) => {}
+        Ok(false) if state.registry.heartbeating(&worker_id, heartbeat_window()) => {
+            return Envelope::refused(Refusal::conflict("this worker is heartbeating; shut it down first"));
+        }
+        Ok(false) => {}
+        Err(e) => return Envelope::refused(e),
+    }
+    let id = worker_id.clone();
+    let now_ms = now_millis();
+    match run_store(state.store.clone(), move |s| s.remove_worker(&id, now_ms, Some(&event))).await {
+        Ok(true) => {
+            tracing::info!(name: "removed", target: "enrollment", subject = %worker_id, "a worker was removed");
+            state.registry.forget_worker(&worker_id);
+            state.directives.forget(&worker_id);
+            free_holds(&state, &worker_id).await;
+            Envelope::done()
+        }
+        Ok(false) => Envelope::refused(Refusal::not_found("no such worker has ever enrolled")),
+        Err(e) => Envelope::refused(e),
+    }
+}
+
+/// Soft revocation: blocks the worker's future heartbeats and fetches. The single-worker sources it held go to
+/// another worker on that one's next beat, since this one will never report their progress again.
+pub(crate) async fn revoke_worker(
+    State(state): State<AppState>,
+    actor: Option<axum::Extension<store::Actor>>,
+    Path(worker_id): Path<String>,
+) -> Envelope {
+    let id = worker_id.clone();
+    let event = accounts::event_for(&asked_by(actor), "worker-revoke", &worker_id, "ok");
+    let result = run_store(state.store.clone(), move |s| {
+        s.revoke_worker_credential(&id, Some(&event))
+    })
+    .await;
+    match result {
+        Ok(true) => {
+            tracing::info!(name: "revoked", target: "enrollment", subject = %worker_id, "a worker was revoked");
+            free_holds(&state, &worker_id).await;
+            Envelope::done()
+        }
+        Ok(false) => Envelope::refused(Refusal::not_found("no such worker has ever enrolled")),
+        Err(e) => Envelope::refused(e),
+    }
 }
 
 #[cfg(test)]

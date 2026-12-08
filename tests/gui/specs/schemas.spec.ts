@@ -136,6 +136,12 @@ test('a search finds a schema by a field it holds', async ({ admin, leader, api 
   await expect(admin.getByRole('button', { name: 'audit fields' })).toBeHidden();
   await admin.getByRole('searchbox', { name: 'Search schemas' }).fill('no-field-is-called-this');
   await expect(admin.getByText(/No schema or field matches/)).toBeVisible();
+  await admin.getByRole('button', { name: 'Clear the search' }).click();
+  await expect(admin.getByRole('searchbox', { name: 'Search schemas' })).toHaveValue('');
+  await expect(admin.getByRole('button', { name: 'audit fields' })).toBeVisible();
+  await admin.getByRole('searchbox', { name: 'Search schemas' }).fill('src_endpoint.port');
+  await admin.getByRole('searchbox', { name: 'Search schemas' }).press('Escape');
+  await expect(admin.getByRole('searchbox', { name: 'Search schemas' })).toHaveValue('');
 });
 
 test('the Elasticsearch view chooses the type a field maps to, saved with the schema', async ({
@@ -301,6 +307,12 @@ test("a field's requirement is chosen on the Schemas page, and shared/'s schemas
 
   await admin.getByRole('button', { name: 'Shared configuration', exact: true }).click();
   await admin.getByRole('button', { name: /^default/ }).click();
+  await expect(admin.getByTitle('from shared/')).toHaveCount(2);
+  // The band over shared/'s schemas is uppercase, like the table's column heads.
+  await expect(admin.getByRole('cell', { name: /^from shared\/ —/ })).toHaveCSS(
+    'text-transform',
+    'uppercase',
+  );
   await admin.getByRole('button', { name: '▸ login' }).click();
   await expect(admin.getByRole('combobox', { name: /^Requirement of / })).toHaveCount(0);
   await expect(admin.getByRole('link', { name: 'Edit in shared/', exact: true })).toBeVisible();

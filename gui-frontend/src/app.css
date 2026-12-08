@@ -22,6 +22,8 @@ body {
    disagreeing with it -- the pipeline editor's own workspace is the one
    page that sets it, to the full width. */
 :root {
+  /* The color of what `shared/` declares: the groups' lightness and chroma, at the shared hue. */
+  --shared: oklch(var(--scope-l) var(--scope-c) var(--shared-h, 260));
   --width-page: 100rem;
   --width-prose: clamp(20rem, 58vw, 42rem);
 }
@@ -81,7 +83,7 @@ body {
 }
 
 /* A head, or a `.bandrow` that heads the rows under it. */
-:where(table.readings > * > tr > th, table.readings > * > tr.bandrow > td) {
+:where(table.readings > thead > tr > th, table.readings > * > tr.bandrow > td) {
   white-space: nowrap;
   color: var(--dim);
   font-size: var(--text-micro);
@@ -180,6 +182,17 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 0.3rem;
+}
+
+/* The mark of what `shared/` declares, among a group's own (STYLE_GUIDE.md, "Lists"): a dot in the shared hue before
+   the item's name. */
+:where(.shared-dot) {
+  display: inline-block;
+  width: 0.45rem;
+  height: 0.45rem;
+  margin-right: 0.35rem;
+  border-radius: 50%;
+  background: var(--shared);
 }
 
 /* Where a test stands (`TestStanding`, `TestTally`): what failed, what could not run, what passed. */

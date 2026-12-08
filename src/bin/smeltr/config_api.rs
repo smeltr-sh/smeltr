@@ -1577,7 +1577,7 @@ pub fn store_lookup_file(
         let stored = smeltr::lookup::store::path_of(repo, &pointer.oid);
         smeltr::lookup::store::map(&stored)
             .map_err(|e| smeltr::lookup::LookupError(e.to_string()))
-            .and_then(|map| smeltr::lookup::csv_headers(&unique_name, &map, delimiter))
+            .and_then(|map| smeltr::lookup::csv_columns(&unique_name, &map, delimiter))
             .map_err(|e| Refusal::invalid(format!("couldn't read it as a lookup table: {e}")))?;
     }
 
@@ -1750,7 +1750,7 @@ pub struct LookupColumnsQuery {
 }
 
 /// The columns a lookup step can read from a lookup file: a CSV's header row, or every path an MMDB file's records
-/// give a value at.
+/// give a value at. `guessed` gives each one the type its values are guessed to have, as a table's `fields` would.
 pub async fn get_lookup_columns(
     AxPath(area): AxPath<String>,
     Query(q): Query<LookupColumnsQuery>,
@@ -1766,10 +1766,14 @@ fn columns_in(data_dir: &Path, area: &str, q: &LookupColumnsQuery) -> Result<ser
                 config_file::to_byte(q.delimiter.as_deref().unwrap_or(","), "delimiter").map_err(Refusal::invalid)?;
             let (file, _) = read_lookup_file_in(data_dir, area, &q.file)?;
             let map = file.map().map_err(|e| Refusal::internal(e.to_string()))?;
-            smeltr::lookup::csv_headers(&q.file.path, &map, delimiter).map_err(|e| Refusal::invalid(e.to_string()))?
+            smeltr::lookup::csv_columns(&q.file.path, &map, delimiter).map_err(|e| Refusal::invalid(e.to_string()))?
         }
     };
-    Ok(serde_json::json!({ "columns": columns }))
+    let guessed: Vec<_> = (columns.iter())
+        .map(|c| serde_json::json!({ "name": c.name, "type": c.ty.to_string() }))
+        .collect();
+    let columns: Vec<_> = columns.into_iter().map(|c| c.name).collect();
+    Ok(serde_json::json!({ "columns": columns, "guessed": guessed }))
 }
 
 // -- pipelines --------------------------------------------------------------
@@ -4420,13 +4424,13 @@ mod tests {
     }
 
     /// A CSV's columns are its header row, read with the table's delimiter; an MMDB's are the paths its survey
-    /// finds. A file that is neither is refused with its reason.
+    /// finds. Each is guessed a type. A file that is neither is refused with its reason.
     #[test]
     fn a_lookup_files_columns_are_read_from_the_file() {
         let data = a_repo_holding(
             "lookup-columns",
             &[
-                ("lookups/hosts.csv", b"ip;host\n10.0.0.1;web\n"),
+                ("lookups/hosts.csv", b"ip;host;port\n10.0.0.1;web;443\n"),
                 (
                     "lookups/city.mmdb",
                     include_bytes!("../../lookup/test-data/test-city.mmdb"),
@@ -4445,16 +4449,29 @@ mod tests {
             )
         };
         let csv = columns("lookups/hosts.csv", LookupFileKind::Csv, Some(";")).unwrap();
-        assert_eq!(csv["columns"], serde_json::json!(["ip", "host"]));
+        assert_eq!(csv["columns"], serde_json::json!(["ip", "host", "port"]));
+        assert_eq!(
+            csv["guessed"],
+            serde_json::json!([
+                { "name": "ip", "type": "str" },
+                { "name": "host", "type": "str" },
+                { "name": "port", "type": "i64" },
+            ])
+        );
         let comma = columns("lookups/hosts.csv", LookupFileKind::Csv, None).unwrap();
         assert_eq!(
             comma["columns"],
-            serde_json::json!(["ip;host"]),
+            serde_json::json!(["ip;host;port"]),
             "a comma when none is named"
         );
         let mmdb = columns("lookups/city.mmdb", LookupFileKind::Mmdb, None).unwrap();
         let paths = mmdb["columns"].as_array().unwrap();
         assert!(paths.contains(&"country.iso_code".into()), "{paths:?}");
+        let guessed = mmdb["guessed"].as_array().unwrap();
+        assert!(
+            guessed.contains(&serde_json::json!({ "name": "country.iso_code", "type": "str" })),
+            "{guessed:?}"
+        );
         assert!(columns("lookups/hosts.csv", LookupFileKind::Mmdb, None).is_err());
         assert!(columns("lookups/nosuch.csv", LookupFileKind::Csv, None).is_err());
         std::fs::remove_dir_all(&data).ok();

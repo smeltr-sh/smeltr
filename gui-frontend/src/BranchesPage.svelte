@@ -303,7 +303,7 @@
       </div>
     {/if}
     <div class="card">
-      <table>
+      <table class="readings">
         <thead>
           <tr>
             <th aria-sort={sort.aria('branch')}
@@ -488,24 +488,8 @@
     margin-top: 1.25rem;
     overflow-x: auto;
   }
-  table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: var(--text-label);
-  }
-  th,
   td {
-    text-align: left;
-    padding: 0.4rem 0.75rem;
-    border-bottom: 1px solid var(--border);
     white-space: nowrap;
-  }
-  th {
-    color: var(--dim);
-    font-weight: 700;
-    font-size: var(--text-micro);
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
   }
   tbody tr:last-child td {
     border-bottom: 0;

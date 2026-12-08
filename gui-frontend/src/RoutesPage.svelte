@@ -571,9 +571,10 @@
         <div class="band uppercase-label">from shared/ &mdash; every worker group runs these</div>
         {#each sharedRoutes.filter((r) => kept(r.id)) as route (route.id)}
           <div class="rest fromshared">
-            <span class="rest-meta">{flow(route)}</span>
+            <span class="rest-meta"
+              ><span class="shared-dot" title="from shared/"></span>{flow(route)}</span
+            >
             <span class="rest-gap"></span>
-            <span class="shared-chip"><span class="shared-dot"></span>shared</span>
             <EditInShared hash="#/build/routes" />
           </div>
         {/each}
@@ -750,35 +751,10 @@
   .rest.fromshared {
     background: none;
     border-style: dashed;
-    border-left: 3px solid oklch(var(--scope-l) var(--scope-c) var(--shared-h, 260));
   }
 
   .rest.fromshared .rest-meta {
     color: var(--dim);
-  }
-
-  .shared-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.28rem;
-    border: 1px solid
-      color-mix(
-        in oklch,
-        oklch(var(--scope-l) var(--scope-c) var(--shared-h, 260)) 45%,
-        var(--border)
-      );
-    border-radius: 999px;
-    padding: 0.02rem 0.45rem;
-    font-size: var(--text-micro);
-    color: oklch(var(--scope-l) var(--scope-c) var(--shared-h, 260));
-    white-space: nowrap;
-  }
-
-  .shared-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 999px;
-    background: oklch(var(--scope-l) var(--scope-c) var(--shared-h, 260));
   }
 
   .band {
