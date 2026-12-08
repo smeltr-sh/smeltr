@@ -58,7 +58,8 @@ pub(crate) type HoldName = (String, String, String);
 
 impl Ledgers {
     /// Opens `ledgers.db` at `path`, setting a damaged one aside for an empty one. The bool is whether the file
-    /// opened has no ledger: new, just set aside, or left by a start that stopped before it copied any.
+    /// opened holds no ledger yet, whatever left it so: a new file, one just set aside, or one left by a start that
+    /// stopped before the copy of the ledgers.
     pub(crate) fn open(path: &Path) -> Result<(Ledgers, bool), StoreError> {
         let (mut conn, aside) = open_or_set_aside(path)?;
         if let Some(SetAside { kept, damage }) = aside {

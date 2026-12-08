@@ -6569,7 +6569,7 @@ mod tests {
         for file in ["ledgers.db", "ledgers.db-wal", "ledgers.db-shm"] {
             let _ = std::fs::remove_file(dir.join(file));
         }
-        // A start that stopped after `ledgers.db`'s steps and before its copy.
+        // A start that stopped after `ledgers.db`'s steps and before the copy.
         drop(Ledgers::open(&dir.join("ledgers.db")).unwrap());
         let held = SourceKey {
             source: "logs".to_string(),
