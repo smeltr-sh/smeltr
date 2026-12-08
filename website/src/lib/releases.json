@@ -133,6 +133,10 @@
           {
             "text": "Code steps with a `switch` case whose statements run on into the next case: 1.4.0 refuses the step. After the upgrade the leader starts, but the configuration raises the \"Deployed config does not load\" warning and the pipeline editor marks the step. Running workers keep what they run, and a restarted worker stops processing. End each case with `break`. Where a case relied on running on, copy the next case's statements into it.",
             "prs": [1369]
+          },
+          {
+            "text": "Parquet and Avro destinations: a key that a pipeline removes from an incoming object by setting it to `null` is now left out of the files and the Avro schema. Before, it was written as a column that is always null. Update queries and readers that expect it.",
+            "prs": [1390]
           }
         ]
       },
@@ -537,6 +541,10 @@
           {
             "text": "An SQL source with mode “By comparing values” now counts the keys it keeps between polls in the shared memory for sources. Before, it kept the key and a hash of up to 1,000,000 rows outside it, and a large table could take a worker past its memory limit. A table whose keys could never fit fails its poll with an error that says they do not fit.",
             "prs": [1304]
+          },
+          {
+            "text": "Iceberg and Delta tables: when a pipeline removes a key from an incoming object by setting it to `null`, the table's column of that name takes the column's default. A column without a default gets null, and a required column without one is refused when the destination starts. Before, the destination wrote null in that column, even when the column was required and had a default. An Iceberg `int`, `float`, `date`, `timestamp`, `variant` or geometry column, or a Delta `byte`, `short`, `integer`, `float`, `date` or `timestamp_ntz` column made the worker log a `panicked` error.",
+            "prs": [1390]
           }
         ]
       },

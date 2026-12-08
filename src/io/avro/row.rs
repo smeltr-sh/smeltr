@@ -37,7 +37,8 @@ impl RowSchema {
     /// not allow, or a record Parquet's columns cannot hold.
     pub(crate) fn of(record: &DataType, other_keys: &OtherKeys) -> Result<RowSchema, String> {
         let written = crate::io::parquet::Schema::route(record)?.with_other_keys(other_keys)?;
-        // Under `each` the schema's text holds a struct no key has reached as null, so the row writes it as null too.
+        // Under `each` or `drop`, the schema's text leaves out a struct that writes nothing, so the row writes nothing
+        // for it either.
         let record = &crate::io::parquet::without_empty_structs(record, other_keys);
         Ok(RowSchema {
             text: super::schema_of(written.named())?,
@@ -370,5 +371,26 @@ mod tests {
                 ("z", some(Avro::String("y".into()))),
             ])
         );
+    }
+
+    /// Without its other keys, an open struct whose fields never hold a value writes nothing, so the fields after it
+    /// read back as written.
+    #[test]
+    fn without_its_other_keys_an_open_struct_of_fields_that_never_hold_a_value_writes_nothing() {
+        let o = of(
+            vec![("x", DataType::Null), ("p", of(vec![("y", DataType::Null)], true))],
+            true,
+        );
+        let ty = of(vec![("a", DataType::Str), ("o", o), ("z", DataType::Str)], false);
+        for other_keys in [OtherKeys::Drop, OtherKeys::Each] {
+            assert_eq!(
+                written_with(&ty, &other_keys, r#"{"a":"b","o":{"q":1},"z":"y"}"#).unwrap(),
+                record(vec![
+                    ("a", some(Avro::String("b".into()))),
+                    ("z", some(Avro::String("y".into()))),
+                ]),
+                "{other_keys:?}"
+            );
+        }
     }
 }
