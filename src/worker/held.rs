@@ -389,7 +389,7 @@ pub(crate) fn take_ledger(pending: &mut Vec<SourceProgress>, bytes: usize) -> Ve
 /// What one progress costs on the wire beyond its key, its cursor and its entries: field names and punctuation.
 const PROGRESS_FRAMING: usize = 64;
 
-/// What `p` costs on the wire before its entries.
+/// Returns the bytes `p` takes on the wire before its entries: its key, its cursor and [`PROGRESS_FRAMING`].
 fn head_len(p: &SourceProgress) -> usize {
     json_len(&p.key) + p.progress.cursor.as_ref().map_or(0, json_len) + PROGRESS_FRAMING
 }
