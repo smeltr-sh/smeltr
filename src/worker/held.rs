@@ -829,10 +829,7 @@ mod tests {
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(sent[0].key, key());
         assert_eq!(sent[0].progress.cursor.as_deref(), Some("1"));
-        assert!(
-            held.take_progress(usize::MAX).is_empty(),
-            "progress was offered twice"
-        );
+        assert!(held.take_progress(usize::MAX).is_empty(), "progress was offered twice");
     }
 
     /// A revoke drops the source with a batch in flight. That batch never commits: whoever holds the source now reads

@@ -24,6 +24,10 @@ use crate::io::Progress;
 /// The setting that lists the keys a regeneration replaced, comma-separated.
 const RETIRED_KEY_IDS: &str = "secrets.retired_key_ids";
 
+/// The most ledger rows one transaction writes. The store has one connection, and a beat can carry a hundred
+/// thousand rows, which would hold it for a second: a few thousand at a time holds it for tens of milliseconds.
+const LEDGER_ROWS_AT_ONCE: usize = 4096;
+
 /// Blocking. HTTP handlers reach it through `blocking`.
 pub struct Store {
     conn: Mutex<Connection>,
@@ -1774,17 +1778,44 @@ impl Store {
         Ok(())
     }
 
-    /// Records what `key`'s holder has delivered, in one transaction: a cursor replaces the one kept, an added entry
-    /// replaces its item's, and a removed item leaves the ledger. A key nobody holds keeps no cursor.
+    /// Records what `key`'s holder has delivered: a cursor replaces the one kept, an added entry replaces its item's,
+    /// and a removed item leaves the ledger. A key nobody holds keeps no cursor.
+    ///
+    /// Written [`LEDGER_ROWS_AT_ONCE`] rows to a transaction, removals first, and the cursor with the last, so the
+    /// store's one connection is free between them. An error can leave some rows written and the cursor where it
+    /// was: the holder sends the same progress again, and writing it again lands where writing it once would.
     pub(crate) fn apply_source_progress(
         &self,
         group: &str,
         key: &SourceKey,
         progress: &Progress,
     ) -> Result<(), StoreError> {
+        let (mut removed, mut added) = (progress.removed.as_slice(), progress.added.as_slice());
+        loop {
+            let (removing, removed_rest) = removed.split_at(removed.len().min(LEDGER_ROWS_AT_ONCE));
+            let (adding, added_rest) = added.split_at(added.len().min(LEDGER_ROWS_AT_ONCE - removing.len()));
+            let last = removed_rest.is_empty() && added_rest.is_empty();
+            let cursor = if last { progress.cursor.as_ref() } else { None };
+            self.write_ledger_part(group, key, removing, adding, cursor)?;
+            if last {
+                return Ok(());
+            }
+            (removed, added) = (removed_rest, added_rest);
+        }
+    }
+
+    /// One transaction of [`Store::apply_source_progress`].
+    fn write_ledger_part(
+        &self,
+        group: &str,
+        key: &SourceKey,
+        removed: &[String],
+        added: &[LedgerEntry],
+        cursor: Option<&String>,
+    ) -> Result<(), StoreError> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        if let Some(cursor) = &progress.cursor {
+        if let Some(cursor) = cursor {
             tx.execute(
                 "UPDATE source_holds SET cursor = ?4 WHERE grp = ?1 AND source = ?2 AND place = ?3",
                 (group, &key.source, &key.place, cursor),
@@ -1794,15 +1825,15 @@ impl Store {
             // Removals first (`Progress`): an item gone and back in one change is held.
             let mut remove =
                 tx.prepare("DELETE FROM source_ledger WHERE grp = ?1 AND source = ?2 AND place = ?3 AND item = ?4")?;
-            for item in &progress.removed {
+            for item in removed {
                 remove.execute((group, &key.source, &key.place, item))?;
             }
             let mut add = tx.prepare(
                 "INSERT INTO source_ledger (grp, source, place, item, entry) VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(grp, source, place, item) DO UPDATE SET entry = excluded.entry",
             )?;
-            for added in &progress.added {
-                add.execute((group, &key.source, &key.place, &added.item, &added.entry))?;
+            for entry in added {
+                add.execute((group, &key.source, &key.place, &entry.item, &entry.entry))?;
             }
         }
         tx.commit()?;
@@ -6423,6 +6454,75 @@ mod tests {
         };
         store.apply_source_progress("g", &logs, &gone).unwrap();
         assert_eq!(store.held_sources().unwrap()[0], held("g", &logs, "w1", 1));
+    }
+
+    /// Progress past one transaction's rows lands whole, removals before additions, and its cursor only once every
+    /// row has. A write that fails partway leaves the cursor where it was, and the same progress sent again lands as
+    /// one write would.
+    #[test]
+    fn progress_past_one_transaction_lands_whole_and_again_as_once() {
+        let store = store();
+        let key = SourceKey {
+            source: "logs".to_string(),
+            place: "s3://b/".to_string(),
+        };
+        let entry = |item: String| LedgerEntry {
+            item,
+            entry: "v".to_string(),
+        };
+        let rows = LEDGER_ROWS_AT_ONCE + 5;
+        store.set_source_holder("g", &key, "w1").unwrap();
+        let first = Progress {
+            cursor: Some("c0".to_string()),
+            added: (0..rows).map(|i| entry(format!("old-{i}"))).collect(),
+            removed: Vec::new(),
+        };
+        store.apply_source_progress("g", &key, &first).unwrap();
+
+        // Every old item goes, and old-0 comes back last, a transaction after the one that removed it.
+        let progress = Progress {
+            cursor: Some("c1".to_string()),
+            added: (0..rows)
+                .map(|i| entry(format!("new-{i}")))
+                .chain([entry("old-0".to_string())])
+                .collect(),
+            removed: (0..rows).map(|i| format!("old-{i}")).collect(),
+        };
+        store
+            .conn()
+            .execute_batch(
+                "CREATE TEMP TRIGGER refuse BEFORE INSERT ON source_ledger WHEN NEW.item = 'old-0'
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .unwrap();
+        store.apply_source_progress("g", &key, &progress).unwrap_err();
+        let cursor = || store.source_hold("g", &key).unwrap().unwrap().cursor;
+        assert_eq!(
+            cursor().as_deref(),
+            Some("c0"),
+            "the cursor moved past rows not written"
+        );
+
+        store.conn().execute_batch("DROP TRIGGER refuse").unwrap();
+        store.apply_source_progress("g", &key, &progress).unwrap();
+        assert_eq!(cursor().as_deref(), Some("c1"));
+        let mut items: Vec<String> = store
+            .ledger_page("g", &key, None, 2 * rows)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.item)
+            .collect();
+        let mut expected: Vec<String> = (0..rows).map(|i| format!("new-{i}")).collect();
+        expected.push("old-0".to_string());
+        items.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(items, expected);
+        let counted = store.held_sources().unwrap()[0].ledger_entries;
+        assert_eq!(
+            counted,
+            u64::try_from(rows + 1).unwrap(),
+            "the ledger's count drifted from its rows"
+        );
     }
 
     // -- keeping the file to its owner -------------------------------------
