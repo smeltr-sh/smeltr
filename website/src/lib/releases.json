@@ -576,7 +576,7 @@
           },
           {
             "text": "An Iceberg destination now fills a struct column its records do not write with the fields' write defaults, also when the struct has an `unknown` field before them. Before, the worker logged a `panicked` error.",
-            "prs": [0]
+            "prs": [1437]
           }
         ]
       },
