@@ -250,7 +250,8 @@ fn drop_unparsed(fields: &mut Vec<serde_json::Value>) -> bool {
     dropped
 }
 
-/// [`drop_unparsed`] on the fields of each struct `t` is or holds as a list's element or a map's key or value.
+/// Applies [`drop_unparsed`] to the fields of every struct `t` is, or holds as a list's element or a map's key or value.
+/// Returns whether it dropped one.
 fn drop_nested(t: &mut serde_json::Value) -> bool {
     let mut dropped = (t.get_mut("fields").and_then(|f| f.as_array_mut())).is_some_and(drop_unparsed);
     for part in ["element", "key", "value"] {

@@ -211,7 +211,7 @@ fn lacked_type(kind: &str, next: &mut impl FnMut() -> i32) -> Type {
         "geography" => other("geography(OGC:CRS84, vincenty)"),
         "variant" => other("variant"),
         "unknown" => other("unknown"),
-        // Of only `unknown` fields, which no file holds.
+        // A struct of only `unknown` fields, which no file holds.
         "unknown_struct" => Type::Struct(StructType {
             fields: vec![NestedField {
                 id: next(),
@@ -1270,7 +1270,7 @@ fn check_table(
 /// One seed's run: what it reached, or what went wrong.
 fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     let mut rng = Rng::seeded(seed);
-    // Draws the kinds of column no data file holds.
+    // The stream that draws the kinds of column no data file holds, apart from the seed's other draws.
     let mut unknowns = Rng::seeded(seed.rotate_left(23));
     // A random stream of its own for a move added after the seeds were chosen, so the seeds still reach what they
     // reached before the move existed.
@@ -1568,7 +1568,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
                 false => *rng.pick(LACKED),
             };
             let kind = if each && rng.chance(2) { "str" } else { kind };
-            // Drawn from a stream of its own, so the seeds' other draws stay as they were.
+            // The draw uses a stream of its own, so the seeds' other draws stay as they were.
             let kind = match version_3 && unknowns.chance(2) {
                 true => *unknowns.pick(UNKNOWN),
                 false => kind,
