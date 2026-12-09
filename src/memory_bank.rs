@@ -286,8 +286,8 @@ impl MemoryAccount {
         }
     }
 
-    /// Waits until `claim`, made now if it is `None`, holds `need` bytes of room. Err when `need` could never fit,
-    /// and `claim` is then `None`.
+    /// Blocks this thread until `claim`, made now when it is `None`, holds `need` bytes of room. Err when `need` could
+    /// never fit; `claim` is then `None`.
     pub(crate) fn wait_blocking(self: &Arc<Self>, claim: &mut Option<Claim>, need: usize) -> Result<(), TooLarge> {
         let waited = claim.get_or_insert_with(|| self.claim()).wait_blocking(need);
         if waited.is_err() {
@@ -377,8 +377,8 @@ impl MemoryGrant {
         }
     }
 
-    /// [`MemoryGrant::try_grow`], taking what `claim` was granted first. Refused for no room now, it needs what it
-    /// holds and `bytes`.
+    /// Takes `bytes` more as [`MemoryGrant::try_grow`] does, taking what `claim` was granted first. When there is no
+    /// room now, the refusal's `need` is what the grant holds and `bytes`, in all.
     ///
     /// # Panics
     /// When `claim` is of another account.
