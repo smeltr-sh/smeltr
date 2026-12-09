@@ -394,6 +394,19 @@ mod tests {
             assert_eq!(read.gaps, [Gap::V3Type]);
             assert!(read.metadata.current_schema().field_by_name("c").is_none());
         }
+        // Below a list's element and a map's value too.
+        let unknown = serde_json::json!({"type": "struct", "fields": [{"id": 4, "name": "u", "required": false,
+            "type": "unknown"}]});
+        for column in [
+            serde_json::json!({"type": "list", "element-id": 2, "element": unknown, "element-required": false}),
+            serde_json::json!({"type": "map", "key-id": 2, "key": "string", "value-id": 3, "value": unknown,
+                "value-required": false}),
+        ] {
+            let mut metadata = metadata("string");
+            metadata["schemas"][0]["fields"][0]["type"] = column;
+            assert!(serde_json::from_value::<TableMetadata>(metadata.clone()).is_err());
+            assert_eq!(read(&metadata, []).unwrap().gaps, [Gap::V3Type]);
+        }
     }
 
     /// `iceberg` still fails to make the year or month of a far date or time, or panics making it; the release that

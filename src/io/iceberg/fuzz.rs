@@ -193,11 +193,11 @@ enum Held {
     Null,
     /// The column's write default in every row, a value in every leaf.
     Default,
-    /// No column at all: an `unknown` one.
+    /// No column at all: one of `UNKNOWN`.
     Nothing,
 }
 
-/// A column of `kind` (`LACKED`), its children's ids drawn from `next`.
+/// A column of `kind` (`LACKED`, `LACKED_3`, `UNKNOWN`), its children's ids drawn from `next`.
 fn lacked_type(kind: &str, next: &mut impl FnMut() -> i32) -> Type {
     let other = |name: &str| Type::Primitive(Primitive::Other(name.into()));
     match kind {
@@ -258,7 +258,7 @@ fn lacked_type(kind: &str, next: &mut impl FnMut() -> i32) -> Type {
     }
 }
 
-/// The spec's JSON single value of a column of `kind` (`LACKED`, `LACKED_3`); for a struct, `{}`, whose fields take
+/// The spec's JSON single value of a column of `kind` (`LACKED`, `LACKED_3`, `UNKNOWN`); for a struct, `{}`, whose fields take
 /// their own. None for a kind whose default is always null.
 fn lacked_default(kind: &str) -> Option<serde_json::Value> {
     use serde_json::json;
@@ -1271,10 +1271,10 @@ fn check_table(
 fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     let mut rng = Rng::seeded(seed);
     // The stream that draws the kinds of column no data file holds, apart from the seed's other draws.
-    let mut unknowns = Rng::seeded(seed.rotate_left(23));
+    let mut unknowns = Rng::seeded(seed.rotate_left(29));
     // A random stream of its own for a move added after the seeds were chosen, so the seeds still reach what they
     // reached before the move existed.
-    let mut apart = Rng::seeded(seed.rotate_left(23));
+    let mut apart = Rng::seeded(seed.rotate_left(29));
     let mut columns: Vec<(&str, &str)> = Vec::new();
     let mut pool: Vec<(&str, &str)> = COLUMNS.to_vec();
     for _ in 0..1 + rng.below(5) {
@@ -1568,11 +1568,6 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
                 false => *rng.pick(LACKED),
             };
             let kind = if each && rng.chance(2) { "str" } else { kind };
-            // The draw uses a stream of its own, so the seeds' other draws stay as they were.
-            let kind = match version_3 && unknowns.chance(2) {
-                true => *unknowns.pick(UNKNOWN),
-                false => kind,
-            };
             let id = next();
             let mut field_type = lacked_type(kind, &mut next);
             // A version 3 table's column may have a write default, which a struct's fields have too.
@@ -1586,8 +1581,6 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
                 }
                 reached.push("lacked default".into());
             }
-            let unknown = kind.starts_with("unknown");
-
             let required = defaulted && rng.chance(2);
             if required {
                 reached.push("lacked required default".into());
@@ -1601,12 +1594,30 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
                 other: other.into_iter().collect(),
             });
             let held = match (kind, defaulted) {
-                _ if unknown => Held::Nothing,
+                ("unknown", _) => Held::Nothing,
                 (_, true) => Held::Default,
                 (_, false) => Held::Null,
             };
             lacked.push((id, held));
             reached.push(format!("lacked {kind}"));
+            // A column no data file holds, beside it. The draws use a stream of their own, so the seeds' other draws
+            // stay as they were.
+            let nothing = (version_3 && unknowns.chance(2)).then(|| *unknowns.pick(UNKNOWN));
+            if let Some(nothing) = nothing.filter(|n| *n != kind) {
+                let id = next();
+                let field_type = lacked_type(nothing, &mut next);
+                let default = lacked_default(nothing).filter(|_| unknowns.chance(2));
+                schema.fields.push(NestedField {
+                    id,
+                    name: format!("lacked_{nothing}"),
+                    required: false,
+                    field_type,
+                    doc: None,
+                    other: default.map(|d| ("write-default".to_string(), d)).into_iter().collect(),
+                });
+                lacked.push((id, Held::Nothing));
+                reached.push(format!("lacked {nothing}"));
+            }
             if let Some(Type::Struct(ctx)) = (schema.fields.iter_mut())
                 .find(|f| f.name == "ctx")
                 .map(|f| &mut f.field_type)
