@@ -67,6 +67,12 @@ const COVERED: &[&str] = &[
     "type open struct",
     "new table",
     "existing table",
+    "auto-create off",
+    "auto-create refused",
+    "evolve schema off",
+    "evolve schema refused",
+    "new key added",
+    "new key refused",
     "narrowed byte",
     "narrowed short",
     "narrowed integer",
@@ -1462,6 +1468,8 @@ struct Run {
     record: DataType,
     other_keys: OtherKeys,
     partition_by: Vec<String>,
+    /// What the writer may change of the table.
+    changes: TableChanges,
     committer: Option<DeltaCommitter>,
     /// Every commit the bucket has held, by version, as first read.
     history: BTreeMap<i64, Vec<u8>>,
@@ -1495,6 +1503,18 @@ fn run(seed: u64) -> Result<(), String> {
     let other_keys = other_keys(&mut Rng::seeded(!seed));
     let record = record(&mut rng, &other_keys);
     let partition_by = partition_by(&mut rng, &record, &other_keys);
+    // Drawn apart too.
+    let mut apart = Rng::seeded(seed.rotate_left(17));
+    let changes = TableChanges {
+        auto_create: !apart.chance(5),
+        evolve_schema: !apart.chance(5),
+    };
+    if !changes.auto_create {
+        reach("auto-create off");
+    }
+    if !changes.evolve_schema {
+        reach("evolve schema off");
+    }
     let table = Table::new();
     let log = table.log();
     let mut run = Run {
@@ -1504,6 +1524,7 @@ fn run(seed: u64) -> Result<(), String> {
         record,
         other_keys,
         partition_by,
+        changes,
         committer: None,
         history: BTreeMap::new(),
         checked: BTreeSet::new(),
@@ -1540,10 +1561,41 @@ fn run(seed: u64) -> Result<(), String> {
         }
         run.harvest()?;
     }
+    run.key_arrives()?;
     run.finish()
 }
 
 impl Run {
+    /// Under `each`, a row brings a key no column holds: the writer adds its column, or with `evolve schema` off refuses
+    /// the row and commits nothing.
+    fn key_arrives(&mut self) -> Result<(), String> {
+        let DataType::Struct(fields, true) = &self.record else {
+            return Ok(());
+        };
+        let before = self.latest();
+        let Some(committer) = self.committer.as_mut().filter(|_| self.other_keys == OtherKeys::Each) else {
+            return Ok(());
+        };
+        let mut widened = fields.clone();
+        widened.push(("zz_new_key".into(), DataType::Variant));
+        match committer.widen(&DataType::Struct(widened, true)) {
+            Ok(_) if self.changes.evolve_schema && committer.schema.fields.iter().any(|f| f.name == "zz_new_key") => {
+                reach("new key added")
+            }
+            Err(why) if !self.changes.evolve_schema && why.contains("has no columns for: zz_new_key.") => {
+                if self.latest() != before {
+                    return Err(format!("refusing a new key ({why}) appended commits"));
+                }
+                reach("new key refused");
+            }
+            Ok(_) => return Err("a new key added its column with evolve schema off".into()),
+            // Another writer's change refuses any row first.
+            Err(why) if why.starts_with("another ") => {}
+            Err(why) => return Err(format!("a new key was refused: {why}")),
+        }
+        self.harvest()
+    }
+
     /// Whether the writer must refuse to make a table of its partitioning.
     fn partitioning_refused(&self) -> bool {
         let refused = partitioning_refused(&self.record, &self.other_keys, &self.partition_by);
@@ -1744,10 +1796,37 @@ impl Run {
             matches!(s.metadata.property("delta.columnMapping.mode"), Some("name" | "id"))
                 && s.metadata.property("delta.columnMapping.maxColumnId").is_none()
         });
+        let missing = self.load().is_err();
         let by: Vec<&str> = self.partition_by.iter().map(String::as_str).collect();
-        let opened = self.table.open_with(&self.record, &by, &self.other_keys);
+        let opened = (self.table).open_changing(&self.record, &by, &self.other_keys, self.changes);
         self.harvest()?;
         match opened {
+            // A table it may not change keeps its log, and one it may not create is refused for that.
+            _ if missing && !self.changes.auto_create => {
+                let Err(why) = opened else {
+                    return Err("the writer opened a missing table with auto-create off".into());
+                };
+                if self.latest() != before {
+                    return Err(format!("refusing a missing table ({why}) appended commits"));
+                }
+                // A record Parquet cannot hold is refused first.
+                if why.contains("`auto-create` is off") {
+                    reach("auto-create refused");
+                }
+                self.committer = None;
+                Ok(false)
+            }
+            Ok(_) if !missing && !self.changes.evolve_schema && self.latest() != before => {
+                Err("the writer changed the table's schema with evolve schema off".into())
+            }
+            Err(why) if why.contains("`evolve schema` is off") => {
+                if self.changes.evolve_schema {
+                    return Err(format!("refused for evolve schema, which is on: {why}"));
+                }
+                reach("evolve schema refused");
+                self.committer = None;
+                Ok(false)
+            }
             Ok(_) if no_max && self.latest() != before => {
                 Err("the writer gave a new column an id in a table without maxColumnId".to_string())
             }

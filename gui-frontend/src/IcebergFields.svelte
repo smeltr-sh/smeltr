@@ -6,9 +6,9 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import Advanced from './Advanced.svelte';
+  import TableSettings from './TableSettings.svelte';
   import TableDelivery from './TableDelivery.svelte';
   import Field from './Field.svelte';
-  import OtherKeysField from './OtherKeysField.svelte';
   import Nested from './Nested.svelte';
   import UrlField from './UrlField.svelte';
   import TlsFields from './TlsFields.svelte';
@@ -70,30 +70,11 @@
   </Field>
   <Field required field="table" label="table">
     {#snippet help()}
-      The table it writes. A missing table is created from the route's record.
+      The table it writes.
     {/snippet}
     <input type="text" bind:value={d.table} placeholder="access_log" />
   </Field>
 </div>
-<Field optional field="partitionBy" label="partition by" group error={partitionError ?? null}>
-  {#snippet help()}
-    How a table it creates is partitioned: a column, or <code>year</code>, <code>month</code>,
-    <code>day</code> or <code>hour</code> of one, or <code>bucket(n, column)</code> or
-    <code>truncate(width, column)</code>. A table that exists keeps its own. Default none: an
-    unpartitioned table.
-  {/snippet}
-  <TokenListInput
-    bind:values={
-      () => d.partitionBy ?? [],
-      (terms) => {
-        if (terms.length > 0) d.partitionBy = terms;
-        else delete d.partitionBy;
-      }
-    }
-    comma={false}
-    placeholder="day(ts)"
-  />
-</Field>
 <Field label="catalog sign-in">
   {#snippet help()}
     What it signs in to the catalog with. AWS signatures sign every catalog call for Glue's Iceberg
@@ -159,7 +140,27 @@
     {/if}
   </Nested>
 {/if}
-<OtherKeysField value={d} />
+<TableSettings value={d} partitionError={partitionError !== undefined}>
+  <Field optional field="partitionBy" label="partition by" group error={partitionError ?? null}>
+    {#snippet help()}
+      How a table it creates is partitioned: a column, or <code>year</code>, <code>month</code>,
+      <code>day</code> or <code>hour</code> of one, or <code>bucket(n, column)</code> or
+      <code>truncate(width, column)</code>. A table that exists keeps its own. Default none: an
+      unpartitioned table.
+    {/snippet}
+    <TokenListInput
+      bind:values={
+        () => d.partitionBy ?? [],
+        (terms) => {
+          if (terms.length > 0) d.partitionBy = terms;
+          else delete d.partitionBy;
+        }
+      }
+      comma={false}
+      placeholder="day(ts)"
+    />
+  </Field>
+</TableSettings>
 <TlsFields value={d} farEnd="destination" />
 <Advanced label="Catalog and storage" modified={catalogStorageModified(d)} bind:open={storageOpen}>
   <Field optional field="warehouse" label="warehouse">
