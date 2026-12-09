@@ -600,7 +600,7 @@
           },
           {
             "text": "Iceberg tables: a required column that holds only `unknown` fields is refused when the destination starts, since no data file can hold such a column. Before, the destination wrote files without that column.",
-            "prs": []
+            "prs": [1450]
           }
         ]
       },
