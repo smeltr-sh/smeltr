@@ -573,6 +573,10 @@
           {
             "text": "Iceberg and Delta tables: when a pipeline removes a key from an incoming object by setting it to `null`, the table's column of that name takes the column's default. A column without a default gets null, and a required column without one is refused when the destination starts. Before, the destination wrote null in that column, even when the column was required and had a default. An Iceberg `int`, `float`, `date`, `timestamp`, `variant` or geometry column, or a Delta `byte`, `short`, `integer`, `float`, `date` or `timestamp_ntz` column made the worker log a `panicked` error.",
             "prs": [1390]
+          },
+          {
+            "text": "An Iceberg destination now fills a struct column its records do not write with the fields' write defaults, also when the struct has an `unknown` field before them. Before, the worker logged a `panicked` error.",
+            "prs": [0]
           }
         ]
       },

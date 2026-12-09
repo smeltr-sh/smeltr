@@ -201,7 +201,7 @@ fn single_value(value: Option<&serde_json::Value>, ty: &Type, arrow: &Arrow, pat
             if value.as_object().is_none_or(|o| !o.is_empty()) {
                 return Err(bad());
             }
-            let children = (s.fields.iter().zip(fields))
+            let children = (s.fields.iter().filter(|t| stored(t)).zip(fields))
                 .map(|(child, arrow)| {
                     let path = at(path, &child.name);
                     let value = write_default(child, arrow.data_type(), &path)?;
@@ -935,6 +935,37 @@ mod tests {
                 .unwrap_err()
                 .starts_with("http is struct in the table")
         );
+    }
+
+    /// An `unknown` field holds no column, so the fields after it in a struct the record lacks take their own defaults.
+    #[test]
+    fn a_struct_the_record_lacks_takes_each_fields_default_past_an_unknown_field() {
+        use arrow_array::cast::AsArray;
+        let default = |mut f: NestedField, value: serde_json::Value| {
+            f.other.insert("write-default".into(), value);
+            f
+        };
+        let mut table = table_schema(&record(), &OtherKeys::default(), None, 0, 2)
+            .unwrap()
+            .schema;
+        let s = strukt(vec![
+            field(20, "u", prim(Primitive::Other("unknown".into()))),
+            NestedField {
+                required: true,
+                ..default(field(21, "a", prim(Primitive::Int)), serde_json::json!(7))
+            },
+            default(field(22, "b", prim(Primitive::String)), serde_json::json!("x")),
+        ]);
+        table.fields.push(default(field(19, "s", s), serde_json::json!({})));
+        let parquet = crate::io::parquet::Schema::new(&record()).unwrap();
+        let (_, defaults) = with_field_ids(parquet.named(), &table).unwrap();
+        let Some(WriteDefault::Value(s)) = defaults.last() else {
+            panic!("s takes a value")
+        };
+        let s = s.as_struct();
+        assert_eq!(s.column_names(), ["a", "b"]);
+        assert_eq!(s.column(0).as_primitive::<arrow_array::types::Int32Type>().value(0), 7);
+        assert_eq!(s.column(1).as_string::<i32>().value(0), "x");
     }
 
     #[test]
