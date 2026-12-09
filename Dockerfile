@@ -1,3 +1,6 @@
+# No `# syntax=` line: it would fetch the Dockerfile frontend from Docker Hub when it builds, by a tag that moves,
+# which puts a frontend nobody chose into the build.
+# This file uses `ADD --checksum`, so the engine's built-in frontend must be Dockerfile 1.6 or later.
 # The stages split so that nothing which compiled the binary ships with it.
 
 # ---- frontends: what the binary embeds (tools/frontends.json), built as `just` builds them --------------------
