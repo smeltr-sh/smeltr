@@ -472,9 +472,10 @@
       <strong>another table replaced the one at its location</strong>
     </dt>
     <dd>
-      The table changed under the destination, and its files no longer fit it. Commits wait until
-      they do. Restore the column or the partitioning, or the destination takes the table as it then
-      is when it next starts.
+      The table changed under the destination, and its files no longer fit it. The destination reads
+      the table again and writes the same records to fit it. The error then clears by itself. As on
+      a restart, it adds back any column of its records that the other writer dropped. If another
+      table is now at its location, it writes to that table.
     </dd>
     <dt><strong>commit lost to another writer 8 times over</strong></dt>
     <dd>

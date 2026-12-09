@@ -26,7 +26,7 @@ use crate::core::column::DataType;
 use crate::core::variant::{self, Encoded, Value};
 use crate::format::row_value::RowValue;
 use crate::io::OwnedRecord;
-use crate::io::files::{FileRow, Partition, admit_line};
+use crate::io::files::{FileRow, Partition, Refused, admit_line};
 use crate::io::parquet::{OTHER_KEYS, at};
 use crate::plan::config::{OtherKeys, Payload};
 use crate::sync::Mutex;
@@ -157,8 +157,8 @@ impl<T> Widening<T> {
     pub(crate) fn take<'k>(
         &mut self,
         keys: impl IntoIterator<Item = (&'k str, &'k str)>,
-        build: impl FnOnce(&DataType) -> Result<T, String>,
-    ) -> Result<(usize, Arc<T>), String> {
+        build: impl FnOnce(&DataType) -> Result<T, Refused>,
+    ) -> Result<(usize, Arc<T>), Refused> {
         let mut seen = self.seen.clone();
         let mut new = Vec::new();
         for (path, key) in keys {
@@ -167,23 +167,24 @@ impl<T> Widening<T> {
             }
         }
         if new.is_empty() {
-            return self.current();
+            return Ok(self.current()?);
         }
         let now = Instant::now();
         self.refused.retain(|r| now < r.until);
         if let Some(r) = (self.refused.iter()).find(|r| r.keys.iter().all(|k| new.contains(k))) {
-            return Err(r.why.clone());
+            return Err(Refused::Row(r.why.clone()));
         }
         let schema = match build(&widened(&self.record, &seen)) {
             Ok(schema) => Arc::new(schema),
-            Err(why) => {
+            Err(Refused::Row(why)) => {
                 self.refused.push(Refusal {
                     keys: new,
                     why: why.clone(),
                     until: now + RETRY_REFUSED,
                 });
-                return Err(why);
+                return Err(Refused::Row(why));
             }
+            Err(unfit) => return Err(unfit),
         };
         self.seen = seen;
         self.current = Ok(schema.clone());
@@ -264,12 +265,12 @@ impl<T> Parts<T> {
         &self,
         record: usize,
         keys: &[(String, String)],
-        build: impl FnOnce(&DataType) -> Result<T, String>,
-    ) -> Result<(usize, Arc<T>), String> {
+        build: impl FnOnce(&DataType) -> Result<T, Refused>,
+    ) -> Result<(usize, Arc<T>), Refused> {
         let mut held = self.held.lock();
         let held = &mut *held;
         let Some(of) = held.types.get_mut(record) else {
-            return Err(format!("there is no record type {record}, of {}", held.types.len()));
+            return Err(format!("there is no record type {record}, of {}", held.types.len()).into());
         };
         let Some((widening, part)) = of else {
             return Ok((record, held.schemas[record].clone()?));
@@ -377,8 +378,8 @@ impl<T> RowParts<T> {
         let (part, schema) = self
             .parts
             .place(partition.part, &keys, |widened| match writes_nothing(widened) {
-                true => Err(NOTHING.to_string()),
-                false => build(widened),
+                true => Err(NOTHING.to_string().into()),
+                false => Ok(build(widened)?),
             })?;
         let line = write(&schema, RowValue::Variant(value))?;
         partition.part = part;
@@ -471,11 +472,13 @@ mod tests {
         let build = |ty: &DataType| {
             built.set(built.get() + 1);
             match ty {
-                DataType::Struct(fields, _) if fields.iter().any(|(name, _)| name == "bad") => Err("no".to_string()),
+                DataType::Struct(fields, _) if fields.iter().any(|(name, _)| name == "bad") => {
+                    Err(Refused::Row("no".to_string()))
+                }
                 ty => Ok(ty.clone()),
             }
         };
-        let mut widening = Widening::new(&record, build);
+        let mut widening = Widening::new(&record, |ty| build(ty).map_err(String::from));
         assert_eq!(widening.current().unwrap(), (0, Arc::new(record.clone())));
         let (version, ty) = widening.take([("", "z")], build).unwrap();
         assert_eq!(
@@ -483,15 +486,18 @@ mod tests {
             (1, &st(&[("a", DataType::Str), ("z", DataType::Variant)], true))
         );
         assert_eq!(widening.take([("", "z")], build).unwrap().0, 1);
-        assert_eq!(widening.take([("", "bad")], build), Err("no".to_string()));
+        assert_eq!(widening.take([("", "bad")], build), Err(Refused::Row("no".to_string())));
         assert_eq!(widening.current().unwrap().0, 1);
         assert_eq!(widening.take([("", "y"), ("", "z")], build).unwrap().0, 2);
         assert_eq!(built.get(), 4);
-        assert_eq!(widening.take([("", "bad")], build), Err("no".to_string()));
-        assert_eq!(widening.take([("", "x"), ("", "bad")], build), Err("no".to_string()));
+        assert_eq!(widening.take([("", "bad")], build), Err(Refused::Row("no".to_string())));
+        assert_eq!(
+            widening.take([("", "x"), ("", "bad")], build),
+            Err(Refused::Row("no".to_string()))
+        );
         assert_eq!(built.get(), 4, "a refused key is not built again");
         widening.refused[0].until = Instant::now();
-        assert_eq!(widening.take([("", "bad")], build), Err("no".to_string()));
+        assert_eq!(widening.take([("", "bad")], build), Err(Refused::Row("no".to_string())));
         assert_eq!(
             built.get(),
             5,

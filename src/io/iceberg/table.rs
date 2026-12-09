@@ -41,7 +41,7 @@ use super::transform::{TablePartitioner, literal_of, partition_name, partition_t
 use crate::core::column::DataType;
 use crate::io::IoError;
 use crate::io::files::{
-    CommitError, Committer, DataFile, FileConfig, FileDestination, Lost, MAX_CONFLICT_RETRIES, ParquetFormat,
+    CommitError, Committer, DataFile, FileConfig, FileDestination, Layout, Lost, MAX_CONFLICT_RETRIES, ParquetFormat,
     Partition, wait,
 };
 use crate::io::objects::{self, RENEW_BEFORE, Signing};
@@ -135,7 +135,7 @@ fn assemble(
     let format = match config.other_keys {
         OtherKeys::Each => {
             let (table, config, route) = (committer.clone(), config.clone(), record.clone());
-            let widen = move |_: usize, widened: &DataType| table.lock().widen(&config, &route, widened);
+            let widen = move |_: usize, widened: &DataType| Ok(table.lock().widen(&config, &route, widened)?);
             ParquetFormat::widening(&[record], Box::new(widen), settings.options)
         }
         _ => {
@@ -145,8 +145,11 @@ fn assemble(
         }
     };
     let files = FileConfig {
-        format: Arc::new(format),
-        partitioner: Arc::new(partitioner),
+        layout: Layout {
+            format: Arc::new(format),
+            partitioner: Arc::new(partitioner),
+        },
+        reopen: None,
         commit_interval: config.file_interval,
         max_file_bytes: settings.file_bytes,
         take_bytes: settings.row_group_bytes,
