@@ -43,8 +43,8 @@ export type StepModel =
   | { type: 'rename'; id: string; from: string; to: string; disabled: boolean }
   // Keeping the parent's fields, so the steps after it still read them.
   | { type: 'unroll'; id: string; field: string; keep: boolean; disabled: boolean }
-  // `_raw` looked up in `TABLE`, its value column written to `output`.
-  | { type: 'lookup'; id: string; input: string; table: string; output: string; disabled: boolean };
+  // `_raw` looked up in `TABLE`, its value column written under `into`.
+  | { type: 'lookup'; id: string; input: string; table: string; into: string; disabled: boolean };
 export type StepType = StepModel['type'];
 export const TYPES: readonly StepType[] = [
   'comment',
@@ -229,8 +229,10 @@ async function fill(j: Journey, card: Locator, step: StepModel) {
       await card.getByPlaceholder('to', { exact: true }).fill(step.to);
       break;
     case 'lookup':
-      step.output = `l${n}`;
-      await card.getByPlaceholder('output field name').fill(step.output);
+      // The table's one value, written under an object of its own.
+      step.into = `l${n}`;
+      await card.getByRole('textbox', { name: 'write into' }).fill(step.into);
+      await card.getByRole('checkbox', { name: 'value', exact: true }).check();
       break;
     case 'call':
     case 'unroll':
@@ -365,11 +367,10 @@ const add: Move = {
           .click();
         break;
       case 'lookup':
-        step = { type, id, input: '_raw', table: TABLE.id, output: '', disabled: false };
+        step = { type, id, input: '_raw', table: TABLE.id, into: '', disabled: false };
         await card.getByRole('textbox', { name: 'input field' }).fill(step.input);
         await card.getByRole('combobox', { name: 'lookup table' }).selectOption(step.table);
         await card.getByRole('combobox', { name: 'key / match column' }).selectOption('key');
-        await card.getByRole('combobox', { name: 'value type' }).selectOption('str');
         break;
     }
     list.steps.splice(at, 0, step);
@@ -731,7 +732,7 @@ export async function savedSteps(api: Api): Promise<StepModel[]> {
     keepParentFields?: boolean;
     input?: string;
     table?: string;
-    outputs?: { field: string }[];
+    into?: string;
   };
   const of = (d: Dto): StepModel => {
     switch (d.type) {
@@ -789,7 +790,7 @@ export async function savedSteps(api: Api): Promise<StepModel[]> {
           id: d.id,
           input: d.input!,
           table: d.table!,
-          output: d.outputs![0].field,
+          into: d.into!,
           disabled: d.disabled!,
         };
     }
@@ -929,7 +930,7 @@ export function expected(model: Model, steps = model.editing): Shown[] {
         'body' in s ? `${s.body.split('\n').filter((l) => l.trim()).length} line(s) of code` : '',
       rename: () => ('to' in s ? `${s.from} → ${s.to || '…'}` : ''),
       unroll: () => ('keep' in s ? `${s.field}${s.keep ? ' (keeps parent fields)' : ''}` : ''),
-      lookup: () => ('output' in s ? `${s.table}  ${s.input} → ${s.output || '…'}` : ''),
+      lookup: () => ('into' in s ? `${s.table}  ${s.input} → ${s.into}.value` : ''),
     }[s.type]();
     return {
       type: LABELS[s.type],

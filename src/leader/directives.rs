@@ -9,7 +9,11 @@ use crate::sync::Mutex;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use axum::extract::{Path, State};
+
 use crate::heartbeat::{Directive, DirectiveAction};
+use crate::leader::envelope::{Envelope, Refusal};
+use crate::leader::{AppState, accounts, asked_by, heartbeat_window, run_store, store};
 
 /// Every worker's standing request, and what each said it does when asked.
 #[derive(Default)]
@@ -108,6 +112,77 @@ fn verb(action: DirectiveAction) -> &'static str {
         DirectiveAction::Restart => "restart",
         DirectiveAction::Shutdown => "shut down",
         DirectiveAction::Unknown => "do that",
+    }
+}
+
+/// Asks a heartbeating worker to end its deployment and start it again, on its next heartbeat.
+pub(crate) async fn restart_worker(
+    State(state): State<AppState>,
+    actor: Option<axum::Extension<store::Actor>>,
+    Path(worker_id): Path<String>,
+) -> Envelope {
+    ask_worker(
+        &state,
+        &asked_by(actor),
+        &worker_id,
+        crate::heartbeat::DirectiveAction::Restart,
+        "worker-restart",
+    )
+    .await
+}
+
+/// Asks a heartbeating worker to end its deployment and exit, as a SIGTERM would, on its next heartbeat.
+pub(crate) async fn shutdown_worker(
+    State(state): State<AppState>,
+    actor: Option<axum::Extension<store::Actor>>,
+    Path(worker_id): Path<String>,
+) -> Envelope {
+    ask_worker(
+        &state,
+        &asked_by(actor),
+        &worker_id,
+        crate::heartbeat::DirectiveAction::Shutdown,
+        "worker-shutdown",
+    )
+    .await
+}
+
+/// Asks `worker_id` to act, on its next heartbeat. The ask is in memory and the worker's to carry out, so the
+/// security event says who asked, logged once the ask is taken.
+async fn ask_worker(
+    state: &AppState,
+    actor: &store::Actor,
+    worker_id: &str,
+    action: crate::heartbeat::DirectiveAction,
+    what: &'static str,
+) -> Envelope {
+    let id = worker_id.to_string();
+    let revoked = run_store(state.store.clone(), move |s| {
+        Ok(s.list_worker_credentials()?
+            .into_iter()
+            .find(|c| c.worker_id == id)
+            .map(|c| c.revoked))
+    })
+    .await;
+    // A worker gone without a word would take the request whenever it came back.
+    if !state.registry.heartbeating(worker_id, heartbeat_window()) {
+        return Envelope::refused(Refusal::conflict(
+            "this worker is not heartbeating, so it cannot be asked anything",
+        ));
+    }
+    match revoked {
+        Ok(Some(false)) => match state.directives.ask(worker_id, action) {
+            Ok(()) => {
+                accounts::record_async(state.store.clone(), actor, what, worker_id, "ok").await;
+                Envelope::done()
+            }
+            Err(e) => Envelope::refused(Refusal::conflict(e)),
+        },
+        Ok(Some(true)) => Envelope::refused(Refusal::conflict(
+            "this worker is revoked, so it hears nothing from this leader",
+        )),
+        Ok(None) => Envelope::refused(Refusal::not_found("no such worker has ever enrolled")),
+        Err(e) => Envelope::refused(e),
     }
 }
 

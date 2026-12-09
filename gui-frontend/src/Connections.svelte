@@ -51,9 +51,10 @@
 
   /** The rest of a row, one link per scope they sit in, so each opens the list it is on. */
   function rest(row: Row): { scope: string; items: Connected[] }[] {
-    const by = new Map<string, Connected[]>();
-    for (const o of row.items.slice(SHOWN)) by.set(o.area, [...(by.get(o.area) ?? []), o]);
-    return [...by].map(([scope, items]) => ({ scope, items }));
+    return [...Map.groupBy(row.items.slice(SHOWN), (o) => o.area)].map(([scope, items]) => ({
+      scope,
+      items,
+    }));
   }
 </script>
 

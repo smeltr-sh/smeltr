@@ -17,6 +17,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::core::time::now_millis;
 use crate::io::files::Upload;
 use crate::memory_bank::MemoryGrant;
 use arrow_array::builder::BooleanBuilder;
@@ -41,7 +42,7 @@ use tokio_util::bytes::{Buf, Bytes};
 
 use super::log::{
     Action, Checkpoint, DeletionVector, Entry, FileAction, Log, Metadata, Name, Snapshot, each_since, file_key,
-    last_checkpoint, now_ms,
+    last_checkpoint,
 };
 
 /// Where a V2 checkpoint's sidecars are, under `_delta_log/`.
@@ -77,7 +78,7 @@ pub(crate) fn due(snapshot: &Snapshot) -> bool {
 /// Writes the checkpoint of `snapshot`'s version, then deletes what the table's log retention lets go. Gives the
 /// checkpoint. A failed cleanup is logged: the checkpoint stands without it.
 pub(crate) fn write(log: &Log, snapshot: &Snapshot) -> Result<Checkpoint, String> {
-    let now = now_ms();
+    let now = now_millis();
     let metadata = &snapshot.metadata;
     // A retention not read keeps every remove.
     let expired_before = match retention_ms(metadata, "delta.deletedFileRetentionDuration") {
@@ -1036,7 +1037,7 @@ mod tests {
     }
 
     fn txn(app: &str, version: i64) -> Value {
-        json!({"txn": {"appId": app, "version": version, "lastUpdated": now_ms()}})
+        json!({"txn": {"appId": app, "version": version, "lastUpdated": now_millis()}})
     }
 
     fn commit(log: &Log, version: i64, lines: &[Value]) {
@@ -1361,7 +1362,7 @@ mod tests {
         );
         ours(&log, 1, &["a1"]);
         write(&log, &load(&log)).unwrap();
-        let now = now_ms();
+        let now = now_millis();
         commit(&log, 2, &[remove("a0", now), remove("b0", now - 2 * DAY_MS)]);
         ours(&log, 3, &["a3"]);
 
@@ -1375,7 +1376,7 @@ mod tests {
     fn a_file_added_and_removed_since_the_last_checkpoint_leaves_only_its_remove() {
         let (_, log) = table();
         create(&log, &[], &["a0", "x"]);
-        let now = now_ms();
+        let now = now_millis();
         commit(&log, 1, &[remove("x", now)]);
         commit(&log, 2, &[add("y"), remove("y", now)]);
 
@@ -1390,9 +1391,9 @@ mod tests {
         create(&log, &[], &["a0", "b0"]);
         ours(&log, 1, &["a1"]);
         write(&log, &load(&log)).unwrap();
-        commit(&log, 2, &[remove("a0", now_ms()), add("c2")]);
+        commit(&log, 2, &[remove("a0", now_millis()), add("c2")]);
         ours(&log, 3, &["a3"]);
-        commit(&log, 4, &[remove("c2", now_ms())]);
+        commit(&log, 4, &[remove("c2", now_millis())]);
         let held = load(&log);
         assert!(!held.since.spilled);
         let mut spilled = load(&log);
@@ -1413,7 +1414,7 @@ mod tests {
     #[test]
     fn a_v2_checkpoint_has_its_inline_actions_and_sidecars_carried_into_a_classic_one() {
         let (_, log) = table();
-        let now = now_ms();
+        let now = now_millis();
         // A sidecar another writer wrote, with a column this writer does not know.
         let sidecar = put_parquet(&log, &format!("{SIDECARS}/s.parquet"), &[add("s0"), add("s1")]);
         let lines = [

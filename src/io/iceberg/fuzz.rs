@@ -51,7 +51,7 @@ use crate::io::iceberg::metadata::{
 };
 use crate::io::parquet::{Chunk, Columns};
 use crate::io::parquet_variant::tests::read as read_variant;
-use crate::io::settings::{Compression, DestinationConfig, SecretRef};
+use crate::io::settings::{Compression, DestinationConfig, SecretRef, TableChanges};
 use crate::io::{Destination, OwnedRecord};
 use crate::plan::config::OtherKeys;
 
@@ -96,6 +96,12 @@ const COVERED: &[&str] = &[
     "new table",
     "existing table",
     "existing table evolved",
+    "auto-create off",
+    "auto-create refused",
+    "evolve schema off",
+    "evolve schema refused",
+    "new key added",
+    "new key refused",
     "narrowed int",
     "narrowed float",
     "narrowed date",
@@ -792,15 +798,15 @@ fn partition_by_key(table: &Schema, record: &DataType, reached: &mut Vec<String>
     Ok(())
 }
 
-/// A writer of `record` to the table, as `destination` builds one, its files in `store`.
-fn writer(
+/// The committer of a writer of `record` to the table, as `destination` opens one, its files in `store`.
+fn committer(
     config: &IcebergDestinationConfig,
     d: &DestinationConfig,
     secrets: &HeldSecrets,
     record: &DataType,
     store: &Arc<InMemory>,
     runtime: &Arc<tokio::runtime::Runtime>,
-) -> Result<FileDestination, IoError> {
+) -> Result<IcebergCommitter, IoError> {
     let mut catalog = client(config, d, secrets);
     let (loaded, schema) = open(&mut catalog, "d", config, record)?;
     let refused = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
@@ -817,7 +823,7 @@ fn writer(
         )));
     }
     let account = crate::memory_bank::MemoryBank::new(1 << 30).open(1 << 30);
-    let committer = IcebergCommitter::new(
+    IcebergCommitter::new(
         catalog,
         d,
         config,
@@ -830,8 +836,59 @@ fn writer(
             memory: account.clone(),
         },
     )
-    .map_err(refused)?;
+    .map_err(refused)
+}
+
+/// A writer of `record` to the table, as `destination` builds one, its files in `store`.
+fn writer(
+    config: &IcebergDestinationConfig,
+    d: &DestinationConfig,
+    secrets: &HeldSecrets,
+    record: &DataType,
+    store: &Arc<InMemory>,
+    runtime: &Arc<tokio::runtime::Runtime>,
+) -> Result<FileDestination, IoError> {
+    let committer = committer(config, d, secrets, record, store, runtime)?;
+    let account = crate::memory_bank::MemoryBank::new(1 << 30).open(1 << 30);
     assemble(config, d, &account, record, committer, store.clone(), runtime.clone())
+}
+
+/// Under `each`, a row of `record` brings a key no column holds: a committer of the table adds its
+/// column, or with `evolve schema` off refuses the row and commits nothing.
+fn key_arrives(
+    config: &IcebergDestinationConfig,
+    d: &DestinationConfig,
+    secrets: &HeldSecrets,
+    record: &DataType,
+    store: &Arc<InMemory>,
+    runtime: &Arc<tokio::runtime::Runtime>,
+    fake: &Mutex<Fake>,
+) -> Result<&'static str, String> {
+    let DataType::Struct(fields, true) = record else {
+        return Err("a new key needs an open record".into());
+    };
+    let mut committer =
+        committer(config, d, secrets, record, store, runtime).map_err(|e| format!("reopening: {e:?}"))?;
+    let schemas = |fake: &Mutex<Fake>| fake.lock().table.as_ref().map(|t| t.schemas.clone());
+    let before = schemas(fake);
+    let mut widened = fields.clone();
+    widened.push(("zz_new_key".into(), DataType::Variant));
+    let added = |fake: &Mutex<Fake>| {
+        (fake.lock().table.as_ref())
+            .and_then(|t| t.schema().cloned())
+            .is_some_and(|s| s.fields.iter().any(|f| f.name == "zz_new_key"))
+    };
+    match committer.widen(config, record, &DataType::Struct(widened, true)) {
+        Ok(_) if config.changes.evolve_schema && added(fake) => Ok("new key added"),
+        Err(why) if !config.changes.evolve_schema && why.contains("has no columns for: zz_new_key.") => {
+            match schemas(fake) == before {
+                true => Ok("new key refused"),
+                false => Err(format!("refusing a new key ({why}) changed the table's schemas")),
+            }
+        }
+        Ok(_) => Err("a new key added no column, or one with evolve schema off".into()),
+        Err(why) => Err(format!("a new key was refused: {why}")),
+    }
 }
 
 fn stored(name: &str) -> SecretRef {
@@ -1273,6 +1330,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     } else {
         Duration::from_secs(60)
     };
+    let each = matches!(other_keys, OtherKeys::Each);
     let mut config = IcebergDestinationConfig {
         other_keys,
         catalog: url.clone(),
@@ -1286,6 +1344,12 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         in_flight,
         max_object_bytes,
         file_interval,
+        // By the seed, not a draw, so the seeds' other draws stay as they were. Off more often under `each`, so some
+        // seed reaches a new key refused (`key_arrives`).
+        changes: TableChanges {
+            auto_create: seed % 7 != 3,
+            evolve_schema: seed % 6 != 2 && !(each && seed.is_multiple_of(3)),
+        },
     };
     let mut d = DestinationConfig {
         id: crate::core::id::DestId::new(0),
@@ -1299,6 +1363,8 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     // An earlier writer's table: its record a part of this one's, maybe with a column of another type, and no
     // partitioning.
     let mut evolution_refused = None;
+    // Whether the earlier table lacks a column of the record.
+    let mut evolve_needed = false;
     // The leaves the earlier table holds narrower, and as what.
     let mut narrow: BTreeMap<String, &'static str> = BTreeMap::new();
     // The ids of the columns the earlier table has and the record lacks, and whether each has a write default.
@@ -1306,7 +1372,6 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     let mut version_3 = false;
     // Under `each` an earlier table is drawn more often: it may hold a column the record lacks, which a row's key
     // fills.
-    let each = matches!(config.other_keys, OtherKeys::Each);
     let existing = rng.chance(3) || (each && rng.chance(2));
     // Whether each batch gets a commit of its own, so the table has the manifests a merge takes.
     let mut commit_each = false;
@@ -1320,11 +1385,13 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
             first.1 = if first.1 == "str" { "i64" } else { "str" };
             evolution_refused = Some(first.0);
         }
-        if earlier.len() < columns.len() {
+        evolve_needed = earlier.len() < columns.len();
+        if evolve_needed {
             reached.push("existing table evolved".into());
         }
         let earlier_config = IcebergDestinationConfig {
             partition_by: Vec::new(),
+            changes: TableChanges::ALL,
             ..config.clone()
         };
         let mut catalog = client(&earlier_config, &d, &secrets);
@@ -1542,8 +1609,23 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     } else {
         reached.push("new table".into());
     }
+    if !config.changes.auto_create {
+        reached.push("auto-create off".into());
+    }
+    if !config.changes.evolve_schema {
+        reached.push("evolve schema off".into());
+    }
+    // Whether the table may not take what the record needs: created, or its columns added. A column of another type
+    // is refused first.
+    let refused_change = match () {
+        _ if !existing && !config.changes.auto_create => Some(("auto-create refused", "`auto-create` is off")),
+        _ if existing && evolve_needed && evolution_refused.is_none() && !config.changes.evolve_schema => {
+            Some(("evolve schema refused", "`evolve schema` is off"))
+        }
+        _ => None,
+    };
     // A table that exists keeps its own partitioning.
-    let refused_by_terms = !existing && !fits;
+    let refused_by_terms = !existing && !fits && refused_change.is_none();
     if !existing && fits {
         for t in &partition_by {
             let (transform, path) = partition_term(t).map_err(|e| format!("drew an unreadable term: {e}"))?;
@@ -1569,11 +1651,12 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     for _ in 0..writers {
         match writer(&config, &d, &secrets, &record, &store, &runtime) {
             Ok(d) => built.push(d),
-            Err(e) if refused_by_terms || evolution_refused.is_some() => {
+            Err(e) if refused_by_terms || evolution_refused.is_some() || refused_change.is_some() => {
                 // Refused for what was drawn, and not for anything else that went wrong.
-                let (why, named) = match evolution_refused {
-                    Some(column) => ("evolution refused", e.message.contains(column)),
-                    None => ("partitioning refused", e.message.contains("`partition by`")),
+                let (why, named) = match (evolution_refused, refused_change) {
+                    (Some(column), _) => ("evolution refused", e.message.contains(column)),
+                    (None, Some((why, says))) => (why, e.message.contains(says)),
+                    (None, None) => ("partitioning refused", e.message.contains("`partition by`")),
                 };
                 if !named {
                     return Err(format!("expected {why}, and the writer was refused for: {e:?}"));
@@ -1588,9 +1671,10 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
             Err(e) => return Err(format!("does not build: {e:?}")),
         }
     }
-    if refused_by_terms || evolution_refused.is_some() {
+    if refused_by_terms || evolution_refused.is_some() || refused_change.is_some() {
         return Err(format!(
-            "built a writer for {partition_by:?}, which the record cannot fill, or over a column of another type"
+            "built a writer for {partition_by:?}, which the record cannot fill, or over a column of another type, or \
+             a table it may not change: {refused_change:?}"
         ));
     }
     if writers == 2 {
@@ -1696,6 +1780,12 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         .map(|(leaf, kind)| (leaf.clone(), narrow.get(leaf).copied().unwrap_or(kind)))
         .collect();
     check_table(&fake, &store, &runtime, &read, &lacked, &taken, reached)?;
+    if each && open_record {
+        // Its commits meet no fault, so the faults the rows met are counted as before.
+        let faults = std::mem::take(&mut fake.lock().faults);
+        reached.push(key_arrives(&config, &d, &secrets, &record, &store, &runtime, &fake)?.into());
+        fake.lock().faults = faults;
+    }
     let fake = fake.lock();
     if let Some(wrong) = fake.signed.iter().find(|s| *s != signed_as) {
         return Err(format!(

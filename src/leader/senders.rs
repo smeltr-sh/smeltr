@@ -29,6 +29,7 @@ use super::series::{RegistryStore, Tier};
 use super::store::StoreError;
 use super::throughput::{self, ExpectedPoint, Learned, Outside, Preset, Presets, Reading};
 use super::warnings;
+use crate::core::time::now_millis;
 use crate::heartbeat::SenderCounts;
 
 /// The tier a sender's buckets are counted in, and its rows kept and judged at. Every day row holds one bit or count
@@ -474,7 +475,7 @@ pub(crate) async fn get(
     State(state): State<AppState>,
     Path((group, source)): Path<(String, String)>,
 ) -> Envelope<SourceSenders> {
-    let now_ms = warnings::now_millis();
+    let now_ms = now_millis();
     let interval = crate::startup_config::leader_heartbeat_interval();
     let readings = throughput::readings(&state, now_ms, interval, false).await;
     super::blocking_answer(move || {

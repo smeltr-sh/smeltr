@@ -117,10 +117,16 @@ fn source_part(source: &SourceConfig) -> Option<Part> {
     }
 }
 
-/// The reserve of `kind`'s memory account in the sources' bank: what it can always hold, whatever the other sources
-/// hold. `None` for a kind that holds no account.
+/// The reserves of `kind`'s memory accounts in the sources' bank: what it can always hold, whatever the other sources
+/// hold. A source that remembers what it read has a second account, its ledger's. `None` for a kind that holds no
+/// account.
 pub(super) fn source_reserve(kind: &SourceKind) -> Option<usize> {
-    match kind {
+    let ledger = if keeps_ledger(kind) {
+        crate::io::ledger::RESERVE
+    } else {
+        0
+    };
+    let reserve = match kind {
         SourceKind::Receiver(r) => Some(crate::io::receiver::reserve(r)),
         // A reserve fits in `usize` wherever a record of it could be held.
         SourceKind::Objects(_) => usize::try_from(crate::io::object_source::reading(crate::io::PAYLOAD_RESERVE)).ok(),
@@ -129,6 +135,19 @@ pub(super) fn source_reserve(kind: &SourceKind) -> Option<usize> {
         SourceKind::Api(_) => usize::try_from(crate::io::api::RESERVE).ok(),
         SourceKind::Sql(_) => usize::try_from(crate::io::PAYLOAD_RESERVE).ok(),
         SourceKind::Kafka(_) | SourceKind::Metrics(_) | SourceKind::Logs(_) => None,
+    };
+    reserve.map(|reserve| reserve.saturating_add(ledger))
+}
+
+/// Whether a source of `kind` keeps a ledger: a listing that keeps what it read, or a query comparing values.
+fn keeps_ledger(kind: &SourceKind) -> bool {
+    match kind {
+        SourceKind::Objects(o) => matches!(
+            &o.queue,
+            crate::io::settings::ObjectQueue::List { after_commit, .. } if after_commit.keeps_ledger()
+        ),
+        SourceKind::Sql(s) => s.source.mode.keeps_ledger(),
+        _ => false,
     }
 }
 

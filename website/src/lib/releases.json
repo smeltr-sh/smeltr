@@ -133,6 +133,14 @@
           {
             "text": "Code steps with a `switch` case whose statements run on into the next case: 1.4.0 refuses the step. After the upgrade the leader starts, but the configuration raises the \"Deployed config does not load\" warning and the pipeline editor marks the step. Running workers keep what they run, and a restarted worker stops processing. End each case with `break`. Where a case relied on running on, copy the next case's statements into it.",
             "prs": [1369]
+          },
+          {
+            "text": "Iceberg and Delta destinations whose table already exists, with a `partitionBy` their records do not fit: 1.4.0 refuses the configuration. After the upgrade the leader starts, but the configuration raises the \"Deployed config does not load\" warning. Running workers keep what they run, and a restarted worker stops processing. A table that exists keeps its own partitioning. Before you upgrade, make `partitionBy` name fields the records hold, or clear it.",
+            "prs": [1388]
+          },
+          {
+            "text": "Parquet and Avro destinations: a key that a pipeline removes from an incoming object by setting it to `null` is now left out of the files and the Avro schema. Before, it was written as a column that is always null. Update queries and readers that expect it.",
+            "prs": [1390]
           }
         ]
       },
@@ -178,6 +186,10 @@
           {
             "text": "Lookup steps: tick the values to write in a tree of the table's fields, and choose the object they are written into. Each lookup table gives its columns their types, in a type row on Rows, or on an MMDB table's Fields. To rename an output, or give it a value on a miss, follow the step with a Rename or Eval step.",
             "prs": [1333]
+          },
+          {
+            "text": "Uploading a lookup table's file gives each of its columns, or each field an MMDB file holds, the type of the values in it, unless the table already gives it one. A column with an empty cell gets `str`. You can change any of these types. Before, each was a `variant` until you chose a type.",
+            "prs": [1387]
           }
         ]
       },
@@ -261,6 +273,10 @@
             "prs": [1300]
           },
           {
+            "text": "An object source whose deletes, moves or queue acknowledgements keep failing now waits before it tries again. It waits 1 second, then twice as long after each failure, up to 5 minutes. Before, it tried again without a pause.",
+            "prs": [1382]
+          },
+          {
             "text": "An Amazon S3, Google Cloud Storage, Azure Blob Storage or SFTP source that reads by listing starts reading as soon as its listing finds something new. It holds at most one page of its listing in memory, and on SFTP one directory. Before, it listed everything first and held every new object it found.",
             "prs": [1312]
           },
@@ -271,6 +287,26 @@
           {
             "text": "Amazon S3, Google Cloud Storage, Azure Blob Storage and SFTP sources that read by listing take `readWhen`, which sets when they read what they list. `immediately` reads it at once. `unchanged` waits until two listings in a row find it the same. `settled` waits until a poll interval has passed since its last-modified time. Azure Blob Storage and SFTP sources default to `unchanged`, and remember the names of at most 10,000 new blobs or files while they wait.",
             "prs": [1350]
+          },
+          {
+            "text": "Amazon S3, Google Cloud Storage, Azure Blob Storage and SFTP sources that read by listing with `afterCommit` set to `keep`, and SQL sources with mode “By comparing values”, keep their ledger of what they have read in a file on the worker's disk. The ledger uses 10 MiB of the worker's memory, however large it grows. Before, they kept it in memory, outside the worker's memory limit.",
+            "prs": [1304, 1372, 1424]
+          },
+          {
+            "text": "A Prometheus destination now takes a number written as text, such as `\"1.5\"` or `\"NaN\"`, as an OTLP destination does. It also takes `aggregationTemporality` by name, such as `AGGREGATION_TEMPORALITY_CUMULATIVE`. Before, it refused both. Where an OTLP destination expects a number, it now takes a `duration` and reads its microseconds, as a Prometheus destination does. Before, it refused the row.",
+            "prs": [1392]
+          },
+          {
+            "text": "A configuration whose routes write records of different types to one Iceberg or Delta table is now refused when it is saved. The error names the destination. Before, it was saved and deployed, and each worker refused it and kept running the configuration it ran before.",
+            "prs": [1385]
+          },
+          {
+            "text": "An Iceberg or Delta destination's `partitionBy` is now checked when the configuration is saved. A save is refused when it names a field the records lack, or a field that is an array or holds nested fields. For Iceberg, a save is also refused when a transform does not fit the field's type. For Delta, it is also refused when the field is `bytes`. The error shows on the destination's `partitionBy`. Before, this was refused only when the destination created its table.",
+            "prs": [1388]
+          },
+          {
+            "text": "Iceberg and Delta destinations have two new switches under Table: auto-create, which creates a missing table, and evolve schema, which adds a column for each field the table lacks. Both are on, as before. With auto-create off, a destination refuses to start until its table exists. With evolve schema off, it never changes the table's columns, and refuses to start while the record has a field the table lacks, naming each missing column. Partition by and other keys have moved under Table too.",
+            "prs": [1425]
           }
         ]
       },
@@ -527,8 +563,12 @@
             "prs": [1186]
           },
           {
-            "text": "An SQL source with mode “By comparing values” now counts the keys it keeps between polls in the shared memory for sources. Before, it kept the key and a hash of up to 1,000,000 rows outside it, and a large table could take a worker past its memory limit. A table whose keys could never fit fails its poll with an error that says they do not fit.",
-            "prs": [1304]
+            "text": "An Amazon S3, Google Cloud Storage, Azure Blob Storage or SFTP source whose `afterCommit` is changed from `keep` to `delete` or `move` reads the objects it had already read again, sending their records a second time. Then it deletes or moves them. Before, it skipped them and left them in place.",
+            "prs": [1424]
+          },
+          {
+            "text": "Iceberg and Delta tables: when a pipeline removes a key from an incoming object by setting it to `null`, the table's column of that name takes the column's default. A column without a default gets null, and a required column without one is refused when the destination starts. Before, the destination wrote null in that column, even when the column was required and had a default. An Iceberg `int`, `float`, `date`, `timestamp`, `variant` or geometry column, or a Delta `byte`, `short`, `integer`, `float`, `date` or `timestamp_ntz` column made the worker log a `panicked` error.",
+            "prs": [1390]
           }
         ]
       },

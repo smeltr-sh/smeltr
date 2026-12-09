@@ -13,6 +13,12 @@ use crate::fuzz::{Coverage, Rng};
 /// Each pool pairs a value, as JSON text, with whether the loader must refuse it at its own field.
 pub(crate) type Pool = &'static [(&'static str, bool)];
 
+/// A table destination's switches (`TableChangesDto`), each of which takes either value.
+pub(crate) const TABLE_CHANGES: [(&str, Pool); 2] = [
+    ("autoCreate", &[("true", false), ("false", false)]),
+    ("evolveSchema", &[("true", false), ("false", false)]),
+];
+
 pub(crate) fn parse(json: &str) -> Value {
     serde_json::from_str(json).unwrap()
 }
@@ -241,6 +247,28 @@ fn unchanged_by_every_step<C: Fuzzed>(item: &Value) -> Result<(), String> {
 
 fn messages(errors: &[ValidationError]) -> Vec<String> {
     errors.iter().map(|e| format!("{:?}: {}", e.field, e.message)).collect()
+}
+
+/// The example bundle with the table destination `dest` in it and, when `routed`, a route delivering it a record
+/// with every column the table fuzzers partition by.
+pub(crate) fn table_bundle(dest: &Value, routed: bool) -> String {
+    let mut file = parse(super::test_fixtures::example_json());
+    file["destinations"].as_array_mut().unwrap().push(dest.clone());
+    if routed {
+        let body = r#"$.host = "h"; $.day = "d"; $.region = "r"; $.ts = now(); $.ts_day = "d"; $.id = 1; $.name = "n";
+                      $.http.host = "h"; $.event.ts = now();"#;
+        file["pipelines"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": "table", "name": "table",
+            "steps": [{"id": "columns", "type": "code", "body": body}]}));
+        file["routes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": "table", "source": "kafka-main", "pipeline": "table",
+            "deliver": [{"to": [dest["id"]]}]}));
+    }
+    file.to_string()
 }
 
 /// Every refusal names the generated item and one of its fields: nothing else in the bundle is wrong.

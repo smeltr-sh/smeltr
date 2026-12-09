@@ -13,6 +13,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 
+use smeltr::core::time::now_millis;
 use smeltr::leader::envelope::Envelope;
 use smeltr::leader::store::{Actor, SecretSave};
 use smeltr::leader::{accounts, acme, acme_dns, blocking, tls};
@@ -373,7 +374,7 @@ async fn run(
     required: &[String],
     serve: bool,
 ) -> Result<(), String> {
-    let now_ms = smeltr::leader::warnings::now_millis();
+    let now_ms = now_millis();
     tracing::info!(name: "order_started", target: "certificates", names = %settings.names.join(","), challenge = settings.challenge.as_str(), "ordering a certificate");
     let progress = &serving.ordering.progress;
     let _cleared = Cleared(progress);
@@ -473,7 +474,7 @@ pub(crate) async fn renew_if_due(auth: &Auth, serving: &Arc<Tls>) {
     let Ok(_one) = serving.ordering.one.clone().try_lock_owned() else {
         return;
     };
-    let now_ms = smeltr::leader::warnings::now_millis();
+    let now_ms = now_millis();
     let (due, served) = match (acme::state(&serving.dir), acme::source(&serving.dir)) {
         (Ok(state), Ok(source)) => (acme::renews(&state, now_ms), source == acme::Source::Acme),
         (Err(e), _) | (_, Err(e)) => {
