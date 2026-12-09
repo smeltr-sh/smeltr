@@ -100,8 +100,6 @@ const OPTIONS: &[&str] = &[
     "row.docIdEmpty",
     "row.docIdTooLong",
     "row.indexRefused",
-    "row.notJson",
-    "row.newlineRefused",
     "batches.several",
     "requests.several",
     "answer.refused",
@@ -651,8 +649,6 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) ->
     expect("idField", format!("{:?}", s("idField")), format!("{:?}", c.id_field));
     let bulk = drawn_bytes(d, "maxBulkBytes").unwrap_or(5 * MIB);
     expect("maxBulkBytes", bulk.to_string(), c.max_bulk_bytes.to_string());
-    let buffer = (64 * MIB).max(bulk);
-    expect("buffer", buffer.to_string(), loaded.buffer_bytes.to_string());
     let in_flight = d.get("inFlight").map_or(4, |v| v.as_u64().unwrap());
     expect("inFlight", in_flight.to_string(), c.in_flight.to_string());
     let stall = d.get("stallAfterSecs").map_or(30, |v| v.as_u64().unwrap());
@@ -691,13 +687,12 @@ struct Sent {
     index: String,
     /// Its `_id` as the action names it.
     id: Option<String>,
-    /// `None` when the destination refuses it before it is sent.
-    fate: Option<Fate>,
+    fate: Fate,
 }
 
 impl Sent {
     fn refused(&self) -> bool {
-        matches!(self.fate, None | Some(Fate::Refused))
+        self.fate == Fate::Refused
     }
 }
 
@@ -727,43 +722,22 @@ fn message(rng: &mut Rng) -> String {
         .collect()
 }
 
-/// The bytes of row `n`, and whether the cluster can read it as a document.
-fn body(rng: &mut Rng, cov: &mut Reached, rows: &Rows, n: usize, pad: usize) -> (Vec<u8>, bool) {
-    match rng.below(14) {
-        0 => {
-            cov.reach("row.notJson");
-            let mut raw = format!("not json {n} ").into_bytes();
-            if rows.record.is_none() {
-                raw.extend_from_slice(&[0xff, 0x00, b'\r', b'"', 0xe9]);
-            }
-            (raw, false)
-        }
-        1 => {
-            cov.reach("row.newlineRefused");
-            let text = match rng.below(3) {
-                0 => format!("{{\"n\":{n}}}\n"),
-                1 => format!("{{\"n\":{n},\n\"m\":1}}"),
-                _ => format!("\n{{\"n\":{n}}}"),
-            };
-            (text.into_bytes(), true)
-        }
-        _ => {
-            let mut doc = match rows.record {
-                Some(record) => document(rng, record),
-                None => json!({"msg": message(rng)}),
-            };
-            doc["n"] = json!(n);
-            if pad > 0 {
-                doc["pad"] = json!("x".repeat(pad));
-            }
-            // A value the record's mapping cannot take, which the cluster itself refuses.
-            let mapped = rows.record.is_none() || !rng.chance(10);
-            if !mapped {
-                doc["num"] = json!("not a number");
-            }
-            (serde_json::to_vec(&doc).unwrap(), mapped)
-        }
+/// The document transform writes for row `n`, and whether the record's mapping takes it.
+fn body(rng: &mut Rng, rows: &Rows, n: usize, pad: usize) -> (Vec<u8>, bool) {
+    let mut doc = match rows.record {
+        Some(record) => document(rng, record),
+        None => json!({"msg": message(rng)}),
+    };
+    doc["n"] = json!(n);
+    if pad > 0 {
+        doc["pad"] = json!("x".repeat(pad));
     }
+    // A value the record's mapping cannot take, which the cluster itself refuses.
+    let mapped = rows.record.is_none() || !rng.chance(10);
+    if !mapped {
+        doc["num"] = json!("not a number");
+    }
+    (serde_json::to_vec(&doc).unwrap(), mapped)
 }
 
 /// One to three batches of rows, each with its index, id and fate drawn.
@@ -797,7 +771,7 @@ fn batches(rng: &mut Rng, cov: &mut Reached, rows: &Rows) -> Vec<Vec<Sent>> {
 }
 
 fn one_row(rng: &mut Rng, cov: &mut Reached, rows: &Rows, batch: usize, n: usize, len: usize, pad: usize) -> Sent {
-    let (value, readable) = body(rng, cov, rows, n, pad);
+    let (value, readable) = body(rng, rows, n, pad);
     let placement = (rows.placements.len() > 1 && rng.chance(4)).then(|| {
         cov.reach("row.placement");
         rng.pick(&rows.placements[1..]).clone()
@@ -832,7 +806,7 @@ fn one_row(rng: &mut Rng, cov: &mut Reached, rows: &Rows, batch: usize, n: usize
         cov.reach("row.indexRefused");
         sendable = false;
     }
-    let fate = (!value.contains(&b'\n')).then_some(if sendable { Fate::Indexed } else { Fate::Refused });
+    let fate = if sendable { Fate::Indexed } else { Fate::Refused };
     Sent {
         index,
         row: OwnedRecord {
@@ -861,15 +835,15 @@ fn fates(rng: &mut Rng, cov: &mut Reached, rows: &Rows, sent: &mut [Sent]) {
         if shared {
             cov.reach("row.docIdDuplicate");
         }
-        if rows.record.is_some() || s.fate != Some(Fate::Indexed) {
+        if rows.record.is_some() || s.fate != Fate::Indexed {
             continue;
         }
         if rng.chance(10) {
-            s.fate = Some(Fate::Refused);
+            s.fate = Fate::Refused;
         } else if !shared && rows.retries && rng.chance(4) {
-            s.fate = Some(Fate::Retried(1 + u32::from(rng.chance(4))));
+            s.fate = Fate::Retried(1 + u32::from(rng.chance(4)));
         } else if !shared && rng.chance(12) {
-            s.fate = Some(Fate::FailureStored);
+            s.fate = Fate::FailureStored;
         }
     }
 }
@@ -940,7 +914,7 @@ fn expected(policy: BulkAction, sent: &[Vec<Sent>]) -> (Held, usize, Versions) {
     let mut versions = Versions::default();
     for s in sent.iter().flatten() {
         match s.fate {
-            Some(Fate::Indexed | Fate::Retried(_)) => {
+            Fate::Indexed | Fate::Retried(_) => {
                 if let Some(id) = &s.id {
                     versions
                         .0
@@ -952,8 +926,8 @@ fn expected(policy: BulkAction, sent: &[Vec<Sent>]) -> (Held, usize, Versions) {
                     conflicts += 1;
                 }
             }
-            Some(Fate::FailureStored) => held.failure_store.push(s.row.value.clone()),
-            None | Some(Fate::Refused) => {}
+            Fate::FailureStored => held.failure_store.push(s.row.value.clone()),
+            Fate::Refused => {}
         }
     }
     (held.sorted(), conflicts, versions)
@@ -1358,7 +1332,7 @@ fn offline_seed(seed: u64, reached: &mut Reached, pki: &Pki) -> Result<(), Strin
     let (secrets, unheld) = secrets_held(&draw, pki);
     let registry = Arc::new(smeltr::metrics::Metrics::new());
     let metrics = smeltr::metrics::MetricsHandle::new(registry.clone(), "fuzz");
-    let built = smeltr::io::build_destination(&config, metrics, &secrets, None);
+    let built = smeltr::io::build_destination(&config, &crate::harness::queue_account(), metrics, &secrets, None);
     if let Some(value) = draw.held.as_ref().filter(|v| v.ends_with('\n')) {
         // Refused where it is built, naming the reference and never the value.
         let why = match built {
@@ -1412,10 +1386,7 @@ fn offline_seed(seed: u64, reached: &mut Reached, pki: &Pki) -> Result<(), Strin
     if rng.chance(5) {
         answers.split_over = Some(1 + rng.below(4));
     }
-    let carried: Vec<&Vec<u8>> = (sent.iter().flatten())
-        .filter(|s| s.fate.is_some())
-        .map(|s| &s.row.value)
-        .collect();
+    let carried: Vec<&Vec<u8>> = sent.iter().flatten().map(|s| &s.row.value).collect();
     let busy = throttles && !carried.is_empty() && rng.chance(20);
     if busy {
         answers.busy_on = Some(rng.pick(&carried).to_vec());
@@ -1429,9 +1400,7 @@ fn offline_seed(seed: u64, reached: &mut Reached, pki: &Pki) -> Result<(), Strin
         Some(ClientTls::Presents) => Some(pki.mutual()),
         _ => Some(pki.server_only()),
     };
-    let fates = (sent.iter().flatten())
-        .filter_map(|s| s.fate.map(|f| (s.row.value.clone(), f)))
-        .collect();
+    let fates = (sent.iter().flatten()).map(|s| (s.row.value.clone(), s.fate)).collect();
     let fake = Fake::serve(
         listener,
         tls,
@@ -1503,10 +1472,10 @@ fn offline_seed(seed: u64, reached: &mut Reached, pki: &Pki) -> Result<(), Strin
     }
 
     let flat = || sent.iter().flatten();
-    if flat().any(|s| s.fate == Some(Fate::Refused)) {
+    if flat().any(|s| s.fate == Fate::Refused) {
         reached.reach("answer.refused");
     }
-    if flat().any(|s| matches!(s.fate, Some(Fate::Retried(_)))) {
+    if flat().any(|s| matches!(s.fate, Fate::Retried(_))) {
         reached.reach("answer.retried");
     }
     if failure_stored > 0 {
@@ -1936,7 +1905,7 @@ fn live_seed(seed: u64, url: &str, reached: &mut Reached, pki: &Pki) -> Result<(
 
     let (secrets, _) = secrets_held(&draw, pki);
     let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
-    let mut d = smeltr::io::build_destination(&config, metrics, &secrets, None)
+    let mut d = smeltr::io::build_destination(&config, &crate::harness::queue_account(), metrics, &secrets, None)
         .map_err(|e| fail(format!("does not build: {e:?}")))?;
     let rows = Rows {
         default_index: &c.default_index,
@@ -1965,7 +1934,7 @@ fn live_seed(seed: u64, url: &str, reached: &mut Reached, pki: &Pki) -> Result<(
     if got != want {
         return Err(fail(format!("the cluster holds\n  {got:?}\nnot\n  {want:?}")));
     }
-    if (sent.iter().flatten()).any(|s| s.fate == Some(Fate::Refused)) {
+    if (sent.iter().flatten()).any(|s| s.fate == Fate::Refused) {
         reached.reach("answer.refused");
     }
     if conflicts > 0 {

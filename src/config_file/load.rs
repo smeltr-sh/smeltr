@@ -18,7 +18,8 @@ use crate::io::settings::{DestinationConfig, KafkaSourceConfig, SourceConfig, So
 use crate::ops::timeparse;
 use crate::plan::config::{
     Answer, CsvConfig, DeclaredField, FunctionConfig, FunctionKind, GrokConfig, KvConfig, LookupAt, LookupFile,
-    LookupOutput, LookupSource, MatchKind, Multiplicity, OnException, ParserKind, PipelineConfig, Step, TimeSource,
+    LookupSource, LookupStep, LookupTable, MatchKind, Multiplicity, OnException, ParserKind, PipelineConfig, Step,
+    TimeSource,
 };
 use crate::plan::parse_call::split_dots_default;
 use crate::schema::Schema;
@@ -107,7 +108,7 @@ struct IdMaps {
     pipelines: HashMap<String, usize>,
     /// Raw DTOs, each with where the bundle that declared it was read from: resolving one can fail, and that error
     /// belongs to the step that referenced it.
-    lookup_tables: HashMap<String, (LookupSourceDto, Option<BundleAt>)>,
+    lookup_tables: HashMap<String, (LookupTableDto, Option<BundleAt>)>,
     /// Raw DTOs, so `expand_calls` can inline a `Call` target.
     pipeline_dtos: HashMap<String, PipelineDto>,
     grok_patterns: crate::plan::config::GrokPatterns,
@@ -138,26 +139,25 @@ impl std::fmt::Display for BundleAt {
 }
 
 impl BundleAt {
-    /// Where `path`, named relative to this bundle, actually is.
-    ///
-    /// A commit needs no confinement check beyond the relative one: a tree path is looked up, never walked, so
-    /// `../` names an entry no tree holds rather than reaching a parent.
-    pub fn lookup(&self, path: &str) -> Result<LookupAt, crate::lookup::LookupError> {
-        match self {
-            BundleAt::Dir(dir) => crate::lookup::resolve_lookup_path(path, dir).map(LookupAt::Path),
-            BundleAt::Commit { repo, commit, prefix } => {
-                crate::lookup::check_relative(path)?;
-                Ok(LookupAt::InCommit {
-                    repo: repo.clone(),
-                    commit: commit.clone(),
-                    path: if prefix.is_empty() {
-                        path.to_string()
-                    } else {
-                        format!("{prefix}/{path}")
-                    },
-                })
-            }
-        }
+    /// The file `path`, named relative to this bundle, and where it actually is. On disk it is resolved, so that a
+    /// link out of `lookups/` is refused; a path in a commit is read from its tree, which follows no link.
+    pub fn lookup(&self, path: &LookupPath) -> Result<LookupFile, crate::lookup::LookupError> {
+        let at = match self {
+            BundleAt::Dir(dir) => LookupAt::Path(crate::lookup::resolve_lookup_path(path, dir)?),
+            BundleAt::Commit { repo, commit, prefix } => LookupAt::InCommit {
+                repo: repo.clone(),
+                commit: commit.clone(),
+                path: if prefix.is_empty() {
+                    path.to_string()
+                } else {
+                    format!("{prefix}/{path}")
+                },
+            },
+        };
+        Ok(LookupFile {
+            text: path.to_string(),
+            at,
+        })
     }
 }
 
@@ -185,7 +185,7 @@ pub(crate) fn from_file_config_at(
             let mut map = HashMap::new();
             for t in &file.lookup_tables {
                 let at = declared_at.get(&t.id).cloned();
-                if map.insert(t.id.clone(), (t.source.clone(), at)).is_some() {
+                if map.insert(t.id.clone(), (t.clone(), at)).is_some() {
                     id_errors.push(format!("duplicate lookup table id {:?}", t.id));
                 }
             }
@@ -381,21 +381,21 @@ fn named_by(file: &FileConfig) -> (Vec<NamedSecret>, Vec<NamedCertificate>) {
     let sources = file
         .sources
         .iter()
-        .map(|s| (format!("source {:?}", s.id), s.secrets(), s.tls()));
+        .map(|s| (format!("source {:?}", s.id), s.secrets(), s.certificates()));
     let destinations = file
         .destinations
         .iter()
-        .map(|d| (format!("destination {:?}", d.id), d.secrets(), d.tls()));
+        .map(|d| (format!("destination {:?}", d.id), d.secrets(), d.certificates()));
     let mut named = Vec::new();
     let mut certificates = Vec::new();
-    for (owner, secrets, tls) in sources.chain(destinations) {
+    for (owner, secrets, named_certificates) in sources.chain(destinations) {
         for (field, reference) in secrets {
             named.push(NamedSecret {
                 reference: to_secret_ref(reference),
                 what: format!("{owner}: {field}"),
             });
         }
-        if let Some(name) = tls.as_ref().and_then(|t| t.certificate.as_deref()) {
+        for (_, name) in named_certificates {
             certificates.push(NamedCertificate {
                 name: name.trim().to_string(),
                 what: owner.clone(),
@@ -494,13 +494,15 @@ fn check_unique_ids<'a>(ids: impl Iterator<Item = &'a String>, kind: &str, error
     }
 }
 
-/// A single ASCII byte, written as a 1-character JSON string.
-pub fn to_byte(s: &str, field: &str) -> Result<u8, String> {
+/// A single ASCII byte, written as a 1-character JSON string. `label` names the setting as its form does.
+pub fn to_byte(s: &str, label: &str) -> Result<u8, String> {
     let bytes = s.as_bytes();
     if bytes.len() == 1 {
         Ok(bytes[0])
     } else {
-        Err(format!("{field} must be exactly one ASCII character, got {s:?}"))
+        Err(format!(
+            "`{label}` must be exactly one ASCII character, and {s:?} is not"
+        ))
     }
 }
 
@@ -583,38 +585,6 @@ fn to_declared_fields(fields: &[FieldDto]) -> Result<Vec<DeclaredField>, String>
             build().map_err(|e| format!("field {:?}: {e}", f.name))
         })
         .collect()
-}
-
-/// A lookup output's type is a scalar or a top-level `datetime`, spelled as a declared field's is; absent is `str`.
-/// Array and struct are refused: a table cell is one value. The default, when there is one, must fit the type, so a
-/// miss cannot write what the field cannot hold.
-fn to_lookup_output(o: &LookupOutputDto) -> Result<LookupOutput, String> {
-    let build = || -> Result<LookupOutput, String> {
-        let (ty, time_source) = match &o.ty {
-            None => (DataType::Str, None),
-            Some(DataTypeDto::Scalar(s)) if s == "skip" => {
-                return Err("\"skip\" is not a type: leave the column out of the outputs instead".to_string());
-            }
-            Some(DataTypeDto::Compound(c)) if !matches!(c, CompoundTypeDto::DateTime { .. }) => {
-                return Err("a lookup output is one value: bool, i64, f64, str or datetime".to_string());
-            }
-            Some(other) => to_timed_type(other)?,
-        };
-        let default = o.default.clone().filter(|d| !d.is_empty());
-        if let Some(d) = &default
-            && !crate::lookup::fits(d, &ty, time_source.as_ref())
-        {
-            return Err(format!("its default {d:?} does not fit {ty}"));
-        }
-        Ok(LookupOutput {
-            source: o.source.clone(),
-            field: o.field.clone(),
-            default,
-            ty,
-            time_source,
-        })
-    };
-    build().map_err(|e| format!("output {:?}: {e}", o.field))
 }
 
 /// A CSV step's `declared` list is its column table: entry `i` describes column `i`, left to right. An entry typed
@@ -740,7 +710,6 @@ fn to_destination(dto: &DestinationDto, id: DestId) -> DestinationConfig {
         on_reject: Answer::Block,
         tls: spec.loaded_tls(&of),
         stall_after: spec.stall_after(),
-        buffer_bytes: spec.buffer_bytes(),
     }
 }
 
@@ -853,7 +822,7 @@ fn to_parser_kind(dto: &ParserKindDto, declared: &[FieldDto]) -> Result<(ParserK
             let (headers, kept) = to_csv_columns(declared)?;
             let config = CsvConfig {
                 split_dots: split_dots.unwrap_or(split_dots_default("csv")),
-                delimiter: to_byte(delimiter, "csv delimiter")?,
+                delimiter: to_byte(delimiter, "delimiter")?,
                 headers,
                 rebuild: *rebuild,
                 ..CsvConfig::default()
@@ -872,9 +841,9 @@ fn to_parser_kind(dto: &ParserKindDto, declared: &[FieldDto]) -> Result<(ParserK
             let config = KvConfig {
                 split_dots: split_dots.unwrap_or(split_dots_default("kv")),
                 next_key: next_key.unwrap_or(KvConfig::default().next_key),
-                pair_sep: to_byte(pair_sep, "keyValue pairSep")?,
-                kv_sep: to_byte(kv_sep, "keyValue kvSep")?,
-                quote: quote.as_deref().map(|q| to_byte(q, "keyValue quote")).transpose()?,
+                pair_sep: to_byte(pair_sep, "pair separator")?,
+                kv_sep: to_byte(kv_sep, "key/value separator")?,
+                quote: quote.as_deref().map(|q| to_byte(q, "quote char")).transpose()?,
                 skip: skip.into_iter().map(|f| f.name.clone()).collect(),
                 rebuild: *rebuild,
                 ..KvConfig::default()
@@ -898,56 +867,33 @@ fn to_parser_kind(dto: &ParserKindDto, declared: &[FieldDto]) -> Result<(ParserK
     Ok((kind, to_declared_fields(declared)?))
 }
 
-/// Resolve a lookup path and confine it: a table's contents come back out through its output fields, so an unchecked
-/// path turns "can edit a pipeline" into "can read any file this process can". Checked here because this is where
-/// config enters; a `PipelineConfig` built in Rust is trusted.
-///
-/// `at` is the directory the table's own `lookup-tables.json` was read from, which is what a relative path resolves
-/// against. `None` is a configuration that came from no directory.
-fn resolve_lookup_file(path: &str, at: Option<&BundleAt>, what: &str) -> Result<LookupFile, String> {
-    // Ahead of the bundle, because an absolute path is wrong whether or not there is one to resolve against, and
-    // saying so is more use than saying there is no bundle.
-    crate::lookup::check_relative(path).map_err(|e| format!("{what}: {e}"))?;
-    refuse_outside_lookups(path).map_err(|e| format!("{what}: {e}"))?;
+/// Where a table's lookup file is, resolved against `at`, the directory its `lookup-tables.json` was read from (`None`
+/// for a configuration from no directory). A table with no path has no file to resolve.
+fn resolve_lookup_file(path: &Option<LookupPath>, at: Option<&BundleAt>, what: &str) -> Result<LookupFile, String> {
+    let Some(path) = path else {
+        return Err(format!("{what}: no file is uploaded for this table: upload one"));
+    };
     let Some(at) = at else {
         return Err(format!(
             "{what}: lookup file `{path}` is named relative to the bundle that declared the table, and this \
              configuration came from no bundle"
         ));
     };
-    Ok(LookupFile {
-        text: path.to_string(),
-        at: at.lookup(path).map_err(|e| format!("{what}: {e}"))?,
-    })
+    at.lookup(path).map_err(|e| format!("{what}: {e}"))
 }
 
-/// A lookup file sits in its bundle's `lookups/` folder, where an upload puts one. One folder holds them all, so none
-/// sits among the files only the leader reads, `samples/` and `tests/`.
-pub fn refuse_outside_lookups(path: &str) -> Result<(), String> {
-    use std::path::Component;
-    let mut parts = std::path::Path::new(path).components();
-    let in_lookups = matches!(parts.next(), Some(Component::Normal(first)) if first == std::ffi::OsStr::new(super::LOOKUPS_DIR))
-        && parts.clone().next().is_some()
-        && parts.all(|c| matches!(c, Component::Normal(_)));
-    if in_lookups {
-        return Ok(());
-    }
-    Err(format!(
-        "lookup file `{path}` is not in `{dir}/`, where a bundle keeps its lookup files -- name it `{dir}/<name>`",
-        dir = super::LOOKUPS_DIR
-    ))
+fn to_lookup_table(dto: &LookupTableDto, at: Option<&BundleAt>) -> Result<LookupTable, String> {
+    Ok(LookupTable {
+        source: to_lookup_source(&dto.source, at)?,
+        fields: to_declared_fields(&dto.fields)?,
+    })
 }
 
 fn to_lookup_source(dto: &LookupSourceDto, at: Option<&BundleAt>) -> Result<LookupSource, String> {
     Ok(match dto {
-        // `headers` is a GUI hint; the compiler reads the file.
-        LookupSourceDto::Csv {
-            path,
-            delimiter,
-            headers: _,
-        } => LookupSource::Csv {
+        LookupSourceDto::Csv { path, delimiter } => LookupSource::Csv {
             file: resolve_lookup_file(path, at, "lookup csv source")?,
-            delimiter: to_byte(delimiter, "lookup csv delimiter")?,
+            delimiter: to_byte(delimiter, "delimiter")?,
         },
         LookupSourceDto::Inline { headers, rows } => LookupSource::Inline {
             headers: headers.clone(),
@@ -1001,7 +947,7 @@ fn to_pipeline(
         lookup_tables: maps
             .lookup_tables
             .iter()
-            .map(|(table, (source, at))| (table.clone(), to_lookup_source(source, at.as_ref())))
+            .map(|(table, (dto, at))| (table.clone(), to_lookup_table(dto, at.as_ref())))
             .collect(),
         grok_patterns: maps.grok_patterns.clone(),
         produces: produces.to_vec(),
@@ -1310,27 +1256,25 @@ fn to_step(
             match_kind,
             multiplicity,
             key_column,
+            into,
             outputs,
         } => {
             if !maps.lookup_tables.contains_key(table) {
                 return Err(format!("step {id:?} references unknown lookup table {table:?}"));
             }
-            let outputs = outputs
-                .iter()
-                .map(|o| to_lookup_output(o).map_err(|e| format!("step {id:?}: {e}")))
-                .collect::<Result<Vec<_>, _>>()?;
             (
                 id,
                 filter.clone(),
                 *disabled,
-                FunctionKind::Lookup {
+                FunctionKind::Lookup(LookupStep {
                     input: input.clone(),
+                    into: into.clone(),
                     table: table.clone(),
                     match_kind: to_match_kind(*match_kind),
                     multiplicity: to_multiplicity(*multiplicity),
                     key_column: key_column.clone(),
-                    outputs,
-                },
+                    outputs: outputs.clone(),
+                }),
             )
         }
         StepDto::Unroll {
@@ -1497,7 +1441,7 @@ mod tests {
                 "certificate",
                 "turns it off",
             ),
-            (r#","host":" ""#, "host", "names no host"),
+            (r#","host":" ""#, "host", "names no `host`"),
         ] {
             for kind in ["postgres", "mysql"] {
                 let json =
@@ -1883,7 +1827,7 @@ mod tests {
           "version": 1,
           "lookupTables": [
             { "id": "t", "type": "inline", "headers": [], "rows": [] },
-            { "id": "t", "type": "mmdb", "path": "/tmp/x.mmdb" }
+            { "id": "t", "type": "mmdb", "path": "lookups/x.mmdb" }
           ]
         }"#;
         let err = load_str(json).unwrap_err();
@@ -1904,13 +1848,13 @@ mod tests {
                 "id": "l1", "type": "lookup",
                 "input": "src_ip", "table": "geo", "matchKind": "exact",
                 "keyColumn": "ip",
-                "outputs": [{ "source": "city", "field": "src_city" }]
+                "into": "src", "outputs": ["city"]
               },
               {
                 "id": "l2", "type": "lookup",
                 "input": "dst_ip", "table": "geo", "matchKind": "exact",
                 "keyColumn": "ip",
-                "outputs": [{ "source": "city", "field": "dst_city" }]
+                "into": "dst", "outputs": ["city"]
               }
             ]
           }]
@@ -1921,61 +1865,44 @@ mod tests {
             let Step::Function(f) = step else { panic!() };
             assert!(matches!(
                 &f.kind,
-                FunctionKind::Lookup { table, .. } if table == "geo"
+                FunctionKind::Lookup(l) if l.table == "geo"
             ));
         }
     }
 
     #[test]
-    fn a_lookup_output_type_loads_and_a_default_that_does_not_fit_it_is_refused() {
-        let json = |default: &str, ty: &str| {
-            format!(
-                r#"{{
-              "version": 1,
-              "sources": [], "destinations": [], "routes": [],
-              "lookupTables": [
-                {{ "id": "apps", "type": "inline", "headers": ["name", "risk"], "rows": [] }}
-              ],
-              "pipelines": [{{
-                "id": "p", "name": "p",
-                "steps": [{{
-                  "id": "l", "type": "lookup",
-                  "input": "app", "table": "apps", "matchKind": "exact", "keyColumn": "name",
-                  "outputs": [{{ "source": "risk", "field": "risk", "default": "{default}", "type": {ty} }}]
-                }}]
-              }}]
-            }}"#
-            )
+    fn a_lookup_tables_field_types_load() {
+        let json = r#"{
+          "version": 1,
+          "lookupTables": [{
+            "id": "apps", "type": "inline", "headers": ["name", "risk", "seen"], "rows": [],
+            "fields": [
+              { "name": "risk", "type": "i64" },
+              { "name": "seen", "type": { "type": "datetime", "format": "%Y-%m-%d" } }
+            ]
+          }],
+          "pipelines": [{ "id": "p", "name": "p", "steps": [] }]
+        }"#;
+        let system = load_str(json).unwrap();
+        let Ok(table) = &system.pipelines[0].lookup_tables["apps"] else {
+            panic!("the table loads")
         };
-        let system = load_str(&json("0", "\"i64\"")).unwrap();
-        let Step::Function(f) = &system.pipelines[0].body[0] else {
-            panic!()
-        };
-        let FunctionKind::Lookup { outputs, .. } = &f.kind else {
-            panic!()
-        };
-        assert_eq!(outputs[0].ty, DataType::I64);
-        assert_eq!(outputs[0].time_source, None);
-
-        let system = load_str(&json("", "{ \"type\": \"datetime\", \"format\": \"%Y-%m-%d\" }")).unwrap();
-        let Step::Function(f) = &system.pipelines[0].body[0] else {
-            panic!()
-        };
-        let FunctionKind::Lookup { outputs, .. } = &f.kind else {
-            panic!()
-        };
-        assert_eq!(outputs[0].ty, DataType::DateTime);
-        assert_eq!(outputs[0].time_source, Some(TimeSource::Format("%Y-%m-%d".into())));
-
-        let err = load_str(&json("none", "\"i64\"")).expect_err("a default that is not an i64");
-        let text = format!("{err:?}");
-        assert!(
-            text.contains(r#"output \"risk\": its default \"none\" does not fit i64"#),
-            "{text}"
+        let typed: Vec<_> = table
+            .fields
+            .iter()
+            .map(|f| (f.name.as_str(), &f.ty, &f.time_source))
+            .collect();
+        assert_eq!(
+            typed,
+            [
+                ("risk", &DataType::I64, &None),
+                (
+                    "seen",
+                    &DataType::DateTime,
+                    &Some(TimeSource::Format("%Y-%m-%d".into()))
+                )
+            ]
         );
-
-        let err = load_str(&json("", "{ \"type\": \"array\", \"of\": \"str\" }")).expect_err("an array");
-        assert!(format!("{err:?}").contains("one value"), "{err:?}");
     }
 
     #[test]
@@ -2012,39 +1939,6 @@ mod tests {
         let json = example_json().replacen("\"type\": \"eval\"", "\"type\": \"eval2\"", 1);
         let err = load_str(&json).unwrap_err();
         assert!(matches!(err, LoadError::Json(_)));
-    }
-
-    #[test]
-    fn a_lookup_outputs_empty_string_default_loads_as_null_not_empty_string() {
-        let json = r#"{
-          "version": 1,
-          "lookupTables": [
-            { "id": "t", "type": "inline", "headers": ["ip", "city"], "rows": [] }
-          ],
-          "pipelines": [{
-            "id": "p", "name": "p",
-            "steps": [{
-              "id": "l", "type": "lookup",
-              "input": "ip",
-              "table": "t",
-              "matchKind": "exact",
-              "keyColumn": "ip",
-              "outputs": [
-                { "source": "city", "field": "geo.city", "default": "" },
-                { "source": "city", "field": "geo.city2", "default": "unknown" }
-              ]
-            }]
-          }]
-        }"#;
-        let system = load_str(json).unwrap();
-        let Step::Function(f) = &system.pipelines[0].body[0] else {
-            unreachable!()
-        };
-        let FunctionKind::Lookup { outputs, .. } = &f.kind else {
-            unreachable!()
-        };
-        assert_eq!(outputs[0].default, None, "an empty string loads as null");
-        assert_eq!(outputs[1].default, Some("unknown".to_string()));
     }
 
     #[test]
@@ -2449,8 +2343,8 @@ mod tests {
     fn the_gui_offers_the_bounds_a_save_enforces() {
         use crate::config_file::dto::{
             BulkBytes as Bulk, FileInterval as File, HttpRequestBytes, InFlight, MaxDeliveries as Deliveries,
-            MaxRequestBytes as Receiver, ObjectBytes as Object, PollIntervalSecs, RequestBytes, StallAfter as Stall,
-            VisibilitySecs as Visibility,
+            MaxRequestBytes as Receiver, ObjectBytes as Object, PollIntervalSecs, RequestBytes, SqlBatch,
+            StallAfter as Stall, VisibilitySecs as Visibility,
         };
         use crate::io::settings::MAX_SENDERS;
         type Request = RequestBytes;
@@ -2528,6 +2422,7 @@ mod tests {
             ),
             // The loader refuses only 0.
             ("pollIntervalSecs", 1, None, PollIntervalSecs::DEFAULT),
+            ("sqlBatch", 1, Some(SqlBatch::MAX.into()), SqlBatch::DEFAULT.into()),
         ]
         .into_iter()
         .map(|(name, min, max, default)| (name, min, max, Some(default)))
@@ -2545,14 +2440,12 @@ mod tests {
         let source = include_str!("../../gui-frontend/src/api.ts");
         let table = &source[source.find("export const LIMITS = {").expect("LIMITS")..];
         let table = &table[..table.find("} as const;").expect("the end of LIMITS")];
-        // `64 * 1024 * 1024` or `43_200`; `Number.MAX_SAFE_INTEGER` is no bound.
-        let number = |text: &str| -> Option<u64> {
+        // A number as `LIMITS` writes it: `64 * 1024 * 1024` or `43_200`.
+        let number = |text: &str| -> u64 {
             let text = text.trim();
-            (text != "Number.MAX_SAFE_INTEGER").then(|| {
-                text.split('*')
-                    .map(|n| n.trim().replace('_', "").parse::<u64>().expect(text))
-                    .product()
-            })
+            text.split('*')
+                .map(|n| n.trim().replace('_', "").parse::<u64>().expect(text))
+                .product()
         };
         let offered: Vec<(&str, u64, Option<u64>, Option<u64>)> = table
             .split("},")
@@ -2566,30 +2459,13 @@ mod tests {
                 };
                 (
                     name,
-                    field("min").expect("a min"),
-                    field("max"),
-                    entry.contains("default:").then(|| field("default").expect("a default")),
+                    field("min"),
+                    entry.contains("max:").then(|| field("max")),
+                    entry.contains("default:").then(|| field("default")),
                 )
             })
             .collect();
         assert_eq!(offered, want);
-    }
-
-    /// The GUI's Kafka form (`gui-frontend/src/kafka.ts`, `FIELD_LABELS`) shows each reason with its label for every
-    /// field the reason names in backticks; one it has no label for would show as the JSON key.
-    #[test]
-    fn the_gui_labels_every_field_a_reserved_reason_names() {
-        let source = include_str!("../../gui-frontend/src/kafka.ts");
-        let labels = &source[source.find("const FIELD_LABELS").expect("FIELD_LABELS")..];
-        let labels = &labels[..labels.find("]);").expect("the end of FIELD_LABELS")];
-        for (key, why) in RESERVED_KAFKA_PROPS {
-            for field in why.split('`').skip(1).step_by(2) {
-                assert!(
-                    labels.contains(&format!("['{field}', '")),
-                    "{key} names `{field}`, which the form has no label for"
-                );
-            }
-        }
     }
 
     /// Every property smeltr sets on a client is reserved.
@@ -2990,7 +2866,10 @@ mod tests {
             for (zone_urls, expect) in [
                 (r#"{" ": "https://es-a:9200"}"#, "names a zone by a blank name"),
                 (r#"{"us-east-1a": " "}"#, "has no URL for the zone"),
-                (r#"{"us-east-1a": "ftp://es-a"}"#, "has zoneUrls \"ftp://es-a\""),
+                (
+                    r#"{"us-east-1a": "ftp://es-a"}"#,
+                    "has \"ftp://es-a\", which is not a whole",
+                ),
             ] {
                 let mut file: FileConfig = serde_json::from_str(example_json()).unwrap();
                 let d = zoned_destination(kind, &format!(r#""zoneUrls": {zone_urls}"#));
@@ -3016,7 +2895,7 @@ mod tests {
                 errors
                     .iter()
                     .any(|e| e.contains(&format!("ending in {}", path.trim_end_matches('/')))
-                        && e.contains("has zoneUrls")),
+                        && e.contains("the `zone URL`")),
                 "{d}: {errors:?}"
             );
         }
@@ -3288,7 +3167,7 @@ mod tests {
         let json = example_json().replacen(r#""brokers": "b1:9092""#, r#""brokers": """#, 1);
         let file: FileConfig = serde_json::from_str(&json).unwrap();
         let errors = validation_errors(file);
-        assert!(errors.iter().any(|e| e.contains("has no brokers")), "{errors:?}");
+        assert!(errors.iter().any(|e| e.contains("has no `brokers`")), "{errors:?}");
     }
 
     /// The fixture's Kafka source, again under `id`, with `edit` applied to the copy's JSON.
@@ -3329,7 +3208,7 @@ mod tests {
         let json = example_json().replacen(r#""brokers": "b1:9092,b2:9092""#, r#""brokers": " ""#, 1);
         let file: FileConfig = serde_json::from_str(&json).unwrap();
         let errors = validation_errors(file);
-        assert!(errors.iter().any(|e| e.contains("has no brokers")), "{errors:?}");
+        assert!(errors.iter().any(|e| e.contains("has no `brokers`")), "{errors:?}");
     }
 
     #[test]
@@ -3512,11 +3391,10 @@ mod tests {
         assert_eq!(c.location, "s3://lake/tables/web");
         assert!(c.partition_by.is_empty() && dest.tls.is_none());
         assert!(c.storage.region.is_none() && c.storage.endpoint.is_none());
-        assert!(c.storage.access_key.is_none() && c.storage.role.is_none());
+        assert!(matches!(c.storage.sign_in, AwsSignIn::Host));
         assert_eq!(c.compression, crate::io::settings::Compression::Zstd(3));
         assert_eq!(c.in_flight, InFlight::default().0);
         assert_eq!(c.max_object_bytes, ObjectBytes::default().0);
-        assert_eq!(dest.buffer_bytes, crate::io::settings::FILE_BUFFER_BYTES);
         assert_eq!(
             dest.stall_after,
             std::time::Duration::from_secs(StallAfter::default().0)
@@ -3627,7 +3505,7 @@ mod tests {
             "region",
         );
         assert!(
-            refused.iter().any(|m| m.contains("name the bucket's region")),
+            refused.iter().any(|m| m.contains("name the bucket's `region`")),
             "{refused:?}"
         );
     }
@@ -3648,23 +3526,47 @@ mod tests {
             serde_json::json!({ "unityCatalog": unity_catalog(serde_json::json!({ "clientId": " " })) }),
             "unityCatalog.clientId",
         );
-        assert!(blank_id.iter().any(|m| m.contains("names no clientId")), "{blank_id:?}");
+        assert!(
+            blank_id.iter().any(|m| m.contains("names no `client id`")),
+            "{blank_id:?}"
+        );
     }
 
     /// Unity Catalog vends the storage credentials, so an access key or role beside it would go unused. Where the
     /// bucket is stays the operator's to say.
     #[test]
+    fn a_separator_longer_than_one_character_is_refused_by_its_label() {
+        assert_eq!(
+            to_byte("ab", "pair separator").unwrap_err(),
+            r#"`pair separator` must be exactly one ASCII character, and "ab" is not"#
+        );
+    }
+
+    #[test]
     fn storage_credentials_beside_a_unity_catalog_table_are_refused() {
         let uc = unity_catalog(serde_json::json!({}));
-        for (field, value) in [
-            ("accessKeyId", "AWS_ACCESS_KEY_ID"),
-            ("secretAccessKey", "AWS_SECRET_ACCESS_KEY"),
-            ("roleArn", "arn:aws:iam::111122223333:role/smeltr"),
-            ("authEndpoint", "https://sts.us-west-2.amazonaws.com"),
+        for (field, value, label) in [
+            ("accessKeyId", "AWS_ACCESS_KEY_ID", "access key ID"),
+            ("secretAccessKey", "AWS_SECRET_ACCESS_KEY", "secret access key"),
+            ("roleArn", "arn:aws:iam::111122223333:role/smeltr", "role ARN"),
+            ("authEndpoint", "https://sts.us-west-2.amazonaws.com", "auth endpoint"),
+            ("rolesAnywhereCertificate", "worker-1", "certificate"),
+            (
+                "trustAnchorArn",
+                "arn:aws:rolesanywhere:us-west-2:111122223333:trust-anchor/ta",
+                "trust anchor ARN",
+            ),
+            (
+                "profileArn",
+                "arn:aws:rolesanywhere:us-west-2:111122223333:profile/p",
+                "profile ARN",
+            ),
         ] {
             let refused = delta_refusals(serde_json::json!({ "unityCatalog": uc, field: value }), field);
             assert!(
-                refused.iter().any(|m| m.contains("beside a unityCatalog table")),
+                refused
+                    .iter()
+                    .any(|m| m.contains(&format!("sets `{label}` beside a Unity Catalog table"))),
                 "{field}: {refused:?}"
             );
         }

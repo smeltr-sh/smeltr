@@ -21,6 +21,7 @@
 //! two alike. Local sign-in never depends on anything here: an administrator holding a password can always get in
 //! to fix a provider that is down or misconfigured.
 
+use smeltr::core::time::now_millis;
 use smeltr::sync::{Mutex, MutexGuard};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -33,6 +34,7 @@ use axum::response::{IntoResponse, Response};
 use smeltr::leader::access::{Role, given_by};
 use smeltr::leader::envelope::{Envelope, Refusal};
 use smeltr::leader::oidc::{self, Jwks, Provider, RefreshFailure};
+use smeltr::leader::secrets::Secret;
 use smeltr::leader::sessions::{Due, Grant};
 use smeltr::leader::store::{Actor, OidcSignIn, SecretSave, Store, StoreError};
 use smeltr::leader::{accounts, blocking};
@@ -72,12 +74,12 @@ const PROVIDER_LIFE: Duration = Duration::from_secs(60 * 60);
 const FAILURE_LIFE: Duration = Duration::from_secs(10);
 
 /// The provider this leader is configured for.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Settings {
     pub enabled: bool,
     pub issuer: String,
     pub client_id: String,
-    pub client_secret: Option<String>,
+    pub client_secret: Option<Secret>,
     pub groups_claim: String,
 }
 
@@ -87,7 +89,7 @@ impl Settings {
             enabled: store.setting(ENABLED_KEY)?.as_deref() == Some("true"),
             issuer: store.setting(ISSUER_KEY)?.unwrap_or_default(),
             client_id: store.setting(CLIENT_ID_KEY)?.unwrap_or_default(),
-            client_secret: store.opened_setting(SECRET_KEY)?.filter(|s| !s.is_empty()),
+            client_secret: store.opened_setting(SECRET_KEY)?,
             groups_claim: store
                 .setting(GROUPS_CLAIM_KEY)?
                 .filter(|claim| !claim.is_empty())
@@ -372,16 +374,29 @@ fn append_cookie(response: &mut Response, cookie: &str) {
     }
 }
 
+/// The settings a sign-in or a refresh uses: OIDC turned on, with an issuer, a client id and a client secret.
+struct Usable {
+    issuer: String,
+    client_id: String,
+    client_secret: Secret,
+    groups_claim: String,
+}
+
 /// The settings, read where a sign-in may start: enabled and complete. `None` otherwise.
-async fn usable(auth: &Auth) -> Result<Option<Settings>, StoreError> {
+async fn usable(auth: &Auth) -> Result<Option<Usable>, StoreError> {
     let store = auth.store.clone();
     blocking(move || {
         let settings = Settings::read(store.as_ref())?;
-        let complete = settings.enabled
-            && !settings.issuer.is_empty()
-            && !settings.client_id.is_empty()
-            && settings.client_secret.is_some();
-        Ok(complete.then_some(settings))
+        let Some(client_secret) = settings.client_secret else {
+            return Ok(None);
+        };
+        let complete = settings.enabled && !settings.issuer.is_empty() && !settings.client_id.is_empty();
+        Ok(complete.then_some(Usable {
+            issuer: settings.issuer,
+            client_id: settings.client_id,
+            client_secret,
+            groups_claim: settings.groups_claim,
+        }))
     })
     .await
 }
@@ -481,19 +496,20 @@ pub async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query)
     }
     // Said only for a flow this browser started. Anyone can start one, so a refusal here costs what any refused
     // request costs: a log line.
-    let refused = |target: &str| {
-        accounts::record(
-            auth.store.as_ref(),
+    let refused = async |target: &str| {
+        accounts::record_async(
+            auth.store.clone(),
             &Actor::anonymous(),
             "login",
             &bounded(target),
             "refused",
-        );
+        )
+        .await;
         back_to_gui(&auth, Ended::Refused, Some(state))
     };
     if let Some(error) = query.error {
         tracing::warn!(name: "sign_in_refused", target: "accounts", provider_error = %bounded(&error), "the OIDC provider refused a sign-in");
-        return refused("oidc");
+        return refused("oidc").await;
     }
     let Some(code) = query.code else {
         return back_to_gui(&auth, Ended::Expired, Some(state));
@@ -508,9 +524,6 @@ pub async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query)
             return back_to_gui(&auth, Ended::Unavailable, Some(state));
         }
     };
-    let Some(secret) = settings.client_secret.as_deref() else {
-        return back_to_gui(&auth, Ended::Unavailable, Some(state));
-    };
     let known = match auth.oidc.provider(&settings.issuer).await {
         Ok(known) => known,
         Err(e) => {
@@ -522,7 +535,7 @@ pub async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query)
         &known.client,
         &known.provider,
         &settings.client_id,
-        secret,
+        settings.client_secret.expose(),
         &redirect_uri(&auth),
         &code,
         &flow.verifier,
@@ -540,13 +553,17 @@ pub async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query)
         issuer: &settings.issuer,
         client_id: &settings.client_id,
         nonce: oidc::Nonce::Is(&flow.nonce),
-        now_secs: smeltr::leader::warnings::now_millis() / 1000,
+        now_secs: now_millis() / 1000,
     };
-    let claims = match auth.oidc.verify(&known, &token, &expect, &settings.groups_claim).await {
+    let claims = match auth
+        .oidc
+        .verify(&known, token.expose(), &expect, &settings.groups_claim)
+        .await
+    {
         Ok(claims) => claims,
         Err(e) => {
             tracing::warn!(name: "sign_in_refused", target: "accounts", error = %e, "an OIDC ID token was refused");
-            return refused(&settings.issuer);
+            return refused(&settings.issuer).await;
         }
     };
     let store = auth.store.clone();
@@ -567,7 +584,7 @@ pub async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query)
             groups = %bounded(&claims.groups.join(", ")),
             "an OIDC sign-in is in no group that has a role"
         );
-        return refused(&claims.subject);
+        return refused(&claims.subject).await;
     }
 
     let store = auth.store.clone();
@@ -587,7 +604,7 @@ pub async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query)
                 groups: &groups,
                 login: login.as_deref(),
                 new_id: &new_id,
-                at: smeltr::leader::warnings::now_millis(),
+                at: now_millis(),
             },
             &created,
         )
@@ -603,7 +620,7 @@ pub async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query)
     // Let in whatever its roles give, nothing included: the required group decided who may sign in, and what
     // they may do is the gate's to decide on every request.
     if !user.enabled {
-        return refused(&user.id);
+        return refused(&user.id).await;
     }
     let Some(issued) = auth.sessions.issue(&user.id, user.generation, false, Instant::now()) else {
         tracing::warn!(name: "sign_in_refused", target: "accounts", "too many sessions are open for an OIDC sign-in");
@@ -614,16 +631,18 @@ pub async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query)
             refresh_token,
             nonce: flow.nonce.clone(),
             issuer: settings.issuer.clone(),
+            client_id: settings.client_id.clone(),
         };
         auth.sessions.give_grant(&issued.token, grant, Instant::now());
     }
-    accounts::record(
-        auth.store.as_ref(),
+    accounts::record_async(
+        auth.store.clone(),
         &Actor::account(&user.id, &user.display_name),
         "login",
         &user.id,
         "ok",
-    );
+    )
+    .await;
     let mut response = see_other("/");
     append_cookie(&mut response, &binding_cookie(&auth, state, "", 0));
     append_cookie(&mut response, &auth.origin.set_cookie(&issued.token));
@@ -631,8 +650,9 @@ pub async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query)
 }
 
 /// Refresh every OIDC session whose grant is `every` old, so what the provider says of each person now reaches the
-/// gate. A provider that refuses a grant, or whose answer no longer admits the person, ends that session. A provider
-/// that cannot be reached leaves every session as it is, to be tried again one interval later.
+/// gate. A provider that refuses a grant, or whose answer no longer admits the person, ends that session, and so does
+/// a grant that can never be spent: OIDC turned off, or a provider or client other than the one configured. A
+/// provider that cannot be reached leaves every session as it is, to be tried again one interval later.
 pub async fn refresh_due(auth: &Auth, every: Duration) {
     let _pass = tracing::trace_span!(target: "accounts", "a background pass", task = "refresh OIDC sessions");
     let due = auth.sessions.due_grants(Instant::now(), every);
@@ -646,15 +666,31 @@ pub async fn refresh_due(auth: &Auth, every: Duration) {
     };
     let settings = match usable(auth).await {
         Ok(Some(settings)) => settings,
-        Ok(None) => return retry_all(due),
+        Ok(None) => {
+            for d in due {
+                end_session(auth, &d, "OIDC is turned off").await;
+            }
+            return;
+        }
         Err(e) => {
             tracing::error!(name: "identity_unavailable", target: "accounts", error = %e, "the OIDC settings could not be read");
             return retry_all(due);
         }
     };
-    let Some(secret) = settings.client_secret.clone() else {
-        return retry_all(due);
-    };
+    let (due, unspendable): (Vec<Due>, Vec<Due>) = due
+        .into_iter()
+        .partition(|d| d.grant.issuer == settings.issuer && d.grant.client_id == settings.client_id);
+    for d in unspendable {
+        end_session(
+            auth,
+            &d,
+            "the provider or client the session was issued by is no longer the one configured",
+        )
+        .await;
+    }
+    if due.is_empty() {
+        return;
+    }
     let known = match auth.oidc.provider(&settings.issuer).await {
         Ok(known) => known,
         Err(e) => {
@@ -672,22 +708,17 @@ pub async fn refresh_due(auth: &Auth, every: Duration) {
     };
     let mut due = due.into_iter();
     while let Some(d) = due.next() {
-        // A grant from a provider no longer configured is one this leader cannot spend.
-        if d.grant.issuer != settings.issuer {
-            auth.sessions.drop_grant(&d.key);
-            continue;
-        }
         let refreshed = oidc::refresh(
             &known.client,
             &known.provider,
             &settings.client_id,
-            &secret,
-            &d.grant.refresh_token,
+            settings.client_secret.expose(),
+            d.grant.refresh_token.expose(),
         )
         .await;
         match refreshed {
             Ok(refreshed) => refreshed_one(auth, &settings, &roles, &known, d, refreshed).await,
-            Err(RefreshFailure::Refused(why)) => end_session(auth, &d, &why),
+            Err(RefreshFailure::Refused(why)) => end_session(auth, &d, &why).await,
             Err(RefreshFailure::Unavailable(why)) => {
                 // Every grant goes to the same provider, so the rest would wait out the same failure in turn.
                 tracing::warn!(name: "provider", target: "accounts", issuer = %settings.issuer, error = %why, "OIDC sessions could not be refreshed");
@@ -701,7 +732,7 @@ pub async fn refresh_due(auth: &Auth, every: Duration) {
 /// Believe what a refresh answered for `d`'s session, or end it.
 async fn refreshed_one(
     auth: &Auth,
-    settings: &Settings,
+    settings: &Usable,
     roles: &[Role],
     known: &Known,
     d: Due,
@@ -716,12 +747,16 @@ async fn refreshed_one(
         issuer: &settings.issuer,
         client_id: &settings.client_id,
         nonce: oidc::Nonce::AbsentOr(&d.grant.nonce),
-        now_secs: smeltr::leader::warnings::now_millis() / 1000,
+        now_secs: now_millis() / 1000,
     };
-    let claims = match auth.oidc.verify(known, &token, &expect, &settings.groups_claim).await {
+    let claims = match auth
+        .oidc
+        .verify(known, token.expose(), &expect, &settings.groups_claim)
+        .await
+    {
         Ok(claims) => claims,
         Err(Unverified::Refused(why)) => {
-            return end_session(auth, &d, &format!("its refreshed ID token was refused: {why}"));
+            return end_session(auth, &d, &format!("its refreshed ID token was refused: {why}")).await;
         }
         Err(Unverified::KeysUnavailable(why)) => {
             tracing::warn!(name: "provider", target: "accounts", issuer = %settings.issuer, error = %why, "the OIDC provider's keys could not be read");
@@ -730,7 +765,7 @@ async fn refreshed_one(
         }
     };
     if !admitted(roles, &claims.groups) {
-        return end_session(auth, &d, "it is no longer in any group that has a role");
+        return end_session(auth, &d, "it is no longer in any group that has a role").await;
     }
     let store = auth.store.clone();
     let user_id = d.user_id.clone();
@@ -748,7 +783,7 @@ async fn refreshed_one(
     .await;
     match recorded {
         Ok(true) => auth.sessions.renewed(&d.key, refreshed.refresh_token, Instant::now()),
-        Ok(false) => end_session(auth, &d, "its refreshed ID token names somebody else"),
+        Ok(false) => end_session(auth, &d, "its refreshed ID token names somebody else").await,
         Err(e) => {
             tracing::error!(name: "identity_unavailable", target: "accounts", error = %e, "a refreshed OIDC sign-in could not be recorded");
             // Renewed rather than retried, so a refresh token the provider rotated is the one spent next time.
@@ -758,10 +793,10 @@ async fn refreshed_one(
 }
 
 /// End `d`'s session because of what its provider said, and say so in the audit.
-fn end_session(auth: &Auth, d: &Due, why: &str) {
+async fn end_session(auth: &Auth, d: &Due, why: &str) {
     if auth.sessions.end(&d.key) {
         tracing::info!(name: "session_ended", target: "accounts", user = %d.user_id, reason = %bounded(why), "an OIDC session ended at its provider");
-        accounts::record(auth.store.as_ref(), &Actor::system(), "logout", &d.user_id, "ok");
+        accounts::record_async(auth.store.clone(), &Actor::system(), "logout", &d.user_id, "ok").await;
     }
 }
 
@@ -932,7 +967,7 @@ async fn write_settings(auth: &Auth, actor: Actor, request: PutSettings) -> Enve
         request.client_secret,
         issuer != was.issuer || client_id != was.client_id,
     );
-    let will_hold_secret = secret.held(was.client_secret.as_deref()).is_some();
+    let will_hold_secret = secret.held(was.client_secret.as_ref()).is_some();
     if request.enabled {
         if issuer.is_empty() || client_id.is_empty() || !will_hold_secret {
             return answer(
@@ -958,7 +993,7 @@ async fn write_settings(auth: &Auth, actor: Actor, request: PutSettings) -> Enve
         "" => DEFAULT_GROUPS_CLAIM,
         claim => claim,
     };
-    let secret_moved = secret.held(was.client_secret.as_deref()) != was.client_secret.as_deref();
+    let secret_moved = secret.changes(was.client_secret.as_ref());
     let what = accounts::changed(&[
         (request.enabled && !was.enabled, "turned on"),
         (!request.enabled && was.enabled, "turned off"),

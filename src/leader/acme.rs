@@ -19,6 +19,7 @@
 //! given the root that signed it and nothing about serving it is new. What this module keeps is under `tls/acme/`:
 //! the account, and when the next order is due.
 
+use crate::core::time::now_millis;
 use crate::sync::Mutex;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -35,6 +36,7 @@ use rustls::pki_types::pem::PemObject;
 
 use super::acme_dns;
 use super::resolver::Resolver;
+use super::secrets::Secret;
 use super::store::{Kept, Store, StoreError};
 use super::tls::{self, Described};
 use crate::disk::{self, Readers};
@@ -114,7 +116,7 @@ impl Challenge {
 }
 
 /// The authority this leader orders from, and what it orders.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Settings {
     pub enabled: bool,
     pub directory: String,
@@ -123,9 +125,9 @@ pub struct Settings {
     pub challenge: Challenge,
     pub authority: String,
     pub eab_key_id: String,
-    pub eab_hmac: Option<String>,
+    pub eab_hmac: Option<Secret>,
     pub dns_provider: acme_dns::Kind,
-    pub cloudflare_token: Option<String>,
+    pub cloudflare_token: Option<Secret>,
 }
 
 impl Settings {
@@ -141,12 +143,12 @@ impl Settings {
                 .unwrap_or(Challenge::TlsAlpn01),
             authority: store.setting(AUTHORITY_KEY)?.unwrap_or_default(),
             eab_key_id: store.setting(EAB_KEY_ID_KEY)?.unwrap_or_default(),
-            eab_hmac: store.opened_setting(EAB_HMAC_KEY)?.filter(|s| !s.is_empty()),
+            eab_hmac: store.opened_setting(EAB_HMAC_KEY)?,
             dns_provider: store
                 .setting(DNS_PROVIDER_KEY)?
                 .and_then(|p| acme_dns::Kind::parse(&p))
                 .unwrap_or(acme_dns::Kind::Cloudflare),
-            cloudflare_token: store.opened_setting(CLOUDFLARE_TOKEN_KEY)?.filter(|s| !s.is_empty()),
+            cloudflare_token: store.opened_setting(CLOUDFLARE_TOKEN_KEY)?,
         })
     }
 }
@@ -478,7 +480,7 @@ pub struct Progress(Mutex<Option<(Step, i64)>>);
 
 impl Progress {
     pub fn set(&self, step: Step) {
-        *self.0.lock() = Some((step, crate::leader::warnings::now_millis()));
+        *self.0.lock() = Some((step, now_millis()));
     }
 
     pub fn clear(&self) {
@@ -558,7 +560,7 @@ impl Directory {
             (id, Some(hmac)) if !id.is_empty() => {
                 use base64::Engine as _;
                 let key = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                    .decode(hmac.trim_end_matches('='))
+                    .decode(hmac.expose().trim_end_matches('='))
                     .map_err(|e| format!("the external account HMAC key is not base64url: {e}"))?;
                 Some(ExternalAccountKey::new(id.clone(), &key))
             }
@@ -825,7 +827,7 @@ mod tests {
 
     /// The clock, where a date on a certificate issued now is compared with it.
     fn now() -> i64 {
-        crate::leader::warnings::now_millis()
+        now_millis()
     }
 
     fn names() -> Vec<String> {
@@ -971,6 +973,15 @@ mod tests {
     }
 
     /// Every way an order can go, from every state a leader can be in when it is placed.
+    #[test]
+    fn settings_print_no_part_of_their_keys() {
+        let mut s = settings(vec!["a.example.com".to_string()], Challenge::Dns01, String::new());
+        s.eab_hmac = Some(Secret::from("hmac_s3cret".to_string()));
+        s.cloudflare_token = Some(Secret::from("cf_s3cret".to_string()));
+        let printed = format!("{s:?}");
+        assert!(!printed.contains("s3cret"), "{printed}");
+    }
+
     #[test]
     fn acme_fuzz() {
         let mut coverage = Coverage::new([
@@ -1376,7 +1387,7 @@ mod tests {
             if issued.rotates {
                 tls::cut_over(&dir, &tls::tests::open_incoming(&dir), names(), A_YEAR).unwrap();
             }
-            let (_, chain, _) = crate::leader::newest_certificate(store.as_ref(), ENTRY)
+            let (_, chain, _) = crate::leader::certificates::newest_certificate(store.as_ref(), ENTRY)
                 .unwrap()
                 .unwrap();
             assert_eq!(
@@ -1392,7 +1403,7 @@ mod tests {
             .unwrap();
         assert_eq!(entry.versions.len(), 2);
         assert_eq!(store.kept_certificates().unwrap().get(ENTRY), Some(&Kept::Acme));
-        assert_eq!(crate::leader::served_names(&dir).unwrap(), [ENTRY]);
+        assert_eq!(crate::leader::certificates::served_names(&dir).unwrap(), [ENTRY]);
 
         let other = scratch("listed-taken");
         let taken = tls::tests::list_in(&other);

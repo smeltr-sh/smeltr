@@ -5,6 +5,7 @@
 
 use super::container::{put_bytes, put_long};
 use crate::core::column::DataType;
+use crate::format::json;
 use crate::format::row_value::{LeafValue, Read, RowValue};
 use crate::io::parquet::at;
 use crate::plan::config::OtherKeys;
@@ -19,11 +20,12 @@ pub(crate) struct RowSchema {
 /// One type of the record, as Avro writes it.
 #[derive(Debug)]
 enum Node {
+    /// A field that never holds a value: the schema's text leaves it out.
     Null,
     /// A bool, a long (an `i64`, a duration's microseconds or a datetime's microseconds since the epoch), a double, a
     /// string or bytes.
     Leaf(DataType),
-    /// A variant, as its JSON text.
+    /// A variant, written as its string (`json::as_string`).
     Json,
     Array(Box<Node>),
     /// Its fields, and whether it writes its other keys after them, as a JSON object.
@@ -35,6 +37,9 @@ impl RowSchema {
     /// not allow, or a record Parquet's columns cannot hold.
     pub(crate) fn of(record: &DataType, other_keys: &OtherKeys) -> Result<RowSchema, String> {
         let written = crate::io::parquet::Schema::route(record)?.with_other_keys(other_keys)?;
+        // Under `each` or `drop`, the schema's text leaves out a struct that writes nothing, so the row writes nothing
+        // for it either.
+        let record = &crate::io::parquet::without_empty_structs(record, other_keys);
         Ok(RowSchema {
             text: super::schema_of(written.named())?,
             root: node(record, matches!(other_keys, OtherKeys::Column(_))),
@@ -61,7 +66,8 @@ impl RowSchema {
 /// `ty` as Avro writes it, each open struct writing its other keys when `other_keys` is true.
 fn node(ty: &DataType, other_keys: bool) -> Node {
     match ty {
-        DataType::Null => Node::Null,
+        // Parquet has no column for it (`parquet::columns`), so the schema's text has none.
+        ty if !crate::io::parquet::holds_values(ty) => Node::Null,
         DataType::Variant => Node::Json,
         DataType::Array(item) => Node::Array(Box::new(node(item, other_keys))),
         DataType::Struct(fields, open) => Node::Record(
@@ -79,7 +85,14 @@ fn field(node: &Node, value: Option<RowValue>, path: &str, now: i64, out: &mut V
     if matches!(node, Node::Null) {
         return Ok(());
     }
-    match value.filter(|v| !v.is_null()) {
+    // A JSON field of a value JSON cannot show, such as NaN, takes the null branch.
+    match value.filter(|v| {
+        if matches!(node, Node::Json) {
+            v.shows_in_json()
+        } else {
+            !v.is_null()
+        }
+    }) {
         None => put_long(out, 0),
         Some(v) => {
             put_long(out, 1);
@@ -119,7 +132,7 @@ fn put(node: &Node, value: RowValue, path: &str, now: i64, out: &mut Vec<u8>) ->
         (Node::Json, _) => {
             let mut text = Vec::new();
             value.write_json(&mut text);
-            put_bytes(out, &text);
+            put_bytes(out, json::as_string(&text).as_bytes());
         }
         (Node::Array(item), Read::Array(items)) => {
             if !items.is_empty() {
@@ -164,7 +177,10 @@ mod tests {
         let reader = apache_avro::reader::datum::GenericDatumReader::builder(&parsed)
             .build()
             .unwrap();
-        Ok(reader.read_value(&mut bytes.as_slice()).unwrap())
+        let mut rest = bytes.as_slice();
+        let value = reader.read_value(&mut rest).unwrap();
+        assert!(rest.is_empty(), "{} bytes the schema does not read", rest.len());
+        Ok(value)
     }
 
     fn some(v: Avro) -> Avro {
@@ -181,6 +197,44 @@ mod tests {
 
     fn of(fields: Vec<(&str, DataType)>, open: bool) -> DataType {
         DataType::Struct(fields.into_iter().map(|(k, t)| (k.to_string(), t)).collect(), open)
+    }
+
+    /// A variant is written as a string: a string as itself, and any other value as its JSON.
+    #[test]
+    fn a_variant_is_written_as_its_string() {
+        let ty = of(vec![("s", DataType::Variant), ("o", DataType::Variant)], false);
+        assert_eq!(
+            written(&ty, r#"{"s":"us","o":{"k":"v"}}"#).unwrap(),
+            record(vec![
+                ("s", some(Avro::String("us".into()))),
+                ("o", some(Avro::String(r#"{"k":"v"}"#.into()))),
+            ])
+        );
+    }
+
+    /// A NaN is written as a double, and a JSON field of it is null, because JSON cannot hold it.
+    #[test]
+    fn a_nan_is_a_double_and_null_in_json() {
+        use crate::core::variant::{Encoded, begin_object, end, put_f64, put_key};
+        let ty = of(vec![("f", DataType::F64), ("v", DataType::Variant)], false);
+        let mut row = Vec::new();
+        let open = begin_object(&mut row);
+        for key in ["f", "v"] {
+            put_key(&mut row, key);
+            put_f64(&mut row, f64::NAN);
+        }
+        end(&mut row, open, 2);
+        let schema = RowSchema::of(&ty, &OtherKeys::default()).unwrap();
+        let bytes = schema.write(RowValue::Variant(Encoded::check(&row)), 0).unwrap();
+        let parsed = apache_avro::Schema::parse_str(schema.text()).unwrap();
+        let reader = apache_avro::reader::datum::GenericDatumReader::builder(&parsed)
+            .build()
+            .unwrap();
+        let Avro::Record(fields) = reader.read_value(&mut bytes.as_slice()).unwrap() else {
+            panic!("a record")
+        };
+        assert!(matches!(&fields[0].1, Avro::Union(1, f) if matches!(**f, Avro::Double(d) if d.is_nan())));
+        assert_eq!(fields[1].1, none());
     }
 
     #[test]
@@ -291,9 +345,60 @@ mod tests {
                 ("o", some(record(vec![("k", some(Avro::Long(1)))]))),
             ])
         );
-        assert_eq!(
-            RowSchema::of(&of(vec![("o", of(vec![], true))], false), &OtherKeys::Drop).unwrap_err(),
-            "o is an open struct with no fields, and with its other keys dropped it writes nothing"
+        let o = of(
+            vec![("a", DataType::Str), ("o", of(vec![], true)), ("z", DataType::Str)],
+            false,
         );
+        assert_eq!(
+            written_with(&o, &OtherKeys::Drop, r#"{"a":"b","o":{"q":1},"z":"y"}"#).unwrap(),
+            record(vec![
+                ("a", some(Avro::String("b".into()))),
+                ("z", some(Avro::String("y".into()))),
+            ]),
+            "an open struct with no fields wrote something"
+        );
+    }
+
+    /// Under `each`, an open struct no key has reached yet, and a list of them, never hold a value: the schema's text
+    /// leaves them out, so they write nothing and the fields after them read back as written.
+    #[test]
+    fn under_each_a_struct_no_key_reached_writes_nothing() {
+        let ty = of(
+            vec![
+                ("a", DataType::Str),
+                ("o", of(vec![], true)),
+                ("l", DataType::Array(Box::new(of(vec![], true)))),
+                ("z", DataType::Str),
+            ],
+            false,
+        );
+        assert_eq!(
+            written_with(&ty, &OtherKeys::Each, r#"{"a":"b","l":[{},null],"z":"y"}"#).unwrap(),
+            record(vec![
+                ("a", some(Avro::String("b".into()))),
+                ("z", some(Avro::String("y".into()))),
+            ])
+        );
+    }
+
+    /// Without its other keys, an open struct whose fields never hold a value writes nothing, so the fields after it
+    /// read back as written.
+    #[test]
+    fn without_its_other_keys_an_open_struct_of_fields_that_never_hold_a_value_writes_nothing() {
+        let o = of(
+            vec![("x", DataType::Null), ("p", of(vec![("y", DataType::Null)], true))],
+            true,
+        );
+        let ty = of(vec![("a", DataType::Str), ("o", o), ("z", DataType::Str)], false);
+        for other_keys in [OtherKeys::Drop, OtherKeys::Each] {
+            assert_eq!(
+                written_with(&ty, &other_keys, r#"{"a":"b","o":{"q":1},"z":"y"}"#).unwrap(),
+                record(vec![
+                    ("a", some(Avro::String("b".into()))),
+                    ("z", some(Avro::String("y".into()))),
+                ]),
+                "{other_keys:?}"
+            );
+        }
     }
 }

@@ -359,12 +359,13 @@ fn run_in(
         None
     };
     let impact = if let Some(deployed) = &deployed {
+        let files_changed = lookup_files_changed(deployed, &reading, &exec_file, shared_raw.as_ref())?;
         match &shared_raw {
-            None => config_file::pipelines_touched(&deployed.raw().file, &exec_file),
+            None => config_file::pipelines_touched(&deployed.raw().file, &exec_file, &files_changed),
             Some(shared) => {
                 let shared_before = deployed.sibling(config_file::SHARED_DIR)?.raw();
                 let deployed_file = smeltr::leader::map::merged_file(&shared_before, &deployed.raw(), scope);
-                let mut impact = config_file::pipelines_touched(&deployed_file, &exec_file);
+                let mut impact = config_file::pipelines_touched(&deployed_file, &exec_file, &files_changed);
                 // A shared-owned pipeline or route is concatenated into every group's merged file, so left as-is
                 // it would be reported reached once per group on top of once under `shared` itself -- an N+1 count
                 // for one change nobody locked N+1 tests against. `shared` already reports it; what a group adds
@@ -496,10 +497,49 @@ fn test_or_sample_changed(
     test: &config_file::TestSummary,
 ) -> bool {
     let mut differs = |path: Result<String, config_file::BundleError>| match path {
-        Ok(path) => deployed.read(&path).ok() != branch.read(&path).ok(),
+        Ok(path) => file_differs(deployed, branch, &path),
         Err(_) => true,
     };
     differs(config_file::sample_path(&test.sample)) || differs(config_file::test_path(&test.id))
+}
+
+/// Whether the bytes committed at `path` differ between the deployed tree and the branch. For a lookup file the GUI
+/// uploaded or saved, those bytes are its pointer, which changes with the file's content, so no table is read.
+fn file_differs(deployed: &mut dyn config_file::FileSet, branch: &mut dyn config_file::FileSet, path: &str) -> bool {
+    deployed.read(path).ok() != branch.read(path).ok()
+}
+
+/// The lookup tables in `file` whose file differs between `deployed` and `branch`, each read from the area that
+/// declares it: `shared/` for a table `shared` holds.
+fn lookup_files_changed(
+    deployed: &config_api::Reading,
+    branch: &config_api::Reading,
+    file: &config_file::FileConfig,
+    shared: Option<&config_file::RawBundle>,
+) -> Result<HashSet<String>, Refusal> {
+    let shared_ids: HashSet<&str> = shared
+        .map(|s| s.file.lookup_tables.iter().map(|t| t.id.as_str()).collect())
+        .unwrap_or_default();
+    let (shared_before, shared_after) = (
+        deployed.sibling(config_file::SHARED_DIR)?,
+        branch.sibling(config_file::SHARED_DIR)?,
+    );
+    let (mut own_before, mut own_after) = (deployed.files(), branch.files());
+    let (mut shared_before, mut shared_after) = (shared_before.files(), shared_after.files());
+    Ok(file
+        .lookup_tables
+        .iter()
+        .filter(|t| {
+            let Some(path) = t.source.file() else {
+                return false;
+            };
+            match shared_ids.contains(t.id.as_str()) {
+                true => file_differs(&mut shared_before, &mut shared_after, path),
+                false => file_differs(&mut own_before, &mut own_after, path),
+            }
+        })
+        .map(|t| t.id.clone())
+        .collect())
 }
 
 /// [`run_test`] over the sample `files` holds for it.
@@ -813,18 +853,21 @@ mod tests {
             table: Default::default(),
             shown: vec![],
         };
-        let manifest = config_file::manifest_bytes(&config_file::FileConfig {
-            version: config_file::CURRENT_VERSION,
-            sources: vec![],
-            destinations: vec![],
-            pipelines: vec![],
-            routes: vec![],
-            lookup_tables: vec![],
-            grok_patterns: vec![],
-            on_exception: None,
-            name: None,
-            schemas: vec![],
-        });
+        let manifest = config_file::manifest_bytes(
+            &config_file::FileConfig {
+                version: config_file::CURRENT_VERSION,
+                sources: vec![],
+                destinations: vec![],
+                pipelines: vec![],
+                routes: vec![],
+                lookup_tables: vec![],
+                grok_patterns: vec![],
+                on_exception: None,
+                name: None,
+                schemas: vec![],
+            },
+            config_file::CURRENT_VERSION,
+        );
 
         let mut edits = Vec::new();
         for group in ["west", "east"] {
@@ -872,8 +915,9 @@ mod tests {
     }
 
     /// A group's pipeline reads a `shared/` lookup table (`load_group_from`'s merge). A branch that edits only
-    /// `shared/lookup-tables.json` -- no file under the group's own subtree -- still has to reach that pipeline:
-    /// deployed and branch are each read with `shared/` merged in, not compared subtree-only.
+    /// `shared/lookup-tables.json` -- no file under the group's own subtree -- must still reach that pipeline:
+    /// deployed and branch are each read with `shared/` merged in, not compared subtree-only. So does a branch that
+    /// edits only the table's file.
     #[test]
     fn a_branch_editing_only_shared_reaches_a_group_pipeline_that_reads_it() {
         use smeltr::config_file::{LookupSourceDto, LookupTableDto, MatchKindDto};
@@ -887,10 +931,10 @@ mod tests {
         let table = |delimiter: &str| config_file::FileConfig {
             lookup_tables: vec![LookupTableDto {
                 id: "geo".to_string(),
+                fields: Vec::new(),
                 source: LookupSourceDto::Csv {
-                    path: "lookups/geo.csv".to_string(),
+                    path: Some("lookups/geo.csv".to_string().try_into().unwrap()),
                     delimiter: delimiter.to_string(),
-                    headers: vec![],
                 },
             }],
             ..empty_file_config()
@@ -918,12 +962,8 @@ mod tests {
                         match_kind: MatchKindDto::Exact,
                         multiplicity: Default::default(),
                         key_column: "city_id".to_string(),
-                        outputs: vec![config_file::LookupOutputDto {
-                            source: "country".to_string(),
-                            field: "country".to_string(),
-                            default: None,
-                            ty: None,
-                        }],
+                        into: "$".to_string(),
+                        outputs: vec!["country".to_string()],
                     },
                 ],
                 produces: vec![],
@@ -969,6 +1009,24 @@ mod tests {
             }],
             "west's own files didn't change, but the shared table its pipeline reads did: {impact:?}"
         );
+
+        // `rows` edits only the table's file, at the same path, as the Lookup tables page saves edited rows.
+        let rows = git::FileEdit {
+            path: format!("{}/lookups/geo.csv", config_file::SHARED_DIR),
+            content: Some(stored(&repo, b"city_id,country\n1,CA\n")),
+        };
+        git::commit_edits(&repo, "rows", &parent, None, &[rows], "edit a row", &Actor::system()).unwrap();
+        let (_, impact) = run_on_branch(&data, "rows", "west", vec![], true).expect("west reads");
+        assert_eq!(
+            impact.pipelines,
+            vec![Reached {
+                id: "audit".to_string(),
+                reasons: vec![Reason::ReadsTable {
+                    table: "geo".to_string()
+                }],
+            }],
+            "only the table's file changed: {impact:?}"
+        );
     }
 
     /// A locked test on a group's pipeline that reads a `shared/` lookup table runs against the merged config, not
@@ -989,10 +1047,10 @@ mod tests {
         let shared = config_file::FileConfig {
             lookup_tables: vec![LookupTableDto {
                 id: "geo".to_string(),
+                fields: Vec::new(),
                 source: LookupSourceDto::Csv {
-                    path: "lookups/geo.csv".to_string(),
+                    path: Some("lookups/geo.csv".to_string().try_into().unwrap()),
                     delimiter: ",".to_string(),
-                    headers: vec![],
                 },
             }],
             ..empty_file_config()
@@ -1020,12 +1078,8 @@ mod tests {
                         match_kind: MatchKindDto::Exact,
                         multiplicity: Default::default(),
                         key_column: "city_id".to_string(),
-                        outputs: vec![config_file::LookupOutputDto {
-                            source: "country".to_string(),
-                            field: "country".to_string(),
-                            default: None,
-                            ty: None,
-                        }],
+                        into: "$".to_string(),
+                        outputs: vec!["country".to_string()],
                     },
                 ],
                 produces: vec![],

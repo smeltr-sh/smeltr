@@ -1,25 +1,24 @@
 //! Whether what a deployment may hold in memory fits what its worker may use.
 //!
-//! Each part of a deployment has a ceiling of its own: a source's fetch queue, a destination's buffer, the columnar
+//! Each part of a deployment has a ceiling of its own: a source's fetch queue, a destination's queue, the columnar
 //! budget the transform threads share. A deployment whose ceilings add up to more than the worker's memory limit can
 //! be killed for memory under load. It is warned of, never refused: the ceilings are worst cases that rarely all fill
 //! at once. The warning is logged at deploy time and again every [`crate::logs::RELOG_EVERY`] while it holds,
 //! because the leader's warning for the site fades a while after the last log; a deploy that fits logs nothing, and
 //! its warning fades.
 //!
-//! A worker that knows its memory sizes each deployment to it ([`fit`]): its processes, lanes and reserves are set
-//! aside, and the columnar budget, the fetches, and what the destination queues and the sources borrow share the
-//! rest.
+//! A worker sizes each deployment to its memory ([`fit`]): its processes, lanes and reserves are set aside, and the
+//! columnar budget, the fetches, and what the destination queues and the sources borrow share the rest.
 
 use std::cell::Cell;
 use std::time::Instant;
 
 use crate::core::id::{DestId, SourceId};
-use crate::io::settings::{DEFAULT_BUFFER_BYTES, FILE_BUFFER_BYTES, LEAST_FETCH_BYTES, MOST_FETCH_BYTES};
 use crate::io::settings::{
     DestinationConfig, DestinationKind, KafkaSourceConfig, LogAnalyticsDestinationConfig, OtlpDestinationConfig,
     SourceConfig, SourceKind, StartPosition,
 };
+use crate::io::settings::{LEAST_FETCH_BYTES, MOST_FETCH_BYTES};
 use crate::topology::TopologyConfig;
 
 /// One thing a deployment holds memory for, and the most it may hold.
@@ -118,10 +117,16 @@ fn source_part(source: &SourceConfig) -> Option<Part> {
     }
 }
 
-/// The reserve of `kind`'s memory account in the sources' bank: what it can always hold, whatever the other sources
-/// hold. `None` for a kind that holds no account.
+/// The reserves of `kind`'s memory accounts in the sources' bank: what it can always hold, whatever the other sources
+/// hold. A source that remembers what it read has a second account, its ledger's. `None` for a kind that holds no
+/// account.
 pub(super) fn source_reserve(kind: &SourceKind) -> Option<usize> {
-    match kind {
+    let ledger = if keeps_ledger(kind) {
+        crate::io::ledger::RESERVE
+    } else {
+        0
+    };
+    let reserve = match kind {
         SourceKind::Receiver(r) => Some(crate::io::receiver::reserve(r)),
         // A reserve fits in `usize` wherever a record of it could be held.
         SourceKind::Objects(_) => usize::try_from(crate::io::object_source::reading(crate::io::PAYLOAD_RESERVE)).ok(),
@@ -130,6 +135,19 @@ pub(super) fn source_reserve(kind: &SourceKind) -> Option<usize> {
         SourceKind::Api(_) => usize::try_from(crate::io::api::RESERVE).ok(),
         SourceKind::Sql(_) => usize::try_from(crate::io::PAYLOAD_RESERVE).ok(),
         SourceKind::Kafka(_) | SourceKind::Metrics(_) | SourceKind::Logs(_) => None,
+    };
+    reserve.map(|reserve| reserve.saturating_add(ledger))
+}
+
+/// Whether a source of `kind` keeps a ledger: a listing that keeps what it read, or a query comparing values.
+fn keeps_ledger(kind: &SourceKind) -> bool {
+    match kind {
+        SourceKind::Objects(o) => matches!(
+            &o.queue,
+            crate::io::settings::ObjectQueue::List { after_commit, .. } if after_commit.keeps_ledger()
+        ),
+        SourceKind::Sql(s) => s.source.mode.keeps_ledger(),
+        _ => false,
     }
 }
 
@@ -138,14 +156,8 @@ pub(super) fn source_reserve(kind: &SourceKind) -> Option<usize> {
 /// besides.
 pub const SENDER_BYTES: usize = 6 * 1024 * 1024;
 
-/// What one sender of `destination` holds: [`SENDER_BYTES`]. Its request's copies of its rows are counted with the rows,
-/// in their delivery unit's grant (`io::Destination::sending_cost`). 0 for a destination with no senders.
-pub fn sender_bytes(destination: &DestinationConfig) -> usize {
-    starting_senders(&destination.kind).map_or(0, |_| SENDER_BYTES)
-}
-
 /// What the senders a destination starts with hold, whatever the traffic. Each it spawns past them takes its own share
-/// of its queue's account (`runtime::egress::Egress::charging_senders`).
+/// of its queue's account (`io::http::HttpDestinationBuilder::with_senders_from`).
 pub(super) fn starting_senders_bytes(destination: &DestinationConfig) -> usize {
     starting_senders(&destination.kind).map_or(0, |start| start * SENDER_BYTES)
 }
@@ -166,34 +178,12 @@ fn starting_senders(kind: &DestinationKind) -> Option<usize> {
     })
 }
 
-/// What `destination` holds, at most: its buffer, its senders, and for a file destination (objects, a table) the
-/// files it has open.
-pub(super) fn destination_parts(destination: &DestinationConfig) -> Vec<Part> {
-    let buffer = destination.buffer_bytes;
-    let mut parts = vec![Part::destination(destination, "buffer", buffer)];
-    let senders = starting_senders_bytes(destination);
-    if senders > 0 {
-        parts.push(Part::destination(destination, "senders", senders));
-    }
-    let in_flight = match &destination.kind {
-        DestinationKind::Objects(c) => Some(c.in_flight),
-        DestinationKind::Iceberg(c) => Some(c.in_flight),
-        DestinationKind::Delta(c) => Some(c.in_flight),
-        _ => None,
-    };
-    if let Some(in_flight) = in_flight {
-        // An open file's take, codec and upload are held within the destination's buffer (`io::files::CodecBytes::fit`).
-        parts.push(Part::destination(
-            destination,
-            "open files",
-            (crate::io::files::MAX_OPEN_FILES * crate::io::files::open_file_bytes(in_flight)).min(buffer),
-        ));
-    }
-    parts
-}
-
 /// What a worker process holds whatever it runs: its code, its allocator's slack and its threads' stacks.
 pub const BASELINE_BYTES: usize = 150 * 1024 * 1024;
+
+/// What the captures a runtime serves hold before they borrow from the sources' memory bank: one capture of the most
+/// a leader asks of a worker. The reserve of their account, so a capture's rows never wait on a source's payload.
+pub const CAPTURE_RESERVE: usize = crate::leader::capture::MAX_BYTES_CEILING;
 
 /// The least columnar budget a worker sized to its memory gives its transform threads, however little is left.
 pub const LEAST_COLUMNAR_BYTES: usize = 64 * 1024 * 1024;
@@ -212,11 +202,11 @@ pub const FETCH_BYTES_PER_THREAD: usize = 16 * 1024 * 1024;
 pub(crate) struct Fit {
     /// The columnar budget.
     pub(crate) columnar: usize,
-    /// What the egress bank lends above the destinations' reserves, together. 0 when no destination is delivered to.
+    /// What the destinations may borrow above their reserves, together. 0 when no destination is delivered to.
     pub(crate) egress: usize,
-    /// The most raw bytes one batch holds. A lane holds its batches, and a destination queue left unset reserves one.
+    /// The most raw bytes one batch holds. A lane holds its batches, and each destination's queue reserves one.
     pub(crate) batch_bytes: usize,
-    /// What the sources' memory bank lends above their reserves, together. 0 when no source holds an account.
+    /// What the sources may borrow from their bank above their reserves, together. 0 when no source holds an account.
     pub(crate) sources: usize,
 }
 
@@ -226,7 +216,7 @@ pub const LEAST_BATCH_BYTES: usize = 512 * 1024;
 /// Sizes `topology` to `memory`, the bytes its worker may use, and gives what to run it under.
 ///
 /// The parts held whatever the traffic are set aside first:
-/// - the worker's two processes, and the lanes (`lane_batches` batches);
+/// - the worker's two processes, the reserve of the captures it serves, and the lanes (`lane_batches` batches);
 /// - each destination's reserve, one batch, and the senders each starts with;
 /// - the reserve of each source's memory account (`source_reserve`), which holds the largest payload every worker
 ///   takes ([`crate::io::PAYLOAD_RESERVE`]).
@@ -236,9 +226,9 @@ pub const LEAST_BATCH_BYTES: usize = 512 * 1024;
 ///
 /// The rest is shared: the columnar budget, the fetches, the egress bank every destination
 /// borrows from above its reserve, and the sources' memory bank, which their accounts borrow from above theirs. The columnar budget takes
-/// half, unless `stated_columnar` fixes it, and below 128 MiB for each of its `threads` transform threads. A queue's
-/// share follows its default, so an object store's buffer, which sets how large its files grow, weighs four times
-/// another's; a source's account weighs as one default queue. A claim held at a bound gives the rest what its share would have
+/// half, unless `stated_columnar` fixes it, and below 128 MiB for each of its `threads` transform threads. A destination
+/// that writes files weighs four times another, since its files grow with what it holds; a source's account weighs as
+/// one destination that writes none. A claim held at a bound gives the rest what its share would have
 /// exceeded.
 ///
 /// A destination's queue holds what raises its throughput (`runtime::egress::pacing`), borrowing from the
@@ -265,8 +255,8 @@ pub(super) fn fit(
         .iter()
         .filter_map(|s| source_reserve(&s.kind))
         .collect();
-    // A worker is two processes, its supervisor and the runtime running the deployment.
-    let fixed = 2 * BASELINE_BYTES as u64
+    // A worker is two processes, its supervisor and the runtime running the deployment, which serves captures.
+    let fixed = (2 * BASELINE_BYTES + CAPTURE_RESERVE) as u64
         + source_parts(topology.sources.iter().filter(|s| !is_kafka(s)))
             .iter()
             .map(|p| p.bytes)
@@ -346,7 +336,7 @@ fn is_kafka(source: &SourceConfig) -> bool {
 }
 
 /// What `destination` keeps for itself when it borrows from the egress bank: its reserve of one batch of
-/// `batch_bytes`, never lent to another, and the senders it starts with.
+/// `batch_bytes`, never borrowed by another, and the senders it starts with.
 pub(super) fn reserve_parts(destination: &DestinationConfig, batch_bytes: usize) -> Vec<Part> {
     let mut parts = vec![Part::destination(destination, "reserve", batch_bytes)];
     let senders = starting_senders_bytes(destination);
@@ -400,17 +390,15 @@ fn buffer_halves(kind: &DestinationKind) -> u64 {
     if kind.writes_files() { 4 } else { 2 }
 }
 
-/// A destination's weight in sharing memory: its default, against a default buffer's 2.
+/// A destination's weight in sharing memory: 2, or four times that for a destination that writes files, whose files
+/// grow with what it holds.
 fn buffer_weight(kind: &DestinationKind) -> u64 {
-    if kind.writes_files() {
-        2 * (FILE_BUFFER_BYTES / DEFAULT_BUFFER_BYTES) as u64
-    } else {
-        2
-    }
+    if kind.writes_files() { 8 } else { 2 }
 }
 
 /// One part's claim on what the fixed parts leave: its share, how many halves of its size it holds, and the least and
-/// most it may be. A queue at its default weighs 2, so the columnar budget can weigh half of all the queues exactly.
+/// most it may be. A destination that writes no files weighs 2, so the columnar budget can weigh half of all the queues
+/// exactly.
 struct Claim {
     weight: u64,
     halves: u64,
@@ -478,7 +466,7 @@ fn describe(parts: &[Part]) -> String {
         .join(", ")
 }
 
-fn mib(bytes: u64) -> String {
+pub(crate) fn mib(bytes: u64) -> String {
     format!("{:.0} MiB", bytes as f64 / (1024.0 * 1024.0))
 }
 
@@ -553,36 +541,12 @@ mod tests {
         .topology
     }
 
-    fn buffer(topology: &TopologyConfig, name: &str) -> usize {
-        let d = topology.destinations.iter().find(|d| d.name == name).expect("named");
-        d.buffer_bytes
-    }
-
     fn every(topology: &TopologyConfig) -> Vec<DestId> {
         topology.destinations.iter().map(|d| d.id).collect()
     }
 
-    /// The worker's two processes.
-    const FIXED: usize = 2 * BASELINE_BYTES;
-
-    #[test]
-    fn open_files_hold_their_takes_and_uploads_up_to_their_buffer() {
-        let open_files = |buffer_bytes: Option<usize>| {
-            let topology = crate::config_file::load_str(
-                r#"{ "version": 5, "destinations": [
-                     { "id": "lake", "type": "s3", "bucket": "logs", "format": "parquet", "inFlight": 2 } ] }"#,
-            )
-            .expect("the bundle loads")
-            .topology;
-            let mut lake = topology.destinations[0].clone();
-            lake.buffer_bytes = buffer_bytes.unwrap_or(lake.buffer_bytes);
-            let parts = destination_parts(&lake);
-            parts.iter().find(|p| p.part == "open files").expect("open files").bytes
-        };
-        assert_eq!(open_files(None), FILE_BUFFER_BYTES as u64);
-        // Each of 64 files: a 32 MiB take, the part its upload fills and the 2 on their way.
-        assert_eq!(open_files(Some(8 * 1024 * MIB)), 64 * (32 + 3 * 8) * MIB as u64);
-    }
+    /// The worker's two processes, and the reserve of the captures it serves.
+    const FIXED: usize = 2 * BASELINE_BYTES + CAPTURE_RESERVE;
 
     #[test]
     fn a_prometheus_destination_holds_the_senders_it_starts_with() {
@@ -596,7 +560,7 @@ mod tests {
         let DestinationKind::Prometheus(p) = &d.kind else {
             panic!("a Prometheus destination");
         };
-        let parts = destination_parts(d);
+        let parts = reserve_parts(d, 4 * MIB);
         let senders = parts.iter().find(|p| p.part == "senders").expect("senders").bytes;
         assert_eq!(
             senders,
@@ -620,11 +584,6 @@ mod tests {
         let fitted = fit(&mut topology, &delivered, 0, 4096 * MIB, 32, None);
         assert_eq!(fitted.columnar, left / 2);
         assert_eq!(fitted.egress, left / 2);
-        assert_eq!(
-            buffer(&topology, "es"),
-            DEFAULT_BUFFER_BYTES,
-            "a destination keeps its default buffer, and so its senders"
-        );
     }
 
     #[test]
@@ -669,7 +628,12 @@ mod tests {
         let SourceKind::Kafka(k) = &topology.sources[0].kind else {
             panic!("a Kafka source")
         };
-        let left = 1024 * MIB - 2 * BASELINE_BYTES - 4 * MIB - SENDERS - crate::io::kafka::ClientSizing::of(k).floor();
+        let left = 1024 * MIB
+            - 2 * BASELINE_BYTES
+            - CAPTURE_RESERVE
+            - 4 * MIB
+            - SENDERS
+            - crate::io::kafka::ClientSizing::of(k).floor();
         let fitted = fit(&mut topology, &delivered, 0, 1024 * MIB, 64, None);
         let SourceKind::Kafka(k) = &topology.sources[0].kind else {
             panic!("a Kafka source")
@@ -779,7 +743,7 @@ mod tests {
         assert_eq!(
             fitted.egress,
             4096 * MIB - FIXED - 4 * MIB - fitted.columnar,
-            "the delivered destination's batch is set aside as its reserve, and the bank lends the rest"
+            "the delivered destination's batch is set aside as its reserve, and the rest may be borrowed"
         );
     }
 
@@ -793,7 +757,7 @@ mod tests {
     }
 
     #[test]
-    fn too_little_memory_leaves_the_columnar_budget_at_its_least_and_nothing_to_lend() {
+    fn too_little_memory_leaves_the_columnar_budget_at_its_least_and_nothing_to_borrow() {
         let mut topology = bundle();
         let delivered = every(&topology);
         let fitted = fit(&mut topology, &delivered, 0, 256 * MIB, 8, None);
@@ -895,7 +859,7 @@ mod tests {
     /// Every part a deployment of `topology` holds at most: the fixed parts, each source's fetches, each queue's
     /// reserve, the egress bank and the columnar budget.
     fn held(topology: &TopologyConfig, lane_batches: usize, fitted: Fit) -> u64 {
-        2 * BASELINE_BYTES as u64
+        (2 * BASELINE_BYTES + CAPTURE_RESERVE) as u64
             + topology
                 .sources
                 .iter()
@@ -932,7 +896,8 @@ mod tests {
                     let delivered = every(&topology);
                     let lane_batches = sources * super::super::deploy::lane_depth(threads, sources);
                     let fitted = fit(&mut topology, &delivered, lane_batches, memory, threads, None);
-                    let fixed = 2 * BASELINE_BYTES as u64 + (lane_batches * fitted.batch_bytes) as u64;
+                    let fixed =
+                        (2 * BASELINE_BYTES + CAPTURE_RESERVE) as u64 + (lane_batches * fitted.batch_bytes) as u64;
                     let reserves: u64 = topology
                         .destinations
                         .iter()

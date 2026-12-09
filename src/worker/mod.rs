@@ -22,12 +22,13 @@ use std::time::Duration;
 pub mod capture;
 pub mod child;
 pub mod held;
-mod memory;
+pub(crate) mod memory;
+mod outbox;
 mod slot;
 // What the sizing guide states of how a deployment is sized (`website/src/lib/worker-sizing.json`).
 pub use memory::{
     BASELINE_BYTES, COLUMNAR_BYTES_PER_THREAD, FETCH_BYTES_PER_THREAD, LEAST_BATCH_BYTES, LEAST_COLUMNAR_BYTES,
-    SENDER_BYTES, sender_bytes,
+    SENDER_BYTES,
 };
 pub mod deploy;
 pub mod enroll;
@@ -60,8 +61,8 @@ pub struct WorkerConfig {
     pub leader_authority_dir: Option<PathBuf>,
     pub group_id: String,
     pub thread_limit: usize,
-    /// The bytes this worker sizes each deployment to (`memory::fit`). `None` gives every unset part its default.
-    pub memory: Option<usize>,
+    /// The bytes this worker sizes each deployment to (`memory::fit`).
+    pub memory: usize,
     /// Identity, credential and git clone. Must survive a restart.
     pub state_dir: PathBuf,
     /// The enrollment code the operator gave this worker, as they pasted it. Spent for a credential on the first run,
@@ -286,6 +287,16 @@ pub(crate) mod tests {
         }
     }
 
+    /// Progress of `source` with one entry, padded so that it weighs `weight` as [`super::held::backlog`] weighs it.
+    pub(crate) fn progress_weighing(source: &str, weight: usize) -> heartbeat::SourceProgress {
+        let mut p = progress_of(source, 1, "c");
+        p.progress.added[0].item.clear();
+        let pad = weight - super::held::backlog(std::slice::from_ref(&p));
+        p.progress.added[0].item = "x".repeat(pad);
+        assert_eq!(super::held::backlog(std::slice::from_ref(&p)), weight);
+        p
+    }
+
     pub(crate) fn ledger_entries(progress: &[heartbeat::SourceProgress]) -> usize {
         progress
             .iter()
@@ -499,7 +510,7 @@ pub(crate) mod tests {
             leader_authority_dir: None,
             group_id: group.to_string(),
             thread_limit: 1,
-            memory: None,
+            memory: 4 << 30,
             state_dir: dir.to_path_buf(),
             enrollment_code: None,
             stop_after_unreachable_secs: None,
@@ -540,13 +551,18 @@ pub(crate) mod tests {
     /// Starts a deployment of a metrics source, routed by `routes`, with a Kafka destination nobody answers for, and
     /// returns it three seconds later: long enough for the source to hand over a batch.
     pub(crate) fn started_unanswered(name: &str, routes: &str) -> Deployment {
+        let spec = unanswered(name, r#"[{"id":"m","type":"metrics","bucketSeconds":1}]"#, routes);
+        let deployment = start_deployment(&spec, &child::Runtime::default()).unwrap();
+        std::thread::sleep(Duration::from_secs(3));
+        deployment
+    }
+
+    /// What starts group `west` of a new repository `name`: `sources` routed by `routes` through an empty pipeline `p`
+    /// to a Kafka destination `d` nobody answers for.
+    pub(crate) fn unanswered(name: &str, sources: &str, routes: &str) -> child::StartSpec {
         let dir = repo(name);
         write(&dir, "groups/west/system.json", r#"{"version":1}"#);
-        write(
-            &dir,
-            "groups/west/sources.json",
-            r#"[{"id":"m","type":"metrics","bucketSeconds":1}]"#,
-        );
+        write(&dir, "groups/west/sources.json", sources);
         write(
             &dir,
             "groups/west/destinations.json",
@@ -558,22 +574,18 @@ pub(crate) mod tests {
             r#"{"id":"p","name":"p","steps":[]}"#,
         );
         write(&dir, "groups/west/routes.json", routes);
-        let head = commit(&dir, name);
-        let spec = child::StartSpec {
+        child::StartSpec {
+            commit: commit(&dir, name),
             state_dir: dir.clone(),
-            repo_dir: dir.clone(),
-            commit: head,
+            repo_dir: dir,
             group_id: "west".to_string(),
             thread_limit: 1,
-            memory: None,
+            memory: 4 << 30,
             heartbeat_interval: Duration::from_secs(1),
             worker_id: "w1".to_string(),
             secrets: vec![],
             incarnation: 1,
-        };
-        let deployment = start_deployment(&spec, &child::Runtime::default()).unwrap();
-        std::thread::sleep(Duration::from_secs(3));
-        deployment
+        }
     }
 
     pub(crate) fn capture_invitation(session: &str) -> crate::heartbeat::CaptureInvitation {
@@ -636,7 +648,7 @@ pub(crate) mod tests {
                 commit: "c0ffee".to_string(),
                 group_id: "g".to_string(),
                 thread_limit: 1,
-                memory: None,
+                memory: 4 << 30,
                 heartbeat_interval: Duration::from_secs(1),
                 worker_id: "w1".to_string(),
                 secrets: vec![],
@@ -705,7 +717,7 @@ pub(crate) mod tests {
                 commit: "c0ffee".to_string(),
                 group_id: "g".to_string(),
                 thread_limit: 1,
-                memory: None,
+                memory: 4 << 30,
                 heartbeat_interval: Duration::from_secs(1),
                 worker_id: "w1".to_string(),
                 secrets: vec![],

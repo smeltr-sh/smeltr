@@ -334,7 +334,7 @@ def upload_directory(c, branch, scope):
                  content_type=f"multipart/form-data; boundary={boundary}")
     if not res.get("ok"):
         raise api.ApiError(f"upload refused: {res}")
-    return {"id": "directory", "type": "csv", "path": res["path"], "delimiter": ",", "headers": res.get("headers", [])}
+    return {"id": "directory", "type": "csv", "path": res["path"], "delimiter": ",", "fields": bundle.DIRECTORY_FIELDS}
 
 
 def lock_tests(c, branch, scope, tests):

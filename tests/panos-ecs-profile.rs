@@ -23,8 +23,11 @@
 use std::sync::Arc;
 
 mod certs;
+#[allow(dead_code)]
 mod harness;
+#[allow(dead_code)]
 mod panos;
+#[allow(dead_code)]
 mod reference;
 use panos::Stage;
 use reference::{Counter, GB, Run};

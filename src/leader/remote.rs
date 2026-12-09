@@ -13,6 +13,7 @@
 //! The remote's credential is a leader setting sealed under the secrets key, and never in a bundle.
 
 use crate::core::time::millis;
+use crate::core::time::now_millis;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -24,6 +25,7 @@ use crate::lookup::store::{self, Pointer};
 
 use super::envelope::{Envelope, Refusal};
 use super::pkt_line::{Packet, line as pkt_line};
+use super::secrets::Secret;
 use super::store::{Actor, SecretSave, Store, StoreError};
 use super::{AppState, git, run_store, tree};
 
@@ -48,11 +50,11 @@ const MIN_POLL: Duration = Duration::from_secs(10);
 const MAX_POLL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// The remote this leader follows.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Remote {
     pub url: String,
     pub user: String,
-    pub token: Option<String>,
+    pub token: Option<Secret>,
     /// `None` is off: the remote is fetched on Sync now only.
     pub poll: Option<Duration>,
     /// Approve squashes a change here and pushes it to the host's `main`. Off, changes are merged on the host.
@@ -63,7 +65,7 @@ impl Remote {
     /// The `Authorization` header every request to the host carries, when there is a token. Basic, since that is
     /// what every git host takes a token as.
     fn authorization(&self) -> Option<String> {
-        let token = self.token.as_deref()?;
+        let token = self.token.as_ref()?.expose();
         Some(crate::io::http::basic_authorization(&self.user, token))
     }
 }
@@ -82,7 +84,7 @@ pub fn configured(store: &Store) -> Result<Option<Remote>, StoreError> {
     Ok(Some(Remote {
         url,
         user: store.setting(USER_KEY)?.unwrap_or_default(),
-        token: store.opened_setting(TOKEN_KEY)?.filter(|token| !token.is_empty()),
+        token: store.opened_setting(TOKEN_KEY)?,
         poll,
         approve_pushes: store.setting(APPROVE_KEY)?.as_deref() == Some("true"),
     }))
@@ -184,7 +186,7 @@ pub fn sync(repo: &Path, roots: &Path, remote: &Remote) -> Result<Option<String>
 /// Fetch the remote's `main` into [`git::FETCHED_MAIN_REF`], and answer the commit it names, `None` when it has none.
 fn fetch(repo: &Path, roots: &Path, remote: &Remote) -> Result<Option<String>, String> {
     let unreachable = |e: &dyn std::fmt::Display| format!("fetching {} did not work: {e}", remote.url);
-    let git = gix::open(repo).map_err(|e| unreachable(&e))?;
+    let git = git::open(repo).map_err(|e| unreachable(&e.message))?;
     let refspec = format!("+refs/heads/{}:{}", git::MAIN_BRANCH, git::FETCHED_MAIN_REF);
     let host = git
         .remote_at(remote.url.as_str())
@@ -896,7 +898,7 @@ impl Syncing {
     /// The remote took `head` on its `main` and the leader runs it, as a successful sync would leave things.
     pub fn heard(&self, head: &str) {
         *self.state.lock() = SyncState {
-            synced_at: Some(super::warnings::now_millis()),
+            synced_at: Some(now_millis()),
             remote_head: Some(head.to_string()),
             failure: None,
         };
@@ -922,7 +924,7 @@ async fn sync_now(state: &AppState) -> Result<SyncState, Refusal> {
         // Retention runs where files arrive, as it does after an upload.
         super::prune_lookups(state).await;
     }
-    let now = super::warnings::now_millis();
+    let now = now_millis();
     let mut held = state.remote.state.lock();
     match synced {
         Ok(head) => {
@@ -1030,7 +1032,7 @@ pub async fn push_saves(state: AppState) {
         let retry = millis(remote.poll.unwrap_or(DEFAULT_POLL));
         let repo = git::repo_path(&state.data_dir);
         let failures = state.remote.push_failures();
-        let now = super::warnings::now_millis();
+        let now = now_millis();
         let pushed = tokio::task::spawn_blocking(move || push_all(&repo, &remote, &failures, now, retry))
             .await
             .unwrap_or_else(|e| Err(format!("internal error: {e}")));
@@ -1186,7 +1188,9 @@ pub(crate) async fn overwrite(
     };
     let repo = git::repo_path(&state.data_dir);
     let name = branch.clone();
-    let pushed = tokio::task::spawn_blocking(move || {
+    // The host's branch was replaced, which no commit of ours records.
+    let event = super::accounts::event_for(&actor, "branch-overwrite", &branch, "ok");
+    let push = super::blocking(move || {
         if git::branch_tip(&repo, &name).as_deref() != Some(request.tip.as_str()) {
             return Err(Refusal::conflict(format!(
                 "{name} was saved again since it was shown: look at it again before overwriting"
@@ -1200,14 +1204,13 @@ pub(crate) async fn overwrite(
                 .map(|host_tip| Some((request.tip, host_tip)))
                 .map_err(Refusal::internal),
         }
-    })
-    .await
-    .unwrap_or_else(|e| Err(Refusal::internal(e.to_string())));
-    match pushed {
+    });
+    let pushed = super::accounts::audited(state.store.clone(), push, move |refused| {
+        refused.is_none().then_some(event)
+    });
+    match pushed.await {
         Ok(None) => {
             state.remote.pushes.lock().remove(&branch);
-            // The host's branch was replaced, which no commit of ours records.
-            super::accounts::record_async(state.store.clone(), &actor, "branch-overwrite", &branch, "ok").await;
             Envelope::done()
         }
         Ok(Some((tip, host_tip))) => {
@@ -1216,7 +1219,7 @@ pub(crate) async fn overwrite(
                 message: refused_push(&branch),
                 refused: true,
                 host_tip,
-                at: super::warnings::now_millis(),
+                at: now_millis(),
             };
             state.remote.pushes.lock().insert(branch.clone(), failed);
             Envelope::refused(Refusal::conflict(format!(
@@ -1421,12 +1424,14 @@ pub(crate) async fn post_sync(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
 ) -> Envelope<RemoteSettings> {
-    if let Err(e) = sync_now(&state).await {
-        return RemoteSettings::answer(&state, Err(e));
-    }
     // A sync that moves nothing signs nothing, so who asked for it is recorded here.
     let actor = actor.map_or_else(Actor::system, |a| a.0);
-    super::accounts::record_async(state.store.clone(), &actor, "git-sync", "", "ok").await;
+    let event = super::accounts::event_for(&actor, "git-sync", "", "ok");
+    let syncing = state.clone();
+    let sync = async move { sync_now(&syncing).await };
+    if let Err(e) = super::accounts::audited(state.store.clone(), sync, move |_| Some(event)).await {
+        return RemoteSettings::answer(&state, Err(e));
+    }
     get_settings(State(state)).await
 }
 
@@ -1638,7 +1643,7 @@ mod tests {
             Remote {
                 url: self.url.clone(),
                 user: "smeltr".to_string(),
-                token: Some(TOKEN.to_string()),
+                token: Some(Secret::from(TOKEN.to_string())),
                 poll: None,
                 approve_pushes: false,
             }
@@ -1747,6 +1752,19 @@ mod tests {
         git::init_bare_repo(&repo).unwrap();
         git::ensure_main_commit(&repo).unwrap();
         repo
+    }
+
+    #[test]
+    fn a_remote_prints_no_part_of_its_token() {
+        let remote = Remote {
+            url: "https://git.example.com/smeltr.git".to_string(),
+            user: "smeltr".to_string(),
+            token: Some(Secret::from("ghp_s3cret".to_string())),
+            poll: None,
+            approve_pushes: false,
+        };
+        let printed = format!("{remote:?}");
+        assert!(!printed.contains("s3cret"), "{printed}");
     }
 
     #[test]
@@ -1871,7 +1889,7 @@ mod tests {
     fn commit_cities(host: &Host, extra: &[(&str, &[u8])]) -> (String, String) {
         let oid = {
             let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, CITIES);
-            digest.as_ref().iter().map(|b| format!("{b:02x}")).collect::<String>()
+            BytesForm::Hex.text(digest.as_ref())
         };
         let pointer = Pointer {
             oid: oid.clone(),
@@ -2797,7 +2815,7 @@ mod tests {
         let repo = following(&host, "upload");
         // The leader holds the file, uploaded through Smeltr.
         let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, CITIES);
-        let oid: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        let oid = BytesForm::Hex.text(digest.as_ref());
         let path = store::path_of(&repo, &oid);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, CITIES).unwrap();
@@ -2847,7 +2865,7 @@ mod tests {
         host.commit(&LOADS, "orders");
         let repo = leader("token");
         let mut remote = host.remote();
-        remote.token = Some("wrong".to_string());
+        remote.token = Some(Secret::from("wrong".to_string()));
         let (commit, why) = sync(&repo, roots(), &remote).unwrap_err();
         assert_eq!(commit, None);
         assert!(
@@ -2869,7 +2887,7 @@ mod tests {
         let repo = following(&host, "push-token");
         let main = git::main_head(&repo).unwrap();
         let mut remote = host.remote();
-        remote.token = Some("wrong".to_string());
+        remote.token = Some(Secret::from("wrong".to_string()));
         let why = push(&repo, &remote, "al/x", Some(&main), None).unwrap_err();
         assert!(
             why.ends_with("401 Unauthorized. Check that the token can push to this repository, and check the URL"),
@@ -3082,7 +3100,7 @@ mod tests {
             post_sync(State(state.clone()), None).await.succeeded(),
             "a sync that reached the remote answers"
         );
-        let warnings = crate::leader::warnings_snapshot(&state).await.unwrap();
+        let warnings = crate::leader::warnings::warnings_snapshot(&state).await.unwrap();
         assert!(
             warnings
                 .iter()
@@ -3153,8 +3171,8 @@ mod tests {
                 .await
                 .succeeded()
         );
-        assert_eq!(run_store(state.store.clone(), configured).await.unwrap(), None);
-        assert_eq!(state.store.opened_setting(TOKEN_KEY).unwrap(), None);
+        assert!(run_store(state.store.clone(), configured).await.unwrap().is_none());
+        assert!(state.store.opened_setting(TOKEN_KEY).unwrap().is_none());
     }
 
     #[test]

@@ -44,7 +44,6 @@ test('a pipeline is exported with the pipeline it calls, and its routes when ask
   await api.put(`${SHARED}/samples/lines${ON}`, {
     id: 'lines',
     name: 'lines',
-    columns: [{ name: '_raw', type: 'str' }],
     ...pasted([{ _raw: '10.0.0.1 allow' }]),
   });
   await api.put(`${SHARED}/tests/firewall-lines${ON}`, {
@@ -54,6 +53,11 @@ test('a pipeline is exported with the pipeline it calls, and its routes when ask
     fields: [],
     rows: [0],
   });
+
+  // A pipeline is exported from the Pipelines list, beside Import; its editor has no Export.
+  await goto(admin, leader, '#/build/pipelines/firewall');
+  await expect(admin.getByRole('button', { name: 'Raw JSON' })).toBeVisible();
+  await expect(admin.getByRole('button', { name: 'Export', exact: true })).toHaveCount(0);
 
   await goto(admin, leader, '#/build/pipelines');
   await admin

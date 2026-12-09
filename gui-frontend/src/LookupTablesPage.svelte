@@ -29,6 +29,7 @@
   import SaveConflictPanel from './SaveConflict.svelte';
   import HeldEdit from './HeldEdit.svelte';
   import LookupGrid from './LookupGrid.svelte';
+  import MmdbFields from './MmdbFields.svelte';
   import SortButton from './SortButton.svelte';
   import { TableSort, type SortValue } from './sort.svelte';
   import { drop } from './edits';
@@ -37,11 +38,12 @@
   import InlineError from './InlineError.svelte';
   import JsonEditPage from './JsonEditPage.svelte';
   import { RESOURCES_TABS } from './nav';
-  import { columnStats, parseCsv, serializeCsv, stepsReading } from './lookups';
+  import { parseCsv, serializeCsv, stepsReading, withGuesses } from './lookups';
   import {
     currentScope,
     SHARED_SCOPE,
     sharedConfig,
+    getLookupColumns,
     getLookupFile,
     getLookupMmdb,
     putLookupTables,
@@ -122,8 +124,8 @@
   let tab = $state('Rows');
   let tabs = $derived(
     table?.type === 'mmdb'
-      ? ['Overview', 'Used by', 'File']
-      : ['Rows', 'Columns', 'Used by', ...(table?.type === 'csv' ? ['File'] : [])],
+      ? ['Overview', 'Fields', 'Used by', 'File']
+      : ['Rows', 'Used by', ...(table?.type === 'csv' ? ['File'] : [])],
   );
   let shownTab = $derived(tabs.includes(tab) ? tab : tabs[0]);
 
@@ -175,7 +177,6 @@
   let probe: { path: string; ip: string; record?: unknown; error?: string } | null = $state(null);
   const MMDB_FACTS = ['Database type', 'Built', 'IP version', 'Networks', 'Languages'];
   // Keyed by column position, since the heads are the snippet's data.
-  const columnsSort = new TableSort<string>();
   const readersSort = new TableSort<string>();
 
   /** `body` in `sort`'s order, every column sorting by the value in its cell. */
@@ -249,7 +250,7 @@
   }
   function blankOf(kind: Kind, id: string): LookupTableDto {
     return kind === 'csv'
-      ? { id, type: 'csv', path: '', delimiter: ',', headers: [] }
+      ? { id, type: 'csv', path: '', delimiter: ',' }
       : kind === 'inline'
         ? { id, type: 'inline', headers: ['key', 'value'], rows: [] }
         : { id, type: 'mmdb', path: '' };
@@ -273,9 +274,6 @@
   }
 
   // -- CSV/MMDB upload ------------------------------------------------------
-  //
-  // `headers` from a CSV upload is persisted on the table so a step's
-  // column pickers work after a reload.
   let uploading = $state(false);
   let uploadError = $state('');
 
@@ -297,11 +295,13 @@
       editor.readAtCommit = data.commit ?? editor.readAtCommit;
       t.path = data.path;
       if (t.type === 'csv') {
-        t.headers = data.headers ?? [];
         // The file replaces any edited rows, so they are read again from it.
         delete t.contents;
         grids.delete(t);
       }
+      // When the file cannot be read, nothing is guessed and the types stay unset; the Rows or Fields tab says why.
+      const columns = await getLookupColumns(t).catch(() => null);
+      if (columns?.ok && columns.guessed) t.fields = withGuesses(t.fields, columns.guessed);
     } catch (e) {
       uploadError = unreported(e);
     } finally {
@@ -327,8 +327,11 @@
   }
 </script>
 
-{#snippet item(t: LookupTableDto, dirty: boolean)}
-  <span class="item-id">{t.id || '(unnamed)'}</span>
+{#snippet item(t: LookupTableDto, dirty: boolean, shared = false)}
+  <span class="item-id"
+    >{#if shared}<span class="shared-dot" title="from shared/"></span>{/if}{t.id ||
+      '(unnamed)'}</span
+  >
   <span>{KIND_LABEL[t.type]} · {summarizeTable(t)}</span>
   {#if dirty}<span class="dot" aria-label="unsaved">●</span>{/if}
 {/snippet}
@@ -409,8 +412,8 @@
         {#if sharedTables.length > 0}
           <div class="band">from shared/</div>
           {#each sharedTables as t (t.id)}
-            <div class="item shared">
-              {@render item(t, false)}
+            <div class="item">
+              {@render item(t, false, true)}
               <EditInShared hash="#/build/lookups" />
             </div>
           {/each}
@@ -491,28 +494,25 @@
                 {/if}
               {/if}
             {/if}
-          {:else if shownTab === 'Rows' || shownTab === 'Columns'}
+          {:else if shownTab === 'Fields' && t.type === 'mmdb'}
+            <MmdbFields table={t} bind:fields={t.fields} {readOnly} />
+          {:else if shownTab === 'Rows'}
             {#if t.type === 'csv' && !grid}
               <p class="dim">Reading the file&hellip;</p>
             {:else if grid?.error}
               <InlineError message={grid.error} />
-            {:else if shownTab === 'Rows'}
+            {:else}
               {#key t}
                 <LookupGrid
                   bind:headers={cells.headers}
                   bind:rows={cells.rows}
+                  bind:fields={t.fields}
                   onedit={() => {
                     if (grid) grid.edited = true;
                     cellEdits++;
                   }}
                 />
               {/key}
-            {:else}
-              {@render facts(
-                ['column', 'distinct', 'empty'],
-                columnStats(cells.headers, cells.rows),
-                columnsSort,
-              )}
             {/if}
           {:else if shownTab === 'Used by'}
             {@const readers = stepsReading(pipelines, t.id)}
@@ -687,12 +687,6 @@
   .dot {
     grid-area: 1 / 2;
     color: var(--changed);
-  }
-
-  /* `shared/`'s own: shown, because the group runs them, and not editable here -- the scope chip at
-     the rail head names what this page writes, and it does not name `shared/`. */
-  .item.shared {
-    border-left-color: oklch(var(--scope-l) var(--scope-c) var(--shared-h, 260));
   }
 
   /* An uppercase label: a band in the list, a fact's name, a column head. */

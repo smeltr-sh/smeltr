@@ -315,8 +315,7 @@ impl Container {
         let mut rest = block.data.as_slice();
         for _ in 0..block.count {
             let before = rest;
-            reader
-                .read_value(&mut rest)
+            super::read_value(&reader, &mut rest)
                 .map_err(|e| format!("an Avro value that does not read with its file's schema: {e}"))?;
             each(&before[..before.len() - rest.len()])?;
         }
@@ -430,10 +429,10 @@ impl AvroFormat {
 }
 
 impl FileFormat for AvroFormat {
-    fn admit(&self, row: &OwnedRecord, partition: &mut Partition) -> Result<FileRow, String> {
+    fn admit(&self, row: &OwnedRecord, partition: &mut Partition) -> Result<FileRow, crate::io::files::Refused> {
         let build = |widened: &DataType| RowSchema::of(widened, &OtherKeys::Each);
         let write = |schema: &RowSchema, value: RowValue<'_>| schema.write(value, DateTime::now().as_micros());
-        self.parts.admit(row, partition, build, write)
+        Ok(self.parts.admit(row, partition, build, write)?)
     }
 
     fn open(&self, partition: &Partition) -> Box<dyn FileEncoder> {

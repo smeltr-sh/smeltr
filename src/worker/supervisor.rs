@@ -1,7 +1,11 @@
+//! Every deadline in this file is measured on a monotonic clock; the wall clock only says when something last happened,
+//! to a leader that compares it against its own clock.
+
 use super::slot::{Exited, Slot, Vacant};
 use super::{capture, child, held, memory, slot};
 use crate::config_file::LoadedSystem;
-use crate::core::time::millis;
+use crate::core::time::now_millis;
+use crate::format::bytes_text::BytesForm;
 use crate::heartbeat::{self, HeartbeatClient, HeartbeatRequest};
 use crate::leader::git::{ContentId, content_id};
 use crate::metrics::Metrics;
@@ -96,8 +100,8 @@ pub(crate) struct Supervisor {
     /// decides -- it is what knows which sources it reads, and a second consumer opened here against one would be
     /// two on one source -- except for a session this process still holds, which stays here.
     invitations: Mutex<Invitations>,
-    /// Finished captures waiting for the leader. Oldest first.
-    outbox: Mutex<Vec<crate::heartbeat::CaptureReport>>,
+    /// Capture reports waiting for the leader.
+    outbox: Mutex<super::outbox::Outbox>,
     /// Set by the heartbeat when the leader has been unreachable past this worker's own limit, and acted on by
     /// the deployer. The stop joins threads, so the thread that noticed is not the thread that does it.
     offline_stop: AtomicBool,
@@ -465,7 +469,7 @@ impl Supervisor {
             repo_dir: repo_dir(&config.state_dir),
             // The process's, not a deployment's: a capture in flight when a redeploy lands is one somebody is still
             // watching, and losing it would be losing their records rather than restarting their session.
-            captures: Arc::new(capture::session::Captures::default()),
+            captures: own_captures(config.memory),
             // The supervisor's own, for the life of the process. Its heartbeat reports from it, and a capture this
             // process serves reads it and reports into it under its own label, so a worker running nothing still has
             // somewhere to report from. A runtime builds a registry of its own.
@@ -487,7 +491,7 @@ impl Supervisor {
             }),
             resources: Mutex::new(crate::resources::Sampler::new(config.state_dir.clone())),
             invitations: Mutex::new(Invitations::default()),
-            outbox: Mutex::new(Vec::new()),
+            outbox: Mutex::new(super::outbox::Outbox::default()),
             offline_stop: AtomicBool::new(false),
             mirror_due: AtomicBool::new(false),
             logs_mirror: Mutex::new(None),
@@ -560,7 +564,7 @@ impl Supervisor {
         let mut supervising = self.supervising.lock();
         if supervising.phase.as_deref() != Some(phase) {
             supervising.phase = Some(phase.to_string());
-            supervising.phase_since_ms = Some(now_ms());
+            supervising.phase_since_ms = Some(now_millis());
         }
     }
 
@@ -576,15 +580,10 @@ impl Supervisor {
     }
 
     /// Takes the authority the leader is serving now, for a worker running inside that leader's own process.
-    ///
-    /// Everything that means trusting a leader moves together: the client that verifies a heartbeat, the file git
-    /// verifies through, and the date the leader warns on. Nothing counts as taken until all of it is, so a write
-    /// that fails is tried again on the next beat rather than leaving git behind under an authority this worker
-    /// has already reported adopting.
     fn follow_replaced_authority(&self, dir: &Path) {
         // Asked as one answer. The disk moving while the socket has not followed describes a leader this worker
         // cannot reach, and adopting it would replace trust that works with trust that does not, over a change no
-        // client has seen -- and asking that separately from the read lets a replacement land between the two.
+        // client has seen -- and asking that separately from the read lets a replacement happen between the two.
         let materials = match crate::leader::tls::current_if_agreed(dir) {
             Ok(materials) => materials,
             Err(crate::leader::tls::Refused::Conflict(_)) => return,
@@ -599,67 +598,38 @@ impl Supervisor {
                 return;
             }
         };
-        if self.trusting.lock().as_deref() == Some(materials.ca_pem.as_slice()) {
-            return;
-        }
-
-        let rebuilt = match HeartbeatClient::new(
-            &self.config.leader_url,
-            &self.token,
-            Some(&materials.ca_pem),
-            self.config.leader_trust_public,
-        ) {
-            Ok(rebuilt) => rebuilt,
-            Err(e) => {
-                tracing::warn!(
-                    name: "authority_unusable", target: "enrollment",
-                    error = %e,
-                    "the leader's authority changed and this worker cannot use what replaced it"
-                );
-                return;
-            }
-        };
-        // Git's copy first, because it is the half that cannot be held in memory. Taking the rest without it
-        // would leave this worker heartbeating under the new authority and fetching under the old one, which is
-        // the failure with nothing to show for it. Beside and renamed rather than in place, because `git fetch`
-        // reads this file from another thread and a truncating write is a window holding no usable authority.
-        // Nothing is kept here: what replaced the authority is already on disk, and a start reads it back.
-        if let Err(e) = write_git_roots(
-            &self.git_roots,
-            Some(&materials.ca_pem),
-            self.config.leader_trust_public,
-        ) {
-            tracing::warn!(
-                name: "authority_not_written", target: "enrollment",
-                error = %e,
-                path = %self.git_roots.display(),
-                "the leader replaced its authority and git's copy could not be written, so the old one is kept \
-                 until it can be"
+        // No copy is kept: the replacement is already on disk in the leader's authority directory, and a start reads
+        // it there.
+        if self.adopt_authority(materials.ca_pem, None) {
+            tracing::info!(
+                name: "authority_replaced", target: "enrollment",
+                "the leader replaced its certificate authority, and this worker took the new one"
             );
-            return;
         }
-        // Together, so no beat reports one authority's expiry while sending under another's.
-        let mut expires_millis = self.authority_expires_millis.lock();
-        let mut trusting = self.trusting.lock();
-        let mut client = self.client.lock();
-        *expires_millis = expires(&materials.ca_pem);
-        *trusting = Some(materials.ca_pem);
-        *client = Arc::new(rebuilt);
-        tracing::info!(
-            name: "authority_replaced", target: "enrollment",
-            "the leader replaced its certificate authority, and this worker took the new one"
-        );
     }
 
-    /// Takes `pem` as the authority this worker verifies its leader by, having been handed it on a beat.
-    ///
-    /// The leader is rotating its own and this worker does not hold what it is rotating to. Everything that means
-    /// trusting a leader moves together, as in [`Self::follow_replaced_authority`], and one thing more: the copy a
-    /// restart reads back. Without it this worker verifies the new authority until it stops and the old one
-    /// afterward, against a leader that has by then signed under the new one.
+    /// Takes `pem`, the authority the leader is rotating to, which this worker does not yet hold, as the authority
+    /// this worker verifies its leader by. The worker also keeps `pem` on disk: without the kept copy, a restart would
+    /// verify by the old authority, which a leader that has rotated no longer signs under.
     fn take_authority(&self, pem: Vec<u8>) {
+        if self.adopt_authority(pem, Some(&pinned_path(&self.config.state_dir))) {
+            tracing::info!(
+                name: "authority_taken", target: "enrollment",
+                "this worker took the certificate authority its leader is rotating to"
+            );
+        }
+    }
+
+    /// Takes `pem` as the authority this worker verifies its leader by, first keeping it at `keep` when given.
+    /// Returns false when it already holds `pem` and when a step fails; a failed step is logged.
+    ///
+    /// Everything that means trusting a leader moves together: the client that verifies a heartbeat, the file git
+    /// verifies through, and the date the leader warns on. Nothing counts as taken until all of it is, so a write
+    /// that fails is tried again on the next beat rather than leaving git behind under an authority this worker
+    /// has already reported adopting. The kept copy is written first, and stays when a later step fails.
+    fn adopt_authority(&self, pem: Vec<u8>, keep: Option<&Path>) -> bool {
         if self.trusting.lock().as_deref() == Some(pem.as_slice()) {
-            return;
+            return false;
         }
         let rebuilt = match HeartbeatClient::new(
             &self.config.leader_url,
@@ -672,48 +642,50 @@ impl Supervisor {
                 tracing::warn!(
                     name: "authority_unusable", target: "enrollment",
                     error = %e,
-                    "the leader is rotating its authority and this worker cannot use what it was handed"
+                    "the leader's authority is changing and this worker cannot use the new one, so this worker \
+                     trusts the old one"
                 );
-                return;
+                return false;
             }
         };
         // The kept copy first. It is the one a restart resolves from, and git's is rebuilt from it at every
-        // start -- so a crash between the two loses git's copy and nothing else, while the other order leaves the
+        // start. So a crash between the two loses git's copy and nothing else, while the other order leaves the
         // restart resolving the old authority and writing it back over the new one.
-        let kept = pinned_path(&self.config.state_dir);
-        if let Err(e) = crate::disk::write_whole(&kept, &pem, crate::disk::Readers::Owner) {
+        if let Some(kept) = keep
+            && let Err(e) = crate::disk::write_whole(kept, &pem, crate::disk::Readers::Owner)
+        {
             tracing::warn!(
                 name: "authority_not_kept", target: "enrollment",
                 error = %e,
                 path = %kept.display(),
-                "the leader is rotating its authority and this worker could not keep the new one, so it is not \
-                 taken"
+                "the leader is rotating its authority and this worker could not keep the new one, so this worker \
+                 trusts the old one"
             );
-            return;
+            return false;
         }
-        // Written beside and renamed over, never in place: the discovery thread runs `git fetch` against this
-        // same file, and a truncating write hands it an empty or half-written trust store that refuses a leader
-        // it should accept.
+        // Git's copy goes before the rest, because the rest can be set at once from memory and git's copy is a file
+        // that can fail to write: taking the rest without it would leave this worker heartbeating under the new
+        // authority and fetching under the old one. It is written beside the file and renamed, not written in place,
+        // because `git fetch` reads the file from another thread and a truncating write is a window holding no
+        // usable authority.
         if let Err(e) = write_git_roots(&self.git_roots, Some(&pem), self.config.leader_trust_public) {
             tracing::warn!(
                 name: "authority_not_written", target: "enrollment",
                 error = %e,
                 path = %self.git_roots.display(),
-                "the leader is rotating its authority and git's copy could not be written. The next start writes \
-                 it from the copy this worker kept"
+                "git's copy of the leader's new authority could not be written, so this worker trusts the old one \
+                 until git's copy can be written"
             );
-            return;
+            return false;
         }
+        // Together, so no beat reports one authority's expiry while sending under another's.
         let mut expires_millis = self.authority_expires_millis.lock();
         let mut trusting = self.trusting.lock();
         let mut client = self.client.lock();
         *expires_millis = expires(&pem);
         *trusting = Some(pem);
         *client = Arc::new(rebuilt);
-        tracing::info!(
-            name: "authority_taken", target: "enrollment",
-            "this worker took the certificate authority its leader is rotating to"
-        );
+        true
     }
 
     // -- the heartbeat schedule ------------------------------------------------
@@ -896,7 +868,6 @@ impl Supervisor {
             if stopping && let Some(held) = runtime.as_mut() {
                 window.progress.extend(held::take_ledger(
                     &mut held.gathered.progress,
-                    heartbeat::LEDGER_PER_HEARTBEAT,
                     PROGRESS_BYTES_PER_HEARTBEAT,
                 ));
             }
@@ -1026,11 +997,8 @@ impl Supervisor {
         // serves an invitation itself, so this process never admits a session after the answer that let it go.
         let mut held = self.invitations.lock();
         self.captures.drop_unlisted(&listed);
-        // A progress report the leader would drop goes; a final stays -- it is this worker's answer, and the leader
-        // still takes its reason.
-        self.outbox
-            .lock()
-            .retain(|r| r.finished.is_some() || listed.contains(&r.session));
+        let mut outbox = self.outbox.lock();
+        outbox.keep_listed(&listed);
 
         let inv = &mut *held;
         if inv.listed != listed {
@@ -1048,27 +1016,25 @@ impl Supervisor {
                         inv.queued.push(*invitation);
                     }
                 }
-                crate::heartbeat::Invited::Unreadable { session } if inv.wants(&session) => {
+                crate::heartbeat::Invited::Unreadable { session } if inv.wants(&session) && !outbox.holds(&session) => {
                     tracing::warn!(name: "unreadable", target: "captures", %session, "a capture invitation could not be read, so the capture is answered as not served");
                     unreadable.push(crate::heartbeat::CaptureReport {
                         session,
                         worker_id: self.worker_id.clone(),
-                        batches: Vec::new(),
                         // Not the parser's own words: they can quote a value from the entry, and an entry carries
                         // its source's credentials.
                         finished: Some(crate::heartbeat::CaptureEnd::Failed(format!(
                             "this worker's build ({}) cannot read this capture; a newer build can",
                             crate::version::RELEASE.unwrap_or(crate::version::VERSION)
                         ))),
-                        sql: None,
-                        avro: Vec::new(),
+                        ..Default::default()
                     });
                 }
                 crate::heartbeat::Invited::Unreadable { .. } => {}
             }
         }
-        drop(held);
-        // Owed again on every beat until the leader has it; `owe_captures` keeps one report per session.
+        drop((held, outbox));
+        // Owed again on each beat that finds none waiting or being sent, until the leader has it.
         self.owe_captures(unreadable);
     }
 
@@ -1101,37 +1067,24 @@ impl Supervisor {
         self.captures.sent(session);
     }
 
-    /// Move what this worker finished serving, and what every session still filling has caught since it last said,
-    /// into the outbox. A finished session stays admitted until the upload thread confirms the leader has the
-    /// report -- released early, a leader still short of it repeats the invitation, finds the session gone, and
-    /// admits a second driver for what the outbox is already carrying. Once confirmed, [`Supervisor::answered`]
-    /// keeps an answer that crossed the confirmation from doing the same. A session still filling stays admitted
-    /// regardless; a progress report never closes one.
+    /// Move each session's next report into the outbox. A finished session stays admitted until the upload thread
+    /// confirms the leader has its final report -- released early, a leader still short of it repeats the invitation,
+    /// finds the session gone, and admits a second driver for what the outbox is already carrying. Once confirmed,
+    /// [`Supervisor::answered`] keeps an answer that crossed the confirmation from doing the same.
     fn hand_back_captures(&self) {
-        let mut reports = self.captures.finished(&self.worker_id);
-        reports.extend(self.captures.progress(&self.worker_id));
-        self.owe_captures(reports);
+        // Only the reports go to the outbox, which holds at most `CAPTURES_WAITING` of them, uncharged.
+        self.owe_captures(self.captures.reports(&self.worker_id));
     }
 
-    /// Leave finished captures for the upload thread, newest last.
-    ///
-    /// A full outbox drops the oldest. A leader unreachable for long enough to fill this has lost the earliest
-    /// samples whatever happens, and refusing the newest would keep exactly the ones least worth keeping.
-    ///
-    /// A session not yet acknowledged is offered again every heartbeat (`Captures::finished`'s own contract,
-    /// harmless to the leader since it keeps only the first answer), so its place here is replaced rather than
-    /// added to -- otherwise the queue this bounds would fill with repeated copies of one session still waiting
-    /// to go out, at the expense of every other session's report.
+    /// Leave capture reports for the upload thread (`Outbox::owe`).
     fn owe_captures(&self, reports: Vec<crate::heartbeat::CaptureReport>) {
-        if reports.is_empty() {
-            return;
-        }
         let mut outbox = self.outbox.lock();
-        merge_owed(&mut outbox, reports);
-        trim_outbox(&mut outbox);
+        for report in reports {
+            outbox.owe(report);
+        }
     }
 
-    /// Hand the leader what this worker has finished capturing, on a schedule of its own.
+    /// Hand the leader the capture reports this worker owes, on a schedule of its own.
     ///
     /// A capture is allowed an upload budget three orders of magnitude past a heartbeat interval, because it may
     /// legally carry that much. Spending it on the heartbeat's thread would make a healthy worker read as silent
@@ -1143,11 +1096,7 @@ impl Supervisor {
         // spawns and requests on the interval a slow upload alone would justify.
         let mut failures: u32 = 0;
         loop {
-            // The next batch alone, oldest first, rather than the whole outbox: what still waits behind it stays
-            // under the cap this worker holds it to for as long as this batch is in flight. Taking everything at
-            // once let a slow batch grow the outbox to twice its bound, since newly finished captures kept
-            // arriving behind a pass that could spend minutes on four uploads before it looked again.
-            let batch = next_upload_batch(&self.outbox);
+            let batch = self.outbox.lock().next();
             if batch.is_empty() {
                 failures = 0;
                 std::thread::sleep(IDLE_POLL);
@@ -1159,38 +1108,21 @@ impl Supervisor {
             // Cloned out once for the whole batch: an upload runs for minutes, and holding the lock across one
             // would be the heartbeat waiting behind a capture -- the stall the separate schedules rule out.
             let client = self.client.lock().clone();
-            let mut failed = std::thread::scope(|scope| {
+            let failed = std::thread::scope(|scope| {
                 let mut running = Vec::new();
-                let mut unstarted = Vec::new();
-                for report in &batch {
+                let mut failed = Vec::new();
+                for report in batch {
                     let client = client.clone();
+                    // Shared with the thread, so a spawn that fails still has the report to give back.
+                    let report = std::sync::Arc::new(report);
+                    let sent = report.clone();
                     // Fallible: at this host's thread limit a panicking spawn would take this schedule with it,
                     // and a worker whose only uploader has gone keeps every capture it ever finishes.
                     let started = std::thread::Builder::new()
                         .name("smeltr-capture-put".to_string())
-                        .spawn_scoped(scope, move || match client.report_capture(report) {
-                            Ok(()) => {
-                                // Acknowledged: the session is the leader's now. Only once it is finished, though
-                                // -- a progress report leaves the session open, and removing it here would stop a
-                                // cold capture's own poll loop, which reads `open()` to decide whether to keep
-                                // going.
-                                if report.finished.is_some() {
-                                    self.answered(&report.session);
-                                }
-                                None
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    name: "handback_failed", target: "captures",
-                                    subject = %report.session,
-                                    error = %e,
-                                    "could not hand a finished capture back, so it is offered again"
-                                );
-                                Some(report.clone())
-                            }
-                        });
+                        .spawn_scoped(scope, move || client.report_capture(&sent));
                     match started {
-                        Ok(handle) => running.push(handle),
+                        Ok(handle) => running.push((report, handle)),
                         Err(e) => {
                             tracing::warn!(
                                 name: "upload_not_started", target: "captures",
@@ -1198,35 +1130,50 @@ impl Supervisor {
                                 error = %e,
                                 "could not start an upload, so this capture is offered again"
                             );
-                            unstarted.push(report.clone());
+                            failed.push(report);
                         }
                     }
                 }
-                let mut failed: Vec<_> = running
-                    .into_iter()
-                    .filter_map(|handle| handle.join().ok().flatten())
-                    .collect();
-                failed.append(&mut unstarted);
+                for (report, handle) in running {
+                    match handle.join() {
+                        Ok(Ok(())) => self.answered_report(&report),
+                        Ok(Err(e)) => {
+                            tracing::warn!(
+                                name: "handback_failed", target: "captures",
+                                subject = %report.session,
+                                error = %e,
+                                "could not hand a capture report back, so it is offered again"
+                            );
+                            failed.push(report);
+                        }
+                        Err(_) => failed.push(report),
+                    }
+                }
                 failed
             });
             if failed.is_empty() {
                 failures = 0;
                 continue;
             }
-            // Merged with whatever finished while this batch was in flight, which is where it came from, rather
-            // than appended: a session this batch failed to deliver may have been offered again in the meantime
-            // with a fuller answer, and concatenating the two would queue the stale one behind it instead of
-            // replacing it. Capped again on the way back: a leader refusing every batch would otherwise add one
-            // each pass.
             {
                 let mut outbox = self.outbox.lock();
-                let arrived = std::mem::take(&mut *outbox);
-                merge_owed(&mut failed, arrived);
-                *outbox = failed;
-                trim_outbox(&mut outbox);
+                for report in failed {
+                    // The thread that shared it has ended, so this is the only holder left.
+                    outbox.unanswered(std::sync::Arc::unwrap_or_clone(report));
+                }
             }
             failures = failures.saturating_add(1);
             std::thread::sleep(backoff(failures));
+        }
+    }
+
+    /// The leader has `report`. A final report means it has this worker's answer for its session: the session is the
+    /// leader's now. A report of a session still filling leaves it open, since removing it would stop a cold capture's
+    /// own poll loop, which reads `open()` to decide whether to keep going.
+    fn answered_report(&self, report: &crate::heartbeat::CaptureReport) {
+        self.outbox.lock().answered(report);
+        if report.finished.is_some() {
+            self.answered(&report.session);
         }
     }
 
@@ -1366,10 +1313,10 @@ impl Supervisor {
             // a heartbeat that fails cancels no discovery.
             if self.contacted() && self.cue_confirms_fetched() {
                 let mut supervising = self.supervising.lock();
-                supervising.attempted_ms = Some(now_ms());
+                supervising.attempted_ms = Some(now_millis());
                 supervising.discovered_ms = supervising.attempted_ms;
             } else if self.contacted() {
-                self.supervising.lock().attempted_ms = Some(now_ms());
+                self.supervising.lock().attempted_ms = Some(now_millis());
                 let began = std::time::Instant::now();
                 match fetch_deployed(&self.repo_dir, &self.config.leader_url, &self.token, &self.git_roots) {
                     Ok(head) => {
@@ -1388,7 +1335,7 @@ impl Supervisor {
                         // Distinct from having looked: a worker whose fetches all fail keeps trying and learns
                         // nothing, and only one of these two moves while that is true.
                         let mut supervising = self.supervising.lock();
-                        supervising.discovered_ms = Some(now_ms());
+                        supervising.discovered_ms = Some(now_millis());
                         supervising.desired_commit = Some(head.clone());
                         drop(supervising);
                         if let Err(e) = merge_packs(&self.repo_dir) {
@@ -2566,16 +2513,8 @@ fn fetch_ledger(
 fn ledger_file_name(key: &heartbeat::SourceKey, epoch: u64) -> String {
     let named = format!("{}\0{}", key.source, key.place);
     let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, named.as_bytes());
-    let hex: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    let hex = BytesForm::Hex.text(digest.as_ref());
     format!("{hex}-{epoch}.ndjson")
-}
-
-/// Wall-clock milliseconds, for facts a leader compares against its own clock. Every deadline in this file is
-/// measured on a monotonic clock instead; this is only for saying when something last happened.
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, millis)
 }
 
 /// Capped exponential backoff with jitter, so a fleet that all failed on one commit does not retry in step.
@@ -2680,25 +2619,18 @@ pub(crate) fn start_deployment(spec: &child::StartSpec, runtime: &child::Runtime
     for destination in &mut system.topology.destinations {
         destination.kind.take_zone(zone.as_deref());
     }
-    let fitted = match spec.memory {
-        Some(bytes) => {
-            let sources = system.topology.sources.len();
-            let delivered = delivered(&system, &topology);
-            Some(memory::fit(
-                &mut system.topology,
-                &delivered,
-                sources * lane_depth(spec.thread_limit, sources),
-                bytes,
-                spec.thread_limit,
-                crate::startup_config::stated_memory_budget_bytes(),
-            ))
-        }
-        None => None,
-    };
-    if let Some(fit) = &fitted {
-        tracing::debug!(name: "memory_fitted", target: "processes", columnar_bytes = fit.columnar, "the deployment was sized to this worker's memory");
-    }
-    process_memory_budget().set_limit(fitted.map_or_else(crate::startup_config::memory_budget_bytes, |f| f.columnar));
+    let sources = system.topology.sources.len();
+    let delivered = delivered(&system, &topology);
+    let fitted = memory::fit(
+        &mut system.topology,
+        &delivered,
+        sources * lane_depth(spec.thread_limit, sources),
+        spec.memory,
+        spec.thread_limit,
+        crate::startup_config::stated_memory_budget_bytes(),
+    );
+    tracing::debug!(name: "memory_fitted", target: "processes", columnar_bytes = fitted.columnar, "the deployment was sized to this worker's memory");
+    process_memory_budget().set_limit(fitted.columnar);
     deploy(
         &system,
         topology,
@@ -2708,6 +2640,17 @@ pub(crate) fn start_deployment(spec: &child::StartSpec, runtime: &child::Runtime
         runtime,
     )
     .map_err(|e| e.to_string())
+}
+
+/// The captures the supervisor serves itself, while no runtime runs. They are charged to the memory a runtime would
+/// otherwise be sized to, which is idle while none runs.
+fn own_captures(memory: usize) -> Arc<capture::session::Captures> {
+    let captures = capture::session::Captures::default();
+    captures.charge_to(
+        &crate::memory_bank::MemoryBank::new(memory.saturating_sub(2 * memory::BASELINE_BYTES)),
+        0,
+    );
+    Arc::new(captures)
 }
 
 /// Serve one capture invitation. A source this deployment already reads is tapped by the transform threads with
@@ -2811,66 +2754,6 @@ fn expires(pem: &[u8]) -> Option<i64> {
     }
 }
 
-/// Fold `incoming` into `base` by session: a session already present has its entry replaced with the incoming
-/// one, since `incoming` is always the fresher of the two -- newly finished captures over what the outbox already
-/// held, or what arrived while a failed upload was in flight over the copy that failed. A session `incoming`
-/// does not name is left exactly where `base` had it.
-///
-/// A final report already queued is never replaced by a progress report for the same session: a runtime
-/// releases its local session as soon as it writes a final report to its own pipe, not once the leader has it
-/// (`docs/status.md`), so a repeated invitation can re-admit that session and start it filling again while the
-/// original final report is still waiting to go out. Its own next progress report must not erase what the
-/// finished capture already caught.
-fn merge_owed(base: &mut Vec<crate::heartbeat::CaptureReport>, incoming: Vec<crate::heartbeat::CaptureReport>) {
-    for report in incoming {
-        match base.iter_mut().find(|held| held.session == report.session) {
-            Some(held) if held.finished.is_some() && report.finished.is_none() => {}
-            Some(held) => *held = report,
-            None => base.push(report),
-        }
-    }
-}
-
-/// Drop what is waiting until the outbox is within its bound. Every path that puts a report there ends here,
-/// because one that did not would be the path that grows without limit.
-///
-/// The oldest progress report goes first, however many finished reports sit behind it: a progress report is one
-/// growth tick away from being offered again, where a finished one -- once a live runtime has written it home
-/// and released its own copy -- is gone for good if this worker does not keep it. Only once no progress report
-/// is left does a finished one become the oldest thing here, and so the one dropped.
-fn trim_outbox(outbox: &mut Vec<crate::heartbeat::CaptureReport>) {
-    let Some(over) = outbox.len().checked_sub(CAPTURES_WAITING).filter(|n| *n > 0) else {
-        return;
-    };
-    for _ in 0..over {
-        let victim = outbox.iter().position(|r| r.finished.is_none()).unwrap_or(0);
-        outbox.remove(victim);
-    }
-    tracing::warn!(
-        name: "dropped", target: "captures",
-        dropped = over,
-        waiting = CAPTURES_WAITING,
-        "more captures are waiting for the leader than this worker will hold, so some are dropped"
-    );
-}
-
-/// The next batch to upload, oldest first, drained rather than copied out from under the lock. What stays behind
-/// is what a concurrent `owe_captures` sees and counts against the cap, so a slow batch never leaves the outbox
-/// holding more than the reports still queued behind it.
-fn next_upload_batch(outbox: &Mutex<Vec<crate::heartbeat::CaptureReport>>) -> Vec<crate::heartbeat::CaptureReport> {
-    let mut outbox = outbox.lock();
-    let take = CAPTURE_UPLOADS_AT_ONCE.min(outbox.len());
-    outbox.drain(..take).collect()
-}
-
-/// How many capture uploads may be in flight. Each is allowed a budget far past a heartbeat's, so one that spends
-/// it must not be what a session behind it waits on.
-const CAPTURE_UPLOADS_AT_ONCE: usize = 4;
-
-/// How many finished captures may wait for a leader that is not taking them. Each is bounded by the ceilings the
-/// leader set when it invited one, so this bounds the memory a worker spends holding them.
-const CAPTURES_WAITING: usize = 32;
-
 /// How long a runtime has to load, compile, open its connectors and say so. Kafka alone gives a client thirty
 /// seconds to set itself up, and a bundle may name several, so this is generous: what it bounds is a startup that
 /// will never finish, not one that is merely slow.
@@ -2907,6 +2790,7 @@ mod tests {
     use crate::worker::tests::invited;
     use crate::worker::tests::ledger_entries;
     use crate::worker::tests::progress_of;
+    use crate::worker::tests::progress_weighing;
     use crate::worker::tests::receiver_into_elasticsearch;
     use crate::worker::tests::recording_runtime;
     use crate::worker::tests::repo;
@@ -2931,6 +2815,7 @@ mod tests {
     use crate::metrics::Metrics;
 
     use super::*;
+    use crate::worker::outbox::CAPTURES_WAITING;
     use std::sync::atomic::AtomicUsize;
 
     /// `ureq` bounds no part of a request on its own, so an agent built without a budget waits on a leader that
@@ -2983,49 +2868,7 @@ mod tests {
         use crate::core::error::ExceptionKind;
         use crate::plan::config::{Answer, OnException};
         let to_kafka = || Answer::Deliver(vec![DestId::new(2)]);
-        use crate::io::settings::*;
         use crate::topology::{CompiledDeliverRule, CompiledRoute, CompiledTopology};
-        let elastic = DestinationConfig {
-            id: DestId::new(1),
-            name: "es".into(),
-            kind: DestinationKind::Elasticsearch(ElasticDestinationConfig {
-                address: crate::io::settings::Address::new("http://es:9200"),
-                sniff: None,
-                default_index: "i".into(),
-                auth: None,
-                basic: None,
-                action: BulkAction::default(),
-                gzip: None,
-                in_flight: 4,
-                max_bulk_bytes: 5 * 1024 * 1024,
-                id_field: None,
-            }),
-            on_reject: to_kafka(),
-            tls: None,
-            stall_after: Duration::from_secs(30),
-            buffer_bytes: 64 * 1024 * 1024,
-        };
-        let kafka_dlq = DestinationConfig {
-            id: DestId::new(2),
-            name: "dlq".into(),
-            kind: DestinationKind::Kafka(KafkaDestinationConfig {
-                payload: crate::plan::config::Payload::Record,
-                compression: crate::io::settings::Compression::None,
-                delivery: crate::io::settings::KafkaDelivery::Acks(crate::io::settings::Acks::All),
-                brokers: "k:9092".into(),
-                default_topic: "dlq".into(),
-                service: crate::io::settings::KafkaService::Kafka,
-                props: KafkaProps {
-                    literal: Vec::new(),
-                    credentials: Vec::new(),
-                },
-                avro: None,
-            }),
-            on_reject: Answer::Block,
-            tls: None,
-            stall_after: Duration::from_secs(30),
-            buffer_bytes: 16_000_000,
-        };
         let route = |to: Vec<crate::core::id::DestId>| CompiledRoute {
             id: "r".into(),
             name: "r".into(),
@@ -3043,7 +2886,7 @@ mod tests {
         let mut topology = CompiledTopology {
             routes: vec![route(vec![DestId::new(1)])],
             pipelines: std::collections::HashMap::new(),
-            metas: SourceMetas::new(),
+            metas: crate::io::settings::SourceMetas::new(),
             on_exception: {
                 let mut group = OnException::default();
                 for kind in [ExceptionKind::Unmatched, ExceptionKind::Unprocessable] {
@@ -3057,28 +2900,16 @@ mod tests {
             payloads: std::collections::HashMap::new(),
             id_fields: Vec::new(),
         };
-        let destinations = [elastic, kafka_dlq];
+        const QUEUE: usize = 64 * 1024 * 1024;
 
-        // The Kafka destination is the unprocessable destination, the unmatched destination and Elasticsearch's DLQ. The reader waits on
-        // it for every batch, and its buffer holds four polls, but the flow goes to Elasticsearch and that queue is
-        // what sizes the reader.
-        assert_eq!(
-            reader_depth(&topology, &destinations, SourceId::new(0), |d| d.buffer_bytes),
-            64 * 1024 * 1024
-        );
-        // Deliver to it as well and it is a destination like any other: the largest queue rules, so a destination
-        // that acknowledges late can fill before the reader stops, and the smaller queue still binds on its own.
+        // The Kafka destination is the unprocessable destination, the unmatched destination and Elasticsearch's DLQ.
+        // The flow goes to Elasticsearch, so the reader may have one queue outstanding.
+        assert_eq!(reader_depth(&topology, SourceId::new(0), QUEUE), QUEUE);
+        // Delivering to both still leaves one queue outstanding: each queue binds on its own.
         topology.routes = vec![route(vec![DestId::new(1), DestId::new(2)])];
-        assert!(destinations[1].buffer_bytes < 64 * 1024 * 1024);
-        assert_eq!(
-            reader_depth(&topology, &destinations, SourceId::new(0), |d| d.buffer_bytes),
-            64 * 1024 * 1024
-        );
+        assert_eq!(reader_depth(&topology, SourceId::new(0), QUEUE), QUEUE);
         // A source with no routes has no flow to size for: its batch floor alone binds.
-        assert_eq!(
-            reader_depth(&topology, &destinations, SourceId::new(5), |d| d.buffer_bytes),
-            0
-        );
+        assert_eq!(reader_depth(&topology, SourceId::new(5), QUEUE), 0);
     }
 
     /// A fact goes to the leader under its subject's name, as every sample does: its owner labels it by position,
@@ -3354,10 +3185,8 @@ mod tests {
         let report = |session: &str| crate::heartbeat::CaptureReport {
             session: session.to_string(),
             worker_id: "w1".to_string(),
-            batches: vec![],
             finished: Some(crate::heartbeat::CaptureEnd::Bytes),
-            sql: None,
-            avro: Vec::new(),
+            ..Default::default()
         };
 
         // What a runtime finished, arriving on its pipe.
@@ -3372,79 +3201,14 @@ mod tests {
         // And what the supervisor served cold itself.
         supervisor.owe_captures(vec![report("from-supervisor")]);
 
-        let waiting: Vec<String> = supervisor.outbox.lock().iter().map(|r| r.session.clone()).collect();
+        let waiting: Vec<String> = supervisor
+            .outbox
+            .lock()
+            .waiting
+            .iter()
+            .map(|o| o.session.clone())
+            .collect();
         assert_eq!(waiting, vec!["from-runtime", "from-supervisor"], "oldest first");
-    }
-
-    /// `merge_owed` is used both ways this file needs it: fresh reports replacing what the outbox already held,
-    /// and what arrived while a failed batch was in flight replacing the stale copy that failed. Either way, a
-    /// session the incoming side does not name is left exactly where the base side had it.
-    #[test]
-    fn merge_owed_replaces_a_named_session_and_leaves_the_rest_where_they_were() {
-        let report = |session: &str, finished: crate::heartbeat::CaptureEnd| crate::heartbeat::CaptureReport {
-            session: session.to_string(),
-            worker_id: "w1".to_string(),
-            batches: vec![],
-            finished: Some(finished),
-            sql: None,
-            avro: Vec::new(),
-        };
-        let mut base = vec![
-            report("s1", crate::heartbeat::CaptureEnd::Bytes),
-            report("s2", crate::heartbeat::CaptureEnd::Bytes),
-        ];
-
-        merge_owed(
-            &mut base,
-            vec![
-                report("s1", crate::heartbeat::CaptureEnd::Matches),
-                report("s3", crate::heartbeat::CaptureEnd::Bytes),
-            ],
-        );
-
-        let sessions: Vec<&str> = base.iter().map(|r| r.session.as_str()).collect();
-        assert_eq!(
-            sessions,
-            vec!["s1", "s2", "s3"],
-            "s1 should have kept its place, s2 stayed untouched, s3 was appended"
-        );
-        assert!(
-            matches!(base[0].finished, Some(crate::heartbeat::CaptureEnd::Matches)),
-            "the incoming report did not replace the one already held"
-        );
-    }
-
-    /// A session offered again before it is sent -- `Captures::finished`'s own contract, since a leader still
-    /// short of the report repeats the invitation -- replaces its place in the outbox rather than adding to it.
-    /// Otherwise the queue this bounds would fill with repeated copies of the one session slowest to be
-    /// acknowledged, at the expense of every other session's report.
-    #[test]
-    fn a_capture_offered_again_before_it_is_sent_replaces_its_place_in_the_outbox() {
-        let supervisor = supervisor_for(temp_dir("capture-outbox-dedup"));
-        let report = |session: &str, finished: crate::heartbeat::CaptureEnd| crate::heartbeat::CaptureReport {
-            session: session.to_string(),
-            worker_id: "w1".to_string(),
-            batches: vec![],
-            finished: Some(finished),
-            sql: None,
-            avro: Vec::new(),
-        };
-
-        supervisor.owe_captures(vec![report("s1", crate::heartbeat::CaptureEnd::Bytes)]);
-        supervisor.owe_captures(vec![report("s2", crate::heartbeat::CaptureEnd::Bytes)]);
-        supervisor.owe_captures(vec![report("s1", crate::heartbeat::CaptureEnd::Matches)]);
-
-        let outbox = supervisor.outbox.lock();
-        assert_eq!(
-            outbox.len(),
-            2,
-            "offering a session again before it was sent grew the outbox instead of replacing its entry"
-        );
-        let s1 = outbox.iter().find(|r| r.session == "s1").expect("s1 is still queued");
-        assert!(
-            matches!(s1.finished, Some(crate::heartbeat::CaptureEnd::Matches)),
-            "the newer offer did not replace the older one"
-        );
     }
 
     /// A session stays admitted until the leader has its report, not until this worker merely queues it for
@@ -3491,7 +3255,7 @@ mod tests {
         // the outbox, with nothing from the leader yet acknowledging it.
         supervisor.hand_back_captures();
         assert_eq!(
-            supervisor.outbox.lock().len(),
+            supervisor.outbox.lock().waiting.len(),
             1,
             "a finished session was not offered to the outbox"
         );
@@ -3540,16 +3304,14 @@ mod tests {
         let report = |session: &str, finished: Option<crate::heartbeat::CaptureEnd>| crate::heartbeat::CaptureReport {
             session: session.to_string(),
             worker_id: "w1".to_string(),
-            batches: Vec::new(),
             finished,
-            sql: None,
-            avro: Vec::new(),
+            ..Default::default()
         };
-        *supervisor.outbox.lock() = vec![
+        supervisor.owe_captures(vec![
             report("s1", None),
             report("s3", Some(crate::heartbeat::CaptureEnd::Deadline)),
             report("s2", None),
-        ];
+        ]);
         supervisor.follow_captures(vec![invited("s1"), invited("s2")]);
         {
             let mut held = supervisor.invitations.lock();
@@ -3577,7 +3339,13 @@ mod tests {
             assert!(held.changed, "a runtime would not be told the list moved");
             held.changed = false;
         }
-        let owed: Vec<String> = supervisor.outbox.lock().iter().map(|r| r.session.clone()).collect();
+        let owed: Vec<String> = supervisor
+            .outbox
+            .lock()
+            .waiting
+            .iter()
+            .map(|o| o.session.clone())
+            .collect();
         assert_eq!(
             owed,
             vec!["s3", "s2"],
@@ -3610,7 +3378,7 @@ mod tests {
             .map(|i| i.session.clone())
             .collect();
         assert_eq!(queued, vec!["s1"]);
-        let owed = supervisor.outbox.lock().clone();
+        let owed = supervisor.outbox.lock().waiting.clone();
         assert_eq!(
             owed.len(),
             1,
@@ -3621,11 +3389,11 @@ mod tests {
             matches!(&owed[0].finished, Some(crate::heartbeat::CaptureEnd::Failed(why)) if why.contains("cannot read"))
         );
 
-        supervisor.outbox.lock().clear();
+        supervisor.outbox.lock().waiting.clear();
         supervisor.answered("s2");
         supervisor.follow_captures(vec![unreadable()]);
         assert!(
-            supervisor.outbox.lock().is_empty(),
+            supervisor.outbox.lock().waiting.is_empty(),
             "answered again after the leader had it"
         );
     }
@@ -3893,15 +3661,20 @@ mod tests {
             supervisor.owe_captures(vec![crate::heartbeat::CaptureReport {
                 session: format!("s{i}"),
                 worker_id: "w1".to_string(),
-                batches: vec![],
                 finished: Some(crate::heartbeat::CaptureEnd::Bytes),
-                sql: None,
-                avro: Vec::new(),
+                ..Default::default()
             }]);
         }
         let outbox = supervisor.outbox.lock();
-        assert_eq!(outbox.len(), CAPTURES_WAITING, "the outbox grew past what it may hold");
-        assert_eq!(outbox[0].session, "s4", "it dropped the newest rather than the oldest");
+        assert_eq!(
+            outbox.waiting.len(),
+            CAPTURES_WAITING,
+            "the outbox grew past what it may hold"
+        );
+        assert_eq!(
+            outbox.waiting[0].session, "s4",
+            "it dropped the newest rather than the oldest"
+        );
     }
 
     /// A window the leader did not answer goes again under its own number, unchanged -- its samples, logs, streams
@@ -4313,7 +4086,15 @@ mod tests {
     #[test]
     fn a_beat_carries_progress_up_to_its_cap_and_keeps_what_the_leader_has_not_taken() {
         let supervisor = supervisor_for(temp_dir("progress-cap"));
-        let cap = heartbeat::LEDGER_PER_HEARTBEAT;
+        // Entries with 1,000-byte items, more than the cap holds.
+        let wide = |entries: usize, cursor: &str| {
+            let mut p = progress_of("a", entries, cursor);
+            for e in &mut p.progress.added {
+                e.item = format!("{:x>1000}", e.item);
+            }
+            p
+        };
+        let many = PROGRESS_BYTES_PER_HEARTBEAT / 1000;
         let inbox = child::RuntimeInbox::default();
         *inbox.report.lock() = Some(child::RuntimeReport {
             state: child::RuntimeState {
@@ -4321,18 +4102,20 @@ mod tests {
                 ..Default::default()
             },
             gathered: child::Gathered {
-                progress: vec![progress_of("a", cap - 1, "a1"), progress_of("a", 3, "a2")],
+                progress: vec![wide(many, "a1"), wide(3, "a2")],
                 ..Default::default()
             },
         });
         supervisor.absorb(&inbox);
 
         let sent = supervisor.next_beat(false);
-        assert_eq!(
-            ledger_entries(&sent.progress),
-            cap,
-            "a beat did not carry up to its cap"
+        let carried = ledger_entries(&sent.progress);
+        assert!(
+            (PROGRESS_BYTES_PER_HEARTBEAT / 1100..many).contains(&carried),
+            "a beat carried {carried} of {many} entries of about a KiB, past or far short of its cap"
         );
+        let json = serde_json::to_vec(&sent.progress).unwrap().len();
+        assert!(json <= PROGRESS_BYTES_PER_HEARTBEAT, "{json} bytes");
         assert_eq!(sent.single_worker, vec![source_key("a"), source_key("b")]);
 
         // More arrives from the runtime, and the beat is not answered: the next carries the same again.
@@ -4349,7 +4132,7 @@ mod tests {
         // Answered, the next carries only what is left.
         supervisor.window_answered();
         let rest = supervisor.next_beat(false).progress;
-        assert_eq!(ledger_entries(&rest), 3);
+        assert_eq!(ledger_entries(&rest), many + 3 + 1 - carried);
         assert_eq!(rest.last().unwrap().progress.cursor.as_deref(), Some("a3"));
     }
 
@@ -4573,7 +4356,7 @@ mod tests {
 
         *supervisor.runtime.lock() = Some(child::RuntimeReport {
             gathered: child::Gathered {
-                progress: vec![progress_of("a", held::BACKLOG_FULL, "a1")],
+                progress: vec![progress_weighing("a", held::BACKLOG_FULL)],
                 ..Default::default()
             },
             ..Default::default()
@@ -4583,8 +4366,8 @@ mod tests {
         assert_eq!(frames(2)[1], r#"{"kind":"backlogged","full":true}"#);
 
         // Drained to between the marks: still full.
-        let entries = held::BACKLOG_EASED + 1;
-        supervisor.runtime.lock().as_mut().unwrap().gathered.progress = vec![progress_of("a", entries, "a1")];
+        supervisor.runtime.lock().as_mut().unwrap().gathered.progress =
+            vec![progress_weighing("a", held::BACKLOG_EASED + 1)];
         assert!(!supervisor.route_backlog(Some(&mut handle)));
         supervisor.runtime.lock().as_mut().unwrap().gathered.progress.clear();
         assert!(!supervisor.route_backlog(Some(&mut handle)));
@@ -4596,7 +4379,7 @@ mod tests {
 
         // What the owed window took waits for the leader too.
         supervisor.owed.lock().window = Some(Window {
-            progress: vec![progress_of("a", held::BACKLOG_FULL, "a1")],
+            progress: vec![progress_weighing("a", held::BACKLOG_FULL)],
             ..Default::default()
         });
         assert!(!supervisor.route_backlog(Some(&mut handle)));
@@ -4793,7 +4576,7 @@ mod tests {
             commit: head,
             group_id: "west".to_string(),
             thread_limit: 1,
-            memory: Some(1024 * 1024 * 1024),
+            memory: 1024 * 1024 * 1024,
             heartbeat_interval: Duration::from_secs(1),
             worker_id: "w1".to_string(),
             secrets: vec![],
@@ -4832,6 +4615,7 @@ mod tests {
         let mut expected = vec![
             label(&[("part", "supervisor")]),
             label(&[("part", "runtime")]),
+            label(&[("part", "captures")]),
             label(&[("part", "reserve"), ("source", source)]),
             label(&[("part", "lanes")]),
             label(&[("part", "reserve"), ("destination", destination)]),
@@ -4909,7 +4693,7 @@ mod tests {
             commit: commit.to_string(),
             group_id: "west".to_string(),
             thread_limit: 1,
-            memory: None,
+            memory: 4 << 30,
             heartbeat_interval: Duration::from_secs(1),
             worker_id: "w1".to_string(),
             secrets: vec![],
@@ -4966,7 +4750,7 @@ mod tests {
                 commit: head,
                 group_id: "west".to_string(),
                 thread_limit: 1,
-                memory: None,
+                memory: 4 << 30,
                 heartbeat_interval: Duration::from_secs(1),
                 worker_id: "w1".to_string(),
                 secrets: vec![],
@@ -4996,6 +4780,43 @@ mod tests {
         assert_ne!(
             super::without_timings("the requested URL returned error: 409"),
             super::without_timings("the requested URL returned error: 403"),
+        );
+    }
+
+    /// The supervisor's own captures are charged to the memory a runtime would otherwise be sized to, less the baseline
+    /// the supervisor and a runtime each hold. With nothing above those two baselines a capture holds no row; a
+    /// mebibyte more holds one.
+    #[test]
+    fn the_supervisors_captures_are_charged_to_the_workers_memory() {
+        let row = || {
+            vec![(
+                vec![crate::heartbeat::CaptureColumn {
+                    name: "n".to_string(),
+                    ty: "i64".to_string(),
+                }],
+                crate::heartbeat::CapturedRow {
+                    values: vec![serde_json::json!(1)],
+                    ..Default::default()
+                },
+            )]
+        };
+        let held = |memory: usize| {
+            let captures = own_captures(memory);
+            captures.admit(&[crate::worker::capture::tests::at_destination("s1", "es", 10)]);
+            let at = captures.at_destinations().remove(0);
+            captures.offer_sent(&at, row());
+            let report = captures.reports("w1").into_iter().next();
+            report.map_or(0, |r| r.batches.iter().map(|b| b.rows.len()).sum::<usize>())
+        };
+        assert_eq!(
+            held(2 * memory::BASELINE_BYTES),
+            0,
+            "no memory past the baselines holds no row"
+        );
+        assert_eq!(
+            held(2 * memory::BASELINE_BYTES + (1 << 20)),
+            1,
+            "a MiB past them holds one"
         );
     }
 
@@ -5094,120 +4915,61 @@ mod tests {
         assert_eq!(fetches.load(Ordering::SeqCst), 2, "the regrant fetched no ledger");
     }
 
-    /// A runtime that released its session the moment it wrote a final report can be re-admitted by a repeated
-    /// invitation and start filling again -- but its own progress report must not erase the final one still
-    /// queued for upload.
+    /// Returns a supervisor that trusts no authority yet, with its git copy of the leader's roots at the path
+    /// `git_roots` gives from the state directory.
+    fn trusting_nothing_yet(name: &str, git_roots: impl FnOnce(&Path) -> PathBuf) -> Supervisor {
+        install_crypto_provider();
+        let dir = temp_dir(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut supervisor = supervisor_for(dir.clone());
+        supervisor.git_roots = git_roots(&dir);
+        supervisor
+    }
+
+    fn authority_pem() -> Vec<u8> {
+        let rcgen::CertifiedKey { cert, .. } =
+            rcgen::generate_simple_self_signed(vec!["leader.test".to_string()]).expect("a self-signed certificate");
+        cert.pem().into_bytes()
+    }
+
+    /// A handed authority is kept, written for git and trusted, and handing it again changes nothing.
     #[test]
-    fn merge_owed_never_lets_a_progress_report_replace_a_queued_final_one() {
-        let mut base = vec![crate::heartbeat::CaptureReport {
-            session: "s1".to_string(),
-            worker_id: "w1".to_string(),
-            batches: vec![crate::heartbeat::CaptureBatch {
-                columns: vec![crate::heartbeat::CaptureColumn {
-                    name: "_raw".to_string(),
-                    ty: "str".to_string(),
-                }],
-                rows: vec![crate::heartbeat::CapturedRow {
-                    values: vec![serde_json::Value::String("a".to_string())],
-                    failed: vec![],
-                    worker: None,
-                }],
-            }],
-            finished: Some(crate::heartbeat::CaptureEnd::Matches),
-            sql: None,
-            avro: Vec::new(),
-        }];
-
-        merge_owed(
-            &mut base,
-            vec![crate::heartbeat::CaptureReport {
-                session: "s1".to_string(),
-                worker_id: "w1".to_string(),
-                batches: vec![],
-                finished: None,
-                sql: None,
-                avro: Vec::new(),
-            }],
-        );
-
-        assert_eq!(base.len(), 1);
-        assert_eq!(base[0].batches.len(), 1, "the queued final report's rows survived");
+    fn a_handed_authority_is_kept_written_for_git_and_trusted() {
+        let supervisor = trusting_nothing_yet("adopt", |dir| dir.join("roots.pem"));
+        let pem = authority_pem();
+        let kept = pinned_path(&supervisor.config.state_dir);
+        assert!(supervisor.adopt_authority(pem.clone(), Some(&kept)));
+        assert_eq!(std::fs::read(&kept).unwrap(), pem);
+        assert!(supervisor.git_roots.exists());
+        assert_eq!(supervisor.trusting.lock().as_deref(), Some(pem.as_slice()));
+        assert!(supervisor.authority_expires_millis.lock().is_some());
         assert!(
-            matches!(base[0].finished, Some(crate::heartbeat::CaptureEnd::Matches)),
-            "a progress report replaced a final one still waiting to go out"
+            !supervisor.adopt_authority(pem, Some(&kept)),
+            "the authority it already trusts was taken again"
         );
     }
 
-    /// A finished report is unrecoverable if this worker drops it -- a live runtime already released its own
-    /// copy the moment it wrote it home. A progress report is only ever a growth tick away from being offered
-    /// again, so it goes first however much older a finished report sitting behind it is.
+    /// An authority no client can be built from is neither kept nor trusted, so a restart does not read it back.
     #[test]
-    fn trim_outbox_drops_progress_reports_before_finished_ones() {
-        fn report(session: &str, finished: Option<crate::heartbeat::CaptureEnd>) -> crate::heartbeat::CaptureReport {
-            crate::heartbeat::CaptureReport {
-                session: session.to_string(),
-                worker_id: "w1".to_string(),
-                batches: vec![],
-                finished,
-                sql: None,
-                avro: Vec::new(),
-            }
-        }
-
-        let mut outbox = vec![
-            report("f1", Some(crate::heartbeat::CaptureEnd::Bytes)),
-            report("f2", Some(crate::heartbeat::CaptureEnd::Bytes)),
-        ];
-        for i in 0..(CAPTURES_WAITING - 1) {
-            outbox.push(report(&format!("p{i}"), None));
-        }
-        assert_eq!(outbox.len(), CAPTURES_WAITING + 1, "one past the bound");
-
-        trim_outbox(&mut outbox);
-
-        let sessions: Vec<&str> = outbox.iter().map(|r| r.session.as_str()).collect();
-        assert_eq!(outbox.len(), CAPTURES_WAITING);
-        assert!(
-            sessions.contains(&"f1") && sessions.contains(&"f2"),
-            "the oldest entries were finished reports and should have survived: {sessions:?}"
-        );
-        assert!(
-            !sessions.contains(&"p0"),
-            "the oldest progress report should have been dropped instead: {sessions:?}"
-        );
+    fn an_unusable_authority_is_not_kept() {
+        let supervisor = trusting_nothing_yet("unusable", |dir| dir.join("roots.pem"));
+        let kept = pinned_path(&supervisor.config.state_dir);
+        assert!(!supervisor.adopt_authority(b"not a certificate".to_vec(), Some(&kept)));
+        assert!(!kept.exists());
+        assert!(supervisor.trusting.lock().is_none());
     }
 
-    /// A slow upload must not empty the outbox behind it: what stays is what `owe_captures` still counts against
-    /// the cap. Taking the whole outbox for one upload pass let it grow to twice its bound while a batch of four
-    /// spent minutes on the reports already drained out from under it.
+    /// When git's copy cannot be written, the authority is not trusted and its expiry is not taken either, so the
+    /// next beat tries again. The kept copy, written first, stays.
     #[test]
-    fn an_upload_batch_never_takes_more_than_it_is_uploading_at_once() {
-        let outbox = Mutex::new(
-            (0..CAPTURES_WAITING)
-                .map(|i| crate::heartbeat::CaptureReport {
-                    session: format!("s{i}"),
-                    worker_id: "w1".to_string(),
-                    batches: vec![],
-                    finished: Some(crate::heartbeat::CaptureEnd::Bytes),
-                    sql: None,
-                    avro: Vec::new(),
-                })
-                .collect(),
-        );
-
-        let batch = next_upload_batch(&outbox);
-        assert_eq!(
-            batch.len(),
-            CAPTURE_UPLOADS_AT_ONCE,
-            "a batch took more than this worker uploads at once"
-        );
-        assert_eq!(batch[0].session, "s0", "the oldest was not what a batch took first");
-        assert_eq!(
-            outbox.lock().len(),
-            CAPTURES_WAITING - CAPTURE_UPLOADS_AT_ONCE,
-            "what a batch left behind is what the cap must still count -- taking the whole outbox at once left \
-             nothing for a concurrent arrival to be capped against"
-        );
+    fn an_authority_git_cannot_follow_is_not_trusted() {
+        let supervisor = trusting_nothing_yet("git-unwritable", |dir| dir.join("missing").join("roots.pem"));
+        let kept = pinned_path(&supervisor.config.state_dir);
+        assert!(!supervisor.adopt_authority(authority_pem(), Some(&kept)));
+        assert!(!supervisor.git_roots.exists(), "git's copy was written after all");
+        assert!(kept.exists(), "the kept copy was not written before git's");
+        assert!(supervisor.trusting.lock().is_none());
+        assert!(supervisor.authority_expires_millis.lock().is_none());
     }
 
     fn supervisor_for(state_dir: PathBuf) -> Supervisor {
@@ -5219,7 +4981,7 @@ mod tests {
                 leader_authority_dir: None,
                 group_id: "g".to_string(),
                 thread_limit: 1,
-                memory: None,
+                memory: 4 << 30,
                 state_dir,
                 enrollment_code: None,
                 stop_after_unreachable_secs: None,

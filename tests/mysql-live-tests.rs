@@ -147,7 +147,12 @@ fn config(query: &str, mode: Mode, fields: &[(&str, DataType)]) -> SqlSourceConf
 }
 
 fn source(server: &Server, config: SqlSourceConfig) -> SqlSource<MySqlDriver> {
-    SqlSource::new(driver(server, READER), config, &smeltr::memory_bank::MemoryBank::new(0))
+    SqlSource::new(
+        driver(server, READER),
+        config,
+        &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
+    )
 }
 
 /// Polls until records come, failing on a poll that errs or on none within the deadline.
@@ -224,9 +229,8 @@ fn a_boolean_column_holding_another_number_reads_as_that_number() {
         owner.run(&format!("INSERT INTO {table} VALUES (1, 0), (2, 1), (3, 2)"));
         let mut d = driver(&server, READER);
         let rows = d
-            .run(&bare(&format!("SELECT flag FROM {table} ORDER BY id")), &[], &account())
-            .expect("read")
-            .0;
+            .run(&bare(&format!("SELECT flag FROM {table} ORDER BY id")), &[], &held())
+            .expect("read");
         let flags: Vec<Value> = rows.rows.into_iter().map(|mut r| r.remove(0)).collect();
         assert_eq!(
             flags,
@@ -509,7 +513,7 @@ fn a_write_inside_the_query_is_refused_and_writes_nothing() {
         // Run as written, by a driver signed in as the owner, who may delete: only the read-only transaction stops it.
         let mut as_owner = driver(&server, OWNER);
         let err = as_owner
-            .run(&bare(&query), &[], &account())
+            .run(&bare(&query), &[], &held())
             .expect_err("a write is refused");
         assert!(
             err.contains("READ ONLY transaction"),
@@ -528,6 +532,7 @@ fn a_write_inside_the_query_is_refused_and_writes_nothing() {
             driver(&server, OWNER),
             config(&query, Mode::EveryPoll, &fields),
             &smeltr::memory_bank::MemoryBank::new(0),
+            &crate::harness::ledgers(),
         );
         let e = failure(&mut s, "a write");
         assert!(e.contains("READ ONLY transaction"), "{e}");
@@ -539,7 +544,7 @@ fn a_write_inside_the_query_is_refused_and_writes_nothing() {
 
         // One statement only: a second one is refused before anything runs.
         let err = as_owner
-            .run(&bare(&format!("SELECT 1; DELETE FROM {table}")), &[], &account())
+            .run(&bare(&format!("SELECT 1; DELETE FROM {table}")), &[], &held())
             .expect_err("two statements are refused");
         assert!(err.contains("SQL syntax"), "{err}");
         assert_eq!(
@@ -564,7 +569,7 @@ fn a_broken_connection_is_opened_again_in_utc_with_a_statement_timeout() {
         let session = bare(&format!(
             "SELECT CONNECTION_ID() AS id, @@time_zone AS zone, CAST({timeout} AS CHAR) AS timeout"
         ));
-        let first = d.run(&session, &[], &account()).expect("a session").0.rows.remove(0);
+        let first = d.run(&session, &[], &held()).expect("a session").rows.remove(0);
         assert_eq!(first[1], Value::Str("+00:00".into()), "{}", server.name);
         let expected = if server.mariadb() { "290.000000" } else { "290000" };
         assert_eq!(
@@ -579,9 +584,8 @@ fn a_broken_connection_is_opened_again_in_utc_with_a_statement_timeout() {
         };
         reader.run(&format!("KILL {id}"));
         let again = d
-            .run(&session, &[], &account())
+            .run(&session, &[], &held())
             .expect("a new connection, at once")
-            .0
             .rows
             .remove(0);
         assert_ne!(again[0], first[0], "{}: another connection", server.name);
@@ -792,12 +796,12 @@ fn require_tls_refuses_a_server_whose_certificate_it_cannot_verify() {
         // Each image serves a certificate it signed itself at its first start, which no root here trusts.
         let mut d = driver_with(&server, READER, Encrypted::Require).expect("a driver");
         let err = d
-            .run(&bare("SELECT 1 AS one"), &[], &account())
+            .run(&bare("SELECT 1 AS one"), &[], &held())
             .expect_err("an unverified server");
         assert!(err.contains("invalid peer certificate"), "{}: {err}", server.name);
         let mut clear = driver(&server, READER);
         assert!(
-            clear.run(&bare("SELECT 1 AS one"), &[], &account()).is_ok(),
+            clear.run(&bare("SELECT 1 AS one"), &[], &held()).is_ok(),
             "{}: in the clear",
             server.name
         );
@@ -841,6 +845,7 @@ fn a_mysql_source_from_a_bundle_reads_its_record_and_resumes() {
                 &Arc::new(smeltr::metrics::Subjects::default()),
                 &secrets,
                 &smeltr::memory_bank::MemoryBank::new(0),
+                &crate::harness::ledgers(),
             )
             .expect("opens")
         };
@@ -863,7 +868,7 @@ fn a_mysql_source_from_a_bundle_reads_its_record_and_resumes() {
         let rows: Vec<RecordObject> = got.iter().map(|r| meta.record_object(r)).collect();
         assert_eq!(rows.iter().map(|o| o["who"].clone()).collect::<Vec<_>>(), ["ana", "li"]);
         assert_eq!(
-            &*got[0].topic,
+            &*got[0].text("__source.topic").unwrap(),
             format!("{}:{}/{DATABASE}", server.host, server.port),
             "__source.database"
         );
@@ -909,7 +914,7 @@ fn run_describes_the_query_and_reads_before_any_field_is_declared() {
                 "query": format!("SELECT id, name FROM {table}"), "mode": mode, "fields": fields
             }))
             .unwrap();
-            let captures = std::sync::Arc::new(smeltr::worker::capture::session::Captures::default());
+            let captures = crate::harness::captures();
             let admitted = captures.admit(&[smeltr::heartbeat::CaptureInvitation {
                 raw: false,
                 session: "s1".to_string(),
@@ -929,7 +934,7 @@ fn run_describes_the_query_and_reads_before_any_field_is_declared() {
                 &Arc::new(smeltr::metrics::Metrics::new()),
                 &secrets,
             );
-            captures.finished("w1").pop().expect("a report")
+            captures.reports("w1").pop().expect("a report")
         };
 
         let report = run(serde_json::json!({"type": "everyPoll"}), serde_json::json!([]));
@@ -973,7 +978,9 @@ fn run_describes_the_query_and_reads_before_any_field_is_declared() {
     }
 }
 
-/// An account a driver's results are held of, with nothing to borrow above its reserve.
-fn account() -> std::sync::Arc<smeltr::memory_bank::MemoryAccount> {
-    smeltr::memory_bank::MemoryBank::new(0).open(smeltr::io::PAYLOAD_RESERVE as usize)
+/// A grant for a driver's results, with nothing to borrow above its account's reserve.
+fn held() -> smeltr::io::sql_source::DriverGrant {
+    smeltr::io::sql_source::DriverGrant::of(
+        &smeltr::memory_bank::MemoryBank::new(0).open(smeltr::io::PAYLOAD_RESERVE as usize),
+    )
 }

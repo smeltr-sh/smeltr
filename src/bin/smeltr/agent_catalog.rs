@@ -113,7 +113,7 @@ pub const CATALOG: &[Route] = &[
         method: "PUT",
         path: "/api/areas/:area/lookups",
         what: "Replace the area's lookup tables on a branch; a CSV table may carry its file's new text. Query: branch.",
-        body: "({ id, type: 'csv', path, delimiter, headers? } | { id, type: 'inline', headers, rows } | { id, type: 'mmdb', path }) & { contents?: string }[]",
+        body: "({ id, type: 'csv', path, delimiter } | { id, type: 'inline', headers, rows } | { id, type: 'mmdb', path }) & { contents?: string }[]",
     },
     Route {
         method: "PUT",
@@ -400,6 +400,12 @@ pub const CATALOG: &[Route] = &[
         what: "What an MMDB lookup file says about itself, and the record for ip when given. Query: branch, path, ip, at.",
         body: "",
     },
+    Route {
+        method: "GET",
+        path: "/api/areas/:area/lookups/columns",
+        what: "The columns a lookup step can read from a lookup file: a CSV's header row, or the paths an MMDB file's records give a value at, and in `guessed` the type each one's values are guessed to have. Query: branch, path, type (csv | mmdb), delimiter (csv, default ','), at.",
+        body: "",
+    },
     // -- tests --
     Route {
         method: "GET",
@@ -508,7 +514,7 @@ pub const CATALOG: &[Route] = &[
     Route {
         method: "GET",
         path: "/api/health",
-        what: "Each worker thread's last heartbeat, as `threads`, in the groups the caller views, and `silentAfterMs`, how long a worker may go unheard before it is silent. No query.",
+        what: "Each worker thread's last heartbeat, as `threads`, in the groups the caller views, and `silentAfterMs`, how long a worker may go without a heartbeat before it is silent. No query.",
         body: "",
     },
     Route {
@@ -551,7 +557,7 @@ pub const CATALOG: &[Route] = &[
     Route {
         method: "GET",
         path: "/api/workers",
-        what: "The worker roster, as `workers`: every worker for an administrator, and for anyone else those heartbeating in a group they view. No query.",
+        what: "The worker roster, as `workers`, each with its `status` and its `threads`: every worker for an administrator, and for anyone else those heartbeating in a group they view; and `silentAfterMs`, how long a worker may go without a heartbeat before it is silent. No query.",
         body: "",
     },
     Route {
@@ -1031,6 +1037,12 @@ pub const LEFT_OUT: &[(&str, &str)] = &[
     ("PUT", "/api/me/agent-permissions"),
 ];
 
+// The routes the sources register, and the ungated list, which `tests/gate-tests.rs` also holds the gate to, here to
+// check the catalog against.
+#[cfg(test)]
+#[path = "../../../tests/harness/routes.rs"]
+mod routes;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1047,82 +1059,15 @@ mod tests {
         assert!(route.what.contains(&hits), "{}", route.what);
     }
 
-    /// Routes outside the gate: signing in, and what workers and enrollment use, each with its own credential.
-    const UNGATED: &[(&str, &str)] = &[
-        ("GET", "/api/auth/session"),
-        ("POST", "/api/auth/login"),
-        ("DELETE", "/api/auth/session"),
-        ("POST", "/api/auth/session/activity"),
-        ("PUT", "/api/auth/password"),
-        ("GET", "/api/auth/oidc"),
-        ("GET", "/api/auth/oidc/start"),
-        ("GET", "/api/auth/oidc/callback"),
-        ("POST", "/api/worker/heartbeat"),
-        ("POST", "/api/worker/capture-report"),
-        ("GET", "/api/worker/lookup-store/:oid"),
-        ("GET", "/api/worker/ledger"),
-        ("POST", "/api/worker/enroll"),
-        ("GET", "/api/worker/authority"),
-        ("GET", "/api/worker/repo/*path"),
-        ("POST", "/api/worker/repo/*path"),
-    ];
-
-    /// Every `(method, path)` the leader's sources register under `/api/`, read from the sources: axum lists no
-    /// routes of a router.
-    fn registered() -> Vec<(String, String)> {
-        let path = regex::Regex::new(r#"^\s*"(/api/[^"]+)""#).unwrap();
-        let method = regex::Regex::new(r"(?:^|[\s.(:])(get|post|put|patch|delete)\(").unwrap();
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(root.join("src/bin/smeltr"))
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .collect();
-        files.push(root.join("src/leader/mod.rs"));
-        // A module `main.rs` declares only for its tests is a test, whatever it registers.
-        let main = std::fs::read_to_string(root.join("src/bin/smeltr/main.rs")).unwrap();
-        let declared = regex::Regex::new(r"#\[cfg\(test\)\]\s*mod (\w+);").unwrap();
-        let tests: Vec<_> = declared.captures_iter(&main).map(|c| format!("{}.rs", &c[1])).collect();
-        files.retain(|f| !tests.iter().any(|t| f.file_name().is_some_and(|n| n == t.as_str())));
-        let mut found = Vec::new();
-        for file in files.iter().filter(|f| f.extension().is_some_and(|e| e == "rs")) {
-            // A test module's routes serve only its tests. rustfmt closes the module with a `}` alone on a line.
-            let mut in_test_module = false;
-            let mut after_cfg_test = false;
-            let text: String = std::fs::read_to_string(file)
-                .unwrap()
-                .lines()
-                .filter(|line| {
-                    let opens = after_cfg_test && line.starts_with("mod ") && line.ends_with('{');
-                    after_cfg_test = *line == "#[cfg(test)]";
-                    in_test_module = (in_test_module || opens) && *line != "}";
-                    !in_test_module && !opens
-                })
-                .filter(|line| !line.trim_start().starts_with("//"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            // Each registration runs to the next, or to the end of its statement.
-            for chunk in text.split(".route(").skip(1) {
-                let chunk = chunk.split(';').next().unwrap_or_default();
-                let Some(named) = path.captures(chunk) else {
-                    continue;
-                };
-                for verb in method.captures_iter(chunk) {
-                    found.push((verb[1].to_ascii_uppercase(), named[1].to_string()));
-                }
-            }
-        }
-        found.sort();
-        found.dedup();
-        found
-    }
-
     #[test]
     fn every_registered_route_is_in_the_catalog_or_left_out() {
-        let registered = registered();
-        assert!(registered.len() > 100, "the routes were not found: {registered:?}");
+        let registered = routes::registered();
         let known = |method: &str, path: &str| {
             CATALOG.iter().any(|r| r.method == method && r.path == path)
-                || LEFT_OUT.iter().chain(UNGATED).any(|(m, p)| *m == method && *p == path)
+                || LEFT_OUT
+                    .iter()
+                    .chain(routes::UNGATED)
+                    .any(|(m, p)| *m == method && *p == path)
         };
         let unknown: Vec<_> = registered.iter().filter(|(m, p)| !known(m, p)).collect();
         assert!(unknown.is_empty(), "neither in the catalog nor left out: {unknown:?}");

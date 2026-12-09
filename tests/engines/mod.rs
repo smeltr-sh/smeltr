@@ -59,9 +59,14 @@ impl Engine {
         }
     }
 
-    /// The JVM engines' heap: half the container, as their documentation advises.
-    fn heap(gb: u64) -> String {
-        format!("{}m", gb * 1024 / 2)
+    /// The JVM engines' heap: half the container's memory, as their documentation advises, and for Logstash no more than
+    /// 8 GB, the most Elastic advises.
+    fn heap(self, gb: u64) -> String {
+        let half = gb * 1024 / 2;
+        match self {
+            Engine::Logstash => format!("{}m", half.min(LOGSTASH_HEAP_MB)),
+            _ => format!("{half}m"),
+        }
     }
 
     /// `tests/engines/{engine}/{pipeline}.{extension}`, when the pipeline needs one for this engine.
@@ -482,7 +487,7 @@ const WORKLOADS: &[Workload] = &[
         normal: |doc| doc,
         forwards: true,
         // And each source delivering to the sink, each protocol of its own records to itself, and each store of lines.
-        over: |t| !matches!(t.to, Out::Elasticsearch | Out::SplunkHec | Out::LogAnalytics),
+        over: |t| !matches!(t.to, Out::Elasticsearch | Out::LogAnalytics),
     },
     Workload {
         name: "json",
@@ -496,8 +501,8 @@ const WORKLOADS: &[Workload] = &[
         documents: |_| 1,
         normal: |doc| doc,
         forwards: false,
-        // Each destination of documents, a document each record, taken from the sender.
-        over: |t| matches!(t.to, Out::Elasticsearch | Out::SplunkHec),
+        // Elasticsearch, a document each record, taken from the sender.
+        over: |t| t.to == Out::Elasticsearch,
     },
     Workload {
         name: "json_timed",
@@ -1267,12 +1272,10 @@ impl Broker {
                         "-e",
                         "KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT",
                     ])
-                    .args([
-                        "-e",
-                        "KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1",
-                        "-e",
-                        "KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0",
-                    ])
+                    // The brokers keep Kafka's default initial rebalance delay, 3 s: consumers that join within it
+                    // of the first are assigned their partitions together, not one rebalance after another while
+                    // they read.
+                    .args(["-e", "KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1"])
                     .args([
                         "-e",
                         "KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1",
@@ -1445,6 +1448,7 @@ impl Broker {
     /// for `group`, so an engine in `group` reads from there to the topic's end.
     fn tail(&self, topic: &str, group: &str, rows: u64, records: Records) -> u64 {
         use rdkafka::consumer::{CommitMode, Consumer};
+        use rdkafka::types::RDKafkaErrorCode::{CoordinatorLoadInProgress, CoordinatorNotAvailable, NotCoordinator};
         let holds = self.holds(topic);
         if holds < rows {
             self.seed(topic, holds..rows, records);
@@ -1467,8 +1471,22 @@ impl Broker {
                 .add_partition_offset(topic, p as i32, rdkafka::Offset::Offset(offset))
                 .expect("a partition of the topic");
         }
-        consumer
-            .commit(&starts, CommitMode::Sync)
+        // A group's coordinator may still be moving or loading just after the brokers start, and Kafka marks the
+        // errors this gives as retriable: the commit is tried again until the deadline.
+        let committed = || match consumer.commit(&starts, CommitMode::Sync) {
+            Ok(()) => Some(Ok(())),
+            Err(e)
+                if matches!(
+                    e.rdkafka_error_code(),
+                    Some(NotCoordinator | CoordinatorLoadInProgress | CoordinatorNotAvailable)
+                ) =>
+            {
+                None
+            }
+            Err(e) => Some(Err(e)),
+        };
+        crate::harness::wait_for(&format!("{group}'s offsets in {topic} committed"), PATIENCE, committed)
+            .unwrap_or_else(|why| panic!("{why}"))
             .unwrap_or_else(|e| panic!("{group}: its offsets in {topic} could not be committed: {e}"));
         first
     }
@@ -1618,9 +1636,18 @@ struct Running {
 /// Where every engine's container holds the workload's lookup files.
 const LOOKUPS: &str = "/etc/engine/lookups";
 
+/// The most heap Elastic advises Logstash be given.
+const LOGSTASH_HEAP_MB: u64 = 8 * 1024;
+/// The least memory a container is given, so that half of it is the least heap Elastic advises Logstash be given.
+const LEAST_MEMORY_GB: u64 = 8;
+
 /// Starts `engine` running `workload` on `cpus` between `ends`, and waits until it takes records.
 fn start(engine: Engine, w: &Workload, run: &str, cpus: &[usize], ends: &Ends) -> Running {
-    let gb = env_or("ENGINE_MEMORY_GB", 4);
+    let gb = env_or("ENGINE_MEMORY_GB", LEAST_MEMORY_GB);
+    assert!(
+        gb >= LEAST_MEMORY_GB,
+        "ENGINE_MEMORY_GB is {gb}: each engine needs at least {LEAST_MEMORY_GB}"
+    );
     let cores = cpus.len();
     let dir = repo().join("target/engine-speed").join(run);
     let _ = std::fs::remove_dir_all(&dir);
@@ -1669,14 +1696,13 @@ fn start(engine: Engine, w: &Workload, run: &str, cpus: &[usize], ends: &Ends) -
                     "-e",
                     &format!("SMELTR_GUI_PORT={}", free_port()),
                 ])
-                .args(["-e", &format!("SMELTR_WORKER_THREAD_LIMIT={cores}")])
                 .args(SECRETS.iter().flat_map(|(k, v)| ["-e".to_string(), format!("{k}={v}")]))
                 .args([engine.image(), "/usr/local/bin/smeltr"]);
         }
         Engine::Logstash => {
             std::fs::create_dir_all(dir.join("pipeline")).unwrap();
             std::fs::write(dir.join("pipeline/p.conf"), logstash::pipeline(w, ends, cores)).unwrap();
-            std::fs::write(dir.join("logstash.yml"), logstash::settings(cores)).unwrap();
+            std::fs::write(dir.join("logstash.yml"), logstash::SETTINGS).unwrap();
             docker
                 .args([
                     "-v",
@@ -1689,7 +1715,7 @@ fn start(engine: Engine, w: &Workload, run: &str, cpus: &[usize], ends: &Ends) -
                         dir.join("logstash.yml").display()
                     ),
                 ])
-                .args(["-e", &format!("LS_JAVA_OPTS=-Xms{0} -Xmx{0}", Engine::heap(gb))])
+                .args(["-e", &format!("LS_JAVA_OPTS=-Xms{0} -Xmx{0}", engine.heap(gb))])
                 .arg(engine.image());
         }
         Engine::Vector => {
@@ -1728,15 +1754,9 @@ fn start(engine: Engine, w: &Workload, run: &str, cpus: &[usize], ends: &Ends) -
                 .args(["-e", &format!("NIFI_WEB_HTTPS_HOST={}", engine_address())])
                 .args(["-e", "SINGLE_USER_CREDENTIALS_USERNAME=bench"])
                 .args(["-e", &format!("SINGLE_USER_CREDENTIALS_PASSWORD={}", nifi::PASSWORD)])
-                .args(["-e", &format!("NIFI_JVM_HEAP_INIT={}", Engine::heap(gb))])
-                .args(["-e", &format!("NIFI_JVM_HEAP_MAX={}", Engine::heap(gb))])
-                // NiFi archives the content it has sent, and stops taking more while the disk is over half full,
-                // which says how full the host's disk is rather than how fast NiFi is.
-                .args(["--entrypoint", "sh", engine.image(), "-c"])
-                .arg(
-                    "sed -i 's/^nifi.content.repository.archive.enabled=.*/nifi.content.repository.archive.enabled=false/' \
-                     conf/nifi.properties && exec ../scripts/start.sh",
-                );
+                .args(["-e", &format!("NIFI_JVM_HEAP_INIT={}", engine.heap(gb))])
+                .args(["-e", &format!("NIFI_JVM_HEAP_MAX={}", engine.heap(gb))])
+                .arg(engine.image());
         }
     }
     // What the engine runs with, published with the row (`publish`).
@@ -1775,7 +1795,7 @@ fn start(engine: Engine, w: &Workload, run: &str, cpus: &[usize], ends: &Ends) -
                         json!({"id": "out", "type": "elasticsearch", "url": url, "defaultIndex": "bench"})
                     }
                     Out::SplunkHec => json!({"id": "out", "type": "splunkHec", "url": url, "token": "SM_HEC_TOKEN",
-                            "acknowledgement": "receipt", "index": "main"}),
+                            "index": "main"}),
                     Out::Prometheus => json!({"id": "out", "type": "prometheus", "url": format!("{url}/api/v1/write")}),
                     Out::Otlp => json!({"id": "out", "type": "otlp", "url": url}),
                     Out::LogAnalytics => json!({"id": "out", "type": "logAnalytics", "endpoint": url,
@@ -1816,6 +1836,11 @@ fn start(engine: Engine, w: &Workload, run: &str, cpus: &[usize], ends: &Ends) -
                         destination["field"] = json!("body");
                     }
                     _ => destination["format"] = json!("text"),
+                }
+                // Each record was read as one line, so it holds no line break for `refuse` to refuse, and it is sent as it
+                // came; with `escape` its backslashes would be doubled.
+                if destination["format"] == "text" && !matches!(ends.give, Give::Kafka { .. }) {
+                    destination["newlines"] = json!("refuse");
                 }
             }
             deploy(&dir, source, destination, w.name, (w.steps)(), &(w.tables)(), &lookups);
@@ -1872,20 +1897,21 @@ mod logstash {
                 } else {
                     "line"
                 };
+                // Up to 1,024 requests wait, more than the sender's 256 open: at the default 200, Logstash answers the
+                // rest busy, and the sender backs off.
                 (
                     format!(
                         "http {{ port => {port} user => \"bench\" password => \"{PASSWORD}\" codec => {codec} \
                          additional_codecs => {{}} max_pending_requests => 1024 }}"
                     ),
                     format!(
-                        "http {{ url => \"{sink}\" http_method => \"post\" format => \"json_batch\" pool_max => 64 \
+                        "http {{ url => \"{sink}\" http_method => \"post\" format => \"json_batch\" \
                          http_compression => true }}"
                     ),
                 )
             }
-            // A consumer thread for each core. The producer batches as the Kafka clients of the other engines do
-            // by default: up to a megabyte, waiting up to 5 ms to fill one. Every broker acknowledges a write, as
-            // the other engines' producers ask.
+            // A consumer thread for each core, up to the number of partitions it reads. Every replica acknowledges
+            // a write (`acks=all`), as the other engines' producers ask.
             (Take::Kafka { brokers, topic, group }, Give::Kafka { topic: to, .. }) => {
                 let codec = if w.forwards {
                     "plain { format => \"%{message}\" }"
@@ -1899,7 +1925,7 @@ mod logstash {
                     ),
                     format!(
                         "kafka {{ bootstrap_servers => \"{brokers}\" topic_id => \"{to}\" codec => {codec} \
-                         acks => \"all\" linger_ms => 5 batch_size => 1000000 compression_type => \"zstd\" }}"
+                         acks => \"all\" compression_type => \"zstd\" }}"
                     ),
                 )
             }
@@ -1908,11 +1934,8 @@ mod logstash {
         format!("input {{ {input} }}\n{filter}\noutput {{ {output} }}\n")
     }
 
-    /// A worker for each core, batches larger than the default 125, and no ordering, which only one worker would
-    /// keep.
-    pub fn settings(cores: usize) -> String {
-        format!("pipeline.workers: {cores}\npipeline.batch.size: 1000\npipeline.ordered: false\napi.enabled: false\n")
-    }
+    /// Batches larger than the default 125, as Elastic's tuning guide advises.
+    pub const SETTINGS: &str = "pipeline.batch.size: 1000\n";
 }
 
 /// Vector's configuration, as JSON, which Vector reads as it reads YAML.
@@ -1960,25 +1983,23 @@ mod vector {
                 json!({"type": "kafka", "bootstrap_servers": brokers, "group_id": group, "topics": [topic],
                        "auto_offset_reset": "earliest", "decoding": {"codec": codec}})
             }
-            // Each object's lines, ungzipped as its name says. A client holds its message until the sink delivers
-            // what it read, so the default of a client a core waits out each batch: 23k records/s on one core. 32
-            // clients keep the core busy (8: 204k, 32: 230k, 128: 224k).
+            // Each object's lines, ungzipped as its name says.
             Take::Queue { url, queue } => json!({"type": "aws_s3", "region": "us-east-1", "endpoint": url,
                    "auth": {"access_key_id": "test", "secret_access_key": "test"},
-                   "sqs": {"queue_url": queue, "client_concurrency": 32},
+                   "sqs": {"queue_url": queue},
                    "decoding": {"codec": codec}}),
         };
         let sink = match &ends.give {
             Give::Sink { url, to } => match to {
                 Out::Http => json!({"type": "http", "uri": format!("{url}/"), "encoding": {"codec": encoding},
                        "framing": {"method": "newline_delimited"}, "compression": "gzip",
-                       "batch": {"max_bytes": 10_000_000, "timeout_secs": 0.2}}),
+                       "batch": {"max_bytes": 10_000_000}}),
                 // The sink is no cluster to ask its version or health.
                 Out::Elasticsearch => json!({"type": "elasticsearch", "endpoints": [url], "api_version": "v8",
                        "mode": "bulk", "bulk": {"index": "bench", "action": "create"},
                        "healthcheck": {"enabled": false}}),
                 Out::SplunkHec => json!({"type": "splunk_hec_logs", "endpoint": url, "default_token": RECEIVER_TOKEN,
-                       "index": "main", "encoding": {"codec": "json"}, "healthcheck": {"enabled": false}}),
+                       "index": "main", "encoding": {"codec": encoding}, "healthcheck": {"enabled": false}}),
                 Out::Prometheus => json!({"type": "prometheus_remote_write", "endpoint": format!("{url}/api/v1/write"),
                        "healthcheck": {"enabled": false}}),
                 Out::Otlp => {
@@ -2135,6 +2156,15 @@ impl<'a> Delivered<'a> {
             Give::Sink { .. } => self.sink.kept.as_ref().unwrap().lock().unwrap().drain(..).collect(),
             Give::Kafka { topic, .. } => self.broker.unwrap().read(topic, self.count()),
             Give::Store(store) => store.read(),
+        }
+    }
+
+    /// How many times smaller gzip made what the engine delivered, or `None` when it delivered nothing gzipped.
+    fn compression(&self) -> Option<f64> {
+        match self.give {
+            Give::Sink { .. } => self.sink.compression(),
+            Give::Kafka { .. } => None,
+            Give::Store(store) => store.compression(),
         }
     }
 
@@ -2390,6 +2420,10 @@ struct Timed {
     swung: Option<Swung>,
     /// Documents delivered in the whole run, each once: every one the pipeline makes of the records the engine took.
     delivered: u64,
+    /// How many times smaller the engine's gzip, at its default level, made what it delivered; `None` when it does not
+    /// gzip it.
+    #[serde(rename = "compression_ratio", skip_serializing_if = "Option::is_none")]
+    compression: Option<f64>,
 }
 
 /// A row faster than this share of the harness's ceiling ([`ceiling`]) may be the harness's speed rather than the
@@ -2608,6 +2642,7 @@ fn time(
         warm: at - began,
         swung: if stepped { None } else { swung(&slices) },
         delivered: 0,
+        compression: None,
     };
     // Every record the engine took is delivered once: the count holds no loss and no duplicate.
     let want = match &sender {
@@ -2637,6 +2672,7 @@ fn time(
     } else {
         Ran::Timed(Timed {
             delivered: want,
+            compression: delivered.compression(),
             ..timed
         })
     }
@@ -2883,7 +2919,7 @@ fn speed() {
                     match &result {
                         Ok(r) => println!(
                             "{:<12} {:<6} {:<9} {:>2} threads {:>9.0} records/s {:>6.0} MB/s in  cpu {:>5.2}  peak {:>6.0} MB  \
-                             service {:>5.2}  harness {:>3.0}%{}",
+                             service {:>5.2}  harness {:>3.0}%{}{}",
                             w.name,
                             t.label(),
                             e.label(),
@@ -2897,7 +2933,8 @@ fn speed() {
                             ceiling_of(w, t).map_or(String::new(), |c| format!(
                                 "  of ceiling {:>3.0}%",
                                 r.rows_per_sec / c * 100.0
-                            ))
+                            )),
+                            r.compression.map_or(String::new(), |c| format!("  gzip {c:.1}x"))
                         ),
                         Err(why) => println!(
                             "{:<12} {:<6} {:<9} {:>2} threads failed: {why}",
@@ -3645,6 +3682,8 @@ mod stores {
         pub bucket: String,
         /// The objects counted, and the records in them.
         counted: std::sync::Mutex<(std::collections::HashSet<String>, u64)>,
+        /// The bytes of the objects counted, as stored and once decompressed.
+        gzipped: [AtomicU64; 2],
     }
 
     /// Azure's account in its emulator.
@@ -3707,6 +3746,7 @@ mod stores {
                 url,
                 bucket: "bench".into(),
                 counted: Default::default(),
+                gzipped: Default::default(),
             };
             let deadline = Instant::now() + PATIENCE;
             loop {
@@ -3782,8 +3822,9 @@ mod stores {
             }
         }
 
-        /// Object `name`'s lines, ungzipped: every engine gzips what it writes, as each does by default.
-        fn lines(&self, name: &str) -> Vec<u8> {
+        /// Object `name`'s lines once decompressed, and its bytes as stored. Every engine gzips what it writes to the
+        /// store, at its default level.
+        fn lines(&self, name: &str) -> (Vec<u8>, usize) {
             let url = match self.to {
                 Out::S3 => format!("{}/{}/{name}", self.url, self.bucket),
                 _ => format!("{}/{}/{name}?{}", self.url, self.bucket, azure::SAS),
@@ -3795,7 +3836,7 @@ mod stores {
             flate2::read::MultiGzDecoder::new(body.as_slice())
                 .read_to_end(&mut lines)
                 .expect("gzip");
-            lines
+            (lines, body.len())
         }
 
         /// Records in the objects written so far: each object is read once, when it is first listed.
@@ -3804,7 +3845,9 @@ mod stores {
             let mut counted = self.counted.lock().unwrap();
             for name in names {
                 if !counted.0.contains(&name) {
-                    let lines = self.lines(&name);
+                    let (lines, stored) = self.lines(&name);
+                    self.gzipped[0].fetch_add(stored as u64, Ordering::Relaxed);
+                    self.gzipped[1].fetch_add(lines.len() as u64, Ordering::Relaxed);
                     counted.1 += lines.iter().filter(|&&b| b == b'\n').count() as u64;
                     counted.0.insert(name);
                 }
@@ -3812,11 +3855,18 @@ mod stores {
             counted.1
         }
 
+        /// How many times smaller gzip made the objects counted, or `None` before any object was counted.
+        pub fn compression(&self) -> Option<f64> {
+            let [stored, plain] = &self.gzipped;
+            let stored = stored.load(Ordering::Relaxed);
+            (stored > 0).then(|| plain.load(Ordering::Relaxed) as f64 / stored as f64)
+        }
+
         /// Every record written, each line read as JSON, or as its text where it is not.
         pub fn read(&self) -> Vec<Value> {
             let mut docs = Vec::new();
             for name in self.names() {
-                let lines = self.lines(&name);
+                let (lines, _) = self.lines(&name);
                 docs.extend(lines.split(|&b| b == b'\n').filter(|l| !l.is_empty()).map(|l| {
                     serde_json::from_slice(l).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(l).into_owned()))
                 }));
@@ -3872,6 +3922,54 @@ mod stores {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Logstash's heap is half its container's memory, and no more than the 8 GB Elastic advises; NiFi's is half its
+    /// container's memory.
+    #[test]
+    fn a_jvm_engine_has_half_its_container_and_logstash_no_more_than_8_gb() {
+        assert_eq!(Engine::Logstash.heap(LEAST_MEMORY_GB), "4096m");
+        assert_eq!(Engine::Logstash.heap(32), "8192m");
+        assert_eq!(Engine::Nifi.heap(32), "16384m");
+    }
+
+    /// The sink gives each HEC request an `ackId`, and says every id it is asked about is indexed.
+    #[test]
+    fn the_sink_acknowledges_each_hec_request_as_indexed() {
+        let id = |answer: &str| {
+            serde_json::from_str::<Value>(answer).unwrap()["ackId"]
+                .as_u64()
+                .expect("an ackId")
+        };
+        let (docs, first) = Sink::take("/services/collector/event", br#"{"event":"a"}{"event":"b"}"#);
+        assert_eq!(docs.len(), 2);
+        let (_, second) = Sink::take("/services/collector/event", br#"{"event":"c"}"#);
+        let (first, second) = (id(&first), id(&second));
+        assert_ne!(first, second);
+        let asked = format!(r#"{{"acks":[{first},{second}]}}"#);
+        let (docs, acks) = Sink::take("/services/collector/ack", asked.as_bytes());
+        assert!(docs.is_empty());
+        assert_eq!(
+            serde_json::from_str::<Value>(&acks).unwrap(),
+            json!({"acks": {first.to_string(): true, second.to_string(): true}})
+        );
+    }
+
+    /// The sink measures how much smaller gzip made the requests that came gzipped, and measures nothing when none came
+    /// gzipped.
+    #[test]
+    fn the_sink_measures_the_gzip_ratio_of_what_it_takes() {
+        let sink = Sink::start();
+        let url = format!("http://{}:{}/", harness_address(), sink.port);
+        assert!(stores::fetch("POST", &url, &[], b"{}\n".to_vec()).is_some());
+        assert_eq!(sink.compression(), None);
+        let plain = "{\"n\":1}\n".repeat(10_000);
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut gz, plain.as_bytes()).unwrap();
+        let gzipped = gz.finish().unwrap();
+        let ratio = plain.len() as f64 / gzipped.len() as f64;
+        assert!(stores::fetch("POST", &url, &[("content-encoding", "gzip")], gzipped).is_some());
+        assert_eq!(sink.compression(), Some(ratio));
+    }
 
     /// A finite input holds what the engine's last run of its case gives, scaled to its cores: a timed run's speed
     /// times its warm-up plus `TIMED`, or the speed one that ran out reached times `MOST_WARM`. Its first run holds

@@ -8,7 +8,7 @@
   import { Busy } from './busy.svelte';
   import Button, { BUSY, SAVE_FIRST, UNCHANGED } from './Button.svelte';
   import { ask } from './Confirm.svelte';
-  import { reported } from './errors.svelte';
+  import { Baseline } from './baseline.svelte';
   import InlineError from './InlineError.svelte';
   import {
     getRemoteSettings,
@@ -25,8 +25,8 @@
   import UrlField from './UrlField.svelte';
   import { ago, shortCommit } from './time';
 
-  let settings = $state<RemoteSettingsDto | null>(null);
-  let loadFailed = $state(false);
+  const form = new Baseline<RemoteSettingsDto>(show, () => JSON.stringify(sent()));
+  const settings = $derived(form.value);
   const busy = new Busy();
 
   let url = $state('');
@@ -37,8 +37,7 @@
   let minutes = $state(1);
   let approvePushes = $state(false);
 
-  function adopt(next: RemoteSettingsDto) {
-    settings = next;
+  function show(next: RemoteSettingsDto) {
     url = next.url;
     user = next.user;
     token = '';
@@ -49,20 +48,11 @@
   }
 
   function answer(result: RemoteSettingsResult) {
-    if (!result.ok || !result.settings) return;
-    adopt(result.settings);
+    if (result.ok && result.settings) form.adopt(result.settings);
   }
 
   $effect(() => {
-    getRemoteSettings()
-      .then((result) => {
-        if (result.settings) adopt(result.settings);
-        else loadFailed = true;
-      })
-      .catch((e) => {
-        loadFailed = true;
-        reported(e);
-      });
+    void form.load(async () => (await getRemoteSettings()).settings);
   });
 
   const pollSeconds = $derived(timer ? Math.round(minutes * 60) : 0);
@@ -76,28 +66,20 @@
       ? `Fetch every ${minMinutes} to ${settings.maxPollSeconds / 60} minutes.`
       : '',
   );
-  const dirty = $derived(
-    settings !== null &&
-      (url.trim() !== settings.url ||
-        user.trim() !== settings.user ||
-        token !== '' ||
-        pollSeconds !== settings.pollSeconds ||
-        approvePushes !== settings.approvePushes),
-  );
+  /** The form as a save sends it: an empty token keeps the stored one. */
+  const sent = () => ({
+    url: url.trim(),
+    user: user.trim(),
+    token: token === '' ? undefined : token,
+    pollSeconds,
+    approvePushes,
+  });
 
   async function save(event: SubmitEvent) {
     event.preventDefault();
     if (busy.on || pollProblem) return;
     await busy.run(async () => {
-      answer(
-        await putRemoteSettings({
-          url: url.trim(),
-          user: user.trim(),
-          token: token === '' ? undefined : token,
-          pollSeconds,
-          approvePushes,
-        }),
-      );
+      answer(await putRemoteSettings(sent()));
     });
   }
 
@@ -121,7 +103,7 @@
   }
 </script>
 
-{#if loadFailed}
+{#if form.loadFailed}
   <!-- The error bar says why. -->
 {:else if settings === null}
   <p>Reading what this leader is set to…</p>
@@ -220,14 +202,16 @@
       {#if settings.url}
         <Button type="button" onclick={disconnect} disabled={busy.on ? BUSY : ''}>Disconnect</Button
         >
-        <Button type="button" onclick={syncNow} disabled={busy.on ? BUSY : dirty ? SAVE_FIRST : ''}
-          >Sync now</Button
+        <Button
+          type="button"
+          onclick={syncNow}
+          disabled={busy.on ? BUSY : form.isDirty ? SAVE_FIRST : ''}>Sync now</Button
         >
       {/if}
       <Button
         class="primary"
         type="submit"
-        disabled={busy.on ? BUSY : !dirty ? UNCHANGED : pollProblem}>Save</Button
+        disabled={busy.on ? BUSY : !form.isDirty ? UNCHANGED : pollProblem}>Save</Button
       >
     </div>
   </Panel>

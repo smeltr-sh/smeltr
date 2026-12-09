@@ -12,6 +12,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use super::LookupError;
+use crate::format::bytes_text::BytesForm;
 
 /// The store's folder inside a repository's git directory. Git leaves a folder it does not know alone, and neither
 /// clones nor fetches carry it.
@@ -80,9 +81,26 @@ pub(crate) fn copy(path: &Path) -> std::io::Result<memmap2::Mmap> {
     copy.make_read_only()
 }
 
+/// The most bytes a Git LFS pointer may have: its spec requires fewer than 1024
+/// (<https://github.com/git-lfs/git-lfs/blob/main/docs/spec.md>).
+const POINTER_MAX_BYTES: u64 = 1023;
+
+/// The pointer `commit` holds at `path`, or `None` when it holds nothing there; `named` is the file as the error
+/// calls it. A file larger than a pointer is refused unread, since it is committed as its bytes, which can be
+/// gigabytes.
+pub(crate) fn pointer_at(repo: &Path, commit: &str, path: &str, named: &str) -> Result<Option<Pointer>, LookupError> {
+    let failed = |e: crate::leader::git::GitError| LookupError(format!("couldn't read lookup file `{named}`: {e}"));
+    let tree = crate::leader::git::open_tree(repo, commit).map_err(failed)?;
+    match tree.size(path).map_err(failed)? {
+        None => Ok(None),
+        Some(size) if size > POINTER_MAX_BYTES => pointer_in(&[], named).map(Some),
+        Some(_) => pointer_in(&tree.read(path).map_err(failed)?.unwrap_or_default(), named).map(Some),
+    }
+}
+
 /// The pointer `blob`, the file committed at `named`'s path, is. A lookup file is committed as a pointer, by an upload
 /// or by git-lfs: committed as its bytes it would reach every clone of the repository, every worker's included.
-pub(crate) fn pointer_in(blob: &[u8], named: &str) -> Result<Pointer, LookupError> {
+fn pointer_in(blob: &[u8], named: &str) -> Result<Pointer, LookupError> {
     Pointer::parse(blob).ok_or_else(|| {
         LookupError(format!(
             "lookup file `{named}` is committed as its bytes, not as a Git LFS pointer. Commit it with git-lfs, or \
@@ -158,7 +176,7 @@ impl Incoming {
             &mut self.digest,
             aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256),
         );
-        let oid: String = digest.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        let oid = BytesForm::Hex.text(digest.finish().as_ref());
         let pointer = Pointer { oid, size: self.size };
         if let Some(expected) = expected
             && expected != &pointer
@@ -179,9 +197,7 @@ impl Incoming {
             Err(e) => Err(failed(e)),
         }
     }
-}
 
-impl Incoming {
     /// Name the file `name`, for a file derived from a stored one whose name says what from, and map it. A file of
     /// that name is replaced: it is being written again because it did not read back.
     fn finish_as(mut self, name: &str) -> std::io::Result<memmap2::Mmap> {
@@ -295,7 +311,7 @@ pub fn remove_damaged(repo: &Path) -> Vec<(String, std::io::Result<()>)> {
 }
 
 /// The SHA-256 of the file at `path`, in lowercase hex.
-fn hash_of(path: &Path) -> std::io::Result<String> {
+pub fn hash_of(path: &Path) -> std::io::Result<String> {
     let mut file = std::fs::File::open(path)?;
     let mut digest = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
     let mut buf = vec![0; 1 << 20];
@@ -305,7 +321,7 @@ fn hash_of(path: &Path) -> std::io::Result<String> {
             n => digest.update(&buf[..n]),
         }
     }
-    Ok(digest.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect())
+    Ok(BytesForm::Hex.text(digest.finish().as_ref()))
 }
 
 /// Whether `name` in `repo`'s store is derived from a stored file that is gone.
@@ -354,6 +370,7 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         assert_eq!(&map(&path_of(&repo, &pointer.oid)).unwrap()[..], b"abc");
+        assert_eq!(hash_of(&path_of(&repo, &pointer.oid)).unwrap(), pointer.oid);
         assert_eq!(
             std::fs::read_dir(repo.join(STORE_DIR)).unwrap().count(),
             1,
@@ -382,6 +399,33 @@ mod tests {
         assert_eq!(pointer_in(pointer.text().as_bytes(), "t.csv").unwrap(), pointer);
         let err = pointer_in(b"ip,city\n", "t.csv").unwrap_err();
         assert!(err.0.contains("`t.csv`") && err.0.contains("git-lfs"), "{err}");
+    }
+
+    /// A file larger than a pointer is refused by its size, without being read: its bytes start as a pointer, and
+    /// reading them would take it for one.
+    #[test]
+    fn a_file_larger_than_a_pointer_is_refused_unread() {
+        use crate::leader::git;
+        let dir = repo("pointer-at");
+        let repo = git::repo_path(&dir);
+        git::init_bare_repo(&repo).unwrap();
+        let pointer = Pointer {
+            oid: "a".repeat(64),
+            size: 3,
+        };
+        let padded = format!("{}{}", pointer.text(), "x".repeat(POINTER_MAX_BYTES as usize));
+        let file = |path: &str, text: String| git::FileEdit {
+            path: path.to_string(),
+            content: Some(text.into_bytes()),
+        };
+        git::seed_first_commit(&repo, &[file("p", pointer.text()), file("big", padded)], "files").unwrap();
+        let main = git::main_head(&repo).unwrap();
+
+        assert_eq!(pointer_at(&repo, &main, "p", "p").unwrap(), Some(pointer));
+        let err = pointer_at(&repo, &main, "big", "big").unwrap_err();
+        assert!(err.0.contains("`big`") && err.0.contains("git-lfs"), "{err}");
+        assert_eq!(pointer_at(&repo, &main, "absent", "absent").unwrap(), None);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

@@ -3,7 +3,7 @@
 import { test, expect } from '@playwright/test';
 import { Coverage, seeds } from '../fuzz';
 import { reached } from '../run';
-import { MOVES, PIPELINE_SEEDS } from '../moves/pipeline';
+import { MOVES, PIPELINE_SEEDS, TYPES } from '../moves/pipeline';
 
 test('the pipeline fuzzer made every move', () => {
   test.skip(
@@ -13,7 +13,7 @@ test('the pipeline fuzzer made every move', () => {
   const runs = reached('pipeline');
   test.skip(runs.length === 0, 'no seed ran');
   expect(runs.length, 'a seed left no record').toBe(seeds(PIPELINE_SEEDS).length);
-  const coverage = new Coverage(MOVES.map((m) => m.name));
+  const coverage = new Coverage([...MOVES.map((m) => m.name), ...TYPES.map((t) => `add ${t}`)]);
   for (const run of runs) for (const move of run) coverage.reach(move);
   expect(coverage.missed()).toEqual([]);
 });

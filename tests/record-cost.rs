@@ -4,8 +4,11 @@
 //! `cargo test --profile optimized --test record-cost -- --ignored --nocapture`.
 
 mod certs;
+#[allow(dead_code)]
 mod harness;
+#[allow(dead_code)]
 mod panos;
+#[allow(dead_code)]
 mod reference;
 
 use smeltr::sync::Mutex;
@@ -88,10 +91,6 @@ impl Source for Rows {
             .map(|row| SourceRecord {
                 chunk: chunk.clone(),
                 row,
-                offset: (*next + row as u64) as i64,
-                partition: 0,
-                topic: Arc::from("records"),
-                headers: None,
             })
             .collect();
         *next += take as u64;
@@ -100,10 +99,6 @@ impl Source for Rows {
 
     fn commit(&mut self, _done: &[BatchId]) -> Result<(), IoError> {
         Ok(())
-    }
-
-    fn is_exhausted(&self) -> bool {
-        self.0.lock().1 >= ROWS
     }
 }
 

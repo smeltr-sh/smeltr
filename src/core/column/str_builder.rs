@@ -67,6 +67,11 @@ impl StrBuilder {
         b
     }
 
+    /// The bytes its buffers' allocations hold: its data, its offsets and its validity.
+    pub(crate) fn charged(&self) -> usize {
+        self.data.charged() + self.offsets.charged() + self.validity.charged()
+    }
+
     /// Whether `bytes` more fit as a row with no growing.
     #[inline]
     pub(crate) fn fits(&self, bytes: usize) -> bool {
@@ -257,6 +262,16 @@ impl StrBuilder {
             self.validity.set_valid(row, false);
         }
         self.row = end;
+    }
+
+    /// The rows pushed.
+    pub(crate) fn rows(&self) -> usize {
+        self.row
+    }
+
+    /// The bytes of the rows pushed.
+    pub(crate) fn bytes(&self) -> usize {
+        self.pos as usize
     }
 
     /// The bytes of the row last pushed.

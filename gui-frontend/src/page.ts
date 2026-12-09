@@ -28,11 +28,3 @@ export async function saveArrayFromJson<T>(
   accept(parsed as T[], res);
   return { ok: true, errors: '' };
 }
-
-/** A numeric input's value, or `undefined` when it is empty. An optional
- * setting then reverts to its default rather than saving `null`, which
- * the loader rejects. */
-export function numberOrUnset(input: HTMLInputElement): number | undefined {
-  const n = input.valueAsNumber;
-  return Number.isNaN(n) ? undefined : n;
-}

@@ -10,8 +10,12 @@
 //! from a heartbeat has no memory of when it began, so [`FactKey`] and [`Registry::observe_facts`] are the leader's
 //! only record of that. Not a warning table -- a key and a millisecond, forgotten the instant its fact is, and now
 //! durable for the same reason `latest_state` is: a fact that began before a restart must keep its true start.
+//!
+//! An authority rotation waits on what the registry holds: [`rotation_workers`] says which workers have the incoming
+//! root, [`cut_over_if_due`] signs under it once they all do or the deadline passes, and [`authority_to_hand`] is the
+//! trust store a heartbeat hands a worker that holds a different one.
 
-use crate::core::time::millis;
+use crate::core::time::{millis, now_millis};
 use crate::sync::{Mutex, MutexGuard};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -21,7 +25,8 @@ use crate::heartbeat::{MetricValueDto, ThreadHeartbeat, ThreadKind};
 
 use super::series::{HeartbeatRows, LatestRow, RegistryStore, SeriesPoint};
 use super::store::StoreError;
-use super::warnings::{self, Fact};
+use super::warnings::Fact;
+use super::{AppState, accounts, enrollment_codes, relog, relogged, run_store, store, tls};
 
 /// What a worker process says about itself on each heartbeat, apart from its threads' reports.
 #[derive(Debug, Clone, Default)]
@@ -77,7 +82,7 @@ struct ThreadState {
 
 /// One thread as `GET /api/health` serves it: the thread's own report, plus what is about the worker process behind
 /// it rather than the thread -- which worker sent it, how long ago, what it was started with, and what it runs.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadHealth {
     pub(crate) worker_id: String,
@@ -118,6 +123,34 @@ pub struct ThreadHealth {
     pub(crate) stopped_at_millis: Option<i64>,
     #[serde(flatten)]
     pub(crate) report: ThreadHeartbeat,
+}
+
+/// Where a worker stands, as `GET /api/workers` serves it and `workerSilent` raises it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WorkerStatus {
+    Revoked,
+    Online,
+    Silent,
+    /// Enrolled but never started, or heartbeating before the leader last restarted: the registry starts empty, so
+    /// it cannot tell the two apart.
+    NeverHeartbeated,
+    /// Its last heartbeat said it was stopping, so its quiet since is what it announced.
+    Stopped,
+}
+
+impl WorkerStatus {
+    /// Revoked beats everything; then `freshest`, the thread of the worker's most recent heartbeat, decides, silent
+    /// once it is older than `silent_after`.
+    pub(crate) fn of(revoked: bool, freshest: Option<&ThreadHealth>, silent_after: Duration) -> WorkerStatus {
+        match freshest {
+            _ if revoked => WorkerStatus::Revoked,
+            None => WorkerStatus::NeverHeartbeated,
+            Some(t) if t.stopped_at_millis.is_some() => WorkerStatus::Stopped,
+            Some(t) if Duration::from_millis(t.last_seen_millis_ago) > silent_after => WorkerStatus::Silent,
+            Some(_) => WorkerStatus::Online,
+        }
+    }
 }
 
 /// One instance of a fixed catalog entry (`leader::warnings::Warning`'s underlying condition): which entry, about
@@ -182,7 +215,7 @@ pub struct Registry {
     /// When the next look for progress no deployed source reads is due, in epoch milliseconds
     /// (`leader::prune_source_progress`).
     next_prune_ms: std::sync::atomic::AtomicI64,
-    /// When the housekeeping next looks at every issue, in epoch milliseconds (`leader::catalog`).
+    /// When the housekeeping next looks at every issue, in epoch milliseconds (`leader::warnings::catalog`).
     next_issue_look_ms: std::sync::atomic::AtomicI64,
     /// The newest time the fact clock was observed at, in epoch milliseconds (`Registry::observe_facts`).
     observed_ms: std::sync::atomic::AtomicI64,
@@ -231,7 +264,7 @@ impl Registry {
     /// `series` module docs).
     pub fn open(path: &std::path::Path) -> Result<Registry, StoreError> {
         let store = RegistryStore::open(path)?;
-        let now_ms = warnings::now_millis();
+        let now_ms = now_millis();
 
         let mut threads = HashMap::new();
         let mut unreadable = (0usize, String::new());
@@ -424,7 +457,7 @@ impl Registry {
             Reported {
                 held: fingerprints,
                 takes: takes_authority,
-                at_ms: super::warnings::now_millis(),
+                at_ms: now_millis(),
             },
         );
     }
@@ -841,12 +874,165 @@ fn due(next_ms: &std::sync::atomic::AtomicI64, now_ms: i64, every: Duration) -> 
             .is_ok()
 }
 
+static ROTATION_UNREADABLE: Mutex<crate::logs::Relog> = relogged();
+
+/// The trust store to hand this worker, when what it reports holding is not what this leader publishes.
+///
+/// Whole, not the roots it lacks: a worker takes this as everything it will verify by. Sending only what is
+/// missing would drop the root it is verifying this very connection with -- and a root leaves a worker's trust
+/// store only by being absent from a set handed whole, which is what carries a retirement out to the fleet.
+///
+/// Answered off the published bundle rather than off an open rotation, because a retirement outlives the
+/// rotation that ordered it: the intent is gone by the time the shortened bundle needs to reach anybody.
+///
+/// `takes_authority` is false for a worker started with `SMELTR_LEADER_CA`. Its trust is its operator's, it
+/// reports what they gave it and refuses what this leader offers, so it would differ here on every beat forever.
+///
+/// The bundle is the authority of whatever set is in force, an operator's uploaded one included: a switch from
+/// one source to another is a rotation like any other, and the worker that follows it is the one handed the
+/// incoming root here.
+pub(crate) fn authority_to_hand(data_dir: &std::path::Path, held: &[String], takes_authority: bool) -> Option<String> {
+    if !takes_authority {
+        return None;
+    }
+    let dir = tls::dir_of(data_dir);
+    // Agreement and the bundle as one answer. Asked separately, a beat can be told the socket agrees and then be
+    // handed a set an upload swapped in underneath -- a worker pinning what nothing presents.
+    let materials = tls::current_if_agreed(&dir).ok()?;
+    let published: std::collections::HashSet<String> = tls::describe_each(&materials.ca_pem, tls::CA_CERT)
+        .ok()?
+        .into_iter()
+        .map(|root| root.fingerprint)
+        .collect();
+    if published == held.iter().cloned().collect() {
+        return None;
+    }
+    String::from_utf8(materials.ca_pem).ok()
+}
+
+/// Every worker an open rotation waits for, or `None` where the roster could not be read.
+async fn expected_workers(state: &AppState) -> Result<std::collections::HashSet<String>, String> {
+    // Every worker enrolled, which is the roster rather than whoever has spoken: one that enrolled and has never
+    // reported a thread, or has not beaten since this leader started, is exactly the worker a rotation must not
+    // sign away from. Read here rather than kept, because an enrollment or a revocation during a rotation counts.
+    //
+    // A revoked worker is refused at the gate and can never report anything, so waiting on one is waiting on
+    // nobody.
+    // A roster this leader could not read is not a fleet with nobody in it. Taken as one, every remaining entry
+    // reads as ready and the rotation signs away from every worker enrolled. So readiness goes unanswered -- but
+    // only readiness: a store that stays unreadable would otherwise hold the rotation open past the deadline an
+    // operator set for the case where waiting is not working, while the outgoing authority runs down.
+    let credentials = match run_store(state.store.clone(), |s| s.list_worker_credentials()).await {
+        Ok(credentials) => Ok(credentials),
+        Err(e) => {
+            tracing::warn!(
+                name: "rotation_roster_unreadable", target: "enrollment",
+                error = %e,
+                "could not read which workers are enrolled, so this leader cannot tell whether its fleet holds the \
+                 authority it is rotating to. The deadline still decides"
+            );
+            Err(format!("could not read which workers are enrolled: {e}"))
+        }
+    };
+    credentials.map(|credentials| {
+        let gone: std::collections::HashSet<&str> = credentials
+            .iter()
+            .filter(|c| c.revoked)
+            .map(|c| c.worker_id.as_str())
+            .collect();
+        let mut expected: std::collections::HashSet<String> = credentials
+            .iter()
+            .filter(|c| !c.revoked)
+            .map(|c| c.worker_id.clone())
+            .collect();
+        // Beside the roster: a worker heartbeating is evidence no roster read can contradict.
+        expected.extend(
+            state
+                .registry
+                .known_workers()
+                .into_iter()
+                .filter(|worker| !gone.contains(worker.as_str())),
+        );
+        expected
+    })
+}
+
+/// Each worker an open rotation waits for, by id, and whether it has said it holds `incoming` since `since_ms`, as
+/// [`Registry::authorities_held`]. An error where the roster could not be read, which is not a fleet with nobody in it.
+pub async fn rotation_workers(state: &AppState, incoming: &str, since_ms: i64) -> Result<Vec<(String, bool)>, String> {
+    let expected = expected_workers(state).await?;
+    Ok(state
+        .registry
+        .holders(&expected, since_ms)
+        .into_iter()
+        .map(|(worker, held)| (worker, held.iter().any(|root| root == incoming)))
+        .collect())
+}
+
+/// Signs under the incoming root once the fleet holds it, or once the operator's deadline says to stop waiting.
+///
+/// Called wherever the leader has a reason to look: the heartbeat that carries the evidence, and the page an
+/// operator watches it on -- a leader with no workers left has no beats and would otherwise wait out a deadline
+/// nobody is coming to satisfy.
+pub async fn cut_over_if_due(state: &AppState, now_ms: i64) {
+    let dir = tls::dir_of(&state.data_dir);
+    // Asked first, and cheaply: no rotation is the ordinary state, and everything below -- a roster read included
+    // -- is worth doing only while one is open.
+    let rotation = match tls::rotation(&dir) {
+        Ok(Some(rotation)) => rotation,
+        Ok(None) => return,
+        Err(e) => {
+            if let Some(error) = relog(&ROTATION_UNREADABLE, e) {
+                tracing::warn!(name: "rotation_unreadable", target: "enrollment", error, "the fleet's certificate authority rotation could not be read, so it does not cut over");
+            }
+            return;
+        }
+    };
+    let holders = expected_workers(state)
+        .await
+        .ok()
+        .map(|expected| state.registry.authorities_held(&expected, rotation.started_millis));
+    let cut_over = match tls::cut_over_if_due(
+        &dir,
+        crate::startup_config::leader_certificate_names(&state.origin_hosts),
+        crate::startup_config::leader_ca_validity(),
+        holders.as_deref(),
+        now_ms,
+    ) {
+        Ok(cut_over) => cut_over,
+        Err(e) => {
+            tracing::warn!(
+                name: "authority_not_cut_over", target: "enrollment",
+                error = %e,
+                "this leader could not sign under the authority it is rotating to, and keeps serving the one it \
+                 was signing under"
+            );
+            return;
+        }
+    };
+    if cut_over {
+        tls::reload(&dir);
+        // Nobody asked for this one: it is the deadline arriving, or the fleet ready. The operator's own button
+        // records itself, before it acts; this one is recorded after, because it is known only once it happened.
+        accounts::record_async(
+            state.store.clone(),
+            &store::Actor::system(),
+            "authority-cut-over",
+            "leader",
+            &rotation.incoming,
+        )
+        .await;
+        enrollment_codes::withdraw_off_authority(state, &store::Actor::system()).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::heartbeat::{MetricSampleDto, ThreadKind};
     use crate::leader::series;
     use crate::leader::series::Window;
+    use crate::leader::warnings;
 
     /// The question a rotation asks is about the fleet, not about whoever has spoken. A leader restarted
     /// mid-rotation knows its workers from the durable snapshot and has heard from none of them yet; cutting over
@@ -946,7 +1132,7 @@ mod tests {
     fn a_report_from_before_a_rotation_holds_nothing_for_it() {
         let r = Registry::default();
         r.record_authority("w1", vec!["incoming".to_string()], true);
-        let later = super::super::warnings::now_millis() + 1;
+        let later = now_millis() + 1;
         assert_eq!(
             r.authorities_held(&r.known_workers(), later),
             vec![Vec::<String>::new()]
@@ -1193,7 +1379,7 @@ mod tests {
     #[test]
     fn a_stop_on_notice_keeps_only_the_worker_and_survives_a_restart() {
         let path = temp_registry_path("stopped");
-        let started_at = warnings::now_millis();
+        let started_at = now_millis();
         let beat = |r: &Registry, threads: Vec<ThreadHeartbeat>, stopping: bool, at: i64| {
             r.record_heartbeat(
                 "w1",
@@ -1311,8 +1497,8 @@ mod tests {
         let path = temp_registry_path("reopen");
         let key = FactKey::new(warnings::Condition::SourceBlocked, "7");
         // Real epoch milliseconds, not small test literals: `recovered_instant` backdates against
-        // `warnings::now_millis()` at the reopen, so the start time here has to be a real "a moment ago".
-        let started_at = warnings::now_millis();
+        // `now_millis()` at the reopen, so the start time here has to be a real "a moment ago".
+        let started_at = now_millis();
         {
             let r = Registry::open(&path).unwrap();
             r.record_heartbeat(
@@ -1352,7 +1538,7 @@ mod tests {
     #[test]
     fn a_worker_behind_its_target_is_still_behind_after_a_restart() {
         let path = temp_registry_path("supervising-reopen");
-        let started_at = warnings::now_millis();
+        let started_at = now_millis();
         let supervising = crate::heartbeat::Supervising {
             desired_commit: Some("beef".to_string()),
             phase: Some("starting".to_string()),
@@ -1384,10 +1570,8 @@ mod tests {
             Some("beef"),
             "a restored worker forgot the commit it was told to deploy"
         );
-        let active =
-            warnings::currently_active_facts(&snapshot, started_at, Duration::from_millis(1500), &HashSet::new());
         assert!(
-            active.contains(&warnings::not_deploying_key("w1", "beef")),
+            warnings::not_deploying_facts(&snapshot).any(|k| k == warnings::not_deploying_key("w1", "beef")),
             "a worker behind its target read as caught up after the restart"
         );
         cleanup_registry_db(&path);
@@ -1396,7 +1580,7 @@ mod tests {
     #[test]
     fn a_silent_worker_still_answers_what_it_does_when_the_leader_is_away() {
         let path = temp_registry_path("policy-reopen");
-        let started_at = warnings::now_millis();
+        let started_at = now_millis();
         {
             let r = Registry::open(&path).unwrap();
             r.record_heartbeat(
@@ -1434,7 +1618,7 @@ mod tests {
     #[test]
     fn a_heartbeat_carrying_no_thread_still_says_what_the_worker_holds() {
         let path = temp_registry_path("idle-worker-facts");
-        let started_at = warnings::now_millis();
+        let started_at = now_millis();
         let r = Registry::open(&path).unwrap();
         r.record_heartbeat(
             "w1",
@@ -1493,7 +1677,7 @@ mod tests {
     #[test]
     fn a_stranded_worker_s_authority_expiry_survives_a_restart() {
         let path = temp_registry_path("authority-reopen");
-        let started_at = warnings::now_millis();
+        let started_at = now_millis();
         let expires = started_at + 3 * 24 * 60 * 60 * 1000;
         {
             let r = Registry::open(&path).unwrap();

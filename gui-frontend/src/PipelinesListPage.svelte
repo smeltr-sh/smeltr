@@ -202,10 +202,7 @@
             >
             {#each sortedSharedPipelines as p (p.id)}
               <tr class="fromshared">
-                <td
-                  >{p.name}
-                  <span class="shared-chip"><span class="shared-dot"></span>shared</span></td
-                >
+                <td><span class="shared-dot" title="from shared/"></span>{p.name}</td>
                 <td class="dim" data-label="Steps">{p.steps.length}</td>
                 <td></td>
                 <td class="row-actions">
@@ -231,10 +228,11 @@
               </td>
               <td class="row-actions">
                 <RowMenu label="More actions for {p.name || p.id}">
-                  <button
+                  <Button
                     type="button"
                     class="pick"
-                    onclick={() => (exporting = { id: p.id, name: p.name || p.id })}>Export</button
+                    disabled={NOT_IN_DEMO}
+                    onclick={() => (exporting = { id: p.id, name: p.name || p.id })}>Export</Button
                   >
                   {#if !readOnly && areas.length > 1}
                     <button
@@ -281,30 +279,6 @@
   /* What `shared/` gave this group: listed, because the group runs it, and not this page's to change. */
   tr.fromshared td {
     color: var(--dim);
-  }
-
-  .shared-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.28rem;
-    border: 1px solid
-      color-mix(
-        in oklch,
-        oklch(var(--scope-l) var(--scope-c) var(--shared-h, 260)) 45%,
-        var(--border)
-      );
-    border-radius: 999px;
-    padding: 0.02rem 0.45rem;
-    font-size: var(--text-micro);
-    color: oklch(var(--scope-l) var(--scope-c) var(--shared-h, 260));
-    white-space: nowrap;
-  }
-
-  .shared-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 999px;
-    background: oklch(var(--scope-l) var(--scope-c) var(--shared-h, 260));
   }
 
   .sample-banner {

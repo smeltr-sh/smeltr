@@ -29,14 +29,7 @@ const BUNDLE: &str = r#"{"version":1,
     "routes":[{"id":"r","source":"s","pipeline":"p","deliver":[{"to":["parquet","csv","avro"]}]}]}"#;
 
 fn record(raw: &str, offset: i64) -> SourceRecord {
-    SourceRecord {
-        chunk: smeltr::io::RecordChunk::of_bytes(raw.as_bytes()),
-        row: 0,
-        offset,
-        partition: 0,
-        topic: Arc::from("t"),
-        headers: None,
-    }
+    SourceRecord::of_topic(raw.as_bytes(), "t", 0, offset)
 }
 
 /// Runs `BUNDLE` over `raws`, each destination finishing its files at once, and returns every object written, by key.
@@ -56,8 +49,15 @@ fn delivered(raws: &[&str]) -> Vec<(String, Vec<u8>)> {
                 ..config.clone()
             };
             let records = compiled.records.get(&d.id);
-            let dest = smeltr::io::objects::destination(&config, d, records, store.clone(), runtime.clone())
-                .unwrap_or_else(|e| panic!("{}: {e}", d.name));
+            let dest = smeltr::io::objects::destination(
+                &config,
+                d,
+                &crate::harness::queue_account(),
+                records,
+                store.clone(),
+                runtime.clone(),
+            )
+            .unwrap_or_else(|e| panic!("{}: {e}", d.name));
             Target::new(d.id, dest)
         })
         .collect();
@@ -191,10 +191,8 @@ fn each_other_key_is_its_own_column_in_every_object_format_end_to_end() {
     let objects = delivered(&[r#"{"n":1}"#, r#"{"n":2,"k":"x"}"#, r#"{"n":3}"#]);
     let [parquet, csv, avro] = read_back(&objects);
     let keys: Vec<&str> = objects.iter().map(|(key, _)| key.as_str()).collect();
-    let want = vec![(1, None), (2, Some("\"x\"".to_string())), (3, None)];
+    let want = vec![(1, None), (2, Some("x".to_string())), (3, None)];
     assert_eq!(parquet, want, "{keys:?}");
     assert_eq!(avro, want, "{keys:?}");
-    // CSV quotes a cell that holds a quote, doubling each quote in it.
-    let csv_want = vec![(1, None), (2, Some(r#""""x""""#.to_string())), (3, None)];
-    assert_eq!(csv, csv_want, "{keys:?}");
+    assert_eq!(csv, want, "{keys:?}");
 }

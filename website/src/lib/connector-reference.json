@@ -722,6 +722,31 @@
             "what": "The external id the role requires. Only with `roleArn`."
           },
           {
+            "name": "rolesAnywhereCertificate",
+            "type": "string",
+            "absent": "none",
+            "examples": ["worker-1", "onprem-docker"],
+            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`. Its key is RSA, ECDSA P-256 or ML-DSA."
+          },
+          {
+            "name": "trustAnchorArn",
+            "type": "string",
+            "absent": "none",
+            "examples": [
+              "arn:aws:rolesanywhere:us-east-1:111122223333:trust-anchor/4f1c9a2e-0d6b-4c38-9f0e-2a7b5d3e8c11"
+            ],
+            "what": "The IAM Roles Anywhere trust anchor that the certificate chains to. Only with `rolesAnywhereCertificate`."
+          },
+          {
+            "name": "profileArn",
+            "type": "string",
+            "absent": "none",
+            "examples": [
+              "arn:aws:rolesanywhere:us-east-1:111122223333:profile/7a2e5c90-1b3d-4e6f-8a9b-0c1d2e3f4a5b"
+            ],
+            "what": "The IAM Roles Anywhere profile that the certificate signs in under. Only with `rolesAnywhereCertificate`."
+          },
+          {
             "name": "authEndpoint",
             "type": "string",
             "absent": "the region's own",
@@ -806,6 +831,12 @@
               "queueUrl",
               "accessKeyId",
               "secretAccessKey",
+
+              "rolesAnywhereCertificate",
+
+              "trustAnchorArn",
+
+              "profileArn",
               "format",
               "fields",
               "framing",
@@ -848,7 +879,7 @@
             "type": "string",
             "default": "",
             "examples": ["app/", "AWSLogs/111122223333/CloudTrail/", "logs/2026/"],
-            "what": "Only objects whose key starts with it. It does not start with `/`. Empty is the whole bucket."
+            "what": "Only objects whose key starts with it. Empty is the whole bucket."
           },
           {
             "name": "accessKeyId",
@@ -989,7 +1020,7 @@
             "type": "string",
             "absent": "none",
             "examples": ["done/", "archive/2026/", "processed/app/"],
-            "what": "Where `move` puts an object, in place of `prefix`. Only with `move`, and outside `prefix`. It does not start with `/`, and ends in `/` when `prefix` does or is empty, and only then."
+            "what": "Where `move` puts an object, in place of `prefix`. Only with `move`, and outside `prefix`."
           },
           {
             "name": "start",
@@ -1014,6 +1045,27 @@
             "default": 60,
             "examples": [300, 30, 3600],
             "what": "Seconds from the start of one listing to the start of the next. At least 1."
+          },
+          {
+            "name": "readWhen",
+            "type": "string",
+            "absent": "`immediately`",
+            "examples": ["settled"],
+            "what": "When the source reads an object it lists. An object read while it is still being written is read only in part. With `keep`, it is read again whole once it changes, so the records already read arrive twice. With `delete` or `move`, it is removed once what was read is committed, so the source never reads the rest.",
+            "values": [
+              {
+                "value": "immediately",
+                "what": "Reads it at once. For a writer that uploads whole objects or renames them into place."
+              },
+              {
+                "value": "unchanged",
+                "what": "Reads it once two listings in a row find it the same."
+              },
+              {
+                "value": "settled",
+                "what": "Reads it once a poll interval has passed since its last-modified time. An object still being written is read if the store's clock is a poll interval or more behind the worker's."
+              }
+            ]
           },
           {
             "name": "region",
@@ -1049,6 +1101,31 @@
             "absent": "none",
             "examples": ["smeltr", "7f3c1a9e-2b4d-4e8f-9a61-0c5d3e2b1f47"],
             "what": "The external id the role requires. Only with `roleArn`."
+          },
+          {
+            "name": "rolesAnywhereCertificate",
+            "type": "string",
+            "absent": "none",
+            "examples": ["worker-1", "onprem-docker"],
+            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`. Its key is RSA, ECDSA P-256 or ML-DSA."
+          },
+          {
+            "name": "trustAnchorArn",
+            "type": "string",
+            "absent": "none",
+            "examples": [
+              "arn:aws:rolesanywhere:us-east-1:111122223333:trust-anchor/4f1c9a2e-0d6b-4c38-9f0e-2a7b5d3e8c11"
+            ],
+            "what": "The IAM Roles Anywhere trust anchor that the certificate chains to. Only with `rolesAnywhereCertificate`."
+          },
+          {
+            "name": "profileArn",
+            "type": "string",
+            "absent": "none",
+            "examples": [
+              "arn:aws:rolesanywhere:us-east-1:111122223333:profile/7a2e5c90-1b3d-4e6f-8a9b-0c1d2e3f4a5b"
+            ],
+            "what": "The IAM Roles Anywhere profile that the certificate signs in under. Only with `rolesAnywhereCertificate`."
           },
           {
             "name": "authEndpoint",
@@ -1129,6 +1206,12 @@
               "prefix",
               "accessKeyId",
               "secretAccessKey",
+
+              "rolesAnywhereCertificate",
+
+              "trustAnchorArn",
+
+              "profileArn",
               "format",
               "fields",
               "framing",
@@ -1147,6 +1230,7 @@
             "settings": [
               "start",
               "pollIntervalSecs",
+              "readWhen",
               "region",
               "endpoint",
               "roleArn",
@@ -1174,7 +1258,7 @@
             "type": "string",
             "default": "",
             "examples": ["app/", "cloudaudit.googleapis.com/activity/", "logs/2026/"],
-            "what": "Only objects whose name starts with it. It does not start with `/`. Empty is the whole bucket."
+            "what": "Only objects whose name starts with it. Empty is the whole bucket."
           },
           {
             "name": "serviceAccountKey",
@@ -1302,7 +1386,7 @@
             "type": "string",
             "absent": "none",
             "examples": ["done/", "archive/2026/", "processed/app/"],
-            "what": "Where `move` puts an object, in place of `prefix`. Only with `move`, and outside `prefix`. It does not start with `/`, and ends in `/` when `prefix` does or is empty, and only then."
+            "what": "Where `move` puts an object, in place of `prefix`. Only with `move`, and outside `prefix`."
           },
           {
             "name": "start",
@@ -1327,6 +1411,27 @@
             "default": 60,
             "examples": [300, 30, 3600],
             "what": "Seconds from the start of one listing to the start of the next. At least 1."
+          },
+          {
+            "name": "readWhen",
+            "type": "string",
+            "absent": "`immediately`",
+            "examples": ["settled"],
+            "what": "When the source reads an object it lists. An object read while it is still being written is read only in part. With `keep`, it is read again whole once it changes, so the records already read arrive twice. With `delete` or `move`, it is removed once what was read is committed, so the source never reads the rest.",
+            "values": [
+              {
+                "value": "immediately",
+                "what": "Reads it at once. For a writer that uploads whole objects or renames them into place."
+              },
+              {
+                "value": "unchanged",
+                "what": "Reads it once two listings in a row find it the same."
+              },
+              {
+                "value": "settled",
+                "what": "Reads it once a poll interval has passed since its last-modified time. An object still being written is read if the store's clock is a poll interval or more behind the worker's."
+              }
+            ]
           },
           {
             "name": "endpoint",
@@ -1417,14 +1522,14 @@
           },
           {
             "section": "Advanced",
-            "settings": ["start", "pollIntervalSecs", "endpoint", "encoding"]
+            "settings": ["start", "pollIntervalSecs", "readWhen", "endpoint", "encoding"]
           }
         ]
       },
       {
         "type": "azureBlobList",
         "name": "Azure Blob Storage",
-        "summary": "Reads each blob under a prefix of one container, found by listing it, split into records. A blob is read once two listings in a row find it unchanged, since an append blob grows; one that changes after it is read is read again whole. One worker reads it. Use Azure Blob via Storage queue when the account can notify; otherwise delete or move each blob once it is delivered.",
+        "summary": "Reads each blob under a prefix of one container, found by listing it, split into records. A blob is read once two listings in a row find it the same, since an append blob grows. `readWhen` sets another wait. A blob that changes after it is read is read again, whole. One worker reads it. Use Azure Blob via Storage queue when the account can notify; otherwise delete or move each blob once it is delivered.",
         "settings": [
           {
             "name": "container",
@@ -1445,7 +1550,7 @@
             "type": "string",
             "default": "",
             "examples": ["app/", "resourceId=/SUBSCRIPTIONS/", "logs/2026/"],
-            "what": "Only blobs whose name starts with it. It does not start with `/`. Empty is the whole container."
+            "what": "Only blobs whose name starts with it. Empty is the whole container."
           },
           {
             "name": "accessKey",
@@ -1620,7 +1725,7 @@
             "type": "string",
             "absent": "none",
             "examples": ["done/", "archive/2026/", "processed/app/"],
-            "what": "Where `move` puts a blob, in place of `prefix`. Only with `move`, and outside `prefix`. It does not start with `/`, and ends in `/` when `prefix` does or is empty, and only then."
+            "what": "Where `move` puts a blob, in place of `prefix`. Only with `move`, and outside `prefix`."
           },
           {
             "name": "start",
@@ -1645,6 +1750,27 @@
             "default": 60,
             "examples": [300, 30, 3600],
             "what": "Seconds from the start of one listing to the start of the next. At least 1."
+          },
+          {
+            "name": "readWhen",
+            "type": "string",
+            "absent": "`unchanged`",
+            "examples": ["settled"],
+            "what": "When the source reads a blob it lists. A blob read while it is still being written is read only in part. With `keep`, it is read again whole once it changes, so the records already read arrive twice. With `delete` or `move`, it is removed once what was read is committed, so the source never reads the rest.",
+            "values": [
+              {
+                "value": "unchanged",
+                "what": "Reads it once two listings in a row find it the same."
+              },
+              {
+                "value": "immediately",
+                "what": "Reads it at once. For a writer that uploads whole blobs or renames them into place."
+              },
+              {
+                "value": "settled",
+                "what": "Reads it once a poll interval has passed since its last-modified time. A blob still being written is read if the store's clock is a poll interval or more behind the worker's."
+              }
+            ]
           },
           {
             "name": "endpoint",
@@ -1751,14 +1877,21 @@
           },
           {
             "section": "Advanced",
-            "settings": ["start", "pollIntervalSecs", "endpoint", "authEndpoint", "encoding"]
+            "settings": [
+              "start",
+              "pollIntervalSecs",
+              "readWhen",
+              "endpoint",
+              "authEndpoint",
+              "encoding"
+            ]
           }
         ]
       },
       {
         "type": "sftp",
         "name": "SFTP",
-        "summary": "Reads each file under a prefix of one directory on an SFTP server, its subdirectories included, found by listing it, split into records. A file is read once two listings in a row find it unchanged, since an upload may be under way; one that changes after it is read is read again whole. One worker reads it. A record's `__source.bucket` is the directory and its `__source.key` the file's path under it.",
+        "summary": "Reads each file under a prefix of one directory on an SFTP server, its subdirectories included, found by listing it, split into records. A file is read once two listings in a row find it the same, since an upload may be under way. `readWhen` sets another wait. A file that changes after it is read is read again, whole. One worker reads it. A record's `__source.bucket` is the directory and its `__source.key` the file's path under it.",
         "settings": [
           {
             "name": "host",
@@ -1829,7 +1962,7 @@
             "type": "string",
             "default": "",
             "examples": ["app/", "incoming/", "logs/2026/"],
-            "what": "Only files whose path under `directory` starts with it. It does not start with `/`. Empty is every file under `directory`."
+            "what": "Only files whose path under `directory` starts with it. Empty is every file under `directory`."
           },
           {
             "name": "framing",
@@ -1921,7 +2054,7 @@
             "type": "string",
             "absent": "none",
             "examples": ["done/", "archive/2026/", "processed/app/"],
-            "what": "Where `move` puts a file under `directory`, in place of `prefix`. Only with `move`, and outside `prefix`. It does not start with `/`, and ends in `/` when `prefix` does or is empty, and only then."
+            "what": "Where `move` puts a file under `directory`, in place of `prefix`. Only with `move`, and outside `prefix`."
           },
           {
             "name": "start",
@@ -1946,6 +2079,27 @@
             "default": 60,
             "examples": [300, 30, 3600],
             "what": "Seconds from the start of one listing to the start of the next. At least 1."
+          },
+          {
+            "name": "readWhen",
+            "type": "string",
+            "absent": "`unchanged`",
+            "examples": ["settled"],
+            "what": "When the source reads a file it lists. A file read while it is still being written is read only in part. With `keep`, it is read again whole once it changes, so the records already read arrive twice. With `delete` or `move`, it is removed once what was read is committed, so the source never reads the rest.",
+            "values": [
+              {
+                "value": "unchanged",
+                "what": "Reads it once two listings in a row find it the same."
+              },
+              {
+                "value": "immediately",
+                "what": "Reads it at once. For a writer that uploads whole files or renames them into place."
+              },
+              {
+                "value": "settled",
+                "what": "Reads it once a poll interval has passed since its last-modified time. A file still being written is read if the store's clock is a poll interval or more behind the worker's."
+              }
+            ]
           },
           {
             "name": "encoding",
@@ -2031,7 +2185,7 @@
           },
           {
             "section": "Advanced",
-            "settings": ["start", "pollIntervalSecs", "encoding"]
+            "settings": ["start", "pollIntervalSecs", "readWhen", "encoding"]
           }
         ]
       },
@@ -4742,7 +4896,7 @@
       {
         "name": "maxObjectBytes",
         "type": "size",
-        "default": "64 MiB",
+        "default": "512 MiB",
         "examples": ["128 MiB", "2 GiB", "32 MB"],
         "what": "The largest file it writes, compressed. Set it to what the tools that read the files handle best. 64 KiB to 64 GiB."
       },
@@ -6387,6 +6541,31 @@
             "what": "The external id the role requires. Only with `roleArn`."
           },
           {
+            "name": "rolesAnywhereCertificate",
+            "type": "string",
+            "absent": "none",
+            "examples": ["worker-1", "onprem-docker"],
+            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`. Its key is RSA, ECDSA P-256 or ML-DSA."
+          },
+          {
+            "name": "trustAnchorArn",
+            "type": "string",
+            "absent": "none",
+            "examples": [
+              "arn:aws:rolesanywhere:us-east-1:111122223333:trust-anchor/4f1c9a2e-0d6b-4c38-9f0e-2a7b5d3e8c11"
+            ],
+            "what": "The IAM Roles Anywhere trust anchor that the certificate chains to. Only with `rolesAnywhereCertificate`."
+          },
+          {
+            "name": "profileArn",
+            "type": "string",
+            "absent": "none",
+            "examples": [
+              "arn:aws:rolesanywhere:us-east-1:111122223333:profile/7a2e5c90-1b3d-4e6f-8a9b-0c1d2e3f4a5b"
+            ],
+            "what": "The IAM Roles Anywhere profile that the certificate signs in under. Only with `rolesAnywhereCertificate`."
+          },
+          {
             "name": "authEndpoint",
             "type": "string",
             "absent": "the region's own",
@@ -6444,6 +6623,12 @@
               "bucket",
               "accessKeyId",
               "secretAccessKey",
+
+              "rolesAnywhereCertificate",
+
+              "trustAnchorArn",
+
+              "profileArn",
               "prefix",
               "format",
               "field",
@@ -6920,6 +7105,20 @@
             "what": "The column the other keys are written in, when `otherKeys` is `column`. It cannot be a field the record type declares, or start with `__`."
           },
           {
+            "name": "autoCreate",
+            "type": "bool",
+            "default": true,
+            "examples": [false],
+            "what": "Whether a missing table is created from the route's record. With `false`, the destination refuses to start until the table exists."
+          },
+          {
+            "name": "evolveSchema",
+            "type": "bool",
+            "default": true,
+            "examples": [false],
+            "what": "Whether a column is added to the table for each field of the record that the table lacks. With `false`, the destination never changes the table's columns: it refuses to start while the record has a field the table lacks, and under `otherKeys` `each` refuses a row whose key the table has no column for."
+          },
+          {
             "name": "token",
             "type": "credential",
             "absent": "none",
@@ -7031,6 +7230,31 @@
             "what": "The external id the role requires. Only with `roleArn`."
           },
           {
+            "name": "rolesAnywhereCertificate",
+            "type": "string",
+            "absent": "none",
+            "examples": ["worker-1", "onprem-docker"],
+            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`. Its key is RSA, ECDSA P-256 or ML-DSA."
+          },
+          {
+            "name": "trustAnchorArn",
+            "type": "string",
+            "absent": "none",
+            "examples": [
+              "arn:aws:rolesanywhere:us-east-1:111122223333:trust-anchor/4f1c9a2e-0d6b-4c38-9f0e-2a7b5d3e8c11"
+            ],
+            "what": "The IAM Roles Anywhere trust anchor that the certificate chains to. Only with `rolesAnywhereCertificate`."
+          },
+          {
+            "name": "profileArn",
+            "type": "string",
+            "absent": "none",
+            "examples": [
+              "arn:aws:rolesanywhere:us-east-1:111122223333:profile/7a2e5c90-1b3d-4e6f-8a9b-0c1d2e3f4a5b"
+            ],
+            "what": "The IAM Roles Anywhere profile that the certificate signs in under. Only with `rolesAnywhereCertificate`."
+          },
+          {
             "name": "authEndpoint",
             "type": "string",
             "absent": "the region's own",
@@ -7109,8 +7333,8 @@
           {
             "name": "maxObjectBytes",
             "type": "size",
-            "default": "64 MiB",
-            "examples": ["256 MiB", "512 MiB"],
+            "default": "512 MiB",
+            "examples": ["256 MiB", "1 GiB"],
             "what": "The largest data file it writes, compressed. 64 KiB to 64 GiB."
           },
           {
@@ -7135,16 +7359,23 @@
               "catalog",
               "namespace",
               "table",
-              "partitionBy",
               "token",
               "clientId",
               "clientSecret",
               "signingName",
-              "otherKeys",
-              "otherKeysColumn",
               "certificate",
               "trustedAuthorities",
               "trustPublic"
+            ]
+          },
+          {
+            "section": "Table",
+            "settings": [
+              "partitionBy",
+              "otherKeys",
+              "otherKeysColumn",
+              "autoCreate",
+              "evolveSchema"
             ]
           },
           {
@@ -7155,6 +7386,12 @@
               "scope",
               "accessKeyId",
               "secretAccessKey",
+
+              "rolesAnywhereCertificate",
+
+              "trustAnchorArn",
+
+              "profileArn",
               "region",
               "endpoint",
               "roleArn",
@@ -7246,6 +7483,20 @@
             "what": "The column the other keys are written in, when `otherKeys` is `column`. It cannot be a field the record type declares, or start with `__`."
           },
           {
+            "name": "autoCreate",
+            "type": "bool",
+            "default": true,
+            "examples": [false],
+            "what": "Whether a missing table is created from the route's record. With `false`, the destination refuses to start until the table exists."
+          },
+          {
+            "name": "evolveSchema",
+            "type": "bool",
+            "default": true,
+            "examples": [false],
+            "what": "Whether a column is added to the table for each field of the record that the table lacks. With `false`, the destination never changes the table's columns: it refuses to start while the record has a field the table lacks, and under `otherKeys` `each` refuses a row whose key the table has no column for."
+          },
+          {
             "name": "accessKeyId",
             "type": "credential",
             "absent": "the host's credentials",
@@ -7301,6 +7552,31 @@
             "absent": "none",
             "examples": ["smeltr", "acme-7f3c2a"],
             "what": "The external id the role requires. Only with `roleArn`."
+          },
+          {
+            "name": "rolesAnywhereCertificate",
+            "type": "string",
+            "absent": "none",
+            "examples": ["worker-1", "onprem-docker"],
+            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`. Its key is RSA, ECDSA P-256 or ML-DSA."
+          },
+          {
+            "name": "trustAnchorArn",
+            "type": "string",
+            "absent": "none",
+            "examples": [
+              "arn:aws:rolesanywhere:us-east-1:111122223333:trust-anchor/4f1c9a2e-0d6b-4c38-9f0e-2a7b5d3e8c11"
+            ],
+            "what": "The IAM Roles Anywhere trust anchor that the certificate chains to. Only with `rolesAnywhereCertificate`."
+          },
+          {
+            "name": "profileArn",
+            "type": "string",
+            "absent": "none",
+            "examples": [
+              "arn:aws:rolesanywhere:us-east-1:111122223333:profile/7a2e5c90-1b3d-4e6f-8a9b-0c1d2e3f4a5b"
+            ],
+            "what": "The IAM Roles Anywhere profile that the certificate signs in under. Only with `rolesAnywhereCertificate`."
           },
           {
             "name": "authEndpoint",
@@ -7381,8 +7657,8 @@
           {
             "name": "maxObjectBytes",
             "type": "size",
-            "default": "64 MiB",
-            "examples": ["256 MiB", "512 MiB"],
+            "default": "512 MiB",
+            "examples": ["256 MiB", "1 GiB"],
             "what": "The largest data file it writes, compressed. 64 KiB to 64 GiB."
           },
           {
@@ -7406,14 +7682,27 @@
             "settings": [
               "location",
               "unityCatalog",
-              "partitionBy",
               "accessKeyId",
               "secretAccessKey",
-              "otherKeys",
-              "otherKeysColumn",
+
+              "rolesAnywhereCertificate",
+
+              "trustAnchorArn",
+
+              "profileArn",
               "certificate",
               "trustedAuthorities",
               "trustPublic"
+            ]
+          },
+          {
+            "section": "Table",
+            "settings": [
+              "partitionBy",
+              "otherKeys",
+              "otherKeysColumn",
+              "autoCreate",
+              "evolveSchema"
             ]
           },
           {

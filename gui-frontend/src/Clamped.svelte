@@ -51,7 +51,7 @@
   {#if open || overflowing}
     <button
       type="button"
-      class="more"
+      class="link accent more"
       aria-label={`${shown} of ${label}`}
       onclick={(e) => {
         // Opening the value is all the click does, inside a row or an option that a click would choose.
@@ -96,12 +96,6 @@
     min-width: 100%;
     text-align: left;
     overflow-wrap: anywhere;
-    border: none;
-    background: none;
-    padding: 0;
-    font: inherit;
-    color: var(--accent);
-    cursor: pointer;
   }
 
   .more:hover {

@@ -175,8 +175,8 @@ fn served(name: &str) -> bool {
     }
 }
 
-fn open(repo: &Path) -> Result<gix::Repository, Refused> {
-    gix::open(repo).map_err(|e| Refused::Failed(format!("opening {}: {e}", repo.display())))
+fn open(repo: &Path) -> Result<git::Repo, Refused> {
+    git::open(repo).map_err(|e| Refused::Failed(e.message))
 }
 
 /// Each served ref, by full name, with the object it names and what that peels to, `HEAD` first as git lists it.
@@ -255,7 +255,10 @@ pub(crate) fn forget_listing() {
 
 /// `ls-refs`, remembered for [`LISTING_TTL`].
 fn ls_refs(repo: &Path, arguments: &[String]) -> Result<Vec<u8>, Refused> {
-    if let Some(last) = LISTING.lock().as_ref()
+    // Held while the repository is read: a `forget_listing` for a ref that moves meanwhile waits, then forgets this
+    // listing, so this never keeps a listing that the forget came before.
+    let mut kept = LISTING.lock();
+    if let Some(last) = kept.as_ref()
         && last.repo == repo
         && last.arguments == arguments
         && last.made.elapsed() < LISTING_TTL
@@ -263,7 +266,7 @@ fn ls_refs(repo: &Path, arguments: &[String]) -> Result<Vec<u8>, Refused> {
         return Ok(last.body.clone());
     }
     let body = listing(repo, arguments)?;
-    *LISTING.lock() = Some(Listing {
+    *kept = Some(Listing {
         repo: repo.to_path_buf(),
         arguments: arguments.to_vec(),
         made: Instant::now(),
@@ -288,7 +291,7 @@ fn listing(repo: &Path, arguments: &[String]) -> Result<Vec<u8>, Refused> {
         }
     }
     let mut body = Vec::new();
-    for served in served_refs(&open(repo)?)? {
+    for served in served_refs(&*open(repo)?)? {
         if !prefixes.is_empty() && !prefixes.iter().any(|p| served.name.starts_with(p)) {
             continue;
         }
@@ -529,6 +532,43 @@ mod tests {
         let after = post(&repo, "ls-refs", &asked).body;
         assert_ne!(after, before);
         assert!(String::from_utf8_lossy(&after).contains(&main));
+    }
+
+    /// Deploys made while workers keep asking: a listing read before a deploy and kept after it would tell the next
+    /// worker that asks the commit from before the deploy.
+    #[test]
+    fn a_listing_read_while_a_ref_moves_is_not_kept() {
+        const DEPLOYS: usize = 300;
+        let data = leader("listed-racing");
+        let repo = git::repo_path(&data);
+        let asked = [format!("ref-prefix {}", git::DEPLOYED_REF)];
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let askers: Vec<_> = (0..8)
+            .map(|_| {
+                let (repo, asked, done) = (repo.clone(), asked.clone(), done.clone());
+                std::thread::spawn(move || {
+                    while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                        post(&repo, "ls-refs", &asked);
+                    }
+                })
+            })
+            .collect();
+        for n in 0..DEPLOYS {
+            let main = commit(
+                &repo,
+                git::MAIN_BRANCH,
+                "groups/g/system.json",
+                format!("{{\"version\":{n}}}").as_bytes(),
+            );
+            git::deploy_commit(&data, &main, &Actor::system()).unwrap();
+            let listed = post(&repo, "ls-refs", &asked).body;
+            assert!(
+                String::from_utf8_lossy(&listed).contains(&main),
+                "deploy {n} is listed at once"
+            );
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        askers.into_iter().for_each(|asker| asker.join().unwrap());
     }
 
     /// One leader serves one repository, but a remembered listing for one must never be given for another.

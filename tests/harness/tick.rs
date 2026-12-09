@@ -90,6 +90,7 @@ impl Target {
                 destination,
                 STALL_AFTER,
                 QUEUE_BYTES,
+                crate::harness::account(QUEUE_BYTES),
                 metrics,
             ));
         }
@@ -147,13 +148,6 @@ pub struct Built {
     pub acks: Acks,
     /// The destinations' egress threads, kept for as long as the transform hands them rows: dropping one stops it.
     pub egress: Vec<Egress>,
-}
-
-impl Built {
-    /// The one lane both halves share.
-    pub fn lane(&self) -> &Arc<Lane> {
-        &self.transform.lanes[0]
-    }
 }
 
 pub struct TickDriver {

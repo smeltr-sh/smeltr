@@ -2,11 +2,15 @@
 //! compiles the statements under the step's guard. A parser's or a lookup's fields are declared only where the name
 //! does not already hold their type, so two filtered parsers may name one field (`Held`).
 
+use std::borrow::Cow;
+
 use crate::core::column::DataType;
 use crate::expr::ast::{Expr, ExprKind, Span, Stmt, Value};
 use crate::expr::parse::{declared, move_stmts};
-use crate::plan::config::{DeclaredField, FunctionKind, LookupOutput, MatchKind, Multiplicity, ParserKind, TimeSource};
-use crate::plan::tree::{self, ROOT};
+use crate::plan::config::{
+    DeclaredField, FunctionKind, LookupOutput, LookupStep, MatchKind, Multiplicity, ParserKind, TimeSource,
+};
+use crate::plan::tree;
 
 /// What the tree holds at a name when a step that declares it is reached.
 pub(crate) enum Held {
@@ -77,11 +81,9 @@ pub(crate) fn names(kind: &FunctionKind) -> Result<FunctionKind, String> {
                 };
             }
         }
-        FunctionKind::Lookup { input, outputs, .. } => {
-            *input = name(input)?;
-            for o in outputs {
-                o.field = name(&o.field)?;
-            }
+        FunctionKind::Lookup(step) => {
+            step.input = name(&step.input)?;
+            step.into = tree::parse_name(&step.into)?;
         }
         FunctionKind::Unroll { field, .. } => *field = name(field)?,
         FunctionKind::Comment { .. } | FunctionKind::Code { .. } | FunctionKind::Drop { .. } => {}
@@ -229,16 +231,18 @@ fn rebuild(input: &str, kind: &ParserKind) -> Option<Stmt> {
     Some(Stmt::write(input.to_string(), value))
 }
 
-/// `Object.assign($, lookup(table, input, {…}))`, after a declaration of each output.
-pub(crate) fn lookup(
-    table: &str,
-    input: &str,
-    match_kind: MatchKind,
-    multiplicity: Multiplicity,
-    key_column: &str,
-    outputs: &[LookupOutput],
-    held: impl Fn(&str) -> Held,
-) -> Lowered {
+/// `Object.assign(into, lookup(table, input, {…}))`, after a declaration of each output under `into`. `outputs` are
+/// `step`'s, each at its type.
+pub(crate) fn lookup(step: &LookupStep, outputs: &[LookupOutput], held: impl Fn(&str) -> Held) -> Lowered {
+    let LookupStep {
+        input,
+        into,
+        table,
+        match_kind,
+        multiplicity,
+        key_column,
+        ..
+    } = step;
     let mut options = vec![
         (
             "match",
@@ -255,16 +259,15 @@ pub(crate) fn lookup(
         Multiplicity::First => options.push(("first", boolean(true))),
         Multiplicity::All => options.push(("all", boolean(true))),
     }
-    let fields = outputs
-        .iter()
-        .map(|o| {
-            let default = o.default.as_deref().map_or(null(), string);
-            (o.field.as_str(), array(vec![string(&o.source), default]))
-        })
-        .collect();
-    options.push(("fields", object(fields)));
+    let mut fields = object(Vec::new());
+    for o in outputs {
+        let default = o.default.as_deref().map_or(null(), string);
+        let keys: Vec<_> = tree::segments(&o.field).collect();
+        put(&mut fields, &keys, array(vec![string(&o.source), default]));
+    }
+    options.push(("fields", fields));
     let parse = call("lookup", vec![string(table), field(input), object(options)]);
-    let all = multiplicity == Multiplicity::All;
+    let all = *multiplicity == Multiplicity::All;
     let typed = outputs.iter().map(|o| {
         let ty = match all {
             true => DataType::Array(Box::new(o.ty.clone())),
@@ -272,7 +275,7 @@ pub(crate) fn lookup(
         };
         (o.field.as_str(), ty, o.time_source.as_ref())
     });
-    declare_around(ROOT, typed, parse, false, held)
+    declare_around(into, typed, parse, false, held)
 }
 
 /// `Object.assign(into, parse)`, each field declared under `into` before it where the name does not hold its type,
@@ -479,6 +482,26 @@ fn with_entry(mut options: Expr, key: &str, value: Expr) -> Expr {
         entries.push((Some(key.to_string()), value));
     }
     options
+}
+
+/// Puts `value` at `keys` in the object `into`, with an object at each key before the last, the way `lookup` reads
+/// `fields`. `config_file::upgrade`'s `Fields::insert` nests the same way, in code text.
+fn put(into: &mut Expr, keys: &[Cow<str>], value: Expr) {
+    let (ExprKind::Object(entries), Some((key, below))) = (&mut into.kind, keys.split_first()) else {
+        return;
+    };
+    if below.is_empty() {
+        entries.push((Some(key.to_string()), value));
+        return;
+    }
+    let at = entries
+        .iter()
+        .position(|(k, v)| k.as_deref() == Some(key) && matches!(v.kind, ExprKind::Object(_)))
+        .unwrap_or_else(|| {
+            entries.push((Some(key.to_string()), object(Vec::new())));
+            entries.len() - 1
+        });
+    put(&mut entries[at].1, below, value);
 }
 
 fn object(entries: Vec<(&str, Expr)>) -> Expr {

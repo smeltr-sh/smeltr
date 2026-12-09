@@ -1,6 +1,8 @@
 //! Azure Blob Storage: how it is reached and signed, how its containers are named, and its Storage queue.
 
-use super::super::{ItemErrors, QUEUE_NAME_MAX, azure_dials, blank, check_entra_sign_in, check_queue, to_azure_access};
+use super::super::{
+    ItemErrors, QUEUE_NAME_MAX, azure_dials, blank, check_entra_sign_in, check_not_blank, check_queue, to_azure_access,
+};
 use super::{AccessDto, AnnouncedDto, ContainerDto, DefaultEncryptionDto, NameRule, QueueDto, plain_name};
 use crate::config_file::dto::{AZURE_ENDPOINT, AzureAccessDto, MaxDeliveries, SecretRefDto, VisibilitySecs};
 use crate::io::settings::{AzureStore, Cloud, ListPlace, ObjectQueue};
@@ -37,7 +39,7 @@ impl AccessDto for AzureAccessDto {
 
     fn check(&self, what: &str, errors: &mut ItemErrors<'_>) {
         if blank(&self.account) {
-            errors.at("account").push(format!("{what} names no account"));
+            errors.at("account").push(format!("{what} names no `account`"));
         }
         let others: Vec<&'static str> = [
             (self.access_key.is_some(), "accessKey"),
@@ -46,12 +48,8 @@ impl AccessDto for AzureAccessDto {
         .into_iter()
         .filter_map(|(named, field)| named.then_some(field))
         .collect();
-        check_entra_sign_in(&self.entra(), &others, &["accessKey", "sasToken"], what, errors);
-        if self.endpoint.as_deref().is_some_and(blank) {
-            errors
-                .at("endpoint")
-                .push(format!("{what} has an empty endpoint; name one, or leave it out"));
-        }
+        check_entra_sign_in(&self.entra(), &others, &["account key", "SAS token"], what, errors);
+        check_not_blank(self.endpoint.as_deref(), "endpoint", "endpoint", what, errors);
     }
 
     fn urls(&self) -> Vec<(&'static str, &str)> {
@@ -120,7 +118,7 @@ impl QueueDto<AnnouncedDto, AzureAccessDto> for StorageQueueDto {
         }
         if !(MaxDeliveries::MIN..=MaxDeliveries::MAX).contains(&self.max_deliveries.0) {
             errors.at("maxDeliveries").push(format!(
-                "{what} moves a message to the poison queue after {} deliveries; maxDeliveries must be \
+                "{what} moves a message to the poison queue after {} deliveries; `max deliveries` must be \
                      between {} and {}",
                 self.max_deliveries.0,
                 MaxDeliveries::MIN,

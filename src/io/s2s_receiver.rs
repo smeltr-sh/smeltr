@@ -25,14 +25,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use aws_lc_rs::constant_time::verify_slices_are_equal;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 use super::hec::{self, Filed};
 use super::line_breaker::{self, BREAK_SLACK, LineBreaker, Searched};
-use super::receiver::{Closed, Connection, Cutter, Held, Inlet, STREAM_STEP};
+use super::receiver::{Admits, Closed, Connection, Cutter, Held, Inlet, READ_STEP, admitted};
 use super::s2s::{self, Decoder, Escapes, Event, Format, Inflate, Key, Message, Value};
 use crate::core::variant;
 use crate::io::settings::S2sReceiverConfig;
@@ -60,9 +59,6 @@ const HANDSHAKE_BYTES: usize = 64 * 1024;
 /// How much of a compressed stream is inflated before the frames in it are read: what the zlib stream may add to
 /// what the decoder holds.
 const INFLATE_STEP: usize = 64 * 1024;
-
-/// How much one read of the socket takes.
-const READ_STEP: usize = 64 * 1024;
 
 /// How many answers a connection's acks may wait behind. A forwarder that reads no acks stops being read once they
 /// fill, as a full inbox stops it, rather than holding the receiver's memory.
@@ -178,7 +174,7 @@ pub(super) struct Handler {
     /// Where an event ends, by sourcetype.
     sourcetypes: BTreeMap<String, LineBreaker>,
     /// The tokens a forwarder may present. Empty admits whoever TLS admitted.
-    tokens: Vec<Vec<u8>>,
+    tokens: Vec<Admits>,
     /// The largest frame, v3 message or record.
     max_request_bytes: usize,
 }
@@ -232,7 +228,7 @@ impl Answering {
 }
 
 impl Handler {
-    pub(super) fn new(config: &S2sReceiverConfig, tokens: Vec<Vec<u8>>, max_request_bytes: usize) -> Handler {
+    pub(super) fn new(config: &S2sReceiverConfig, tokens: Vec<Admits>, max_request_bytes: usize) -> Handler {
         Handler {
             sourcetypes: config.sourcetypes.clone(),
             tokens,
@@ -379,13 +375,9 @@ impl Handler {
         let Some(presented) = info.get(b"__s2s_token") else {
             return Err("it presented no token");
         };
-        // Every token is compared, so the time taken says nothing about which one nearly matched.
-        let found = (self.tokens.iter()).fold(false, |found, token| {
-            found | verify_slices_are_equal(presented.trim_ascii(), token).is_ok()
-        });
-        match found {
-            true => Ok(()),
-            false => Err("its token is not one this receiver takes"),
+        match admitted(&self.tokens, &[presented.trim_ascii()]) {
+            Some(_) => Ok(()),
+            None => Err("its token is not one this receiver takes"),
         }
     }
 
@@ -440,15 +432,18 @@ impl Handler {
                     admit(inlet, held, records, range, answers.as_ref()).await?;
                 }
                 // Room for what it holds: its buffers at the size each grows to next; the inflater's state, which does
-                // not grow; and the step it takes next.
-                let buffers = v4.grown_memory() + channels.grown_memory();
-                held.hold(read.len() + buffers + v4.inflater_bytes() + STREAM_STEP)
-                    .await?;
+                // not grow; and the bytes of the step it takes next.
+                let grown = read.len() + v4.grown_memory() + channels.grown_memory() + v4.inflater_bytes();
+                if v4.inflate.is_some() {
+                    held.hold(grown + INFLATE_STEP).await?;
+                }
                 if v4.inflate_step()? {
                     // A read can inflate a thousandfold; between steps the other connections on this thread are served.
                     tokio::task::yield_now().await;
                     continue;
                 }
+                held.waits(read.len() + v4.memory() + channels.memory() + v4.inflater_bytes())
+                    .await?;
                 let quiet = answers.as_ref().and(channels.next_quiet());
                 let n = tokio::select! {
                     n = wire.reader.read(&mut read) => n,
@@ -472,6 +467,7 @@ impl Handler {
                 match n {
                     Ok(0) | Err(_) => return Err(End::Gone),
                     Ok(n) => {
+                        held.hold(grown + n).await?;
                         wire.taken += n as u64;
                         v4.push(&read[..n]);
                     }
@@ -720,6 +716,11 @@ impl V4 {
     fn grown_memory(&self) -> usize {
         let inflating = self.inflated.capacity() + self.inflate.as_ref().map_or(0, Inflate::memory);
         self.decoder.grown_memory() + 2 * inflating
+    }
+
+    /// The memory its buffers hold now.
+    fn memory(&self) -> usize {
+        self.decoder.memory() + self.inflated.capacity() + self.inflate.as_ref().map_or(0, Inflate::memory)
     }
 
     /// The memory held for the inflater's state on a compressed connection.
@@ -1177,6 +1178,11 @@ impl<'a> Channels<'a> {
     /// The memory its channels hold for events not yet whole, once each grows next.
     fn grown_memory(&self) -> usize {
         self.held.values().map(|held| held.grown_memory(self.max)).sum()
+    }
+
+    /// The memory its channels hold now for events not yet whole.
+    fn memory(&self) -> usize {
+        self.held.values().map(|held| held.tail.capacity()).sum()
     }
 
     /// The bytes the channels hold between them.

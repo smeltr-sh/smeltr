@@ -6,8 +6,8 @@
 //! this host. Every request that service reads is checked against the config: its method and target, the type and
 //! encoding its body says it is, each committed header and credential, and its body, decompressed, item for item. The
 //! service answers each request at random as an intake would: a 2xx lands every row the request carried, a failure
-//! asking to wait is sent again whole, a refusal naming no row is split until the row at fault is alone, and anything
-//! else stalls the destination naming the status. Every row lands exactly once or comes back refused. One the save
+//! asking to wait is sent again whole, a refusal naming no row is split until the row at fault is alone, any other 4xx
+//! refuses every row, and anything else stalls the destination naming the status. Every row lands exactly once or comes back refused. One the save
 //! refuses is refused on the setting that was broken. Any other change to its JSON may be refused, and never panics.
 //!
 //! Live, the same draws, pointed at Splunk's HEC raw endpoint and signed with its token, land there and are searched
@@ -128,7 +128,6 @@ const OPTIONS: &[&str] = &[
     "stallAfterSecs",
     "batches.several",
     "requests.several",
-    "row.padded",
     "row.unfit",
     "row.lineBreak",
     "row.lineBreakRefused",
@@ -137,6 +136,7 @@ const OPTIONS: &[&str] = &[
     "answer.retryAfter",
     "answer.split",
     "answer.stall",
+    "answer.refusedWhole",
     "answer.cookie",
     "answer.close",
     "broken.url.blank",
@@ -725,12 +725,8 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) ->
     let field = s("field").map(str::to_string);
     let payload = match s("format").unwrap_or("json") {
         "json" => Payload::Record,
-        "text" => Payload::Text {
-            field: field.unwrap_or("_raw".to_string()).into(),
-        },
-        _ => Payload::Bytes {
-            field: field.unwrap_or("__source.bytes".to_string()).into(),
-        },
+        "text" => Payload::text(&field.unwrap_or("_raw".to_string())),
+        _ => Payload::bytes(&field.unwrap_or("__source.bytes".to_string())),
     };
     expect("format", format!("{payload:?}"), format!("{:?}", c.payload));
     let newlines = match s("newlines") {
@@ -784,8 +780,6 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) ->
     );
     let request = d.get("maxRequestBytes").map_or(DEFAULT_REQUEST, size_of);
     expect("maxRequestBytes", request.to_string(), c.max_request_bytes.to_string());
-    let buffer = (64 * MIB).max(request);
-    expect("buffer", buffer.to_string(), loaded.buffer_bytes.to_string());
     let in_flight = d.get("inFlight").map_or(4, |v| v.as_u64().unwrap() as usize);
     expect("inFlight", in_flight.to_string(), c.in_flight.to_string());
     let stall = d.get("stallAfterSecs").map_or(30, |v| v.as_u64().unwrap());
@@ -836,7 +830,7 @@ fn text(rng: &mut Rng, cov: &mut Reached, len: usize, live: bool) -> String {
 fn item(c: &HttpDestinationConfig, row: &OwnedRecord) -> Vec<u8> {
     let b64 = |v: &[u8]| base64::engine::general_purpose::STANDARD.encode(v);
     match (&row.payload, c.body) {
-        (Payload::Record, _) => row.value.trim_ascii().to_vec(),
+        (Payload::Record, _) => row.value.clone(),
         (Payload::Text { .. }, RequestBody::Lines) if c.newlines == Newlines::Refuse => row.value.clone(),
         (Payload::Text { .. }, RequestBody::Lines) => String::from_utf8(row.value.clone())
             .unwrap()
@@ -850,10 +844,26 @@ fn item(c: &HttpDestinationConfig, row: &OwnedRecord) -> Vec<u8> {
         (Payload::Bytes { .. }, RequestBody::Lines) => b64(&row.value).into_bytes(),
         (Payload::Bytes { .. }, RequestBody::JsonArray) => format!("\"{}\"", b64(&row.value)).into_bytes(),
         (_, RequestBody::Single) => row.value.clone(),
-        (Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro { .. } | Payload::Csv { .. }, _) => {
+        (
+            Payload::Otlp { .. }
+            | Payload::RemoteWrite
+            | Payload::Avro { .. }
+            | Payload::Csv { .. }
+            | Payload::Hec { .. },
+            _,
+        ) => {
             unreachable!("an HTTP destination writes a record, text or bytes")
         }
     }
+}
+
+/// `row` as transform hands it to `c`'s destination: its value held as `c`'s body holds it, or refused for why it
+/// cannot be, where nothing refused it already.
+fn handed(c: &HttpDestinationConfig, row: OwnedRecord) -> OwnedRecord {
+    if row.unfit.is_some() {
+        return row;
+    }
+    crate::harness::wrapped(&c.sent_payload(), &row.value)
 }
 
 /// Why `c` refuses `row` for a line break, if it does: text under `lines` with `newlines` refusing.
@@ -881,23 +891,13 @@ fn row(
     let (value, payload) = match &c.payload {
         Payload::Record => {
             let body = serde_json::to_string(&json!({"tag": tag, "msg": text(rng, cov, len, live)})).unwrap();
-            let value = if rng.chance(4) {
-                cov.reach("row.padded");
-                format!(
-                    "{}{body}{}",
-                    rng.pick(&[" ", "\n", "\t "]),
-                    rng.pick(&["\n", "\r\n", " "])
-                )
-            } else {
-                body
-            };
-            (value.into_bytes(), Payload::Record)
+            (body.into_bytes(), Payload::Record)
         }
-        Payload::Text { field } => (
+        Payload::Text { field, .. } => (
             format!("{tag} {}", text(rng, cov, len, live)).into_bytes(),
-            Payload::Text { field: field.clone() },
+            Payload::text(field),
         ),
-        Payload::Bytes { field } => {
+        Payload::Bytes { field, .. } => {
             let mut v = format!("{tag} ").into_bytes();
             if live && c.body == RequestBody::Single {
                 // Sent as they are, so Splunk reads them as text.
@@ -905,9 +905,13 @@ fn row(
             } else {
                 v.extend((0..len).map(|_| *rng.pick(&[b'a', b'\n', b'\r', 0x00, 0xe9, 0xff, b'"', b'\\'])));
             }
-            (v, Payload::Bytes { field: field.clone() })
+            (v, Payload::bytes(field))
         }
-        Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro { .. } | Payload::Csv { .. } => {
+        Payload::Otlp { .. }
+        | Payload::RemoteWrite
+        | Payload::Avro { .. }
+        | Payload::Csv { .. }
+        | Payload::Hec { .. } => {
             unreachable!("an HTTP destination writes a record, text or bytes")
         }
     };
@@ -949,7 +953,7 @@ fn batches_for(
                     Sent {
                         item: item(c, &row),
                         refused,
-                        row,
+                        row: handed(c, row),
                         poison,
                     }
                 })
@@ -974,7 +978,7 @@ struct Script {
     retry: bool,
     /// Each body asked for again.
     retried: BTreeSet<Vec<u8>>,
-    /// The status that stalls the destination, given to every request.
+    /// The status that stalls the destination, or with a 4xx refuses every row, given to every request.
     stall: Option<u16>,
     cookies: bool,
     close: bool,
@@ -1116,7 +1120,7 @@ impl Script {
 
 fn build(d: &DestinationConfig, secrets: &HeldSecrets) -> Result<Box<dyn Destination>, IoError> {
     let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
-    smeltr::io::build_destination(d, metrics, secrets, None)
+    smeltr::io::build_destination(d, &crate::harness::queue_account(), metrics, secrets, None)
 }
 
 /// The content type a request under `c` says its body is.
@@ -1127,7 +1131,14 @@ fn content_type(c: &HttpDestinationConfig) -> &'static str {
         (_, Payload::Text { .. }) => "text/plain; charset=utf-8",
         (RequestBody::Single, Payload::Bytes { .. }) => "application/octet-stream",
         (RequestBody::Lines, Payload::Bytes { .. }) => "text/plain",
-        (_, Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro { .. } | Payload::Csv { .. }) => {
+        (
+            _,
+            Payload::Otlp { .. }
+            | Payload::RemoteWrite
+            | Payload::Avro { .. }
+            | Payload::Csv { .. }
+            | Payload::Hec { .. },
+        ) => {
             unreachable!("an HTTP destination writes a record, text or bytes")
         }
     }
@@ -1359,18 +1370,37 @@ fn offline_seed(seed: u64, reached: &mut Reached) -> Result<(), String> {
     let script = script.lock();
     if let Some(status) = stall {
         check_requests(c, &credentials, &sent, &script).map_err(context)?;
-        reached.reach("answer.stall");
-        let e = match delivered {
+        // A 4xx stays refused until someone changes the destination or the service, so it refuses every row; any
+        // other status stalls the destination.
+        let refuses = (400..500).contains(&status);
+        let said = match delivered {
+            Ok(refused) if refuses => {
+                reached.reach("answer.refusedWhole");
+                if refused.iter().map(Vec::len).ne(sent.iter().map(Vec::len)) {
+                    return Err(context(format!("answered {status}, and refused only {refused:?}")));
+                }
+                // A row refused before it went says why it was.
+                let reasons: Vec<String> = refused.concat().into_iter().map(|r| r.reason).collect();
+                reasons.into_iter().filter(|r| r.contains("HTTP ")).collect()
+            }
+            Err(e) if !refuses => {
+                reached.reach("answer.stall");
+                vec![e]
+            }
             Ok(_) => return Err(context(format!("answered {status}, and did not stall"))),
-            Err(e) => e,
+            Err(e) => return Err(context(format!("answered {status}, and stalled: {e}"))),
         };
-        if !e.contains(&format!("HTTP {status}")) {
-            return Err(context(format!("answered {status}, stalled saying {e:?}")));
-        }
-        // A value of a letter or two is in any message; one longer is the credential.
-        let shown = (credentials.iter()).find(|(_, v)| v.len() > 3 && e.contains(v.as_str()));
-        if let Some((name, _)) = shown {
-            return Err(context(format!("the stall shows the {name} credential: {e}")));
+        for e in said {
+            if !e.contains(&format!("HTTP {status}")) {
+                return Err(context(format!("answered {status}, saying {e:?}")));
+            }
+            // A value of a letter or two is in any message; one longer is the credential.
+            let shown = (credentials.iter()).find(|(_, v)| v.len() > 3 && e.contains(v.as_str()));
+            if let Some((name, _)) = shown {
+                return Err(context(format!(
+                    "answered {status}, showing the {name} credential: {e}"
+                )));
+            }
         }
         return Ok(());
     }

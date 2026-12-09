@@ -20,6 +20,7 @@
 //! `Duration` writes as an integer count of microseconds, the unit it is held in.
 //! `Bytes` writes as a base64 string ([`BytesForm`]).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Write as _;
 
@@ -42,7 +43,7 @@ impl RecordView<'_> {
     pub(crate) fn text(&self, name: &str, row: usize) -> Option<String> {
         match self.at(name, row)? {
             At::Leaf(col) => scalar_text(col, row),
-            At::Unclaimed(value) => variant_text(value),
+            At::Unclaimed(value) => scalar(|out| write_variant(value, out)),
         }
     }
 
@@ -667,53 +668,27 @@ pub(crate) fn write_scalar(value: &Scalar, out: &mut Vec<u8>) -> bool {
     true
 }
 
-/// One scalar's text as this row's JSON would show it, except that a `Str`/`Bytes` comes back unquoted. For a field
-/// used as an identity (an Elasticsearch `_id`): a `DateTime` renders as its ISO-8601 text, not a micros count. `None`
-/// for null, unbound, `Array` and `Struct`, and a variant array or object.
+/// One scalar's text: the string (`as_string`) of the JSON this row writes for it. For a field used as an identity (an
+/// Elasticsearch `_id`): a `DateTime` renders as its ISO-8601 text, not a micros count. `None` for null, unbound, and
+/// an array or object.
 pub fn scalar_text(col: &Column, row: usize) -> Option<String> {
-    if col.is_unbound() {
-        return None;
-    }
-    let ty = col.data_type();
-    match ty {
-        DataType::Array(_) | DataType::Struct(..) => None,
-        DataType::Variant => {
-            if let Some(Scalar::Variant(value)) = col.constant_value() {
-                return variant_text(value.get());
-            }
-            let v = col.variant().ok()?;
-            variant_text(v.validity.is_valid(row).then(|| v.get(row))?)
-        }
-        DataType::Str | DataType::Bytes => {
-            match col.constant_value() {
-                Some(Scalar::Str(s)) => return Some(s.clone()),
-                Some(Scalar::Bytes(b)) => return Some(BytesForm::Base64.text(b)),
-                _ => {}
-            }
-            let v = col.var().ok()?;
-            let value = v.validity.is_valid(row).then(|| v.get(row))?;
-            Some(match ty {
-                DataType::Bytes => BytesForm::Base64.text(value),
-                _ => String::from_utf8_lossy(value).into_owned(),
-            })
-        }
-        _ => {
-            let mut out = Vec::new();
-            write_value(col, &ty, row, &mut out).then(|| String::from_utf8_lossy(&out).into_owned())
-        }
-    }
+    scalar(|out| write_value(col, &col.data_type(), row, out))
 }
 
-/// `scalar_text` for one variant.
-fn variant_text(v: Encoded) -> Option<String> {
-    match variant::read(v) {
-        Value::Str(s) => Some(s.to_string()),
-        Value::Bytes(b) => Some(BytesForm::Base64.text(b)),
-        Value::Array(_) | Value::Object(_) => None,
-        _ => {
-            let mut out = Vec::new();
-            write_variant(v, &mut out).then(|| String::from_utf8_lossy(&out).into_owned())
-        }
+/// The string (`as_string`) of the JSON `write` writes for one value; `None` when `write` writes nothing, or writes
+/// an array or an object.
+fn scalar(write: impl FnOnce(&mut Vec<u8>) -> bool) -> Option<String> {
+    let mut doc = Vec::new();
+    (write(&mut doc) && !matches!(doc.first(), Some(b'[' | b'{'))).then(|| as_string(&doc).into_owned())
+}
+
+/// `doc`, one value's JSON, as its string: a JSON string as the string itself, and any other value as its JSON.
+pub(crate) fn as_string(doc: &[u8]) -> Cow<'_, str> {
+    let json = std::str::from_utf8(doc).expect("JSON is UTF-8");
+    match json.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        Some(text) if !text.contains('\\') => Cow::Borrowed(text),
+        Some(_) => (super::json_scan::Reader::of_str(json).string().ok().flatten()).expect("a JSON string"),
+        None => Cow::Borrowed(json),
     }
 }
 
@@ -751,6 +726,25 @@ pub(crate) fn write_json_string(s: &[u8], out: &mut Vec<u8>) {
     out.push(b'"');
 }
 
+/// The length of what [`write_json_string`] writes for `s`, quotes included.
+pub(crate) fn json_string_len(s: &str) -> usize {
+    let escaped = |b: u8| short_escape(b).map_or(if b < 0x20 { 6 } else { 1 }, |_| 2);
+    2 + s.bytes().map(escaped).sum::<usize>()
+}
+
+/// The byte JSON writes after a backslash to escape `b` in two bytes, as `n` for `\n`; `None` for any other byte.
+fn short_escape(b: u8) -> Option<u8> {
+    Some(match b {
+        b'"' | b'\\' => b,
+        0x08 => b'b',
+        0x0C => b'f',
+        b'\n' => b'n',
+        b'\r' => b'r',
+        b'\t' => b't',
+        _ => return None,
+    })
+}
+
 /// `s`'s characters as a JSON string holds them, escaped, without the quotes.
 fn write_json_chars(s: &[u8], out: &mut Vec<u8>) {
     let mut clean = 0; // start of the run of bytes that need no escape
@@ -766,28 +760,22 @@ fn write_json_chars(s: &[u8], out: &mut Vec<u8>) {
             }
         }
         let b = s[i];
-        let escaped: &[u8] = match b {
-            b'"' => b"\\\"",
-            b'\\' => b"\\\\",
-            0x08 => b"\\b",
-            0x0C => b"\\f",
-            b'\n' => b"\\n",
-            b'\r' => b"\\r",
-            b'\t' => b"\\t",
-            0x00..=0x1F => {
+        let escaped = match short_escape(b) {
+            Some(byte) => [b'\\', byte],
+            None if b < 0x20 => {
                 out.extend_from_slice(&s[clean..i]);
                 write!(out, "\\u{b:04x}").unwrap();
                 i += 1;
                 clean = i;
                 continue;
             }
-            _ => {
+            None => {
                 i += 1;
                 continue;
             }
         };
         out.extend_from_slice(&s[clean..i]);
-        out.extend_from_slice(escaped);
+        out.extend_from_slice(&escaped);
         i += 1;
         clean = i;
     }
@@ -841,6 +829,17 @@ mod tests {
     use crate::core::id::{SlotId, Slots};
     use crate::format::tag::Tag;
     use crate::plan::tree::{self, Node};
+
+    /// `json_string_len` is the length `write_json_string` writes, for every ASCII byte and one non-ASCII character.
+    #[test]
+    fn a_json_string_is_as_long_as_its_length_says() {
+        for c in (0u8..0x80).map(char::from).chain(['é']) {
+            let s = format!("a{c}b");
+            let mut out = Vec::new();
+            write_json_string(s.as_bytes(), &mut out);
+            assert_eq!(json_string_len(&s), out.len(), "{c:?}");
+        }
+    }
 
     fn i64_col(pool: &mut BufferPool, vals: &[Option<i64>]) -> Column {
         let mut c = Column::alloc(pool, &DataType::I64, vals.len());
@@ -1440,6 +1439,67 @@ mod tests {
         assert_eq!(s.text("k", 0).as_deref(), Some("1"));
         assert_eq!(s.row(0), br#"{"k":1}"#);
         rest.reclaim(&mut pool);
+    }
+
+    /// A value's JSON as a string: a JSON string as the string itself, escapes read back, and any other value as its
+    /// JSON.
+    #[test]
+    fn as_string_takes_a_json_string_as_the_string_itself() {
+        for (json, text) in [
+            (r#""us""#, "us"),
+            (r#""""#, ""),
+            (r#""a \"b\"\n""#, "a \"b\"\n"),
+            ("5", "5"),
+            ("null", "null"),
+            (r#"{"k":"v"}"#, r#"{"k":"v"}"#),
+        ] {
+            assert_eq!(as_string(json.as_bytes()), text, "{json}");
+        }
+    }
+
+    /// `scalar_text` gives a variant's scalar as a string, a datetime as its ISO-8601 text, and nothing for an array or
+    /// an object.
+    #[test]
+    fn scalar_text_gives_a_variant_scalar_as_a_string() {
+        use crate::format::tag::{self, Tag};
+        let mut pool = BufferPool::new();
+        let values = [
+            Some(Tag::Str("a\"b".into())),
+            Some(Tag::DateTime(0)),
+            Some(Tag::I64(5)),
+            Some(Tag::Array(vec![Some(Tag::I64(1))])),
+            Some(Tag::Object(vec![("k".into(), Tag::I64(1))])),
+            None,
+        ];
+        let v = tag::encode_column(&values, &mut pool);
+        let texts: Vec<Option<String>> = (0..values.len()).map(|row| scalar_text(&v, row)).collect();
+        assert_eq!(
+            texts,
+            [
+                Some("a\"b".into()),
+                Some("1970-01-01T00:00:00.000000Z".into()),
+                Some("5".into()),
+                None,
+                None,
+                None
+            ]
+        );
+        v.reclaim(&mut pool);
+    }
+
+    /// `scalar_text` gives a declared datetime as its ISO-8601 text, with no quotes, and a null as `None`.
+    #[test]
+    fn scalar_text_gives_a_datetime_as_its_iso_8601_text() {
+        let mut pool = BufferPool::new();
+        let mut t = Column::alloc(&mut pool, &DataType::DateTime, 2);
+        {
+            let f = t.datetime_mut().unwrap();
+            f.values[0] = 0;
+            f.validity.set_valid(1, false);
+        }
+        assert_eq!(scalar_text(&t, 0).as_deref(), Some("1970-01-01T00:00:00.000000Z"));
+        assert_eq!(scalar_text(&t, 1), None);
+        t.reclaim(&mut pool);
     }
 
     // -- arrays ----------------------------------------------------------------

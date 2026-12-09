@@ -6,6 +6,7 @@
 //! invisible to anything but the whole thing.
 
 use crate::harness::receiver::free_loopback;
+use crate::harness::routes;
 use smeltr::sync::Mutex;
 use std::io::BufRead;
 use std::process::{Child, Command, Stdio};
@@ -264,8 +265,8 @@ fn status_of(result: Result<ureq::http::Response<ureq::Body>, ureq::Error>, what
     }
 }
 
-/// Every operator route the leader serves, as a caller would name it. Read routes, so a refusal is the gate's
-/// doing rather than a missing body's.
+/// Operator routes as a caller would name them, for a signed-in person who holds no role. Read routes, so a refusal
+/// is the role check's doing rather than a missing body's.
 const OPERATOR_ROUTES: &[&str] = &[
     "/api/health",
     "/api/warnings",
@@ -293,14 +294,34 @@ const OPERATOR_ROUTES: &[&str] = &[
     "/api/settings/oidc",
 ];
 
-/// The property the whole slice exists for.
+/// The property the whole slice exists for: every route the leader registers, but those [`routes::UNGATED`] names,
+/// refuses a caller with no session, whatever its method.
 #[test]
 fn every_operator_route_refuses_an_anonymous_caller() {
     let leader = start("anonymous");
-    for path in OPERATOR_ROUTES {
-        let status = anonymous_get(&leader.base, path);
-        assert_eq!(status, 401, "{path} answered {status} to a caller with no session");
-    }
+    let registered = routes::registered();
+    let open: Vec<_> = (registered.iter())
+        .filter(|(m, p)| !routes::UNGATED.contains(&(m.as_str(), p.as_str())))
+        .filter_map(|(method, path)| {
+            // A sample value for each parameter: the gate answers before any handler reads one.
+            let path: String = (path.split('/'))
+                .map(|part| if part.starts_with([':', '*']) { "x" } else { part })
+                .collect::<Vec<_>>()
+                .join("/");
+            let url = format!("{}{path}", leader.base);
+            let sent = match method.as_str() {
+                "GET" => ureq::get(&url).call(),
+                "DELETE" => ureq::delete(&url).call(),
+                "POST" => ureq::post(&url).send_empty(),
+                "PUT" => ureq::put(&url).send_empty(),
+                "PATCH" => ureq::patch(&url).send_empty(),
+                other => panic!("{other} {path}: a method the routes do not use"),
+            };
+            let status = status_of(sent, &path);
+            (status != 401).then(|| format!("{method} {path} answered {status}"))
+        })
+        .collect();
+    assert!(open.is_empty(), "answered a caller with no session: {open:#?}");
 }
 
 /// And answers with JSON, so a browser's `fetch` does not parse an HTML login page as its data.
@@ -376,6 +397,28 @@ fn the_bootstrap_password_signs_in_and_must_be_changed_first() {
     assert_eq!(body["authenticated"], serde_json::Value::Bool(true));
     assert_eq!(body["mustChangePassword"], serde_json::Value::Bool(true));
     assert_eq!(body["username"], "admin");
+}
+
+/// A session that must change its password can still sign out, so an operator who cannot choose a new password can
+/// leave.
+#[test]
+fn a_session_that_must_change_its_password_can_sign_out() {
+    let leader = start("must-change-logout");
+    let session = leader.sign_in("admin", &leader.password);
+    let status = status_of(
+        ureq::delete(format!("{}/api/auth/session", leader.base))
+            .header("origin", &leader.origin)
+            .header("cookie", &session.cookie)
+            .header("x-smeltr-csrf", &session.csrf)
+            .call(),
+        "logout",
+    );
+    assert_eq!(status, 200);
+    assert_eq!(
+        leader.get_as(&session, "/api/accounts").0,
+        401,
+        "the session outlived signing out"
+    );
 }
 
 /// The whole flow: sign in with the temporary password, choose one, sign in again, use the fleet.
@@ -1522,8 +1565,26 @@ fn an_agent_reads_back_only_its_own_conversation() {
     assert_eq!(status, 400);
     // Naming no turns, the GUI reads the conversation whole, as before.
     let (_, whole) = leader.get_as(&op.session, &format!("/api/agent/conversations/{id}"));
-    assert!(whole["conversation"].get("turns").is_none(), "{whole}");
     assert!(whole["conversation"]["items"][0].get("turn").is_none(), "{whole}");
+    // `since` reads only the turns after those the GUI holds, and says how many there are.
+    let (_, all) = leader.get_as(&op.session, &format!("/api/agent/conversations/{id}?since=0"));
+    assert_eq!(all["conversation"]["items"], whole["conversation"]["items"], "{all}");
+    let held = all["conversation"]["turns"].as_u64().unwrap();
+    let (_, none) = leader.get_as(&op.session, &format!("/api/agent/conversations/{id}?since={held}"));
+    assert_eq!(none["conversation"]["items"], serde_json::json!([]), "{none}");
+    assert_eq!(none["conversation"]["turns"], held, "{none}");
+    let (_, last) = leader.get_as(
+        &op.session,
+        &format!("/api/agent/conversations/{id}?since={}", held - 1),
+    );
+    let (items, newest) = (
+        whole["conversation"]["items"].as_array().unwrap(),
+        last["conversation"]["items"].as_array().unwrap(),
+    );
+    assert!(
+        !newest.is_empty() && newest.len() < items.len() && items.ends_with(newest),
+        "{last}"
+    );
 
     // Past its summary, the agent reads how the conversation started.
     let read = say(&id, "read back /api/agent/conversations/this?to=1");
@@ -1780,6 +1841,30 @@ fn account_changes_are_audited_without_their_passwords() {
         "a security event carried the bootstrap password"
     );
     assert!(!rendered.contains("argon2"), "a security event carried a verifier");
+}
+
+/// Starting and deleting a branch each say who did it, and a delete that was refused says nothing.
+#[test]
+fn a_branch_s_start_and_end_are_audited() {
+    let leader = start("branch-audit");
+    let op = operator(&leader);
+    assert_ne!(leader.delete_as(&op, "/api/branches/main"), 200);
+    let (status, _) = leader.post_as(&op, "/api/branches", serde_json::json!({ "name": "parked" }));
+    assert_eq!(status, 200);
+    assert_eq!(leader.delete_as(&op, "/api/branches/parked"), 200);
+
+    let events = leader.recorded(&op.session, |events| {
+        has(events, "branch-create") && has(events, "branch-delete")
+    });
+    let subjects = |action: &str| -> Vec<String> {
+        events
+            .iter()
+            .filter(|e| e.get("action").is_some_and(|a| a == action))
+            .filter_map(|e| e.get("subject").cloned())
+            .collect()
+    };
+    assert_eq!(subjects("branch-create"), ["parked"]);
+    assert_eq!(subjects("branch-delete"), ["parked"]);
 }
 
 /// A display name reaches a git author line, where a newline would end it and start whatever came next.
@@ -2801,6 +2886,8 @@ struct ProviderState {
     codes: Mutex<std::collections::HashMap<String, Issued>>,
     /// The refresh tokens it will still take. Each is spent by one use and replaced by a new one.
     refresh_tokens: Mutex<std::collections::HashSet<String>>,
+    /// Set once the person's session here has ended: no refresh is taken after.
+    grants_withdrawn: std::sync::atomic::AtomicBool,
 }
 
 /// An OpenID provider in this process: discovery, its key, an authorize endpoint that signs in [`Person`] at once,
@@ -2834,6 +2921,7 @@ impl Provider {
             person: Mutex::new(person),
             codes: Mutex::new(std::collections::HashMap::new()),
             refresh_tokens: Mutex::new(std::collections::HashSet::new()),
+            grants_withdrawn: std::sync::atomic::AtomicBool::new(false),
         });
         let app = axum::Router::new()
             .route("/.well-known/openid-configuration", get(discovery))
@@ -2853,9 +2941,10 @@ impl Provider {
         *self.state.person.lock() = person;
     }
 
-    /// Withdraw every refresh token handed out, as a provider does when the person's session there ends.
+    /// Withdraw every refresh token handed out, as a provider does when the person's session there ends. A refresh
+    /// already past its check still hands out a new token, so a flag, not the set, refuses each refresh after.
     fn withdraws_grants(&self) {
-        self.state.refresh_tokens.lock().clear();
+        (self.state.grants_withdrawn).store(true, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -2933,7 +3022,7 @@ async fn token(
         let spent = form
             .get("refresh_token")
             .is_some_and(|t| p.refresh_tokens.lock().remove(t));
-        if !spent {
+        if !spent || p.grants_withdrawn.load(std::sync::atomic::Ordering::SeqCst) {
             return refused("unknown refresh token");
         }
         // A refreshed ID token carries no nonce (OpenID Connect Core 12.2).
@@ -3581,6 +3670,56 @@ fn a_refused_refresh_ends_the_session() {
 
     provider.withdraws_grants();
     eventually("the session ending", || !signed_in(&leader, &dana_now.session));
+}
+
+/// Signs a person in at a leader that refreshes quickly, then saves `settings` as the OIDC settings. Returns the
+/// leader, the person's session and the provider they signed in through.
+fn signed_in_then_saved(
+    label: &str,
+    settings: impl FnOnce(&Provider) -> serde_json::Value,
+) -> (Leader, Session, Provider) {
+    let (leader, op, provider) = with_west_roles_and(label, &[QUICK_REFRESH]);
+    let dana_now = provider_account(&leader, &provider, &["smeltr-west-view"]);
+    let (_, body) = leader.put_as(&op, "/api/settings/oidc", settings(&provider));
+    assert_eq!(body["ok"], true, "{body}");
+    (leader, dana_now.session, provider)
+}
+
+/// Saving the same provider and client a session was signed in through leaves it signed in.
+#[test]
+fn saving_the_same_provider_and_client_keeps_the_session() {
+    let (leader, session, _provider) = signed_in_then_saved(
+        "oidc-resaved",
+        |p| serde_json::json!({ "enabled": true, "issuer": p.base, "clientId": CLIENT_ID }),
+    );
+    std::thread::sleep(SEVERAL_REFRESHES);
+    assert!(signed_in(&leader, &session));
+}
+
+/// A grant that can never be spent again ends its session: OIDC turned off, or another provider or client
+/// configured. The provider the person signed in through is gone, so the session must end without contacting it.
+#[test]
+fn a_session_ends_when_its_provider_or_client_is_no_longer_configured() {
+    fn ends_after(label: &str, settings: impl FnOnce(&Provider) -> serde_json::Value) {
+        let (leader, session, provider) = signed_in_then_saved(label, settings);
+        drop(provider);
+        eventually(&format!("{label}: the session ending"), || {
+            !signed_in(&leader, &session)
+        });
+    }
+    ends_after(
+        "oidc-off",
+        |p| serde_json::json!({ "enabled": false, "issuer": p.base, "clientId": CLIENT_ID }),
+    );
+    ends_after(
+        "oidc-other-client",
+        |p| serde_json::json!({ "enabled": true, "issuer": p.base, "clientId": "smeltr-2", "clientSecret": CLIENT_SECRET }),
+    );
+    let other = Provider::start(ada());
+    ends_after(
+        "oidc-other-issuer",
+        |_| serde_json::json!({ "enabled": true, "issuer": other.base, "clientId": CLIENT_ID, "clientSecret": CLIENT_SECRET }),
+    );
 }
 
 /// Leaving every group a role names ends a session as surely as never holding one, and leaving only some does not.

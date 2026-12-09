@@ -55,6 +55,7 @@ pub fn receiver(listen: SocketAddr, signal: Signal) -> Box<dyn Source> {
         &subjects,
         &secrets,
         &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
     )
     .expect("opens")
 }
@@ -127,15 +128,7 @@ fn carry<T>(
 ) -> Vec<T> {
     let meta = SourceMeta::otlp(signal);
     let plan = compile_ok_for(meta.clone(), vec![code(0, CARRY)]);
-    let mut env = Env::new();
-    let mut rows = Vec::new();
-    for batch in records.chunk_by(|a, b| Arc::ptr_eq(&a.chunk, &b.chunk)) {
-        let mut columns = Batch::new(&plan.slot_layout, batch.len(), 0);
-        meta.ingest(&mut columns, batch, None, None, Some("in"), &mut env.pool);
-        rows.extend(run(&mut env, &plan, &mut columns));
-        columns.reclaim(&mut env.pool);
-    }
-    rows
+    crate::harness::carry(&meta, &plan, records, run)
 }
 
 /// An OTLP destination of `signal` sending to `to`.

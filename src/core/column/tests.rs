@@ -657,6 +657,16 @@ fn row_sizes_count_what_each_row_holds() {
         column.reclaim(&mut p);
     }
     assert_eq!(sizes, [2 + (1 + 2) + (2 + 8), 3 + 3 + 8]);
+
+    let mut shared = vec![0; 2];
+    for column in [
+        Column::constant(Scalar::Str("four".into()), 2),
+        Column::constant(Scalar::I64(1), 2),
+    ] {
+        column.add_row_sizes(&mut shared);
+        column.reclaim(&mut p);
+    }
+    assert_eq!(shared, [4 + 8, 4 + 8], "each row of a constant holds its value");
 }
 
 #[test]

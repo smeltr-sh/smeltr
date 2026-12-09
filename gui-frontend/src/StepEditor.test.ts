@@ -411,3 +411,45 @@ describe('a step a viewer reads', () => {
     },
   );
 });
+
+describe('a lookup card', () => {
+  beforeEach(() => vi.stubGlobal('localStorage', { getItem: () => '1', setItem: () => {} }));
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('ticks what it writes, under its object, at the type the table gives it', () => {
+    const step: Step = {
+      type: 'lookup',
+      id: 'stores',
+      filter: '',
+      disabled: false,
+      input: 'store',
+      table: 'stores',
+      matchKind: 'exact',
+      multiplicity: 'first',
+      keyColumn: 'store',
+      into: 'shop',
+      outputs: ['region', 'zone'],
+    };
+    const { body } = render(StepEditor, {
+      props: {
+        steps: [step],
+        index: 0,
+        lookupTables: [
+          {
+            id: 'stores',
+            type: 'inline',
+            headers: ['store', 'region', 'city'],
+            rows: [],
+            fields: [{ name: 'region', type: 'i64' }],
+          },
+        ],
+      },
+    });
+    expect(body).toMatch(/aria-label="region" checked/);
+    expect(body).not.toMatch(/aria-label="city" checked/);
+    expect(body).toContain('→ shop.region');
+    expect(body).toMatch(/>i64</);
+    expect(body).toMatch(/>variant</);
+    expect(body).toContain('(not in this table)');
+  });
+});

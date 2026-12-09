@@ -392,17 +392,11 @@ export function edgePaths(lines: { from: Positioned; to: Positioned }[], nodeW =
 
   // Ports: a side's ends ordered by where their other end sits, so lines leave and arrive in the
   // order they run and do not cross at the card.
-  const sides = new Map<string, End[]>();
-  lines.forEach(({ from, to }, line) => {
-    const ends: End[] = [
-      { line, start: true, node: from, side: 'right', other: to },
-      { line, start: false, node: to, side: loop(line) ? 'right' : 'left', other: from },
-    ];
-    for (const e of ends) {
-      const k = `${posKey(e.node)} ${e.side}`;
-      sides.set(k, [...(sides.get(k) ?? []), e]);
-    }
-  });
+  const ends = lines.flatMap(({ from, to }, line): End[] => [
+    { line, start: true, node: from, side: 'right', other: to },
+    { line, start: false, node: to, side: loop(line) ? 'right' : 'left', other: from },
+  ]);
+  const sides = Map.groupBy(ends, (e) => `${posKey(e.node)} ${e.side}`);
   // One step for every side, so the whole and half steps below hold across cards.
   const most = Math.max(1, ...[...sides.values()].map((ends) => ends.length));
   const step = Math.min(PORT, (NODE_H - 2 * PORT_INSET) / most);
@@ -437,12 +431,10 @@ export function edgePaths(lines: { from: Positioned; to: Positioned }[], nodeW =
   // Corridors: a line skipping a column crosses it in the space between two rows, below its own
   // card or above it toward `to`. No port is there, so it runs along no other line.
   const corridor: number[] = [];
-  const corridors = new Map<number, number[]>();
   const between = (ROW_H - NODE_H) / 2;
-  lines.forEach(({ from, to }, line) => {
-    if (!skip(line)) return;
-    const y = centerY(to) < centerY(from) ? from.y - between : from.y + NODE_H + between;
-    corridors.set(y, [...(corridors.get(y) ?? []), line]);
+  const corridors = Map.groupBy([...lines.keys()].filter(skip), (line) => {
+    const { from, to } = lines[line];
+    return centerY(to) < centerY(from) ? from.y - between : from.y + NODE_H + between;
   });
   for (const [y, members] of corridors) {
     members.sort((a, b) => y1[a] - y1[b] || y2[a] - y2[b] || a - b);

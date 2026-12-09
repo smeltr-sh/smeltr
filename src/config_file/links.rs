@@ -73,7 +73,7 @@ pub(crate) struct RouteLinks {
 pub struct Links {
     pub(crate) routes: Vec<RouteLinks>,
     /// Pipeline id -> the pipelines it calls, directly.
-    calls: BTreeMap<String, BTreeSet<String>>,
+    pub(super) calls: BTreeMap<String, BTreeSet<String>>,
     /// Pipeline id -> the pipelines that call it, directly.
     pub callers: BTreeMap<String, BTreeSet<String>>,
     /// Pipeline id -> the lookup tables its steps read, however deep.
@@ -84,7 +84,7 @@ pub struct Links {
     /// Shared grok pattern id -> every `%{NAME}` its own pattern holds.
     pub(crate) pattern_names: BTreeMap<String, BTreeSet<String>>,
     /// Destination id -> where its refusals go, directly.
-    refusals: BTreeMap<String, BTreeSet<String>>,
+    pub(super) refusals: BTreeMap<String, BTreeSet<String>>,
     /// Where the group's own exception answers deliver: a row any source reads can end there.
     group_deliveries: BTreeSet<String>,
 }
@@ -96,9 +96,8 @@ impl Links {
             ..Links::default()
         };
         for d in &file.destinations {
-            links
-                .refusals
-                .insert(d.id.clone(), delivered_to(&d.on_exception).collect());
+            // A bundle not yet validated can hold one id twice, and the refusals of both count.
+            (links.refusals.entry(d.id.clone()).or_default()).extend(delivered_to(&d.on_exception));
         }
         for p in &file.pipelines {
             let (mut calls, mut tables) = (BTreeSet::new(), BTreeSet::new());
@@ -109,6 +108,7 @@ impl Links {
                 StepDto::Lookup { table, .. } => {
                     tables.insert(table.clone());
                 }
+                StepDto::Code { body, .. } => tables.extend(lookup_tables(body)),
                 _ => {}
             });
             for called in &calls {
@@ -120,7 +120,7 @@ impl Links {
             links.patterns.insert(p.id.clone(), pattern_names(&text));
         }
         for g in &file.grok_patterns {
-            links.pattern_names.insert(g.id.clone(), pattern_names(&g.pattern));
+            (links.pattern_names.entry(g.id.clone()).or_default()).extend(pattern_names(&g.pattern));
         }
         for r in &file.routes {
             let first: Vec<String> = (r.deliver.iter().flat_map(|rule| rule.to.iter().cloned()))
@@ -140,21 +140,17 @@ impl Links {
 
     /// `from`, and every destination down each one's chain of refusals.
     pub(super) fn refusal_chain(&self, from: impl IntoIterator<Item = String>) -> BTreeSet<String> {
-        closure(from, |d| self.refusals.get(d).into_iter().flatten().cloned().collect())
+        closure(from, |d| linked(&self.refusals, d).cloned().collect())
     }
 
     /// `id`, and every pipeline that splices it in, however far up.
     fn with_callers(&self, id: &str) -> BTreeSet<String> {
-        closure([id.to_string()], |p| {
-            self.callers.get(p).into_iter().flatten().cloned().collect()
-        })
+        closure([id.to_string()], |p| linked(&self.callers, p).cloned().collect())
     }
 
     /// `id`, and every pipeline it splices in, however far down.
     pub(super) fn with_callees(&self, id: &str) -> BTreeSet<String> {
-        closure([id.to_string()], |p| {
-            self.calls.get(p).into_iter().flatten().cloned().collect()
-        })
+        closure([id.to_string()], |p| linked(&self.calls, p).cloned().collect())
     }
 
     /// `patterns`, and every shared pattern that names one of them, directly or through another, however deep.
@@ -266,6 +262,11 @@ fn destinations(ids: &BTreeSet<String>) -> impl Iterator<Item = Object> + '_ {
     ids.iter().map(|d| Object::new(Kind::Destination, d))
 }
 
+/// Returns the ids `map` links `id` to.
+pub(super) fn linked<'m>(map: &'m BTreeMap<String, BTreeSet<String>>, id: &str) -> impl Iterator<Item = &'m String> {
+    map.get(id).into_iter().flatten()
+}
+
 /// Every destination a `deliver` answer in `layer` names.
 pub(super) fn delivered_to(layer: &Option<OnExceptionDto>) -> impl Iterator<Item = String> + '_ {
     (layer.iter())
@@ -274,6 +275,21 @@ pub(super) fn delivered_to(layer: &Option<OnExceptionDto>) -> impl Iterator<Item
             AnswerDto::Deliver { to, .. } => to.clone(),
             _ => Vec::new(),
         })
+}
+
+/// Every table a `lookup("<id>", …)` in `code` names.
+pub(super) fn lookup_tables(code: &str) -> impl Iterator<Item = String> + '_ {
+    lookup_table_spans(code).map(|span| code[span].to_string())
+}
+
+/// Where each table a `lookup("<id>", …)` in `code` names sits, as a byte range. A lookup names its table as a string
+/// literal, so a search of the text finds it, including a call in a comment or a string.
+pub(super) fn lookup_table_spans(code: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    code.match_indices("lookup(").filter_map(|(i, call)| {
+        let id = code[i + call.len()..].trim_start().strip_prefix('"')?;
+        let start = code.len() - id.len();
+        Some(start..start + id.find('"')?)
+    })
 }
 
 /// Every `NAME` in a `%{NAME}` or `%{NAME:field}` in `text`.
@@ -341,7 +357,8 @@ mod tests {
                      "multiplicity": "first", "keyColumn": "ip", "outputs": []},
                     {"id": "line", "type": "parser", "input": "_raw",
                      "kind": {"type": "grok", "patterns": ["%{FW_LINE}"]}}]},
-                {"id": "web-normalize", "name": "web", "steps": []}
+                {"id": "web-normalize", "name": "web", "steps": [{"type": "code", "id": "u",
+                    "body": "Object.assign($, lookup( \"users\", ip, {column: \"ip\", fields: {u: \"u\"}}));"}]}
             ],
             "routes": [route("r-a", "fw-a", "fw-normalize", "es-net"), route("r-b", "fw-b", "fw-normalize", "es-net-b"),
                        route("r-web", "web", "web-normalize", "es-web")],
@@ -430,10 +447,35 @@ mod tests {
         assert!(ip.upstream.is_empty());
     }
 
+    /// A Code step's `lookup` reads its table as a Lookup step does: the table's downstream is the step's pipeline, its
+    /// route and its destinations.
+    #[test]
+    fn a_code_lookup_reads_its_table() {
+        let readers = objects(&[
+            (Pipeline, "web-normalize"),
+            (Route, "r-web"),
+            (Destination, "es-web"),
+            (Destination, "leftovers"),
+        ]);
+        assert_eq!(connections(LookupTable, "users").downstream, readers);
+    }
+
     /// Something nothing links to answers empty.
     #[test]
     fn an_unlinked_object_answers_empty() {
         assert!(connections(LookupTable, "unused").is_empty());
         assert!(connections(Route, "gone").is_empty());
+    }
+
+    /// A bundle not yet validated, such as one a move reads, can declare a destination twice. The refusals of both
+    /// count.
+    #[test]
+    fn a_destination_declared_twice_keeps_the_refusals_of_both() {
+        let mut file = bundle();
+        let mut twice = file.destinations[1].clone();
+        twice.id = "es-net".to_string();
+        file.destinations.push(twice);
+        let links = Links::of(&file);
+        assert!(links.refusal_chain(["es-net".to_string()]).contains("dlq"));
     }
 }

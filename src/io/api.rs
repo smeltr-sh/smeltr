@@ -20,10 +20,11 @@ use std::time::{Duration, Instant, SystemTime};
 use super::framing::Body;
 use super::pacer::Pacer;
 use super::reads::Reads;
-use super::{BatchId, IoError, PAYLOAD_RESERVE, Progress, ReadAt, Source, SourceRecord};
+use super::{BatchId, IoError, Meta, PAYLOAD_RESERVE, Progress, RecordChunkBuilder, Source, SourceRecord};
+use crate::io::http::said;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::ApiSourceConfig;
-use crate::memory_bank::{MemoryAccount, MemoryBank, MemoryGrant};
+use crate::memory_bank::{Claim, MemoryAccount, MemoryBank, MemoryGrant, Refused};
 
 /// How long one request may take, connecting and reading the answer included. Long enough to read an answer of
 /// [`PAYLOAD_RESERVE`] at about 1 MiB/s.
@@ -31,9 +32,6 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The longest a `Retry-After` is waited out. An API asking for longer is asked again then.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(3600);
-
-/// How much of a refusing answer an error quotes.
-const QUOTED: usize = 200;
 
 /// One API's half of a poll: what to ask, and what each answer says.
 pub(crate) trait Api: Send {
@@ -116,8 +114,33 @@ pub(crate) struct Page {
 /// Sends one request: a GET of an address, or a POST of the source's body to it.
 trait Fetch: Send {
     /// Its answer to `url`, its body taken into `held` as it is read, twice over: once read and once handed over to the
-    /// reader.
-    fn ask(&mut self, url: &str, held: &mut MemoryGrant) -> Result<Answer, IoError>;
+    /// reader. What `claim` was granted is taken first.
+    fn ask(&mut self, url: &str, held: &mut MemoryGrant, claim: &mut Option<Claim>) -> Result<Answer, Unanswered>;
+}
+
+/// Why a request got no answer to read.
+#[derive(Debug)]
+enum Unanswered {
+    Failed(IoError),
+    /// Past the source's reserve there was no room for the body: it needs `need` bytes in all, once there is room.
+    NoRoom {
+        need: usize,
+    },
+}
+
+impl From<IoError> for Unanswered {
+    fn from(e: IoError) -> Unanswered {
+        Unanswered::Failed(e)
+    }
+}
+
+impl From<Refused> for Unanswered {
+    fn from(refused: Refused) -> Unanswered {
+        match refused {
+            Refused::TooLarge(e) => Unanswered::Failed(IoError::transient(format!("the answer is too large: {e}"))),
+            Refused::NoRoom { need } => Unanswered::NoRoom { need },
+        }
+    }
 }
 
 /// What an answer's body holds per byte: once whole while it is framed into records, and once more for a record as
@@ -182,7 +205,13 @@ impl UreqFetch {
         self
     }
 
-    fn send(&self, url: &str, auth: &[(String, String)], held: &mut MemoryGrant) -> Result<Answer, IoError> {
+    fn send(
+        &self,
+        url: &str,
+        auth: &[(String, String)],
+        held: &mut MemoryGrant,
+        claim: &mut Option<Claim>,
+    ) -> Result<Answer, Unanswered> {
         let sent = match (self.post, &self.body) {
             (false, _) => self.prepared(self.agent.get(url), auth).call(),
             (true, None) => self.prepared(self.agent.post(url), auth).send_empty(),
@@ -212,9 +241,9 @@ impl UreqFetch {
             if read == 0 {
                 break;
             }
-            // Taken before the body grows by it, waiting while the sources' bank has no room.
-            held.grow_blocking(HELD_PER_BYTE * read)
-                .map_err(|e| IoError::transient(format!("the answer is too large: {e}")))?;
+            // The grant grows before the body does. The source holds one grant, so its reserve is always free, and only
+            // room past the reserve can be refused.
+            held.try_grow_from(claim.as_mut(), HELD_PER_BYTE * read)?;
             body.extend_from_slice(&piece[..read]);
         }
         Ok(Answer { status, headers, body })
@@ -237,11 +266,11 @@ impl UreqFetch {
 }
 
 impl Fetch for UreqFetch {
-    fn ask(&mut self, url: &str, held: &mut MemoryGrant) -> Result<Answer, IoError> {
+    fn ask(&mut self, url: &str, held: &mut MemoryGrant, claim: &mut Option<Claim>) -> Result<Answer, Unanswered> {
         let Some(mut sign_in) = self.sign_in.take() else {
-            return self.send(url, &[], held);
+            return self.send(url, &[], held, claim);
         };
-        let answer = self.signed(&mut sign_in, url, held);
+        let answer = self.signed(&mut sign_in, url, held, claim);
         self.sign_in = Some(sign_in);
         answer
     }
@@ -250,11 +279,17 @@ impl Fetch for UreqFetch {
 impl UreqFetch {
     /// A request with `sign_in`'s token. A 401 naming a nonce, and one refusing a token used before, are each asked
     /// again: the API's nonces and tokens change while it runs.
-    fn signed(&self, sign_in: &mut Box<dyn Authorize>, url: &str, held: &mut MemoryGrant) -> Result<Answer, IoError> {
+    fn signed(
+        &self,
+        sign_in: &mut Box<dyn Authorize>,
+        url: &str,
+        held: &mut MemoryGrant,
+        claim: &mut Option<Claim>,
+    ) -> Result<Answer, Unanswered> {
         let mut refusals = 0;
         loop {
             let auth = sign_in.authorize(&self.agent, REQUEST_TIMEOUT, url)?;
-            let answer = self.send(url, &auth, held)?;
+            let answer = self.send(url, &auth, held, claim)?;
             if answer.status != 401 {
                 sign_in.used(&answer);
                 return Ok(answer);
@@ -359,6 +394,8 @@ const OKTA_SCOPE: &str = "okta.logs.read";
 
 /// The page whose records are being handed out.
 struct Current {
+    /// The page's address, which is each of its records' `__source.url`.
+    url: Arc<str>,
     records: Body,
     /// What its answer holds until its last record is handed over to the reader.
     _held: MemoryGrant,
@@ -373,6 +410,9 @@ struct Poller<A, F> {
     fetch: F,
     /// What its answers hold: its reserve, and what it borrows of the sources' bank.
     account: Arc<MemoryAccount>,
+    /// The claim that holds the source's place in line for room past its reserve, from a request that got none until it
+    /// is answered again.
+    claim: Option<Claim>,
     interval: Duration,
     /// When the next poll may start.
     next_poll: Instant,
@@ -400,6 +440,7 @@ impl<A: Api, F: Fetch> Poller<A, F> {
             api,
             fetch,
             account,
+            claim: None,
             interval,
             next_poll: Instant::now(),
             request: None,
@@ -447,9 +488,22 @@ impl<A: Api, F: Fetch> Poller<A, F> {
         }
         let url = self.request.clone().expect("a request");
         let mut held = self.account.grant();
-        let answer = match self.fetch.ask(&url, &mut held) {
+        let answer = self.fetch.ask(&url, &mut held, &mut self.claim);
+        // Its body is held, or it is asked again: what the claim was granted past it goes back.
+        if !matches!(answer, Err(Unanswered::NoRoom { .. })) {
+            self.claim = None;
+        }
+        let answer = match answer {
             Ok(answer) => answer,
-            Err(e) => return self.pacer.failed(e.message, None),
+            Err(Unanswered::Failed(e)) => return self.pacer.failed(e.message, None),
+            Err(Unanswered::NoRoom { need }) => {
+                drop(held);
+                // Waits in line holding nothing else of the sources' bank, so the next ask has room for the body.
+                if let Err(e) = self.account.wait_blocking(&mut self.claim, need) {
+                    return self.pacer.failed(format!("the answer is too large: {e}"), None);
+                }
+                return;
+            }
         };
         match answer.status {
             200..=299 => {}
@@ -476,7 +530,7 @@ impl<A: Api, F: Fetch> Poller<A, F> {
                     format!(
                         "{url} refused the credentials ({}): {}{hint}",
                         answer.status,
-                        quoted(&answer.body)
+                        said(&answer.body)
                     ),
                     None,
                 );
@@ -484,7 +538,7 @@ impl<A: Api, F: Fetch> Poller<A, F> {
             status => {
                 return self
                     .pacer
-                    .failed(format!("{url} answered {status}: {}", quoted(&answer.body)), None);
+                    .failed(format!("{url} answered {status}: {}", said(&answer.body)), None);
             }
         }
         let page = match self.api.read(&url, answer) {
@@ -497,8 +551,10 @@ impl<A: Api, F: Fetch> Poller<A, F> {
         if page.cursor.is_some() {
             self.cursor.clone_from(&page.cursor);
         }
-        self.reads.open(Arc::from(url.as_str()), page.cursor);
+        let url = Arc::from(url.as_str());
+        self.reads.open(Arc::clone(&url), page.cursor);
         self.current = Some(Current {
+            url,
             records: page.records,
             _held: held,
             held_back: None,
@@ -506,14 +562,14 @@ impl<A: Api, F: Fetch> Poller<A, F> {
         });
     }
 
-    /// The current page's next record, handed out in `batch`, with its offset, partition and topic, or `None` once it
-    /// has no more, which ends the page.
-    fn next_record(&mut self, batch: BatchId) -> Option<(Vec<u8>, ReadAt)> {
+    /// The current page's next record, handed out in `batch`, with the page's address, or `None` once it has no more,
+    /// which ends the page.
+    fn next_record(&mut self, batch: BatchId) -> Option<(Vec<u8>, Arc<str>)> {
         let current = self.current.as_mut()?;
         match current.held_back.take().or_else(|| current.records.next_payload()) {
             Some(raw) => {
-                let (offset, partition, topic) = self.reads.hand_out(batch);
-                Some((raw, (offset, partition, topic, None)))
+                self.reads.hand_out(batch);
+                Some((raw, Arc::clone(&current.url)))
             }
             None => {
                 self.reads.end();
@@ -576,7 +632,7 @@ impl<A: Api, F: Fetch> Source for Poller<A, F> {
             return Ok(Vec::new());
         }
         let deadline = Instant::now() + timeout;
-        let mut out = crate::io::RecordChunkBuilder::new();
+        let mut out = RecordChunkBuilder::new(&[("__source.url", crate::core::column::DataType::Str)], 0);
         let mut bytes = 0;
         while out.len() < max_rows {
             if self.current.is_none() {
@@ -586,7 +642,7 @@ impl<A: Api, F: Fetch> Source for Poller<A, F> {
                 self.step(deadline);
                 continue;
             }
-            let Some((raw, (offset, partition, topic, headers))) = self.next_record(batch) else {
+            let Some((raw, url)) = self.next_record(batch) else {
                 continue;
             };
             if !out.is_empty() && bytes + raw.len() > max_bytes {
@@ -595,7 +651,7 @@ impl<A: Api, F: Fetch> Source for Poller<A, F> {
                 break;
             }
             bytes += raw.len();
-            out.push(&raw, offset, partition, topic, headers);
+            out.push(&[&raw], &[Meta::Str(url.as_bytes())]);
         }
         Ok(out.finish())
     }
@@ -669,17 +725,6 @@ pub(crate) fn at_micros(micros: i64) -> Option<SystemTime> {
     Some(SystemTime::UNIX_EPOCH + Duration::from_micros(u64::try_from(micros).ok()?))
 }
 
-/// The start of `body`, as text, for an error.
-fn quoted(body: &[u8]) -> String {
-    let text = String::from_utf8_lossy(&body[..body.len().min(QUOTED)]);
-    let text = text.trim();
-    if body.len() > QUOTED {
-        format!("{text}...")
-    } else {
-        text.to_string()
-    }
-}
-
 /// The URL of `answer`'s `Link: rel="next"`, resolved against `url`, the address it answered. Refused when it leaves
 /// `url`'s scheme, host and port, since the source's credentials go with every request.
 pub(crate) fn next_link(url: &str, answer: &Answer) -> Result<Option<String>, String> {
@@ -746,11 +791,10 @@ mod tests {
     }
 
     impl Fetch for Scripted {
-        fn ask(&mut self, url: &str, held: &mut MemoryGrant) -> Result<Answer, IoError> {
+        fn ask(&mut self, url: &str, held: &mut MemoryGrant, claim: &mut Option<Claim>) -> Result<Answer, Unanswered> {
             self.asked.lock().push(url.to_string());
             let answer = self.answers.pop_front().unwrap_or_else(|| Ok(ok("")))?;
-            held.try_grow(HELD_PER_BYTE * answer.body.len())
-                .map_err(|e| IoError::transient(format!("the answer is too large: {e}")))?;
+            held.try_grow_from(claim.as_mut(), HELD_PER_BYTE * answer.body.len())?;
             Ok(answer)
         }
     }
@@ -831,6 +875,34 @@ mod tests {
         assert_eq!(poll(&mut p).len(), 2);
         assert!(poll(&mut p).is_empty());
         assert_eq!(p.account.held(), 0);
+    }
+
+    /// An answer that finds no room past the source's reserve is given back, and the source waits in line holding
+    /// nothing; asked again, it reads into the room its claim was granted.
+    #[test]
+    fn an_answer_refused_room_past_its_reserve_waits_in_line_and_is_asked_again() {
+        /// How long another source keeps the bank's room before it gives it back.
+        const KEPT_FOR: Duration = Duration::from_millis(200);
+        let body = "a\nb\n";
+        let need = HELD_PER_BYTE * body.len();
+        let (mut p, asked) = poller(vec![Ok(ok(body)), Ok(ok(body))]);
+        let bank = MemoryBank::new(need);
+        p.account = bank.open(0);
+        let elsewhere = bank
+            .open(0)
+            .try_take(need)
+            .unwrap()
+            .expect("another source borrows all there is");
+        let giving_back = std::thread::spawn(move || {
+            std::thread::sleep(KEPT_FOR);
+            drop(elsewhere);
+        });
+        p.step(Instant::now());
+        giving_back.join().unwrap();
+        assert!(p.connection_error().is_none(), "waiting for room is not a failure");
+        assert_eq!(poll(&mut p).len(), 2, "asked again, with room for its answer");
+        assert_eq!(asked.lock().len(), 2);
+        assert!(p.claim.is_none(), "its answer is held, and the claim is done");
     }
 
     /// An answer larger than its source could ever hold fails the poll rather than wait for room.

@@ -28,6 +28,7 @@ use serde::Serialize;
 use crate::config_file::{self, LoadError};
 use crate::core::error::{Category, ExceptionKind};
 use crate::core::id::{DestId, SourceId};
+use crate::core::time::now_millis;
 use crate::io::settings::{DestinationConfig, SourceConfig};
 use crate::plan::config::OnException;
 
@@ -302,7 +303,7 @@ pub fn visible_groups(groups: Vec<String>, access: &Access) -> Vec<String> {
 /// The fleet's map for one branch: `shared` is that branch's `shared/` bundle exactly as `config_api::Reading::raw`
 /// reads it, `shared_at` is where it was read from; `groups` is every worker group the branch holds
 /// (`leader::tree::groups_at`), each with its own subtree read the same way. `warnings` is
-/// `leader::warnings_snapshot`'s answer for the same moment, and `series_store` is the registry's durable series,
+/// `leader::warnings::warnings_snapshot`'s answer for the same moment, and `series_store` is the registry's durable series,
 /// when this leader has one (`Registry::series`).
 pub fn build(
     shared: config_file::RawBundle,
@@ -354,7 +355,7 @@ pub fn build(
 
     mark_warnings(&mut graph.nodes, warnings);
     if let Some(store) = series_store {
-        let since_ms = warnings::now_millis() - POISON_WINDOW_BUCKETS * Tier::TenSeconds.bucket_ms();
+        let since_ms = now_millis() - POISON_WINDOW_BUCKETS * Tier::TenSeconds.bucket_ms();
         draw_poison(&mut graph, &latest_by_group_pair(store, BATCHES_DLQ_METRIC, since_ms));
     }
 
@@ -805,10 +806,7 @@ mod tests {
     }
 
     fn raw(file: FileConfig) -> RawBundle {
-        RawBundle {
-            file,
-            unreadable: Vec::new(),
-        }
+        RawBundle::current(file)
     }
 
     fn empty_shared() -> (RawBundle, config_file::BundleAt) {
@@ -1234,7 +1232,7 @@ mod tests {
     #[test]
     fn a_poison_edge_is_drawn_only_where_a_batch_has_been_diverted() {
         let store = RegistryStore::open(std::path::Path::new(":memory:")).unwrap();
-        let now = warnings::now_millis();
+        let now = now_millis();
         store
             .record_delta(
                 BATCHES_DLQ_METRIC,

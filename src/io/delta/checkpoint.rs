@@ -1,7 +1,7 @@
 //! Classic checkpoints: the table's state at one version, in one Parquet file.
 //!
-//! The writer whose commit reaches `delta.checkpointInterval` checkpoints that version, from the newest checkpoint in
-//! the log before it:
+//! Once a multiple of `delta.checkpointInterval` has passed since the newest checkpoint, whichever writer commits next
+//! checkpoints its version, from the newest checkpoint in the log before it:
 //!
 //! ```mermaid
 //! flowchart LR
@@ -17,7 +17,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::core::time::now_millis;
 use crate::io::files::Upload;
+use crate::memory_bank::MemoryGrant;
 use arrow_array::builder::BooleanBuilder;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int32Type, Int64Type};
@@ -39,8 +41,8 @@ use serde_json::{Map, Value, json};
 use tokio_util::bytes::{Buf, Bytes};
 
 use super::log::{
-    Action, Checkpoint, DeletionVector, Entry, FileAction, Log, Metadata, Name, Snapshot, commit_name, file_key,
-    last_checkpoint, now_ms,
+    Action, Checkpoint, DeletionVector, Entry, FileAction, Log, Metadata, Name, Snapshot, each_since, file_key,
+    last_checkpoint,
 };
 
 /// Where a V2 checkpoint's sidecars are, under `_delta_log/`.
@@ -60,28 +62,39 @@ const FOOTER_GUESS: u64 = 64 * 1024;
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
-/// Whether `version` of a table with `metadata` is one to checkpoint.
-pub(crate) fn due(metadata: &Metadata, version: i64) -> bool {
-    let interval = metadata
+/// Whether `snapshot` is one to checkpoint: a multiple of the table's interval has passed since its newest
+/// checkpoint. Every commit counts, so a due version taken by another writer, or by a commit that writes no file, is
+/// checkpointed by this writer's next.
+pub(crate) fn due(snapshot: &Snapshot) -> bool {
+    let interval = (snapshot.metadata)
         .property("delta.checkpointInterval")
         .and_then(|v| v.trim().parse::<i64>().ok())
         .filter(|&v| v > 0)
         .unwrap_or(10);
-    version > 0 && version % interval == 0
+    let since = snapshot.checkpoint.as_ref().map_or(0, |c| c.version);
+    snapshot.version / interval > since / interval
 }
 
 /// Writes the checkpoint of `snapshot`'s version, then deletes what the table's log retention lets go. Gives the
 /// checkpoint. A failed cleanup is logged: the checkpoint stands without it.
 pub(crate) fn write(log: &Log, snapshot: &Snapshot) -> Result<Checkpoint, String> {
-    let now = now_ms();
+    let now = now_millis();
     let metadata = &snapshot.metadata;
     // A retention not read keeps every remove.
     let expired_before = match retention_ms(metadata, "delta.deletedFileRetentionDuration") {
         Ok(retention) => now.saturating_sub(retention.unwrap_or(7 * DAY_MS)),
         Err(_) => i64::MIN,
     };
+    let (mut touched, mut held, mut at) = (HashMap::new(), log.grant(), 0);
+    each_since(log, snapshot, |f, ours| {
+        if !ours && touched.insert(f.key.clone(), at).is_none() {
+            held.add(f.key.len() + size_of::<(String, usize)>())?;
+        }
+        at += 1;
+        Ok(())
+    })?;
     let keep = Keep {
-        touched: &snapshot.since.touched,
+        touched,
         expired_before,
     };
     let name = format!("{:020}.checkpoint.parquet", snapshot.version);
@@ -157,14 +170,14 @@ pub(crate) fn write(log: &Log, snapshot: &Snapshot) -> Result<Checkpoint, String
 }
 
 /// Which earlier file actions a checkpoint keeps.
-struct Keep<'a> {
+struct Keep {
     /// Keys acted on since the last checkpoint by a writer not this one, each with the place of its last action.
-    touched: &'a HashMap<String, usize>,
+    touched: HashMap<String, usize>,
     /// A remove of a file deleted before this, in milliseconds since the epoch, has expired.
     expired_before: i64,
 }
 
-impl Keep<'_> {
+impl Keep {
     /// Whether a file action of `key`, a remove of a file deleted at `deleted`, stays. `at` is its place among the
     /// actions since the last checkpoint, or None when it is in the checkpoint, before all of them.
     fn keeps(&self, key: &str, deleted: Option<i64>, at: Option<usize>) -> bool {
@@ -177,6 +190,8 @@ impl Keep<'_> {
 struct Out {
     upload: Upload,
     writer: ArrowWriter<Vec<u8>>,
+    /// Counts the row group the writer holds and the bytes the upload has yet to put.
+    held: MemoryGrant,
     schema: Arc<ArrowSchema>,
     rows: i64,
 }
@@ -191,6 +206,7 @@ impl Out {
         Ok(Out {
             upload: log.upload(name)?,
             writer,
+            held: log.grant(),
             schema,
             rows: 0,
         })
@@ -209,7 +225,7 @@ impl Out {
             // The writer counts the bytes it wrote; those already in the upload are not asked for again.
             self.upload.write(std::mem::take(self.writer.inner_mut()))?;
         }
-        Ok(())
+        self.held.resize(self.writer.memory_size() + self.upload.pending())
     }
 
     /// Adds a batch of file actions read from a checkpoint or a sidecar, whatever else its `add` and `remove` hold.
@@ -393,39 +409,17 @@ fn checkpoint_schema() -> Arc<ArrowSchema> {
 
 /// The file actions of the commits since the last checkpoint.
 fn write_since(log: &Log, snapshot: &Snapshot, keep: &Keep, out: &mut Out) -> Result<(), String> {
-    let since = &snapshot.since;
-    let mut rows = Rows::default();
-    let mut at = 0usize;
-    let mut take = |f: &FileAction, rows: &mut Rows| -> Result<(), String> {
-        let place = at;
-        at += 1;
-        if keep.keeps(&f.key, f.deleted, Some(place)) {
+    let (mut rows, mut at) = (Rows::default(), 0);
+    each_since(log, snapshot, |f, _| {
+        if keep.keeps(&f.key, f.deleted, Some(at)) {
             rows.push_file(f)?;
             if rows.len() == ROWS_PER_BATCH {
                 out.write(&rows.take()?)?;
             }
         }
+        at += 1;
         Ok(())
-    };
-    if since.spilled {
-        let first = snapshot.checkpoint.as_ref().map_or(0, |c| c.version + 1);
-        for version in first..=snapshot.version {
-            let found = log.lines(&commit_name(version), |text| match Action::parse(text)? {
-                Action::File(f) => take(&f, &mut rows),
-                _ => Ok(()),
-            })?;
-            if !found {
-                return Err(format!(
-                    "commit {version} is gone, and the checkpoint at {} needs it",
-                    snapshot.version
-                ));
-            }
-        }
-    } else {
-        for f in &since.actions {
-            take(f, &mut rows)?;
-        }
-    }
+    })?;
     out.write(&rows.take()?)
 }
 
@@ -689,7 +683,8 @@ fn for_each_batch(
     mut each: impl FnMut(RecordBatch) -> Result<(), String>,
 ) -> Result<(), String> {
     let bad = |e: ParquetError| format!("_delta_log/{name} is no Parquet file this writer reads: {e}");
-    let metadata = Arc::new(footer(log, name, size)?);
+    let mut held = log.grant();
+    let metadata = Arc::new(footer(log, name, size, &mut held)?);
     let options = ArrowReaderOptions::new();
     let reader_metadata = ArrowReaderMetadata::try_new(metadata.clone(), options).map_err(bad)?;
     let descr = metadata.file_metadata().schema_descr();
@@ -711,7 +706,8 @@ fn for_each_batch(
                 start..start + length
             })
             .collect();
-        let pieces = log.ranges(name, &ranges)?;
+        let mut fetched_held = log.grant();
+        let pieces = log.ranges(name, &ranges, &mut fetched_held)?;
         let fetched = Fetched {
             len: size,
             pieces: ranges.iter().map(|r| r.start).zip(pieces).collect(),
@@ -719,28 +715,38 @@ fn for_each_batch(
         let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(fetched, reader_metadata.clone())
             .with_row_groups(vec![i])
             .with_projection(ProjectionMask::roots(descr, picked.iter().copied()))
-            .with_batch_size(group.num_rows() as usize)
+            .with_batch_size(ROWS_PER_BATCH)
             .build()
             .map_err(bad)?;
+        let mut batch_held = log.grant();
         for batch in reader {
-            each(batch.map_err(|e| format!("reading _delta_log/{name}: {e}"))?)?;
+            let batch = batch.map_err(|e| format!("reading _delta_log/{name}: {e}"))?;
+            batch_held.resize(batch.get_array_memory_size())?;
+            each(batch)?;
         }
     }
     Ok(())
 }
 
-/// The footer of the Parquet file `name`, `size` bytes long.
-fn footer(log: &Log, name: &str, size: u64) -> Result<ParquetMetaData, String> {
+/// The footer of the Parquet file `name`, `size` bytes long; `held` counts its bytes.
+fn footer(log: &Log, name: &str, size: u64, held: &mut MemoryGrant) -> Result<ParquetMetaData, String> {
     let bad = |e: ParquetError| format!("_delta_log/{name} is no Parquet file this writer reads: {e}");
     let mut tail = FOOTER_GUESS.min(size);
     loop {
         let start = size - tail;
         let fetched = Fetched {
             len: size,
-            pieces: vec![(start, log.range(name, start..size)?)],
+            pieces: (log
+                .ranges(name, std::slice::from_ref(&(start..size)), held)?
+                .into_iter())
+            .map(|bytes| (start, bytes))
+            .collect(),
         };
         match ParquetMetaDataReader::new().parse_and_finish(&fetched) {
-            Ok(metadata) => return Ok(metadata),
+            Ok(metadata) => {
+                held.resize(metadata.memory_size())?;
+                return Ok(metadata);
+            }
             Err(ParquetError::NeedMoreData(needed)) if (needed as u64) > tail && (needed as u64) <= size => {
                 tail = needed as u64;
             }
@@ -901,7 +907,8 @@ mod tests {
     };
 
     use super::*;
-    use crate::io::objects::runtime;
+    use crate::io::delta::log::commit_name;
+    use crate::io::objects::{Objects, runtime};
 
     const ME: &str = "me";
 
@@ -978,8 +985,22 @@ mod tests {
 
     fn table() -> (Arc<Aged>, Log) {
         let store = Arc::new(Aged::default());
-        let log = Log::new(store.clone(), runtime().unwrap(), Duration::from_secs(5), "t");
+        let log = on(&store, crate::memory_bank::ample());
         (store, log)
+    }
+
+    /// The log of the table in `store`, counting what it holds on `memory`.
+    fn on(store: &Arc<Aged>, memory: Arc<crate::memory_bank::MemoryAccount>) -> Log {
+        let (store, runtime) = (store.clone(), runtime().unwrap());
+        Log::new(
+            Objects {
+                store,
+                runtime,
+                stall_after: Duration::from_secs(5),
+                memory,
+            },
+            "t",
+        )
     }
 
     fn metadata_json(config: &[(&str, &str)]) -> Value {
@@ -1016,7 +1037,7 @@ mod tests {
     }
 
     fn txn(app: &str, version: i64) -> Value {
-        json!({"txn": {"appId": app, "version": version, "lastUpdated": now_ms()}})
+        json!({"txn": {"appId": app, "version": version, "lastUpdated": now_millis()}})
     }
 
     fn commit(log: &Log, version: i64, lines: &[Value]) {
@@ -1066,7 +1087,7 @@ mod tests {
 
     /// Each row of the checkpoint's file, as the action it holds.
     fn file_rows(log: &Log, checkpoint: &Checkpoint) -> Vec<Value> {
-        parquet_rows(log.get(&checkpoint.files[0].name).unwrap().unwrap())
+        parquet_rows(log.get(&checkpoint.files[0].name).unwrap().unwrap().0)
     }
 
     /// The checkpoint's file actions as `add <path>` or `remove <path>`, in order.
@@ -1111,23 +1132,35 @@ mod tests {
     }
 
     #[test]
-    fn every_tenth_version_is_checkpointed_unless_the_table_sets_its_interval_and_version_0_never_is() {
-        let default = metadata(&[]);
-        assert!(!due(&default, 0));
-        assert!(!due(&default, 9));
-        assert!(due(&default, 10));
-        assert!(due(&default, 20));
-        let three = metadata(&[("delta.checkpointInterval", "3")]);
-        assert!(!due(&three, 0));
-        assert!(!due(&three, 2));
-        assert!(due(&three, 3));
-        assert!(!due(&three, 10));
-        let every = metadata(&[("delta.checkpointInterval", "1")]);
-        assert!(!due(&every, 0));
-        assert!(due(&every, 1));
-        let nonsense = metadata(&[("delta.checkpointInterval", "0")]);
-        assert!(due(&nonsense, 10));
-        assert!(!due(&nonsense, 3));
+    fn a_checkpoint_is_due_once_a_multiple_of_the_interval_passes_since_the_newest_and_never_at_version_0() {
+        let (_, log) = table();
+        create(&log, &[], &[]);
+        let due_at = |config: &[(&str, &str)], checkpointed: Option<i64>, version: i64| {
+            let mut snapshot = load(&log);
+            snapshot.metadata = metadata(config);
+            snapshot.checkpoint = checkpointed.map(|version| Checkpoint {
+                version,
+                files: Vec::new(),
+                sidecars: Vec::new(),
+            });
+            snapshot.version = version;
+            due(&snapshot)
+        };
+        assert!(!due_at(&[], None, 0));
+        assert!(!due_at(&[], None, 9));
+        assert!(due_at(&[], None, 10));
+        assert!(!due_at(&[], Some(10), 19));
+        assert!(due_at(&[], Some(10), 20));
+        let three = [("delta.checkpointInterval", "3")];
+        assert!(!due_at(&three, None, 2));
+        assert!(due_at(&three, None, 3));
+        assert!(!due_at(&three, Some(3), 5));
+        // Version 3 went to a commit that wrote no file, such as a reservation of identity values.
+        assert!(due_at(&three, None, 4));
+        assert!(due_at(&[("delta.checkpointInterval", "1")], None, 1));
+        let nonsense = [("delta.checkpointInterval", "0")];
+        assert!(due_at(&nonsense, None, 10));
+        assert!(!due_at(&nonsense, None, 3));
     }
 
     #[test]
@@ -1182,7 +1215,7 @@ mod tests {
         assert_eq!(rows[1]["metaData"]["id"], "table-id");
         assert_eq!(rows[5], add("a0"));
         assert_eq!(named(&log, &checkpoint), ["add a0", "add a1", "add a2"]);
-        let last: Value = serde_json::from_slice(&log.get("_last_checkpoint").unwrap().unwrap()).unwrap();
+        let last: Value = serde_json::from_slice(&log.get("_last_checkpoint").unwrap().unwrap().0).unwrap();
         assert_eq!(
             last,
             json!({"version": 3, "size": 8, "sizeInBytes": checkpoint.files[0].size})
@@ -1198,7 +1231,7 @@ mod tests {
         assert_eq!(reloaded.metadata, snapshot.metadata);
         assert_eq!(reloaded.txns, snapshot.txns);
         assert_eq!(reloaded.domains, snapshot.domains);
-        assert_eq!(reloaded.since.count, 0);
+        assert!(reloaded.since.actions.is_empty());
     }
 
     #[test]
@@ -1219,6 +1252,90 @@ mod tests {
             checkpoint.files[0].size
         );
         assert_eq!(named(&log, &checkpoint).len(), paths.len());
+    }
+
+    #[test]
+    fn a_row_group_of_a_checkpoint_is_read_a_batch_at_a_time() {
+        let (_, log) = table();
+        let paths: Vec<String> = (0..ROWS_PER_BATCH * 2 + 1).map(|i| format!("p{i}")).collect();
+        let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+        create(&log, &[], &refs);
+        let checkpoint = write(&log, &load(&log)).unwrap();
+        let file = &checkpoint.files[0];
+        let mut held = log.grant();
+        assert_eq!(
+            footer(&log, &file.name, file.size, &mut held).unwrap().num_row_groups(),
+            1
+        );
+
+        let mut batches = Vec::new();
+        for_each_batch(&log, &file.name, file.size, &["add"], |batch| {
+            batches.push(batch.num_rows());
+            Ok(())
+        })
+        .unwrap();
+
+        // The protocol, metaData and txn rows are in the group too.
+        assert_eq!(batches, [ROWS_PER_BATCH, ROWS_PER_BATCH, 4]);
+    }
+
+    #[test]
+    fn a_checkpoint_the_destination_has_no_memory_for_is_not_written() {
+        let (store, log) = table();
+        create(&log, &[], &["a0", "b0"]);
+        let snapshot = load(&log);
+        let full = crate::memory_bank::MemoryBank::new(0).open(0);
+
+        let refused = write(&on(&store, full), &snapshot).unwrap_err();
+
+        assert!(refused.contains("this worker"), "{refused}");
+        assert!(last_checkpoint(&log).is_none());
+    }
+
+    #[test]
+    fn a_commit_read_again_is_streamed_not_held_whole() {
+        let (store, log) = table();
+        create(&log, &[], &[]);
+        let lines: Vec<Value> = (0..1000).map(|i| add(&format!("p{i}"))).collect();
+        commit(&log, 1, &lines);
+        let mut spilled = load(&log);
+        spilled.since.spilled = true;
+        spilled.since.actions.clear();
+        // Room to read the commit, but not to hold its actions as well: twice the commit's size.
+        let room = 2 * lines.iter().map(|l| l.to_string().len() + 1).sum::<usize>();
+        let log = on(&store, crate::memory_bank::MemoryBank::new(room).open(room));
+        let mut read = 0;
+
+        each_since(&log, &spilled, |_, _| {
+            read += 1;
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(read, 1000);
+    }
+
+    #[test]
+    fn a_commit_the_actions_held_since_the_checkpoint_leave_no_memory_for_is_read_once_they_are_let_go() {
+        let (store, log) = table();
+        create(&log, &[], &[]);
+        let held: Vec<Value> = (0..1000).map(|i| add(&format!("a{i}"))).collect();
+        commit(&log, 1, &held);
+        let room = 4 * held.iter().map(|l| l.to_string().len() + 1).sum::<usize>();
+        let account = crate::memory_bank::MemoryBank::new(room).open(room);
+        let small = on(&store, account.clone());
+        let mut snapshot = Snapshot::load(&small, "w").unwrap().unwrap();
+        assert!(!snapshot.since.spilled);
+        // Larger than the room the held actions leave, smaller than the room.
+        let line = add("b0000").to_string().len() + 1;
+        let next: Vec<Value> = (0..(room - account.held()) / line + 100)
+            .map(|i| add(&format!("b{i:04}")))
+            .collect();
+        assert!(next.len() * line < room);
+        commit(&log, 2, &next);
+
+        assert_eq!(snapshot.advance(&small), Ok(1));
+        assert!(snapshot.since.spilled);
     }
 
     #[test]
@@ -1245,7 +1362,7 @@ mod tests {
         );
         ours(&log, 1, &["a1"]);
         write(&log, &load(&log)).unwrap();
-        let now = now_ms();
+        let now = now_millis();
         commit(&log, 2, &[remove("a0", now), remove("b0", now - 2 * DAY_MS)]);
         ours(&log, 3, &["a3"]);
 
@@ -1259,7 +1376,7 @@ mod tests {
     fn a_file_added_and_removed_since_the_last_checkpoint_leaves_only_its_remove() {
         let (_, log) = table();
         create(&log, &[], &["a0", "x"]);
-        let now = now_ms();
+        let now = now_millis();
         commit(&log, 1, &[remove("x", now)]);
         commit(&log, 2, &[add("y"), remove("y", now)]);
 
@@ -1274,12 +1391,12 @@ mod tests {
         create(&log, &[], &["a0", "b0"]);
         ours(&log, 1, &["a1"]);
         write(&log, &load(&log)).unwrap();
-        commit(&log, 2, &[remove("a0", now_ms()), add("c2")]);
+        commit(&log, 2, &[remove("a0", now_millis()), add("c2")]);
         ours(&log, 3, &["a3"]);
-        commit(&log, 4, &[remove("c2", now_ms())]);
+        commit(&log, 4, &[remove("c2", now_millis())]);
         let held = load(&log);
         assert!(!held.since.spilled);
-        let mut spilled = held.clone();
+        let mut spilled = load(&log);
         spilled.since.spilled = true;
         spilled.since.actions.clear();
 
@@ -1297,7 +1414,7 @@ mod tests {
     #[test]
     fn a_v2_checkpoint_has_its_inline_actions_and_sidecars_carried_into_a_classic_one() {
         let (_, log) = table();
-        let now = now_ms();
+        let now = now_millis();
         // A sidecar another writer wrote, with a column this writer does not know.
         let sidecar = put_parquet(&log, &format!("{SIDECARS}/s.parquet"), &[add("s0"), add("s1")]);
         let lines = [
@@ -1358,7 +1475,7 @@ mod tests {
         out.write_files(theirs).unwrap();
         out.finish().unwrap();
 
-        let rows = parquet_rows(log.get("x.parquet").unwrap().unwrap());
+        let rows = parquet_rows(log.get("x.parquet").unwrap().unwrap().0);
         assert_eq!(rows, [json!({"add": {"size": 3, "path": "p0"}})]);
     }
 
@@ -1407,7 +1524,7 @@ mod tests {
 
         write(&log, &early).unwrap();
 
-        let last: Value = serde_json::from_slice(&log.get("_last_checkpoint").unwrap().unwrap()).unwrap();
+        let last: Value = serde_json::from_slice(&log.get("_last_checkpoint").unwrap().unwrap().0).unwrap();
         assert_eq!(last["version"], 2);
     }
 
@@ -1423,8 +1540,8 @@ mod tests {
 
         assert!(mine.rebase(&log).unwrap());
         assert_eq!(mine.checkpoint.as_ref().unwrap().files[0].name, theirs.files[0].name);
-        assert_eq!((mine.version, mine.since.count), (2, 1));
-        let mut same = mine.clone();
+        assert_eq!((mine.version, mine.since.actions.len()), (2, 1));
+        let mut same = load(&log);
         write(&log, &mine).unwrap();
         assert!(!same.rebase(&log).unwrap());
     }

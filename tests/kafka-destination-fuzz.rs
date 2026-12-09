@@ -38,8 +38,8 @@ use smeltr::io::settings::{
 use smeltr::io::{Destination, IoError, OutgoingRecord, OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
 
-use crate::harness::destination::{self, Broken, ClientTls, Pki, Reached, set_tls, unknown_key_taken};
-use crate::harness::fuzz::{self, Coverage, Rng};
+use crate::harness::destination::{self, Broken, ClientTls, Pki, Reached, Undelivered, set_tls, unknown_key_taken};
+use crate::harness::fuzz::Rng;
 use crate::live;
 
 const SEEDS: u64 = 500;
@@ -49,7 +49,6 @@ const LIVE_SEEDS: u64 = 24;
 const UNSET_VARIABLE: &str = "SMELTR_FUZZ_NEVER_SET";
 
 const KIB: usize = 1024;
-const MIB: usize = 1024 * KIB;
 
 /// Past the largest message the producer sends to the mock (librdkafka's default request ceiling) and to a broker
 /// left at its own default, so the producer refuses it before sending.
@@ -626,12 +625,8 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig) -> Result<(), String> {
     let field = s("field");
     let payload = match s("format").as_deref() {
         None | Some("json") => Payload::Record,
-        Some("text") => Payload::Text {
-            field: field.unwrap_or_else(|| "_raw".into()).into(),
-        },
-        _ => Payload::Bytes {
-            field: field.unwrap_or_else(|| "__source.bytes".into()).into(),
-        },
+        Some("text") => Payload::text(&field.unwrap_or_else(|| "_raw".into())),
+        _ => Payload::bytes(&field.unwrap_or_else(|| "__source.bytes".into())),
     };
     expect("format", format!("{payload:?}"), format!("{:?}", c.payload));
     let compression = s("compression").unwrap_or_else(|| "none".into());
@@ -659,7 +654,6 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig) -> Result<(), String> {
         stall.to_string(),
         loaded.stall_after.as_secs().to_string(),
     );
-    expect("buffer", (64 * MIB).to_string(), loaded.buffer_bytes.to_string());
     let tls = loaded.tls.as_ref().map(|t| match t.certificate {
         Some(_) => ClientTls::Presents,
         None => ClientTls::Trusts,
@@ -785,46 +779,12 @@ fn deliver(d: &mut dyn Destination, batches: &[Vec<Sent>]) -> Result<(Vec<Vec<Re
     Ok((refused, pending))
 }
 
-/// Hands every batch to `d` and waits for each to complete, sending again the rows a completion names
-/// undelivered, as egress does. Answers each batch's refused rows, by its own positions, and how many rows went again.
-fn write(
-    d: &mut dyn Destination,
-    batches: &[Vec<Sent>],
-    deadline: Duration,
-) -> Result<(Vec<Vec<Rejection>>, usize), String> {
-    let (mut refused, pending) = deliver(d, batches).map_err(|e| format!("not delivered: {e:?}"))?;
-    // Each batch in flight: the batch it carries rows of, and which, in its own order.
-    let mut pending: BTreeMap<u64, (usize, Vec<usize>)> = (pending.into_iter())
-        .map(|b| (b, (b as usize, (0..batches[b as usize].len()).collect())))
-        .collect();
-    let mut next = batches.len() as u64;
-    let mut sent_again = 0;
-    let until = Instant::now() + deadline;
-    while !pending.is_empty() {
-        for done in d.poll_completions().map_err(|e| format!("not landed: {e:?}"))? {
-            let Some((batch, rows)) = pending.remove(&done.batch) else {
-                return Err(format!("batch {} completed, and none was in flight", done.batch));
-            };
-            refused[batch].extend(done.rejections.into_iter().map(|r| Rejection { doc: rows[r.doc], ..r }));
-            let Some(u) = done.undelivered else { continue };
-            let again: Vec<usize> = u.rows.iter().map(|&i| rows[i]).collect();
-            let owned: Vec<OwnedRecord> = again.iter().map(|&i| batches[batch][i].row.clone()).collect();
-            sent_again += again.len();
-            let now = crate::harness::fake::hand_over(d, next, &owned)
-                .map_err(|e| format!("rows {again:?} of batch {batch} not sent again: {e:?}"))?;
-            refused[batch].extend(now.into_iter().map(|r| Rejection { doc: again[r.doc], ..r }));
-            pending.insert(next, (batch, again));
-            next += 1;
-        }
-        if Instant::now() > until {
-            return Err(format!(
-                "batches {:?} never completed",
-                pending.keys().collect::<Vec<_>>()
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    Ok((refused, sent_again))
+/// The rows of each of `batches`, as the destination was handed them.
+fn rows_of(batches: &[Vec<Sent>]) -> Vec<Vec<OwnedRecord>> {
+    batches
+        .iter()
+        .map(|rows| rows.iter().map(|s| s.row.clone()).collect())
+        .collect()
 }
 
 /// One message read back: its topic, key and value.
@@ -989,38 +949,9 @@ const WORKERS: usize = 32;
 #[test]
 fn kafka_destination_fuzz() {
     let pki = pki();
-    let seeds: Vec<u64> = fuzz::seeds(0..SEEDS).collect();
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let done = smeltr::sync::Mutex::new(BTreeMap::new());
-    std::thread::scope(|scope| {
-        for _ in 0..WORKERS {
-            scope.spawn(|| {
-                while let Some(&seed) = seeds.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                    let mut reached = Reached::default();
-                    let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        offline_seed(seed, &mut reached, &pki)
-                    }))
-                    .unwrap_or_else(|panic| {
-                        let why = (panic.downcast_ref::<String>().cloned())
-                            .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
-                            .unwrap_or_default();
-                        Err(format!("panicked: {why}"))
-                    });
-                    done.lock().insert(seed, (checked, reached));
-                }
-            });
-        }
+    destination::run_on(WORKERS, 0..SEEDS, OPTIONS.iter().copied(), |seed, reached| {
+        offline_seed(seed, reached, &pki)
     });
-    let mut done = done.into_inner();
-    let mut cov = Coverage::new(OPTIONS.iter().copied());
-    fuzz::run(0..SEEDS, |seed| {
-        let (checked, reached) = done.remove(&seed).expect("every seed was checked");
-        if checked.is_ok() {
-            reached.credit(&mut cov);
-        }
-        checked
-    });
-    cov.assert_complete();
 }
 
 fn offline_seed(seed: u64, reached: &mut Reached, pki: &Pki) -> Result<(), String> {
@@ -1063,7 +994,7 @@ fn offline_seed(seed: u64, reached: &mut Reached, pki: &Pki) -> Result<(), Strin
     let secrets = secrets_held(&draw, pki);
     let build = || {
         let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
-        smeltr::io::build_destination(&config, metrics, &secrets, None)
+        smeltr::io::build_destination(&config, &crate::harness::queue_account(), metrics, &secrets, None)
     };
     if draw.unheld {
         // Refused before it reaches for a broker, naming where the credential was to come from.
@@ -1157,7 +1088,13 @@ fn offline_seed(seed: u64, reached: &mut Reached, pki: &Pki) -> Result<(), Strin
         mock.request_errors(RDKafkaApiKey::Produce, &[error]);
     }
     let fail = |e: String| format!("{e}\n{json}");
-    let (refused, sent_again) = write(d.as_mut(), &sent, Duration::from_secs(30)).map_err(fail)?;
+    let (refused, sent_again) = destination::write_again(
+        d.as_mut(),
+        &rows_of(&sent),
+        Duration::from_secs(30),
+        Undelivered::GoesAgain,
+    )
+    .map_err(fail)?;
     drop(d);
     // A row the failed request refused is held nowhere.
     let mut held = sent;
@@ -1297,11 +1234,16 @@ fn live_seed(seed: u64, brokers: &str, reached: &mut Reached, pki: &Pki) -> Resu
     let checked = (|| {
         let secrets = secrets_held(&draw, pki);
         let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
-        let mut d = smeltr::io::build_destination(&config, metrics, &secrets, None)
+        let mut d = smeltr::io::build_destination(&config, &crate::harness::queue_account(), metrics, &secrets, None)
             .map_err(|e| format!("does not build: {e:?}"))?;
         let marker = format!("{run}:");
         let sent = batches(&mut rng, reached, c, &marker, &other_topic);
-        let (refused, _) = write(d.as_mut(), &sent, Duration::from_secs(60))?;
+        let (refused, _) = destination::write_again(
+            d.as_mut(),
+            &rows_of(&sent),
+            Duration::from_secs(60),
+            Undelivered::GoesAgain,
+        )?;
         drop(d);
         destination::check_refused(&sent, &refused, |s| s.topic.is_none())?;
         let read = read_back(brokers, &[&default_topic, &other_topic], &marker, None)?;

@@ -18,7 +18,8 @@
 //! Only tables in S3, or a store that speaks its API, are written. Storage is signed with what the destination names,
 //! else with what the catalog vends, renewed before it expires, else with the host's credentials.
 
-use crate::core::time::millis;
+use crate::core::time::now_millis;
+use crate::format::bytes_text::BytesForm;
 use crate::sync::Mutex;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -40,15 +41,18 @@ use super::transform::{TablePartitioner, literal_of, partition_name, partition_t
 use crate::core::column::DataType;
 use crate::io::IoError;
 use crate::io::files::{
-    CommitError, Committer, DataFile, FileConfig, FileDestination, Lost, MAX_CONFLICT_RETRIES, ParquetFormat,
+    CommitError, Committer, DataFile, FileConfig, FileDestination, Layout, Lost, MAX_CONFLICT_RETRIES, ParquetFormat,
     Partition, wait,
 };
-use crate::io::objects::{self, RENEW_BEFORE, Signing};
+use crate::io::objects::{self, Objects, RENEW_BEFORE, Signing};
 use crate::io::parquet;
 use crate::io::secrets::HeldSecrets;
-use crate::io::settings::{CatalogSignIn, Compression, DestinationConfig, IcebergDestinationConfig, Records, S3Access};
-use crate::io::table::{ROW_GROUP_BYTES, one_record};
+use crate::io::settings::{
+    AwsSignIn, CatalogSignIn, Compression, DestinationConfig, IcebergDestinationConfig, Records, S3Access,
+};
+use crate::io::table::{NOT_CREATED, ROW_GROUP_BYTES, not_evolved, one_record};
 use crate::io::vended::Vended;
+use crate::memory_bank::MemoryGrant;
 use crate::plan::config::OtherKeys;
 
 /// The schemes of an S3 location.
@@ -70,6 +74,7 @@ const UNDATED_LIFE: Duration = Duration::from_secs(15 * 60);
 pub(crate) fn destination(
     config: &IcebergDestinationConfig,
     d: &DestinationConfig,
+    account: &Arc<crate::memory_bank::MemoryAccount>,
     records: Option<&Records>,
     secrets: &HeldSecrets,
 ) -> Result<FileDestination, IoError> {
@@ -106,17 +111,22 @@ pub(crate) fn destination(
         config,
         loaded.metadata,
         schema,
-        store.clone(),
-        runtime.clone(),
+        Objects {
+            store: store.clone(),
+            runtime: runtime.clone(),
+            stall_after: d.stall_after,
+            memory: account.clone(),
+        },
     )
     .map_err(refused)?;
-    assemble(config, d, record, committer, store, runtime)
+    assemble(config, d, account, record, committer, store, runtime)
 }
 
 /// The destination writing `record` into the table `committer` commits to, its files into `store`.
 fn assemble(
     config: &IcebergDestinationConfig,
     d: &DestinationConfig,
+    account: &Arc<crate::memory_bank::MemoryAccount>,
     record: &DataType,
     committer: IcebergCommitter,
     store: Arc<dyn ObjectStore>,
@@ -130,7 +140,7 @@ fn assemble(
     let format = match config.other_keys {
         OtherKeys::Each => {
             let (table, config, route) = (committer.clone(), config.clone(), record.clone());
-            let widen = move |_: usize, widened: &DataType| table.lock().widen(&config, &route, widened);
+            let widen = move |_: usize, widened: &DataType| Ok(table.lock().widen(&config, &route, widened)?);
             ParquetFormat::widening(&[record], Box::new(widen), settings.options)
         }
         _ => {
@@ -140,12 +150,14 @@ fn assemble(
         }
     };
     let files = FileConfig {
-        format: Arc::new(format),
-        partitioner: Arc::new(partitioner),
+        layout: Layout {
+            format: Arc::new(format),
+            partitioner: Arc::new(partitioner),
+        },
+        reopen: None,
         commit_interval: config.file_interval,
         max_file_bytes: settings.file_bytes,
         take_bytes: settings.row_group_bytes,
-        buffer_bytes: d.buffer_bytes,
         stall_after: d.stall_after,
         attributes: Attributes::new(),
         parts_in_flight: config.in_flight,
@@ -158,6 +170,7 @@ fn assemble(
         store,
         runtime,
         Box::new(committer),
+        account.clone(),
     ))
 }
 
@@ -255,12 +268,13 @@ fn open(
     config: &IcebergDestinationConfig,
     record: &DataType,
 ) -> Result<(Loaded, Schema), IoError> {
+    let refused = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
     let loaded = match catalog.load_table(&config.namespace, &config.table)? {
         Some(loaded) => loaded,
-        None => create(catalog, subject, config, record)?,
+        None if config.changes.auto_create => create(catalog, subject, config, record)?,
+        None => return Err(refused(NOT_CREATED.into())),
     };
     let table = &loaded.metadata;
-    let refused = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
     // A version 1 table upgrades in place, no file rewritten.
     if table.format_version == 1 {
         return Err(refused(format!(
@@ -383,6 +397,14 @@ fn create(
     Ok(created)
 }
 
+/// Why a table created for `record` could not take `partitionBy` as its spec; `None` when it could. Compile asks for
+/// it, so a save is refused whenever a creation would be. `None` too when the record makes no table at all, which
+/// compile reports on its own.
+pub(crate) fn partition_refusal(config: &IcebergDestinationConfig, record: &DataType) -> Option<String> {
+    let fresh = table_schema(record, &config.other_keys, None, 0, FORMAT_VERSION).ok()?;
+    spec_of(&config.partition_by, &fresh.schema).err()
+}
+
 /// The partition spec `terms` make over `schema`, its fields numbered from [`FIRST_PARTITION_ID`]. Err when a term
 /// names no primitive column of `schema`, or its transform cannot be applied to that column.
 fn spec_of(terms: &[String], schema: &Schema) -> Result<PartitionSpec, String> {
@@ -392,14 +414,14 @@ fn spec_of(terms: &[String], schema: &Schema) -> Result<PartitionSpec, String> {
         .map(|(term, field_id)| {
             let (transform, path) = partition_term(term)?;
             let source = column_id(&schema.fields, &path)
-                .ok_or_else(|| format!("partitionBy names {}, which the record lacks", path.join(".")))?;
+                .ok_or_else(|| format!("`partition by` names {}, which the record lacks", path.join(".")))?;
             let Some(Type::Primitive(source_type)) = schema.field(source).map(|f| &f.field_type) else {
                 return Err(format!(
-                    "partitionBy term {term:?}: {} is no primitive column",
+                    "`partition by` term {term:?}: {} is no primitive column",
                     path.join(".")
                 ));
             };
-            result_type(&transform, source_type).map_err(|e| format!("partitionBy term {term:?}: {e}"))?;
+            result_type(&transform, source_type).map_err(|e| format!("`partition by` term {term:?}: {e}"))?;
             Ok(PartitionField {
                 name: partition_name(&transform, &path),
                 transform,
@@ -444,8 +466,11 @@ fn evolve(
             table.format_version,
         )
         .map_err(refused)?;
-        if !evolution.changed {
+        if evolution.changed.is_empty() {
             return Ok((loaded, evolution.schema));
+        }
+        if !config.changes.evolve_schema {
+            return Err(refused(not_evolved(&evolution.changed)));
         }
         // Ids of schemas the table no longer uses stay taken.
         evolution.schema.schema_id = table.schemas.iter().map(|s| s.schema_id).max().map_or(0, |id| id + 1);
@@ -522,8 +547,7 @@ fn storage(
         region: None,
         endpoint: None,
         auth_endpoint: None,
-        access_key: None,
-        role: None,
+        sign_in: AwsSignIn::Host,
     });
     if access.endpoint.is_none()
         && let Some(endpoint) = table_config.get("s3.endpoint")
@@ -543,7 +567,7 @@ fn storage(
             .find_map(|k| table_config.get(*k).cloned())
             .or_else(|| signing_region(&config.catalog));
     }
-    if access.access_key.is_some() || access.role.is_some() {
+    if !matches!(access.sign_in, AwsSignIn::Host) {
         return Ok((access, None));
     }
     let (data, meta) = (data.uri(""), meta.uri(""));
@@ -711,10 +735,7 @@ struct IcebergCommitter {
     table: String,
     /// The table the destination started on. One replaced since is another table, whose ids the files do not carry.
     uuid: String,
-    store: Arc<dyn ObjectStore>,
-    runtime: Arc<tokio::runtime::Runtime>,
-    /// Bounds each store call.
-    stall_after: Duration,
+    objects: Objects,
     /// The table's location.
     location: Location,
     /// Where data files go.
@@ -755,7 +776,7 @@ impl Committer for IcebergCommitter {
         // A reader takes a file's partition from its manifest entry, never from its path. A partition too long to
         // name in a key goes under its digest, its files still together.
         let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, folder.as_bytes());
-        let hex: String = digest.as_ref()[..16].iter().map(|b| format!("{b:02x}")).collect();
+        let hex = BytesForm::Hex.text(&digest.as_ref()[..16]);
         self.data.key(&format!("partition-{hex}/{file}"))
     }
 
@@ -831,8 +852,7 @@ impl IcebergCommitter {
         config: &IcebergDestinationConfig,
         metadata: TableMetadata,
         schema: Schema,
-        store: Arc<dyn ObjectStore>,
-        runtime: Arc<tokio::runtime::Runtime>,
+        objects: Objects,
     ) -> Result<IcebergCommitter, String> {
         let spec = metadata
             .spec()
@@ -861,9 +881,7 @@ impl IcebergCommitter {
             namespace: config.namespace.clone(),
             table: config.table.clone(),
             uuid: metadata.table_uuid.clone(),
-            store,
-            runtime,
-            stall_after: d.stall_after,
+            objects,
             location,
             data,
             meta,
@@ -953,7 +971,7 @@ impl IcebergCommitter {
             snapshot_id,
             parent_snapshot_id: parent.map(|p| p.snapshot_id),
             sequence_number,
-            timestamp_ms: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, millis),
+            timestamp_ms: now_millis(),
             manifest_list: self.meta.uri(&list_name),
             summary: summary(files, &entries, parent),
             schema_id: Some(self.schema.schema_id),
@@ -1020,14 +1038,17 @@ impl IcebergCommitter {
     /// group into one, and the rest as they are. A group that cannot be merged now stays as it was: merging is upkeep,
     /// and no reason to hold rows back.
     fn carried(&self, parent: &Snapshot, snapshot_id: i64) -> Result<Vec<ManifestFile>, String> {
-        let mut list = manifest::read_manifest_list(&self.get(&parent.manifest_list)?)?;
+        let mut held = self.objects.memory.grant();
+        let mut list = manifest::read_manifest_list(&self.get(&parent.manifest_list, &mut held)?)?;
+        held.add(size_of_val(list.as_slice()))?;
         // A list written before format version 2 may lack counts a version 2 list must carry: they are counted from
         // the manifest itself.
         for m in &mut list {
             let files = [m.added_files_count, m.existing_files_count, m.deleted_files_count];
             let rows = [m.added_rows_count, m.existing_rows_count, m.deleted_rows_count];
             if files.contains(&None) || rows.contains(&None) {
-                let entries = manifest::read_manifest(&self.get(&m.manifest_path)?, m)?;
+                let mut manifest = self.objects.memory.grant();
+                let entries = manifest::read_manifest(&self.get(&m.manifest_path, &mut manifest)?, m)?;
                 manifest::fill_counts(m, &entries);
             }
         }
@@ -1069,9 +1090,13 @@ impl IcebergCommitter {
             .iter()
             .find(|s| s.spec_id == spec_id)
             .ok_or_else(|| format!("the table has no partition spec {spec_id}"))?;
-        let mut entries = Vec::new();
+        let (mut entries, mut held) = (Vec::new(), self.objects.memory.grant());
         for &i in group {
-            entries.extend(manifest::read_manifest(&self.get(&list[i].manifest_path)?, &list[i])?);
+            let read = manifest::read_manifest(&self.get(&list[i].manifest_path, &mut held)?, &list[i])?;
+            // The entries' own size. The manifest's bytes, still counted after they are let go, stand in for the
+            // strings the entries copied from them.
+            held.add(size_of_val(read.as_slice()))?;
+            entries.extend(read);
         }
         self.put_manifest(spec, snapshot_id, &manifest::merge(entries, snapshot_id))
     }
@@ -1079,27 +1104,36 @@ impl IcebergCommitter {
     fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), String> {
         let path = Path::parse(key).map_err(|e| format!("{key:?} is no path: {e}"))?;
         wait(
-            &self.runtime,
-            self.stall_after,
-            self.store.put(&path, PutPayload::from(bytes)),
+            &self.objects.runtime,
+            self.objects.stall_after,
+            self.objects.store.put(&path, PutPayload::from(bytes)),
         )
         .map(|_| ())
         .map_err(|e| format!("writing {key}: {e}"))
     }
 
-    fn get(&self, uri: &str) -> Result<Vec<u8>, String> {
+    /// The object at `uri`, whole; its bytes are added to what `held` counts.
+    fn get(&self, uri: &str, held: &mut MemoryGrant) -> Result<Vec<u8>, String> {
         let path = self.location.key_of(uri)?;
-        let store = self.store.clone();
-        let got = wait(&self.runtime, self.stall_after, async move {
+        let store = self.objects.store.clone();
+        let got = wait(&self.objects.runtime, self.objects.stall_after, async {
             let got = store.get(&path).await?;
             if got.meta.size > MAX_METADATA_BYTES {
-                return Ok::<_, object_store::Error>(Err(got.meta.size));
+                let too_large = format!(
+                    "holds {} bytes, more than the {MAX_METADATA_BYTES} a manifest may",
+                    got.meta.size
+                );
+                return Ok::<_, object_store::Error>(Err(too_large));
+            }
+            // `size as usize` is exact: it is at most MAX_METADATA_BYTES.
+            if let Err(why) = held.add(got.meta.size as usize) {
+                return Ok(Err(why));
             }
             got.bytes().await.map(Ok)
         })
         .map_err(|e| format!("reading {uri}: {e}"))?;
         got.map(|bytes| bytes.to_vec())
-            .map_err(|size| format!("{uri} holds {size} bytes, more than the {MAX_METADATA_BYTES} a manifest may"))
+            .map_err(|why| format!("reading {uri}: {why}"))
     }
 }
 
@@ -1158,7 +1192,7 @@ mod tests {
     use object_store::memory::InMemory;
     use serde_json::{Value, json};
 
-    use crate::io::settings::{RecordOf, SecretRef};
+    use crate::io::settings::{RecordOf, SecretRef, TableChanges};
 
     use super::*;
     use crate::io::files::Partition;
@@ -1280,7 +1314,7 @@ mod tests {
                 let table = TableMetadata {
                     next_row_id: None,
                     format_version: 2,
-                    table_uuid: "uuid-1".into(),
+                    table_uuid: "6f1c3c2e-8d4a-4b7e-9f1d-2a5b8c7e4d10".into(),
                     location: "s3://bucket/wh/t".into(),
                     last_sequence_number: 0,
                     last_column_id: max_id(&serde_json::to_value(&schema).unwrap()),
@@ -1293,7 +1327,13 @@ mod tests {
                     current_snapshot_id: None,
                     snapshots: Vec::new(),
                     refs: BTreeMap::new(),
-                    other: BTreeMap::new(),
+                    // Fields a catalog keeps that smeltr's writer does not read. A reader that follows the spec
+                    // needs them to take the table.
+                    other: BTreeMap::from([
+                        ("last-updated-ms".into(), json!(0)),
+                        ("sort-orders".into(), json!([{"order-id": 0, "fields": []}])),
+                        ("default-sort-order-id".into(), json!(0)),
+                    ]),
                 };
                 fake.table = Some(table.clone());
                 (200, loaded(&table))
@@ -1452,6 +1492,7 @@ mod tests {
     fn config(url: &str, partition_by: &[&str]) -> IcebergDestinationConfig {
         IcebergDestinationConfig {
             other_keys: Default::default(),
+            changes: TableChanges::ALL,
             catalog: url.to_string(),
             warehouse: None,
             sign_in: CatalogSignIn::None,
@@ -1474,7 +1515,6 @@ mod tests {
             kind: crate::io::settings::DestinationKind::Iceberg(config.clone()),
             on_reject: crate::plan::config::Answer::Block,
             tls: None,
-            buffer_bytes: 1 << 24,
             stall_after: Duration::from_secs(10),
         }
     }
@@ -1500,8 +1540,12 @@ mod tests {
             config,
             loaded.metadata,
             schema,
-            store.clone(),
-            objects::runtime().unwrap(),
+            Objects {
+                store: store.clone(),
+                runtime: objects::runtime().unwrap(),
+                stall_after: Duration::from_secs(10),
+                memory: crate::memory_bank::ample(),
+            },
         )
         .unwrap()
     }
@@ -1524,9 +1568,22 @@ mod tests {
     /// The data files the table's current snapshot holds, by path, with their status in the manifest naming them.
     fn live_files(committer: &IcebergCommitter) -> Vec<DataFileEntry> {
         let snapshot = committer.metadata.current_snapshot().unwrap();
-        let list = manifest::read_manifest_list(&committer.get(&snapshot.manifest_list).unwrap()).unwrap();
+        let list = manifest::read_manifest_list(
+            &committer
+                .get(&snapshot.manifest_list, &mut committer.objects.memory.grant())
+                .unwrap(),
+        )
+        .unwrap();
         list.iter()
-            .flat_map(|m| manifest::read_manifest(&committer.get(&m.manifest_path).unwrap(), m).unwrap())
+            .flat_map(|m| {
+                manifest::read_manifest(
+                    &committer
+                        .get(&m.manifest_path, &mut committer.objects.memory.grant())
+                        .unwrap(),
+                    m,
+                )
+                .unwrap()
+            })
             .filter(|e| e.status != Status::Deleted)
             .collect()
     }
@@ -1558,8 +1615,12 @@ mod tests {
                 &config,
                 metadata,
                 schema.clone(),
-                store,
-                objects::runtime().unwrap(),
+                Objects {
+                    store,
+                    runtime: objects::runtime().unwrap(),
+                    stall_after: Duration::from_secs(10),
+                    memory: crate::memory_bank::ample(),
+                },
             )
         };
         for property in ["write.data.path", "write.metadata.path"] {
@@ -1641,6 +1702,62 @@ mod tests {
             panic!("a column of another type must be refused");
         };
         assert!(e.message.contains('a'), "{e}");
+    }
+
+    #[test]
+    fn a_table_it_may_not_change_is_refused_before_anything_is_committed() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let store = Arc::new(InMemory::new());
+        let config = config(&url, &[]);
+        let fixed = |auto_create, evolve_schema| IcebergDestinationConfig {
+            changes: TableChanges {
+                auto_create,
+                evolve_schema,
+            },
+            ..config.clone()
+        };
+        let record = st(&[("a", DataType::Str)]);
+        let Err(e) = open(&mut client(&url), "d", &fixed(false, true), &record) else {
+            panic!("a missing table must be refused with auto-create off");
+        };
+        assert!(e.message.contains("`auto-create` is off"), "{e}");
+        assert!(fake.lock().table.is_none(), "no table is created");
+
+        committer(&url, &config, &record, &store);
+        let wider = st(&[("a", DataType::Str), ("b", DataType::I64), ("c", DataType::Bool)]);
+        let Err(e) = open(&mut client(&url), "d", &fixed(true, false), &wider) else {
+            panic!("a record the table lacks columns of must be refused with evolve schema off");
+        };
+        assert!(e.message.contains("has no columns for: b, c."), "{e}");
+        assert_eq!(
+            fake.lock().table.as_ref().unwrap().schemas.len(),
+            1,
+            "no column is added"
+        );
+        // A record the table holds every column of is written as before.
+        committer(&url, &fixed(false, false), &record, &store);
+    }
+
+    #[test]
+    fn a_new_key_is_refused_where_the_schema_may_not_change() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let config = IcebergDestinationConfig {
+            other_keys: OtherKeys::Each,
+            changes: TableChanges {
+                auto_create: true,
+                evolve_schema: false,
+            },
+            ..config(&url, &[])
+        };
+        let route = DataType::Struct(vec![("a".into(), DataType::Str)], true);
+        let mut committer = committer(&url, &config, &route, &Arc::new(InMemory::new()));
+
+        let widened = DataType::Struct(vec![("a".into(), DataType::Str), ("k".into(), DataType::Variant)], true);
+        let why = committer.widen(&config, &route, &widened).unwrap_err();
+        assert!(why.contains("has no columns for: k."), "{why}");
+        assert_eq!(fake.lock().table.as_ref().unwrap().schemas.len(), 1);
     }
 
     #[test]
@@ -1798,7 +1915,12 @@ mod tests {
         // its own 6, and to the manifest it merges the second's two into, whose files keep the ones they have.
         assert_eq!(rows, [(None, None), (Some(100), Some(12)), (Some(112), Some(18))]);
         assert_eq!(table.next_row_id, Some(130));
-        let list = manifest::read_manifest_list(&committer.get(&table.snapshots[2].manifest_list).unwrap()).unwrap();
+        let list = manifest::read_manifest_list(
+            &committer
+                .get(&table.snapshots[2].manifest_list, &mut committer.objects.memory.grant())
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(list.len(), 2, "the second snapshot's manifests are merged");
 
         // Every live file's rows hold their own row ids, none shared.
@@ -1986,13 +2108,37 @@ mod tests {
                 .insert("commit.manifest.min-count-to-merge".into(), "3".into());
         }
         let snapshot = committer.metadata.current_snapshot().unwrap().clone();
-        let list = manifest::read_manifest_list(&committer.get(&snapshot.manifest_list).unwrap()).unwrap();
+        let list = manifest::read_manifest_list(
+            &committer
+                .get(&snapshot.manifest_list, &mut committer.objects.memory.grant())
+                .unwrap(),
+        )
+        .unwrap();
         // The fourth commit's own manifest, and the three before it merged into one.
         assert_eq!(list.len(), 2);
         assert_eq!(list[1].existing_files_count, Some(3));
         let mut rows: Vec<_> = live_files(&committer).iter().map(|e| e.record_count).collect();
         rows.sort();
         assert_eq!(rows, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn a_commit_the_destination_has_no_memory_for_is_tried_again() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let store = Arc::new(InMemory::new());
+        let config = config(&url, &[]);
+        let mut committer = committer(&url, &config, &st(&[("a", DataType::Str)]), &store);
+        committer.commit(&[file(&committer, &[], 1)]).unwrap();
+        committer.objects.memory = crate::memory_bank::MemoryBank::new(0).open(0);
+
+        let Err(CommitError::Transient(why)) = committer.commit(&[file(&committer, &[], 2)]) else {
+            panic!("a commit with no memory for its parent's manifests is transient");
+        };
+
+        assert!(why.contains("this worker"), "{why}");
+        committer.objects.memory = crate::memory_bank::ample();
+        assert_eq!(live_files(&committer).len(), 1);
     }
 
     #[test]
@@ -2064,7 +2210,7 @@ mod tests {
             },
             storage: Some(S3Access {
                 region: Some("us-gov-west-1".into()),
-                access_key: Some(AccessKey {
+                sign_in: AwsSignIn::Key(AccessKey {
                     id: key("id"),
                     secret: key("secret"),
                 }),
@@ -2122,13 +2268,15 @@ mod tests {
             storage: Some(S3Access {
                 region: Some("us-east-1".into()),
                 auth_endpoint: Some(format!("http://{}", sts.local_addr().unwrap())),
-                access_key: Some(AccessKey {
-                    id: key("id"),
-                    secret: key("secret"),
-                }),
-                role: Some(crate::io::settings::AssumedRole {
+                sign_in: AwsSignIn::Role(crate::io::settings::AssumedRole {
                     arn: "arn:aws:iam::123456789012:role/writer".into(),
-                    external_id: None,
+                    by: crate::io::settings::AssumedBy::Sts {
+                        key: Some(AccessKey {
+                            id: key("id"),
+                            secret: key("secret"),
+                        }),
+                        external_id: None,
+                    },
                 }),
                 ..S3Access::default()
             }),
@@ -2202,7 +2350,7 @@ mod tests {
         // Credentials the destination names are used whatever the catalog vends.
         let config = IcebergDestinationConfig {
             storage: Some(S3Access {
-                access_key: Some(AccessKey {
+                sign_in: AwsSignIn::Key(AccessKey {
                     id: SecretRef::WorkerLocal("AWS_ACCESS_KEY_ID".into()),
                     secret: SecretRef::WorkerLocal("AWS_SECRET_ACCESS_KEY".into()),
                 }),
@@ -2353,13 +2501,10 @@ mod tests {
     #[test]
     fn one_record_is_written_to_a_table() {
         let a = st(&[("a", DataType::Str)]);
-        let b = st(&[("b", DataType::Str)]);
         let records: Records = [(RecordOf::Route(1), a.clone()), (RecordOf::Route(2), a.clone())]
             .into_iter()
             .collect();
         assert_eq!(one_record(Some(&records)), Ok(&a));
-        let records: Records = [(RecordOf::Route(1), a), (RecordOf::Route(2), b)].into_iter().collect();
-        assert!(one_record(Some(&records)).is_err());
         assert!(one_record(None).is_err());
     }
 }

@@ -19,10 +19,9 @@
 
 use super::line_breaker::{BREAK_SLACK, LineBreaker, Searched};
 use super::lines::unescape_line;
-use std::sync::Arc;
 
-use super::RecordChunkBuilder;
 use super::receiver::INBOX_BYTES;
+use super::{RecordChunk, RecordChunkBuilder};
 
 /// Where one frame of a stream ends and the next starts.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -101,17 +100,12 @@ impl LengthPrefix {
 /// The payloads framed from a stream, held in the chunk the reader takes them in.
 pub(super) struct Framed {
     records: RecordChunkBuilder,
-    /// The topic each payload is read from: none.
-    nowhere: Arc<str>,
 }
 
 impl Default for Framed {
     fn default() -> Self {
-        /// One empty topic shared by every `Framed`, where a socket receiver makes one for each read.
-        static NOWHERE: std::sync::LazyLock<Arc<str>> = std::sync::LazyLock::new(|| Arc::from(""));
         Framed {
-            records: RecordChunkBuilder::new(),
-            nowhere: NOWHERE.clone(),
+            records: RecordChunkBuilder::new(&[], 0),
         }
     }
 }
@@ -125,12 +119,12 @@ impl Framed {
     }
 
     pub(super) fn push(&mut self, frame: &[u8]) {
-        self.records.push(frame, 0, 0, self.nowhere.clone(), None);
+        self.records.push(&[frame], &[]);
     }
 
     /// A payload of `parts` written one after another.
     pub(super) fn push_parts(&mut self, parts: &[&[u8]]) {
-        self.records.push_parts(parts, self.nowhere.clone());
+        self.records.push(parts, &[]);
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -142,13 +136,25 @@ impl Framed {
         self.records.len()
     }
 
-    /// What its payloads hold, as the inbox counts them.
-    pub(super) fn size(&self) -> usize {
-        self.records.size()
+    /// The bytes of its payloads.
+    pub(super) fn payload_bytes(&self) -> usize {
+        self.records.payload_bytes()
     }
 
-    pub(super) fn into_records(self) -> RecordChunkBuilder {
-        self.records
+    pub(super) fn into_chunk(self) -> RecordChunk {
+        self.records.into_chunk()
+    }
+
+    /// Its payloads after the first `n`, in order.
+    pub(super) fn without_first(self, n: usize) -> Framed {
+        let mut records = self.records;
+        let mut kept = Vec::with_capacity(records.len().saturating_sub(n));
+        while records.len() > n
+            && let Some(raw) = records.pop()
+        {
+            kept.push(raw);
+        }
+        Framed::of(|framed| kept.iter().rev().for_each(|raw| framed.push(raw)))
     }
 }
 
@@ -158,7 +164,7 @@ impl Framed {
     pub(super) fn payloads(self) -> Vec<Vec<u8>> {
         let mut records = self.records;
         let mut payloads = Vec::new();
-        while let Some((raw, _)) = records.pop() {
+        while let Some(raw) = records.pop() {
             payloads.push(raw);
         }
         payloads.reverse();
@@ -238,12 +244,12 @@ impl Body {
             let mut one = Framed::default();
             // The same bytes framed the same way to their end already, so this framing cannot fail.
             if self.framer.cut_one(&mut one).expect("a body framed whole once") {
-                return one.records.pop().map(|(payload, _)| payload);
+                return one.records.pop();
             }
             self.ended = true;
             // The end can frame several: a line breaker's match held back until more arrives, then what follows it.
             self.framer.finish(&mut one).expect("a body framed whole once");
-            while let Some((payload, _)) = one.records.pop() {
+            while let Some(payload) = one.records.pop() {
                 self.last.push(payload);
             }
         }
@@ -731,12 +737,15 @@ impl Framer {
         }
     }
 
-    /// `MSG LF`, starting at `start`. The frame drops the CR a sender may put before the LF.
-    fn line(&self, start: usize) -> Frame {
-        let Some(lf) = self.held[start..].iter().position(|&b| b == b'\n') else {
+    /// `MSG LF`, starting at `start`. The frame drops the CR a sender may put before the LF. The search resumes where
+    /// the last one for this line stopped, so a long line sent in pieces is searched once.
+    fn line(&mut self, start: usize) -> Frame {
+        let from = start + self.searched.done();
+        let Some(lf) = memchr::memchr(b'\n', &self.held[from..]) else {
+            self.searched.missed(self.held.len() - start);
             return Frame::Partial;
         };
-        self.line_ending(start, start + lf, start + lf + 1)
+        self.line_ending(start, from + lf, from + lf + 1)
     }
 
     /// The line `start..end`, the next starting at `next`, a `\r` that ends it dropped.
@@ -834,6 +843,25 @@ mod tests {
             framer.push(&[b'x'; 100]);
         }
         assert_eq!(framer.capacity(), 1000, "doubling would have held 1600");
+    }
+
+    /// A line sent in pieces is searched where the last search stopped, so each byte is searched once, and it is
+    /// framed whole once its newline arrives.
+    #[test]
+    fn a_line_sent_in_pieces_is_searched_once() {
+        let mut framer = Framer::refusing(Framing::Lines, 1000);
+        for held in (10..=500).step_by(10) {
+            framer.push(&[b'x'; 10]);
+            let mut framed = Framed::default();
+            framer.cut(&mut framed).unwrap();
+            assert!(framed.is_empty());
+            assert_eq!(framer.searched.done(), held, "searched up to what it holds");
+        }
+        framer.push(b"y\nz");
+        let mut framed = Framed::default();
+        framer.cut(&mut framed).unwrap();
+        assert_eq!(framed.strings(), [format!("{}y", "x".repeat(500))]);
+        assert_eq!(framer.searched.done(), 1, "the next line is searched from its start");
     }
 
     /// What the framer cuts after each of `pushes`, as strings, and the first refusal.

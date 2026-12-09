@@ -11,6 +11,7 @@
 //! `tests/live/compose.live.yaml` pins it.
 
 use smeltr::core::id::{DestId, SourceId};
+use smeltr::core::time::now_millis;
 use std::time::{Duration, Instant};
 
 use std::sync::Arc;
@@ -36,7 +37,7 @@ fn kafka_metrics() -> smeltr::metrics::MetricsHandle {
 }
 
 use crate::harness::fake::{self, Batches};
-use crate::harness::wait_for;
+use crate::harness::{wait_for, wait_until};
 use crate::live;
 
 fn live_brokers(test_name: &str) -> Option<String> {
@@ -68,6 +69,7 @@ fn dest_for(brokers: &str, topic: &str) -> KafkaDestination {
                 avro: None,
             }))
         },
+        crate::harness::tick::QUEUE_BYTES,
         kafka_metrics(),
         &Default::default(),
         None,
@@ -178,6 +180,7 @@ fn operator_properties_reach_the_producer() {
                 avro: None,
             }))
         },
+        crate::harness::tick::QUEUE_BYTES,
         kafka_metrics(),
         &Default::default(),
         None,
@@ -217,6 +220,7 @@ fn a_credential_this_worker_cannot_obtain_is_a_clear_error() {
                 avro: None,
             }))
         },
+        crate::harness::tick::QUEUE_BYTES,
         kafka_metrics(),
         &Default::default(),
         None,
@@ -260,6 +264,7 @@ fn a_stored_credential_the_leader_has_not_sent_yet_is_a_clear_error() {
                     avro: None,
                 }))
             },
+            crate::harness::tick::QUEUE_BYTES,
             kafka_metrics(),
             &held,
             None,
@@ -289,6 +294,7 @@ fn kafka_destination_construction_does_not_require_a_reachable_broker() {
     };
     smeltr::io::kafka::KafkaDestination::new(
         &crate::harness::destination(DestinationKind::Kafka(config)),
+        crate::harness::tick::QUEUE_BYTES,
         kafka_metrics(),
         &Default::default(),
         None,
@@ -434,15 +440,12 @@ fn live_a_partial_batch_returns_without_waiting_out_the_timeout() {
     )
     .unwrap();
     let timeout = Duration::from_secs(20);
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let (batch, took) = loop {
+    let (batch, took) = wait_for("the three records", Duration::from_secs(30), || {
         let start = Instant::now();
         let batch = fake::poll(&mut source, 1_000, 1_000_000, timeout).unwrap();
-        if !batch.is_empty() || Instant::now() > deadline {
-            break (batch, start.elapsed());
-        }
-    };
-    assert!(!batch.is_empty(), "the three records never arrived");
+        (!batch.is_empty()).then(|| (batch, start.elapsed()))
+    })
+    .unwrap();
     assert!(
         took < timeout / 2,
         "a batch of {} took {took:?}: it waited for records that were not coming",
@@ -484,13 +487,11 @@ fn live_a_reader_waiting_for_records_takes_a_whole_fetch_as_one_batch() {
         &Default::default(),
     )
     .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let batch = loop {
+    let batch = wait_for("a batch", Duration::from_secs(30), || {
         let batch = fake::poll(&mut source, 4_000, 64 * 1024 * 1024, Duration::from_secs(20)).unwrap();
-        if !batch.is_empty() || Instant::now() > deadline {
-            break batch;
-        }
-    };
+        (!batch.is_empty()).then_some(batch)
+    })
+    .unwrap();
     assert_eq!(batch.len(), RECORDS, "the first batch took only part of the fetch");
 }
 
@@ -546,22 +547,21 @@ fn live_a_static_member_that_comes_back_takes_back_its_partition_without_a_rebal
 
     let mut first = member("worker-a");
     let mut second = member("worker-b");
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !(owned(&mut first).len() == 1 && owned(&mut second).len() == 1) {
-        assert!(Instant::now() < deadline, "the group never shared its two partitions");
-    }
+    wait_until("the group to share its two partitions", Duration::from_secs(60), || {
+        owned(&mut first).len() == 1 && owned(&mut second).len() == 1
+    });
     let (taken, kept) = (first.assigned_partitions(), second.assigned_partitions());
 
     drop(first);
     let mut again = member("worker-a");
-    let deadline = Instant::now() + HEARTBEAT / 2;
-    while owned(&mut again) != taken {
-        assert!(
-            Instant::now() < deadline,
-            "the member that came back waited for a rebalance"
-        );
-        assert_eq!(owned(&mut second), kept, "the group rebalanced");
-    }
+    wait_until(
+        "the member that came back to take back its partition",
+        HEARTBEAT / 2,
+        || {
+            assert_eq!(owned(&mut second), kept, "the group rebalanced");
+            owned(&mut again) == taken
+        },
+    );
     // Long enough for the member that stayed to hear of a rebalance, were there one.
     let settled = Instant::now() + Duration::from_secs(10);
     while Instant::now() < settled {
@@ -669,7 +669,7 @@ fn live_commit_resumes_from_committed_offset_not_from_the_start() {
             "expected exactly the one uncommitted record to redeliver"
         );
         assert_eq!(records[0].bytes().unwrap(), b"c");
-        assert_eq!(records[0].offset, 2);
+        assert_eq!(crate::harness::offset(&records[0]), 2);
     }
 }
 
@@ -707,7 +707,7 @@ fn live_lag_reports_the_read_positions_distance_from_the_watermark() {
     .unwrap();
 
     let first = drain_at_least(&mut source, 1, Duration::from_secs(15));
-    assert_eq!(first[0].offset, 0);
+    assert_eq!(crate::harness::offset(&first[0]), 0);
     let second = drain_at_least(&mut source, 1, Duration::from_secs(15));
     source.commit(&first.ids).unwrap();
 
@@ -972,12 +972,11 @@ fn live_a_range_restarted_at_its_stop_is_exhausted_once_assigned() {
     // stop.
     {
         let mut source = KafkaSource::new(&config, None, &Default::default()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !source.is_exhausted() {
-            assert!(Instant::now() < deadline, "a range restarted at its stop never ended");
+        wait_until("a range restarted at its stop to end", Duration::from_secs(30), || {
             let read = fake::poll(&mut source, 10, 1_000_000, Duration::from_millis(200)).unwrap();
             assert!(read.is_empty(), "a range restarted at its stop reads nothing");
-        }
+            source.is_exhausted()
+        });
     }
 }
 
@@ -1035,7 +1034,6 @@ fn the_producer_buffer_bound_reaches_librdkafka() {
     let ok = smeltr::io::kafka::KafkaDestination::new(
         &DestinationConfig {
             id: DestId::new(0),
-            buffer_bytes: 8 * 1024 * 1024,
             ..crate::harness::destination(DestinationKind::Kafka(KafkaDestinationConfig {
                 payload: smeltr::plan::config::Payload::Record,
                 compression: smeltr::io::settings::Compression::None,
@@ -1047,6 +1045,7 @@ fn the_producer_buffer_bound_reaches_librdkafka() {
                 avro: None,
             }))
         },
+        8 * 1024 * 1024,
         kafka_metrics(),
         &Default::default(),
         None,
@@ -1057,7 +1056,6 @@ fn the_producer_buffer_bound_reaches_librdkafka() {
     let err = smeltr::io::kafka::KafkaDestination::new(
         &DestinationConfig {
             id: DestId::new(0),
-            buffer_bytes: 0,
             ..crate::harness::destination(DestinationKind::Kafka(KafkaDestinationConfig {
                 payload: smeltr::plan::config::Payload::Record,
                 compression: smeltr::io::settings::Compression::None,
@@ -1069,6 +1067,7 @@ fn the_producer_buffer_bound_reaches_librdkafka() {
                 avro: None,
             }))
         },
+        0,
         kafka_metrics(),
         &Default::default(),
         None,
@@ -1185,22 +1184,18 @@ fn live_a_reader_at_its_in_flight_limit_still_lets_its_group_rebalance() {
         };
 
         // The first member takes both partitions and reads until it is where the case under test puts it.
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            let polled = step(&mut reader);
-            let there = if at_limit {
-                matches!(polled, Polled::Full)
-            } else {
-                reader.source.assigned_partitions().len() == 2
-            };
-            if there {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "at_limit={at_limit}: the first member never got there"
-            );
-        }
+        wait_until(
+            &format!("the first member to get there, at_limit={at_limit}"),
+            Duration::from_secs(60),
+            || {
+                let polled = step(&mut reader);
+                if at_limit {
+                    matches!(polled, Polled::Full)
+                } else {
+                    reader.source.assigned_partitions().len() == 2
+                }
+            },
+        );
 
         // The second member joins. The first goes on stepping, as a deployed reader loop does.
         let mut second = KafkaSource::new(&config, None, &Default::default()).unwrap();
@@ -1257,11 +1252,10 @@ fn live_a_partition_assigned_while_blocked_supplies_nothing() {
         )
         .unwrap();
         // A topic just created is assigned once its partition has a leader.
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while probe.assigned_partitions().is_empty() {
+        wait_until(&format!("{topic} to be assigned"), Duration::from_secs(30), || {
             fake::poll(&mut probe, 1, 1 << 20, Duration::from_millis(100)).unwrap();
-            assert!(Instant::now() < deadline, "{topic} was never assigned");
-        }
+            !probe.assigned_partitions().is_empty()
+        });
     }
     let config = KafkaSourceConfig {
         service: smeltr::io::settings::KafkaService::Kafka,
@@ -1279,12 +1273,15 @@ fn live_a_partition_assigned_while_blocked_supplies_nothing() {
     };
     let mut first = KafkaSource::new(&config, None, &Default::default()).unwrap();
     let mut second = KafkaSource::new(&config, None, &Default::default()).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while first.assigned_partitions().len() != 1 || second.assigned_partitions().len() != 1 {
-        fake::poll(&mut first, 10, 1 << 20, Duration::from_millis(100)).unwrap();
-        fake::poll(&mut second, 10, 1 << 20, Duration::from_millis(100)).unwrap();
-        assert!(Instant::now() < deadline, "the two members never split the partitions");
-    }
+    wait_until(
+        "the two members to split the partitions",
+        Duration::from_secs(60),
+        || {
+            fake::poll(&mut first, 10, 1 << 20, Duration::from_millis(100)).unwrap();
+            fake::poll(&mut second, 10, 1 << 20, Duration::from_millis(100)).unwrap();
+            first.assigned_partitions().len() == 1 && second.assigned_partitions().len() == 1
+        },
+    );
 
     first.block().unwrap();
     for topic in &topics {
@@ -1296,17 +1293,17 @@ fn live_a_partition_assigned_while_blocked_supplies_nothing() {
     // The second member leaves, and its partition moves to the blocked one.
     drop(second);
 
-    let deadline = Instant::now() + Duration::from_secs(60);
     let mut supplied = 0;
-    while first.assigned_partitions().len() != 2 {
-        supplied += fake::poll(&mut first, 10, 1 << 20, Duration::from_millis(100))
-            .unwrap()
-            .len();
-        assert!(
-            Instant::now() < deadline,
-            "the blocked member never took the other partition"
-        );
-    }
+    wait_until(
+        "the blocked member to take the other partition",
+        Duration::from_secs(60),
+        || {
+            supplied += fake::poll(&mut first, 10, 1 << 20, Duration::from_millis(100))
+                .unwrap()
+                .len();
+            first.assigned_partitions().len() == 2
+        },
+    );
     // Long enough for an unpaused partition to fetch.
     let settle = Instant::now() + Duration::from_secs(5);
     while Instant::now() < settle {
@@ -1357,21 +1354,23 @@ fn live_a_partition_moved_to_another_member_commits_nothing_read_before_it_moved
         avro: None,
     };
     let mut first = KafkaSource::new(&config, None, &Default::default()).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
     let mut read = Batches::default();
-    while first.assigned_partitions().len() != 2 || read.len() < 2 {
-        read.extend(fake::poll(&mut first, 10, 1 << 20, Duration::from_millis(100)).unwrap());
-        assert!(Instant::now() < deadline, "the first member never read both partitions");
-    }
+    wait_until(
+        "the first member to read both partitions",
+        Duration::from_secs(60),
+        || {
+            read.extend(fake::poll(&mut first, 10, 1 << 20, Duration::from_millis(100)).unwrap());
+            first.assigned_partitions().len() == 2 && read.len() >= 2
+        },
+    );
 
     let mut second = KafkaSource::new(&config, None, &Default::default()).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
     let mut again = Batches::default();
-    while second.assigned_partitions().is_empty() {
+    wait_until("the second member to get a partition", Duration::from_secs(60), || {
         fake::poll(&mut first, 10, 1 << 20, Duration::from_millis(100)).unwrap();
         again.extend(fake::poll(&mut second, 10, 1 << 20, Duration::from_millis(100)).unwrap());
-        assert!(Instant::now() < deadline, "the second member never got a partition");
-    }
+        !second.assigned_partitions().is_empty()
+    });
     let moved = second.assigned_partitions();
     assert_eq!(moved.len(), 1);
     first.commit(&read.ids).unwrap();
@@ -1393,14 +1392,14 @@ fn live_a_partition_moved_to_another_member_commits_nothing_read_before_it_moved
         rdkafka::Offset::Offset(0),
         "the partition that moved is committed where the second member placed its start, not past what the first read"
     );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while again.is_empty() {
-        again.extend(fake::poll(&mut second, 10, 1 << 20, Duration::from_millis(100)).unwrap());
-        assert!(
-            Instant::now() < deadline,
-            "the second member never read the moved partition's record"
-        );
-    }
+    wait_until(
+        "the second member to read the moved partition's record",
+        Duration::from_secs(30),
+        || {
+            again.extend(fake::poll(&mut second, 10, 1 << 20, Duration::from_millis(100)).unwrap());
+            !again.is_empty()
+        },
+    );
     assert_eq!(again[0].bytes().unwrap(), b"row");
 }
 
@@ -1459,10 +1458,13 @@ fn live_headers_are_kept_once_asked_for() {
 
     let first = drain_at_least(&mut source, 1, Duration::from_secs(15));
     assert_eq!(first.len(), 1, "one at a time, so the second is read after asking");
-    assert!(first[0].headers.is_none(), "not asked for yet");
+    assert!(crate::harness::headers(&first[0]).is_none(), "not asked for yet");
     source.keep_headers(true);
     let second = drain_at_least(&mut source, 1, Duration::from_secs(15));
-    assert_eq!(second[0].headers, Some(vec![("trace".to_string(), b"t1".to_vec())]));
+    assert_eq!(
+        crate::harness::headers(&second[0]),
+        Some(vec![("trace".to_string(), b"t1".to_vec())])
+    );
 }
 
 /// Writes `count` records of `size` bytes to `topic`, a single-partition topic, each with one header, `i`, holding
@@ -1533,8 +1535,11 @@ fn read_exactly(source: &mut KafkaSource, want: usize, batch: usize) -> Vec<smel
 /// Asserts `records` read from `topic` are each of its offsets in `from..to` exactly once, in order, each carrying
 /// its header when `headers` and none otherwise.
 fn assert_read(records: &[smeltr::io::SourceRecord], topic: &str, from: i64, to: i64, headers: bool) {
-    let mine: Vec<&smeltr::io::SourceRecord> = records.iter().filter(|r| r.topic.as_ref() == topic).collect();
-    let offsets: Vec<i64> = mine.iter().map(|r| r.offset).collect();
+    let mine: Vec<&smeltr::io::SourceRecord> = records
+        .iter()
+        .filter(|r| r.text("__source.topic").unwrap().as_ref() == topic)
+        .collect();
+    let offsets: Vec<i64> = mine.iter().map(|r| crate::harness::offset(r)).collect();
     assert_eq!(
         offsets,
         (from..to).collect::<Vec<_>>(),
@@ -1543,16 +1548,20 @@ fn assert_read(records: &[smeltr::io::SourceRecord], topic: &str, from: i64, to:
     for r in mine {
         if headers {
             assert_eq!(
-                r.headers,
-                Some(vec![("i".to_string(), r.offset.to_string().into_bytes())]),
+                crate::harness::headers(r),
+                Some(vec![(
+                    "i".to_string(),
+                    crate::harness::offset(r).to_string().into_bytes()
+                )]),
                 "{topic}@{} carries its own header",
-                r.offset
+                crate::harness::offset(r)
             );
         } else {
             assert_eq!(
-                r.headers, None,
+                crate::harness::headers(r),
+                None,
                 "{topic}@{} was read before headers were asked for",
-                r.offset
+                crate::harness::offset(r)
             );
         }
     }
@@ -1584,7 +1593,12 @@ fn live_headers_asked_for_mid_read_reach_every_record_not_read_yet() {
     source.keep_headers(true);
     let after = read_exactly(&mut source, 900 - 60, 100);
 
-    let read_before = |topic: &str| before.iter().filter(|r| r.topic.as_ref() == topic).count() as i64;
+    let read_before = |topic: &str| {
+        before
+            .iter()
+            .filter(|r| r.text("__source.topic").unwrap().as_ref() == topic)
+            .count() as i64
+    };
     for topic in &topics {
         let split = read_before(topic);
         assert_read(&before, topic, 0, split, false);
@@ -1680,7 +1694,7 @@ fn live_headers_turned_on_off_and_on_again_follow_each_switch() {
 
     assert_read(&first, &topic, 0, 10, false);
     assert_read(&second, &topic, 10, 100, true);
-    let third_offsets: Vec<i64> = third.iter().map(|r| r.offset).collect();
+    let third_offsets: Vec<i64> = third.iter().map(crate::harness::offset).collect();
     assert_eq!(
         third_offsets,
         (100..200).collect::<Vec<_>>(),
@@ -1721,18 +1735,21 @@ fn live_headers_asked_for_while_records_arrive_reach_every_record_read_after() {
     writer.join().unwrap();
 
     during.insert(0, before.into_iter().next().unwrap());
-    let offsets: Vec<i64> = during.iter().chain(&after).map(|r| r.offset).collect();
+    let offsets: Vec<i64> = during.iter().chain(&after).map(crate::harness::offset).collect();
     assert_eq!(offsets, (0..2001).collect::<Vec<_>>(), "each offset once, in order");
     assert!(
-        during.iter().all(|r| r.headers.is_none()),
+        during.iter().all(|r| crate::harness::headers(r).is_none()),
         "read before headers were asked for"
     );
     for r in &after {
         assert_eq!(
-            r.headers,
-            Some(vec![("i".to_string(), ((r.offset - 1) % 100).to_string().into_bytes())]),
+            crate::harness::headers(r),
+            Some(vec![(
+                "i".to_string(),
+                ((crate::harness::offset(r) - 1) % 100).to_string().into_bytes()
+            )]),
             "@{} carries its own header",
-            r.offset
+            crate::harness::offset(r)
         );
     }
 }
@@ -1932,6 +1949,7 @@ fn live_an_event_hubs_source_reads_and_commits_through_the_kafka_endpoint() {
                 avro: None,
             }))
         },
+        crate::harness::tick::QUEUE_BYTES,
         kafka_metrics(),
         &Default::default(),
         None,
@@ -2050,7 +2068,7 @@ fn read_committing(source: &mut KafkaSource, how_long: Duration) -> Vec<i64> {
     let mut offsets = Vec::new();
     while Instant::now() < deadline {
         let batch = fake::poll(source, 100, 10_000_000, Duration::from_millis(200)).unwrap();
-        offsets.extend(batch.iter().map(|r| r.offset));
+        offsets.extend(batch.iter().map(crate::harness::offset));
         source.commit(&batch.ids).unwrap();
     }
     offsets
@@ -2075,10 +2093,7 @@ fn live_a_start_changed_to_a_time_rereads_from_there_once() {
         ],
     );
     std::thread::sleep(CLOCK_MOVES);
-    let at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64;
+    let at = now_millis();
     std::thread::sleep(CLOCK_MOVES);
     hand(&mut dest, &[OutgoingRecord::new(b"d"), OutgoingRecord::new(b"e")]);
 
@@ -2197,6 +2212,7 @@ fn live_an_event_hubs_start_moved_to_a_time_skips_what_came_before() {
                 avro: None,
             }))
         },
+        crate::harness::tick::QUEUE_BYTES,
         kafka_metrics(),
         &Default::default(),
         None,
@@ -2206,11 +2222,9 @@ fn live_an_event_hubs_start_moved_to_a_time_skips_what_came_before() {
     let before = format!("{run}-before");
     hand(&mut dest, &[OutgoingRecord::new(before.as_bytes())]);
     std::thread::sleep(CLOCK_MOVES);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap();
-    config.start = StartPosition::Timestamp(now.as_millis() as i64);
-    config.deployed_at = now.as_secs() as i64;
+    let now = now_millis();
+    config.start = StartPosition::Timestamp(now);
+    config.deployed_at = now / 1000;
 
     let mut asker = rdkafka::ClientConfig::new();
     asker
@@ -2235,7 +2249,7 @@ fn live_an_event_hubs_start_moved_to_a_time_skips_what_came_before() {
 
     let mut source = KafkaSource::new(&config, None, &secrets).unwrap();
     // Every partition is placed at the time, which the move commits at once, before anything more is sent.
-    let tag = format!("smeltr-start=ts:{};at={}", now.as_millis(), now.as_secs());
+    let tag = format!("smeltr-start=ts:{now};at={}", now / 1000);
     let placed = |asker: &rdkafka::ClientConfig| {
         use rdkafka::consumer::{BaseConsumer, Consumer};
         let consumer: BaseConsumer = asker.clone().set("group.id", "smeltr-reset").create().unwrap();

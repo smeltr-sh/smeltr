@@ -19,7 +19,7 @@ use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
     Acknowledgement, Address, DestinationKind, Endpoint, SecretRef, SplunkHecDestinationConfig,
 };
-use smeltr::io::{Destination, OwnedRecord};
+use smeltr::io::{Destination, OwnedRecord, RejectionKind};
 
 /// A marker no earlier run wrote, so a search sees this test's events alone.
 fn unique(prefix: &str) -> String {
@@ -63,9 +63,9 @@ fn open(config: SplunkHecDestinationConfig, token: &str) -> Box<dyn Destination>
     smeltr::io::build_destination(
         &smeltr::io::settings::DestinationConfig {
             stall_after: Duration::from_secs(60),
-            buffer_bytes: 4 * 1024 * 1024,
             ..crate::harness::destination(DestinationKind::SplunkHec(config))
         },
+        &crate::harness::queue_account(),
         metrics,
         &secrets,
         None,
@@ -73,12 +73,18 @@ fn open(config: SplunkHecDestinationConfig, token: &str) -> Box<dyn Destination>
     .expect("built")
 }
 
-fn row(value: &str) -> OwnedRecord {
-    OwnedRecord {
-        value: value.as_bytes().to_vec(),
-        payload: smeltr::plan::config::Payload::Record,
-        ..OwnedRecord::default()
-    }
+/// The event transform writes of the record `document` is, for [`config`]'s destination.
+fn row(s: &live::Splunk, document: &str) -> OwnedRecord {
+    crate::harness::written(&config(s, Acknowledgement::Receipt).sent_payload(), document)
+}
+
+/// `d` refuses a row for a reason that says `why`. A credential or setting stays wrong until someone changes it, so
+/// the destination refuses the row rather than wait.
+fn refuses(s: &live::Splunk, d: &mut dyn Destination, why: &str) {
+    let refused = deliver(d, vec![row(s, "{}")]).expect("a refusal is not a failure");
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0].kind, RejectionKind::Refused, "{refused:?}");
+    assert!(refused[0].reason.contains(why), "{}", refused[0].reason);
 }
 
 /// The events Splunk holds for `run`: each one's `n` and the time it is filed under, in epoch seconds. It asks until
@@ -142,7 +148,7 @@ fn events_land_under_the_time_they_carry() {
     let run = unique("time");
     let mut d = build(&s, Acknowledgement::Receipt, &s.token);
     let a = format!(r#"{{"_time":"2026-08-25T12:00:00.250000Z","run":"{run}","n":"0"}}"#);
-    let refused = deliver(&mut *d, vec![row(&a), row(&event(&run, 1))]).expect("delivered");
+    let refused = deliver(&mut *d, vec![row(&s, &a), row(&s, &event(&run, 1))]).expect("delivered");
     assert!(refused.is_empty(), "{refused:?}");
 
     let mut found = landed(&s, &run, 2);
@@ -165,8 +171,11 @@ fn raw_lines_land_parsed_by_their_sourcetype() {
         sourcetype: Some("_json".to_string()),
         ..config(&s, Acknowledgement::Indexer)
     };
+    let payload = config.sent_payload();
     let mut d = open(config, &s.ack_token);
-    let rows = (0..3).map(|n| row(&event(&run, n))).collect();
+    let rows = (0..3)
+        .map(|n| crate::harness::written(&payload, &event(&run, n)))
+        .collect();
     assert!(deliver(&mut *d, rows).expect("acknowledged").is_empty());
     assert_eq!(landed(&s, &run, 3).len(), 3);
 }
@@ -180,7 +189,7 @@ fn indexer_acknowledgement_confirms_what_is_indexed() {
     let run = unique("ack");
     let mut d = build(&s, Acknowledgement::Indexer, &s.ack_token);
     let events: Vec<String> = (0..20).map(|n| event(&run, n)).collect();
-    let rows = events.iter().map(|e| row(e)).collect();
+    let rows = events.iter().map(|e| row(&s, e)).collect();
     assert!(deliver(&mut *d, rows).expect("acknowledged").is_empty());
     assert_eq!(landed(&s, &run, 20).len(), 20);
 }
@@ -194,8 +203,13 @@ fn an_event_splunk_cannot_take_is_refused_alone() {
     let run = unique("refused");
     let mut d = build(&s, Acknowledgement::Receipt, &s.token);
     let (a, c) = (event(&run, 0), event(&run, 2));
-    // An empty record is a blank string event, which HEC refuses.
-    let refused = deliver(&mut *d, vec![row(&a), row(""), row(&c)]).expect("a refusal is not a failure");
+    // An empty text is a blank string event, which HEC refuses.
+    let text = SplunkHecDestinationConfig {
+        payload: smeltr::plan::config::Payload::text("_raw"),
+        ..config(&s, Acknowledgement::Receipt)
+    };
+    let blank = crate::harness::wrapped(&text.sent_payload(), b"");
+    let refused = deliver(&mut *d, vec![row(&s, &a), blank, row(&s, &c)]).expect("a refusal is not a failure");
     assert_eq!(refused.len(), 1, "{refused:?}");
     assert_eq!(refused[0].doc, 1);
 
@@ -208,38 +222,32 @@ fn an_event_splunk_cannot_take_is_refused_alone() {
     );
 }
 
-/// A receipt destination on a token with acknowledgement on is stopped at its first request, saying what to change.
+/// A receipt destination on a token with acknowledgement on refuses its first row, saying what to change.
 #[test]
 fn receipt_on_a_token_that_acknowledges_says_so() {
     let Some(s) = live::splunk("receipt_on_a_token_that_acknowledges_says_so") else {
         return;
     };
     let mut d = build(&s, Acknowledgement::Receipt, &s.ack_token);
-    let e = deliver(&mut *d, vec![row("{}")]).unwrap_err();
-    assert!(!e.is_rejection(), "{e}");
-    assert!(e.to_string().contains("indexer acknowledgement on"), "{e}");
+    refuses(&s, &mut *d, "indexer acknowledgement on");
 }
 
-/// An indexer destination on a token with acknowledgement off is stopped before its first event, saying what to change.
+/// An indexer destination on a token with acknowledgement off refuses its first row, saying what to change.
 #[test]
 fn indexer_on_a_token_that_does_not_acknowledge_says_so() {
     let Some(s) = live::splunk("indexer_on_a_token_that_does_not_acknowledge_says_so") else {
         return;
     };
     let mut d = build(&s, Acknowledgement::Indexer, &s.token);
-    let e = deliver(&mut *d, vec![row("{}")]).unwrap_err();
-    assert!(!e.is_rejection(), "{e}");
-    assert!(e.to_string().contains("indexer acknowledgement off"), "{e}");
+    refuses(&s, &mut *d, "indexer acknowledgement off");
 }
 
-/// Splunk refusing the token is unreachable, not a refusal of the records.
+/// A token Splunk refuses stays refused until someone changes it, so the row is refused, with the reason.
 #[test]
-fn a_token_splunk_refuses_is_unreachable() {
-    let Some(s) = live::splunk("a_token_splunk_refuses_is_unreachable") else {
+fn a_token_splunk_refuses_refuses_the_row() {
+    let Some(s) = live::splunk("a_token_splunk_refuses_refuses_the_row") else {
         return;
     };
     let mut d = build(&s, Acknowledgement::Receipt, "not-a-token");
-    let e = deliver(&mut *d, vec![row("{}")]).unwrap_err();
-    assert!(!e.is_rejection(), "{e}");
-    assert!(e.to_string().contains("code 4"), "{e}");
+    refuses(&s, &mut *d, "code 4");
 }

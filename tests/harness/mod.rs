@@ -3,26 +3,37 @@
 //!
 //! Each `tests/*.rs` file is its own crate, so this is shared the way
 //! `panos` and `live` already are -- `mod harness;` at the top of the file.
-
-#![allow(dead_code)]
+//! The integration binary uses all of `harness` and `live`, so an item no test
+//! calls is reported as dead code; a binary that uses only some of them allows
+//! dead code on its `mod` line.
 
 #[path = "../../src/fake.rs"]
 pub mod fake;
 #[path = "../../src/fuzz.rs"]
 pub mod fuzz;
+// The crate's unit tests use items of this file that the integration tests do not.
+#[allow(dead_code)]
+#[path = "../../src/iceberg_read_back.rs"]
+pub mod iceberg_read_back;
 
 pub mod destination;
 pub mod docker;
 pub mod http;
 pub mod leader_tls;
 pub mod receiver;
+// The crate's unit tests use items of this file that the integration tests do not.
+#[allow(dead_code)]
 pub mod registry;
+pub mod remote_write;
+pub mod routes;
 pub mod sender;
 pub mod tick;
+pub mod wait;
+pub use wait::*;
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use smeltr::core::batch::{Batch, SLOT_RAW};
+use smeltr::core::batch::{Batch, SLOT_LIVE, SLOT_RAW};
 use smeltr::core::buffer::BufferPool;
 use smeltr::core::column::{StrBuilder, VarType};
 use smeltr::core::ctx::Ctx;
@@ -39,24 +50,6 @@ use smeltr::plan::output::run_to_json;
 // What `src/fake.rs` reaches the library through.
 use smeltr::{io, plan, sync};
 
-/// How long a waiting test leaves between two looks.
-const LOOK_EVERY: Duration = Duration::from_millis(10);
-
-/// What `look` finds, looking again every [`LOOK_EVERY`] until it finds something. Once `within` has passed, an error
-/// naming `what`, so that a test that must clean up can do so before it fails.
-pub fn wait_for<T>(what: &str, within: Duration, mut look: impl FnMut() -> Option<T>) -> Result<T, String> {
-    let deadline = Instant::now() + within;
-    loop {
-        if let Some(found) = look() {
-            return Ok(found);
-        }
-        if Instant::now() >= deadline {
-            return Err(format!("gave up after {within:?} waiting for {what}"));
-        }
-        std::thread::sleep(LOOK_EVERY);
-    }
-}
-
 /// A name no earlier run used, fit for a bucket, a queue or a directory: lowercase letters, digits and `-`.
 pub fn unique(prefix: &str) -> String {
     // The count keeps apart two names asked for within one tick of a coarse clock.
@@ -67,13 +60,6 @@ pub fn unique(prefix: &str) -> String {
         .unwrap()
         .as_nanos();
     format!("{prefix}-{nanos}-{n}")
-}
-
-/// Waits until `holds`, as [`wait_for`] does, and panics naming `what` once `within` has passed.
-pub fn wait_until(what: &str, within: Duration, mut holds: impl FnMut() -> bool) {
-    if let Err(late) = wait_for(what, within, || holds().then_some(())) {
-        panic!("{late}");
-    }
 }
 
 /// `kind` as source 0, `s`, with no TLS, reading UTF-8. A test that needs other shared settings sets them over this
@@ -88,7 +74,29 @@ pub fn source(kind: SourceKind) -> SourceConfig {
     }
 }
 
-/// `kind` as destination 0, `d`, with no TLS, a 30-second stall and a 64 MiB buffer. A test that needs other shared
+/// An account of `bytes` alone on its bank: one egress queue's memory, with no other destination on the worker.
+pub fn account(bytes: usize) -> std::sync::Arc<smeltr::memory_bank::MemoryAccount> {
+    smeltr::memory_bank::MemoryBank::new(bytes).open(bytes)
+}
+
+/// The account of a test's egress queue: [`tick::QUEUE_BYTES`] alone on its bank.
+pub fn queue_account() -> std::sync::Arc<smeltr::memory_bank::MemoryAccount> {
+    account(tick::QUEUE_BYTES)
+}
+
+/// The folder this test process's sources keep their ledgers in.
+pub fn ledgers() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("smeltr-ledgers-{}", std::process::id()))
+}
+
+/// Captures charged to a bank that always has room, for a test that is not about memory.
+pub fn captures() -> std::sync::Arc<smeltr::worker::capture::session::Captures> {
+    let captures = smeltr::worker::capture::session::Captures::default();
+    captures.charge_to(&smeltr::memory_bank::MemoryBank::new(usize::MAX), 0);
+    std::sync::Arc::new(captures)
+}
+
+/// `kind` as destination 0, `d`, with no TLS and a 30-second stall. A test that needs other shared
 /// settings sets them over this one.
 pub fn destination(kind: DestinationKind) -> DestinationConfig {
     DestinationConfig {
@@ -98,7 +106,6 @@ pub fn destination(kind: DestinationKind) -> DestinationConfig {
         on_reject: Answer::Block,
         tls: None,
         stall_after: Duration::from_secs(30),
-        buffer_bytes: 64 * 1024 * 1024,
     }
 }
 
@@ -155,6 +162,18 @@ pub fn slot_of(meta: SourceMeta, name: &str) -> SlotId {
     meta.source_slot(at)
 }
 
+/// The float Prometheus writes for a series that went stale: a NaN of its own bits, which must not read as any other.
+pub const STALE: f64 = f64::from_bits(0x7ff0_0000_0000_0002);
+
+/// The doubles JSON cannot hold, so that a record's JSON document leaves them out, each with the name a fuzzer's
+/// coverage gives it.
+pub const UNWRITABLE: [(f64, &str); 4] = [
+    (STALE, "a staleness marker"),
+    (f64::NAN, "NaN"),
+    (f64::INFINITY, "+Inf"),
+    (f64::NEG_INFINITY, "-Inf"),
+];
+
 pub struct Env {
     pub pool: BufferPool,
     pub errors: ErrorSink,
@@ -203,6 +222,25 @@ impl Default for Env {
     fn default() -> Env {
         Env::new()
     }
+}
+
+/// What `run` makes of `records`, a receiver's of `meta`, through `plan`. A batch is one chunk's records, as a poll
+/// ends where what they came under changes.
+pub fn carry<T>(
+    meta: &SourceMeta,
+    plan: &Plan,
+    records: &[io::SourceRecord],
+    run: impl Fn(&mut Env, &Plan, &mut Batch) -> Vec<T>,
+) -> Vec<T> {
+    let mut env = Env::new();
+    let mut rows = Vec::new();
+    for batch in records.chunk_by(|a, b| std::sync::Arc::ptr_eq(&a.chunk, &b.chunk)) {
+        let mut columns = Batch::new(&plan.slot_layout, batch.len(), 0);
+        meta.ingest(&mut columns, batch, None, None, Some("in"), &mut env.pool);
+        rows.extend(run(&mut env, plan, &mut columns));
+        columns.reclaim(&mut env.pool);
+    }
+    rows
 }
 
 /// Seed `_raw` with one record's text per row.
@@ -254,10 +292,38 @@ pub fn payloads(payload: &plan::config::Payload, documents: &[&str]) -> Vec<Resu
     })
 }
 
+/// The row transform hands a destination writing `payload` for the record that is `document` and nothing else: its
+/// payload, or no value and why it has none. Unlike [`encoded`]'s record, it keeps no `_raw` the document lacks.
+pub fn written(payload: &plan::config::Payload, document: &str) -> io::OwnedRecord {
+    thread_local! {
+        static DOCUMENT: Plan = compile_ok(vec![code(0, "let d = json(_raw); _raw = null; Object.assign($, d);")]);
+    }
+    DOCUMENT.with(|plan| {
+        let mut env = Env::new();
+        let mut batch = raw_batch(plan, &[document], &mut env.pool);
+        let mut ctx = Ctx::new(&mut env.pool, &mut env.errors);
+        let encoded = smeltr::plan::output::run_to_payloads(plan, &mut batch, &mut ctx, payload).remove(0);
+        batch.reclaim(&mut env.pool);
+        handed(payload, encoded)
+    })
+}
+
 /// The row transform hands a destination writing `payload`, a format with its own fields, for the record `document`
 /// is: its payload, or no value and why the format cannot hold it.
 pub fn encoded(payload: &plan::config::Payload, document: &str) -> io::OwnedRecord {
     handed(payload, payloads(payload, &[document]).remove(0))
+}
+
+/// The row transform hands a destination writing `payload` of `value`: for text or bytes, `value` held as the payload's
+/// wrap says, or no value and why it cannot be; for any other payload, `value` as it is, the record already written in
+/// that form.
+pub fn wrapped(payload: &plan::config::Payload, value: &[u8]) -> io::OwnedRecord {
+    use plan::config::Payload;
+    let form = match payload {
+        Payload::Text { wrap, .. } | Payload::Bytes { wrap, .. } => smeltr::io::forms::wrap(wrap, value.to_vec()),
+        _ => Ok(value.to_vec()),
+    };
+    handed(payload, form)
 }
 
 /// The row transform hands a destination writing `payload` of a record `encoded` into it: its payload, or no value
@@ -286,7 +352,7 @@ pub fn cut(plan: &Plan, texts: &[&str]) -> std::sync::Arc<smeltr::io::parquet::C
     let mut env = Env::new();
     let mut batch = raw_batch(plan, texts, &mut env.pool);
     env.exec(plan, &mut batch);
-    let live = batch.peek(plan.live_slot).bool().unwrap();
+    let live = batch.peek(SLOT_LIVE).bool().unwrap();
     let rows: Vec<u32> = (0..batch.rows() as u32)
         .filter(|&r| live.validity.is_valid(r as usize) && smeltr::core::bits::get_row(live.values, r as usize))
         .collect();
@@ -358,4 +424,63 @@ pub fn check_decoded(
     }
     decoded.batch.reclaim(&mut pool);
     Ok(())
+}
+
+/// What a receiver's record is filed under, each key as its sender named it, in the order host, source, sourcetype,
+/// index, time, the time as microseconds.
+pub fn filed(record: &smeltr::io::SourceRecord) -> Vec<(String, Vec<u8>)> {
+    let mut filed = Vec::new();
+    for key in ["host", "source", "sourcetype", "index"] {
+        if let Some(text) = record.text(&format!("__source.{key}")) {
+            filed.push((key.to_string(), text.into_owned().into_bytes()));
+        }
+    }
+    if let Some(micros) = record.int("__source.time") {
+        filed.push(("time".to_string(), micros.to_string().into_bytes()));
+    }
+    filed
+}
+
+/// A Kafka record's headers, each key and its value, in key order; `None` where its source kept none.
+pub fn headers(record: &smeltr::io::SourceRecord) -> Option<Vec<(String, Vec<u8>)>> {
+    let objects = SourceMeta::KAFKA.objects(std::slice::from_ref(record), None);
+    let headers = objects[0].get("headers")?.as_object()?;
+    let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().as_bytes().to_vec();
+    Some(headers.iter().map(|(k, v)| (k.clone(), text(v))).collect())
+}
+
+/// The object an object source's record was read from, as `bucket/key`.
+pub fn object_of(record: &smeltr::io::SourceRecord) -> String {
+    let (bucket, key) = (record.text("__source.bucket"), record.text("__source.key"));
+    format!("{}/{}", bucket.unwrap_or_default(), key.unwrap_or_default())
+}
+
+/// The partition a Kafka source's record was read from.
+pub fn partition(record: &smeltr::io::SourceRecord) -> i32 {
+    let partition = record
+        .int("__source.partition")
+        .expect("a record read from a partition");
+    i32::try_from(partition).expect("a partition Kafka numbers")
+}
+
+/// The place of a source's record among the records of its partition or object.
+pub fn offset(record: &smeltr::io::SourceRecord) -> i64 {
+    record.int("__source.offset").expect("a record read at an offset")
+}
+
+/// How long a Kafka source may take to be assigned its partitions, or to report that the broker refused it.
+pub const ASSIGNED_WITHIN: Duration = Duration::from_secs(60);
+/// How long one poll of a Kafka source waits for records.
+pub const KAFKA_POLL: Duration = Duration::from_millis(100);
+
+/// Polls `source` until it is assigned `partitions` partitions, and panics once [`ASSIGNED_WITHIN`] has passed.
+pub fn wait_assigned(source: &mut smeltr::io::kafka::KafkaSource, partitions: usize) {
+    wait_until(
+        &format!("the source to be assigned {partitions} partitions"),
+        ASSIGNED_WITHIN,
+        || {
+            fake::poll(source, 1, 1 << 20, KAFKA_POLL).unwrap();
+            smeltr::io::Source::assigned_partitions(source).len() == partitions
+        },
+    );
 }

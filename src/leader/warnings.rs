@@ -1,6 +1,6 @@
 //! The warning catalog (design doc, Control plane): a fixed set of named conditions, each about one object, each
 //! derived fresh from `Registry::snapshot()`, the worker roster, and which groups the fleet runs, on every call.
-//! There is no warning table -- [`crate::leader::catalog`] is the whole mechanism, [`derive`] the fleet's part of it,
+//! There is no warning table -- [`catalog`] is the whole mechanism, [`derive`] the fleet's part of it,
 //! and a condition absent from its result is not true, not closed or acknowledged.
 //!
 //! A warning needs a start time this module cannot read off any one heartbeat: nothing on the wire says how long a
@@ -16,21 +16,24 @@ use std::time::Duration;
 
 use serde::Serialize;
 
-use super::SOURCE_LAG_METRIC;
-use crate::heartbeat::{MetricValueDto, ThreadKind};
+use super::certificates::newest_chain;
+use super::{AppState, SOURCE_LAG_METRIC, acme, deployed_configs, enrollment_codes, git, marks, run_store, tls, tree};
+use crate::core::time::now_millis;
+use crate::heartbeat::{MetricSampleDto, MetricValueDto, ThreadKind};
 use crate::leader::access::{Access, Level};
 use crate::leader::alerts::{self, Channel};
 use crate::leader::deploy_checks::{FailingTest, Findings};
 use crate::leader::marks::{Mark, Marks, Was};
-use crate::leader::registry::{FactKey, ThreadHealth};
+use crate::leader::registry::{FactKey, ThreadHealth, WorkerStatus};
 use crate::leader::senders::Sender;
 use crate::leader::series::{DRIFT_WINDOW, DeclaredField, FactSpan, LoggedType, RegistryStore, Tier};
+use crate::leader::store::StoreError;
 use crate::leader::store::{KeyStanding, Unopenable, WorkerCredentialRecord};
 use crate::leader::throughput;
 
 /// *Failed*: the thing is not doing its job. *Warning*: it is working and something is off. (design doc, Control
 /// plane). *Info*: a fact worth knowing that asks nothing of anyone. The views that judge health leave it out
-/// (`leader::warnings_snapshot`), so none of them counts one as trouble.
+/// ([`warnings_snapshot`]), so none of them counts one as trouble.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Severity {
@@ -67,7 +70,7 @@ macro_rules! conditions {
     ($($(#[$doc:meta])* $variant:ident => $name:literal, $label:literal, $section:ident;)*) => {
         /// Which catalog entry raised this warning. The catalog is fixed (design doc, Control plane), so a reader can
         /// switch on it and a new entry is a compile error rather than a blank label.
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, serde::Deserialize)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, serde::Deserialize)]
         pub(crate) enum Condition {
             $($(#[$doc])* #[serde(rename = $name)] $variant,)*
         }
@@ -107,7 +110,7 @@ conditions! {
     SourceBlocked => "sourceBlocked", "Source blocked", SourcesAndDestinations;
     SourceRefused => "sourceRefused", "Blocked by destination refusals", SourcesAndDestinations;
     SourceWaiting => "sourceWaiting", "Waiting on destination", SourcesAndDestinations;
-    SourceUnreachable => "sourceUnreachable", "Source unreachable", SourcesAndDestinations;
+    SourceUnreachable => "sourceUnreachable", "Source error", SourcesAndDestinations;
     DestinationRefusing => "destinationRefusing", "Refusing writes", SourcesAndDestinations;
     DestinationUnreachable => "destinationUnreachable", "Destination unreachable", SourcesAndDestinations;
     LagClimbing => "lagClimbing", "Lag climbing", SourcesAndDestinations;
@@ -192,7 +195,7 @@ fn notice_millis(not_before_millis: i64, not_after_millis: i64) -> i64 {
     ((not_after_millis - not_before_millis) as f64 * AUTHORITY_LAST_PART) as i64
 }
 
-/// A named condition about one object: what the design calls a warning. [`crate::leader::catalog`] recomputes the
+/// A named condition about one object: what the design calls a warning. [`catalog`] recomputes the
 /// whole list on every call; nothing here is stored, and there is nothing to acknowledge.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -387,17 +390,35 @@ pub(crate) fn issue_facts(issues: &[Warning], clocked: &HashSet<FactKey>) -> Has
         let (issue, subject) = (w.condition.name(), w.subject_id.as_str());
         timed.contains(&(issue, w.group.as_deref(), subject)) || timed.contains(&(issue, None, subject))
     };
-    issues
-        .iter()
-        .filter(|w| !is_timed(w))
-        .map(|w| {
-            let subject = match &w.group {
-                Some(group) => scoped_subject(group, &w.subject_id),
-                None => w.subject_id.clone(),
-            };
-            FactKey::new(w.condition, subject)
-        })
-        .collect()
+    issues.iter().filter(|w| !is_timed(w)).map(issue_key).collect()
+}
+
+/// The fact of `w`'s condition about its subject, in its group. A group-not-deployed fact is keyed by the worker
+/// alone, the key the clock stores its start under.
+fn issue_key(w: &Warning) -> FactKey {
+    let subject = match &w.group {
+        Some(group) if w.condition != Condition::GroupNotDeployed => scoped_subject(group, &w.subject_id),
+        _ => w.subject_id.clone(),
+    };
+    FactKey::new(w.condition, subject)
+}
+
+/// The issues whose start is when the clock first saw their fact.
+const DATED_BY_CLOCK: &[Condition] = &[
+    Condition::SourceBlocked,
+    Condition::SourceRefused,
+    Condition::SourceWaiting,
+    Condition::SourceUnreachable,
+    Condition::DestinationRefusing,
+    Condition::DestinationUnreachable,
+    Condition::GroupNotDeployed,
+];
+
+/// Dates each issue the clock dates by its fact's start in `starts` (`Registry::observe_facts`).
+pub(crate) fn date_by_clock(issues: &mut [Warning], starts: &HashMap<FactKey, i64>) {
+    for w in issues.iter_mut().filter(|w| DATED_BY_CLOCK.contains(&w.condition)) {
+        w.since_millis = starts.get(&issue_key(w)).copied();
+    }
 }
 
 /// What an issue's log line says of the fact of `condition` about `subject`.
@@ -463,6 +484,12 @@ pub(super) fn stale_after_ms(heartbeat_interval: Duration) -> i64 {
     millis(heartbeat_interval * STALE_AFTER_INTERVALS)
 }
 
+/// Whether `thread`'s row is current. The registry keeps a thread's last row after the thread is gone, so a row that
+/// no heartbeat has refreshed in the last `stale_after` milliseconds says nothing about now.
+fn is_current(thread: &ThreadHealth, stale_after: i64) -> bool {
+    thread.last_seen_millis_ago as i64 <= stale_after
+}
+
 /// What [`lag_climbing`] reads lag at: each [`throughput::BUCKET`]'s highest reading. Lag rises between a source's
 /// commits and falls when one lands, so single readings swing with that cycle; a bucket's peak holds still unless the
 /// backlog itself grows.
@@ -480,10 +507,6 @@ const LAG_WARN_BEHIND: Duration = Duration::from_secs(60);
 /// [`STALE_AFTER_INTERVALS`]'s window: long enough that a poll landing between two heartbeats still catches
 /// a warning logged just before it, short enough that a warning clears soon after the worker stops logging it.
 const WORKER_LOG_WINDOW: Duration = crate::logs::WARNING_FADES_AFTER;
-
-pub fn now_millis() -> i64 {
-    crate::core::time::DateTime::now().as_millis()
-}
 
 pub(super) fn label<'a>(labels: &'a [(String, String)], key: &str) -> Option<&'a str> {
     labels.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
@@ -515,7 +538,7 @@ fn authority_expiring(snapshot: &[ThreadHealth], credentials: &[WorkerCredential
     // given a new one. Taking the soonest expiry lets that retired row outvote every live one, and the warning it
     // raises can never be cleared by the worker it names. A worker whose freshest row names no expiry says nothing
     // about the authority it holds.
-    let soonest: HashMap<&str, (i64, Option<String>)> = freshest_per_worker(snapshot)
+    let soonest: BTreeMap<&str, (i64, Option<String>)> = freshest_per_worker(snapshot)
         .into_iter()
         .filter(|(worker_id, _)| !revoked.contains(worker_id))
         .filter_map(|(worker_id, t)| {
@@ -524,7 +547,7 @@ fn authority_expiring(snapshot: &[ThreadHealth], credentials: &[WorkerCredential
         })
         .collect();
 
-    let mut out: Vec<Warning> = soonest
+    soonest
         .into_iter()
         .filter(|(_, (expires, _))| *expires - now_ms <= notice)
         .map(|(worker_id, (expires, group))| {
@@ -551,9 +574,7 @@ fn authority_expiring(snapshot: &[ThreadHealth], credentials: &[WorkerCredential
                 },
             )
         })
-        .collect();
-    out.sort_by(|a, b| a.subject_id.cmp(&b.subject_id));
-    out
+        .collect()
 }
 
 /// Which side of a connector's TLS a certificate sits on. The two run out differently, so they are said differently.
@@ -982,31 +1003,37 @@ fn sender_of(subject: &str) -> Option<(String, String, Sender)> {
 /// cause on each, and each cause is its own fact, since each is cleared its own way. When more than one worker
 /// gives the same cause, the lexicographically first `(worker, thread)` gives the reason: an arbitrary but
 /// deterministic tie-break, since the registry gives no other order to prefer.
-fn blocked_sources(snapshot: &[ThreadHealth]) -> HashMap<(String, String, BlockCause), String> {
-    let mut threads: Vec<&ThreadHealth> = snapshot.iter().collect();
-    threads.sort_by(|a, b| (&a.worker_id, &a.report.thread_id).cmp(&(&b.worker_id, &b.report.thread_id)));
-
+fn blocked_sources(snapshot: &[ThreadHealth], stale_after: i64) -> HashMap<(String, String, BlockCause), String> {
     let mut out = HashMap::new();
-    for t in threads {
-        for m in &t.report.metrics {
-            if m.metric != SOURCE_BLOCKED_REASON {
-                continue;
-            }
-            let Some(source_id) = label(&m.labels, "source") else {
-                continue;
-            };
-            let MetricValueDto::Text(reason) = &m.value else {
-                continue;
-            };
-            // A reader that names no cause, or one this build does not know, is blocked as it always was reported.
-            let cause = label(&m.labels, "cause")
-                .and_then(BlockCause::named)
-                .unwrap_or(BlockCause::Held);
-            out.entry((t.report.group_id.clone(), source_id.to_string(), cause))
-                .or_insert_with(|| reason.clone());
-        }
+    for (group, source_id, m, reason) in source_texts(snapshot, stale_after, SOURCE_BLOCKED_REASON) {
+        // A reader that names no cause, or one this build does not know, is blocked as it always was reported.
+        let cause = label(&m.labels, "cause")
+            .and_then(BlockCause::named)
+            .unwrap_or(BlockCause::Held);
+        out.entry((group.to_string(), source_id.to_string(), cause))
+            .or_insert_with(|| reason.clone());
     }
     out
+}
+
+/// Returns each current thread's text fact `metric` about a source, as the thread's group, the source id, the sample
+/// and its text, in `(worker, thread)` order. When several threads show the fact, the first is an arbitrary but
+/// deterministic pick.
+fn source_texts<'a>(
+    snapshot: &'a [ThreadHealth],
+    stale_after: i64,
+    metric: &'a str,
+) -> impl Iterator<Item = (&'a str, &'a str, &'a MetricSampleDto, &'a String)> {
+    let mut threads: Vec<&ThreadHealth> = snapshot.iter().filter(|t| is_current(t, stale_after)).collect();
+    threads.sort_by(|a, b| (&a.worker_id, &a.report.thread_id).cmp(&(&b.worker_id, &b.report.thread_id)));
+    threads.into_iter().flat_map(move |t| {
+        t.report.metrics.iter().filter_map(move |m| match &m.value {
+            MetricValueDto::Text(text) if m.metric == metric => {
+                Some((t.report.group_id.as_str(), label(&m.labels, "source")?, m, text))
+            }
+            _ => None,
+        })
+    })
 }
 
 /// The workers of `expected`, in `group`, holding rows a capture of `source` or at `destination` is shown before any
@@ -1024,7 +1051,7 @@ pub fn holding_for_capture(
     source: Option<&str>,
     destination: Option<&str>,
 ) -> HashSet<String> {
-    let holds = |m: &crate::heartbeat::MetricSampleDto| match (&m.value, source, destination) {
+    let holds = |m: &MetricSampleDto| match (&m.value, source, destination) {
         (MetricValueDto::Text(_), Some(source), _) if m.metric == SOURCE_BLOCKED_REASON => {
             label(&m.labels, "source") == Some(source)
                 && label(&m.labels, "cause")
@@ -1045,29 +1072,15 @@ pub fn holding_for_capture(
         .collect()
 }
 
-/// Every source whose consumer currently reports a client-connectivity error (E4), keyed by (group, source id),
+/// Every source that currently reports why it cannot read (E4), keyed by (group, source id),
 /// with the error text as the source kind worded it. Same shape as [`blocked_sources`], including the group-scoped key
 /// and the tie-break: this is a present-or-absent fact, not a history, so a source that has recovered since simply
 /// stops reporting it.
-fn unreachable_sources(snapshot: &[ThreadHealth]) -> HashMap<(String, String), String> {
-    let mut threads: Vec<&ThreadHealth> = snapshot.iter().collect();
-    threads.sort_by(|a, b| (&a.worker_id, &a.report.thread_id).cmp(&(&b.worker_id, &b.report.thread_id)));
-
+fn failing_sources(snapshot: &[ThreadHealth], stale_after: i64) -> HashMap<(String, String), String> {
     let mut out = HashMap::new();
-    for t in threads {
-        for m in &t.report.metrics {
-            if m.metric != SOURCE_CONNECTION_ERROR {
-                continue;
-            }
-            let Some(source_id) = label(&m.labels, "source") else {
-                continue;
-            };
-            let MetricValueDto::Text(reason) = &m.value else {
-                continue;
-            };
-            out.entry((t.report.group_id.clone(), source_id.to_string()))
-                .or_insert_with(|| reason.clone());
-        }
+    for (group, source_id, _, reason) in source_texts(snapshot, stale_after, SOURCE_CONNECTION_ERROR) {
+        out.entry((group.to_string(), source_id.to_string()))
+            .or_insert_with(|| reason.clone());
     }
     out
 }
@@ -1092,7 +1105,7 @@ fn unreachable_destinations(snapshot: &[ThreadHealth], heartbeat_interval: Durat
     let stale_after = stale_after_ms(heartbeat_interval);
     let mut out = HashSet::new();
     for t in snapshot {
-        if t.last_seen_millis_ago as i64 > stale_after || t.report.kind != Some(ThreadKind::Egress) {
+        if !is_current(t, stale_after) || t.report.kind != Some(ThreadKind::Egress) {
             continue;
         }
         for m in &t.report.metrics {
@@ -1123,15 +1136,14 @@ fn refusing_destinations(
     let stale_after = stale_after_ms(heartbeat_interval);
     let mut freshest: HashMap<(String, String), (i64, String)> = HashMap::new();
 
-    for t in snapshot {
+    for t in snapshot
+        .iter()
+        .filter(|t| is_current(t, stale_after) && t.report.kind.is_some())
+    {
         for m in &t.report.metrics {
-            if m.metric != DESTINATION_LAST_REFUSAL {
-                continue;
-            }
-            let (Some(dest_id), Some(at)) = (label(&m.labels, "destination"), label(&m.labels, "at_millis")) else {
+            let (Some(dest_id), Some(at_millis)) = (label(&m.labels, "destination"), refused_at(m)) else {
                 continue;
             };
-            let Ok(at_millis) = at.parse::<i64>() else { continue };
             if now_ms - at_millis > stale_after {
                 continue;
             }
@@ -1153,46 +1165,31 @@ fn refusing_destinations(
     freshest.into_iter().map(|(key, (_, message))| (key, message)).collect()
 }
 
-/// Every worker in `group` with a thread currently reporting `metric` labeled `label_key` == `value` -- the
-/// workers a fact is true for right now. The numerator [`spread_clause`] reads.
-fn workers_reporting(
-    snapshot: &[ThreadHealth],
-    group: &str,
-    metric: &str,
-    label_key: &str,
-    value: &str,
-) -> HashSet<String> {
-    snapshot
-        .iter()
-        .filter(|t| t.report.group_id == group)
-        .filter(|t| {
-            t.report
-                .metrics
-                .iter()
-                .any(|m| m.metric == metric && label(&m.labels, label_key) == Some(value))
-        })
-        .map(|t| t.worker_id.clone())
-        .collect()
+/// Returns when the refusal that `m` reports happened, or None when `m` reports no refusal.
+fn refused_at(m: &MetricSampleDto) -> Option<i64> {
+    if m.metric != DESTINATION_LAST_REFUSAL {
+        return None;
+    }
+    label(&m.labels, "at_millis")?.parse().ok()
 }
 
-/// Every worker in `group` with a thread reporting *any* metric labeled `label_key` == `value` -- what the object
-/// is running on, whether or not a fact about it currently holds. A worker a fact is true for is always included
-/// here too, since the fact's own metric carries the same label; this is the denominator [`spread_clause`] reads
-/// against. Approximate in one direction only: a reader or egress thread reports many metrics under ordinary
-/// operation (E4's own connectivity check among them), so a worker genuinely running the object and reporting
-/// nothing about it at all in one heartbeat window is not expected.
-fn workers_running(snapshot: &[ThreadHealth], group: &str, label_key: &str, value: &str) -> HashSet<String> {
+/// Counts the workers in `group` that have a current thread with a sample `shows` holds for. Over every sample about
+/// an object, the count is the workers that run the object, the denominator [`spread_clause`] reads. Over a fact's own
+/// samples, the count is the workers the fact is true for. A row with no thread kind runs nothing: it holds registry samples under a thread id that
+/// no thread runs (see `unreachable_destinations`).
+fn workers_showing(
+    snapshot: &[ThreadHealth],
+    group: &str,
+    stale_after: i64,
+    shows: impl Fn(&MetricSampleDto) -> bool,
+) -> usize {
     snapshot
         .iter()
-        .filter(|t| t.report.group_id == group)
-        .filter(|t| {
-            t.report
-                .metrics
-                .iter()
-                .any(|m| label(&m.labels, label_key) == Some(value))
-        })
-        .map(|t| t.worker_id.clone())
-        .collect()
+        .filter(|t| t.report.group_id == group && is_current(t, stale_after) && t.report.kind.is_some())
+        .filter(|t| t.report.metrics.iter().any(&shows))
+        .map(|t| t.worker_id.as_str())
+        .collect::<HashSet<_>>()
+        .len()
 }
 
 /// How widespread a source or destination fact is within its group (design brief, part C): every worker running the
@@ -1225,7 +1222,7 @@ fn groups_not_deployed(snapshot: &[ThreadHealth], deployed_groups: &HashSet<Stri
         .collect()
 }
 
-/// Every `(group, commit)` a worker is actually running right now, for [`super::deployed_certificates`].
+/// Every `(group, commit)` a worker is actually running right now, for [`deployed_certificates`].
 ///
 /// A thread a heartbeat no longer reports keeps its row -- `record_heartbeat` has no sweep for one -- so a worker
 /// that moved to a different group leaves its old group's row behind, its `commit` still refreshed by every later
@@ -1246,58 +1243,14 @@ pub(crate) fn running_deployments(
     let stale_after = stale_after_ms(heartbeat_interval);
     snapshot
         .iter()
-        .filter(|t| !revoked.contains(t.worker_id.as_str()) && (t.last_seen_millis_ago as i64) <= stale_after)
+        .filter(|t| !revoked.contains(t.worker_id.as_str()) && is_current(t, stale_after))
         .filter_map(|t| t.commit.clone().map(|commit| (t.report.group_id.clone(), commit)))
         .collect()
 }
 
-/// Every fact a catalog entry needing a start time currently reads as true, as keys for
-/// [`crate::leader::registry::Registry::observe_facts`]. Call this on every heartbeat (design doc, Control plane:
-/// "recomputed
-/// ... on every heartbeat"), so a warning's start time reflects when its fact began rather than when it was next
-/// polled. `deployed_groups` is every group the deployed commit holds a subtree for; what is wrong with that
-/// commit adds [`deploy_facts`].
-pub(crate) fn currently_active_facts(
-    snapshot: &[ThreadHealth],
-    now_ms: i64,
-    heartbeat_interval: Duration,
-    deployed_groups: &HashSet<String>,
-) -> HashSet<FactKey> {
-    let mut active = HashSet::new();
-    active.extend(
-        blocked_sources(snapshot)
-            .into_keys()
-            .map(|(group, id, cause)| FactKey::new(block_condition(cause).0, scoped_subject(&group, &id))),
-    );
-    active.extend(
-        unreachable_sources(snapshot)
-            .into_keys()
-            .map(|(group, id)| FactKey::new(Condition::SourceUnreachable, scoped_subject(&group, &id))),
-    );
-    active.extend(
-        refusing_destinations(snapshot, now_ms, heartbeat_interval)
-            .into_keys()
-            .map(|(group, id)| FactKey::new(Condition::DestinationRefusing, scoped_subject(&group, &id))),
-    );
-    active.extend(
-        unreachable_destinations(snapshot, heartbeat_interval)
-            .into_iter()
-            .map(|(group, id)| FactKey::new(Condition::DestinationUnreachable, scoped_subject(&group, &id))),
-    );
-    active.extend(
-        groups_not_deployed(snapshot, deployed_groups)
-            .into_keys()
-            .map(|worker_id| FactKey::new(Condition::GroupNotDeployed, worker_id)),
-    );
-    // Active from the first beat that names a commit the worker is not running, which is what makes "since when"
-    // mean the deployment started rather than the warning did.
-    active.extend(workers_behind_target(snapshot).map(|(worker_id, desired)| not_deploying_key(&worker_id, &desired)));
-    active
-}
-
-/// The facts [`deploy_checked`] times, as [`currently_active_facts`] gives the rest. While the deployed commit's tests
-/// are still running, every failing-test fact the clock holds is kept as it is: whether it still holds is not known
-/// yet, and forgetting it would restart its clock once the run lands -- after every deploy and every restart.
+/// The facts [`deploy_checked`] times. While the deployed commit's tests are still running, every failing-test fact
+/// the clock holds is kept as it is: whether it still holds is not known yet, and forgetting it would restart its
+/// clock once the run lands -- after every deploy and every restart.
 pub(crate) fn deploy_facts(checks: &Findings, registry: &crate::leader::registry::Registry) -> Vec<FactKey> {
     let mut out: Vec<FactKey> = checks.not_loading.iter().map(|n| does_not_load_key(&n.group)).collect();
     out.extend(checks.failing.iter().map(|t| fails_tests_key(&t.scope, &t.id)));
@@ -1329,12 +1282,14 @@ fn fails_tests_key(scope: &str, test: &str) -> FactKey {
     FactKey::new(Fact::TestFailing, scoped_subject(scope, test))
 }
 
-/// Every worker whose supervisor has named a commit it is not running, read from that worker's freshest row.
+/// The fact of each worker not running the commit its supervisor named, read from that worker's freshest row. It
+/// holds from the first beat that names the commit, so its warning is dated from when the deployment started, and is
+/// raised only once the deployment started [`NOT_DEPLOYING_AFTER_MS`] ago.
 ///
 /// The registry keeps the last row for every thread id a worker has ever reported, and a deployment that removes
 /// a thread leaves its row behind saying whatever was true when it stopped reporting. Reading every row would let
 /// one of those keep this fact alive after the worker itself had caught up, so only the newest speaks.
-fn workers_behind_target(snapshot: &[ThreadHealth]) -> impl Iterator<Item = (String, String)> {
+pub(crate) fn not_deploying_facts(snapshot: &[ThreadHealth]) -> impl Iterator<Item = FactKey> + '_ {
     freshest_per_worker(snapshot)
         .into_iter()
         .filter(|(_, t)| t.stopped_at_millis.is_none())
@@ -1342,10 +1297,8 @@ fn workers_behind_target(snapshot: &[ThreadHealth]) -> impl Iterator<Item = (Str
             let supervising = t.supervising.as_ref()?;
             let desired = supervising.desired_commit.as_deref()?;
             not_running_as_found(t.commit.as_deref(), desired, supervising.failure.as_deref())
-                .then(|| (worker_id.to_string(), desired.to_string()))
+                .then(|| not_deploying_key(worker_id, desired))
         })
-        .collect::<Vec<_>>()
-        .into_iter()
 }
 
 /// Whether a worker is not running `desired` as it found it: on another commit, or on it but refusing to restart
@@ -1366,20 +1319,10 @@ pub(crate) fn not_deploying_key(worker_id: &str, desired: &str) -> FactKey {
     )
 }
 
-/// Every worker whose last word was that it is stopping. Its silence since is a stop it announced, and what that
-/// last report says about deploying describes a worker that let go of its deployment on purpose.
-fn stopped_on_notice(snapshot: &[ThreadHealth]) -> HashSet<&str> {
-    freshest_per_worker(snapshot)
-        .into_iter()
-        .filter(|(_, t)| t.stopped_at_millis.is_some())
-        .map(|(worker_id, _)| worker_id)
-        .collect()
-}
-
 /// One row per worker: the one from its most recent heartbeat. Every thread of a worker reports in the same
 /// request, so the smallest age is that request, and rows older than it belong to threads that have gone.
-fn freshest_per_worker(snapshot: &[ThreadHealth]) -> HashMap<&str, &ThreadHealth> {
-    let mut newest: HashMap<&str, &ThreadHealth> = HashMap::new();
+fn freshest_per_worker(snapshot: &[ThreadHealth]) -> BTreeMap<&str, &ThreadHealth> {
+    let mut newest: BTreeMap<&str, &ThreadHealth> = BTreeMap::new();
     for t in snapshot {
         newest
             .entry(t.worker_id.as_str())
@@ -1401,7 +1344,7 @@ fn workers_on_another_build(
     leader_commit: &str,
     leader_release: Option<&str>,
 ) -> Vec<Warning> {
-    let mut out: Vec<Warning> = freshest_per_worker(snapshot)
+    freshest_per_worker(snapshot)
         .into_iter()
         .filter(|(_, t)| t.stopped_at_millis.is_none())
         .filter(|(_, t)| {
@@ -1418,9 +1361,7 @@ fn workers_on_another_build(
                 crate::leader::build_name(crate::version::commit_of(&t.smeltr_version), t.release.as_deref()),
                 crate::leader::build_name(leader_commit, leader_release),
             )))
-        .collect();
-    out.sort_by(|a, b| a.subject_id.cmp(&b.subject_id));
-    out
+        .collect()
 }
 
 /// Every worker on another release than the leader's that it is still compatible with: it takes deployments, and is
@@ -1434,7 +1375,7 @@ fn workers_on_another_release(
     let Some(leader_release) = leader_release else {
         return Vec::new();
     };
-    let mut out: Vec<Warning> = freshest_per_worker(snapshot)
+    freshest_per_worker(snapshot)
         .into_iter()
         .filter(|(_, t)| t.stopped_at_millis.is_none())
         .filter_map(|(worker_id, t)| {
@@ -1452,9 +1393,7 @@ fn workers_on_another_release(
                 )
             })
         })
-        .collect();
-    out.sort_by(|a, b| a.subject_id.cmp(&b.subject_id));
-    out
+        .collect()
 }
 
 /// The share of its memory limit, in percent, at which a worker is raised. Far enough below the limit that there is
@@ -1466,9 +1405,9 @@ const MEMORY_HIGH_PERCENT: u64 = 90;
 /// reading too old to act on -- [`worker_silent`] says what is wrong with that one.
 fn workers_memory_high(snapshot: &[ThreadHealth], heartbeat_interval: Duration) -> Vec<Warning> {
     let stale_after = stale_after_ms(heartbeat_interval);
-    let mut out: Vec<Warning> = freshest_per_worker(snapshot)
+    freshest_per_worker(snapshot)
         .into_iter()
-        .filter(|(_, t)| t.stopped_at_millis.is_none() && t.last_seen_millis_ago as i64 <= stale_after)
+        .filter(|(_, t)| t.stopped_at_millis.is_none() && is_current(t, stale_after))
         .filter_map(|(worker_id, t)| {
             let resources = t.resources?;
             let limit = resources.memory_limit_bytes.filter(|l| *l > 0)?;
@@ -1482,9 +1421,7 @@ fn workers_memory_high(snapshot: &[ThreadHealth], heartbeat_interval: Duration) 
                     humanize_bytes(limit),
                 )))
         })
-        .collect();
-    out.sort_by(|a, b| a.subject_id.cmp(&b.subject_id));
-    out
+        .collect()
 }
 
 /// A byte count in the largest binary unit that keeps it at one or more, to one decimal place.
@@ -1516,13 +1453,15 @@ fn worker_silent(
         .filter(|c| c.revoked)
         .map(|c| c.worker_id.as_str())
         .collect();
-    let stale_after = stale_after_ms(heartbeat_interval);
-    let stopped = stopped_on_notice(snapshot);
 
-    let mut out: Vec<Warning> = freshest_per_worker(snapshot)
+    freshest_per_worker(snapshot)
         .into_iter()
         .filter(|(worker_id, t)| {
-            !revoked.contains(worker_id) && !stopped.contains(worker_id) && t.last_seen_millis_ago as i64 > stale_after
+            WorkerStatus::of(
+                revoked.contains(worker_id),
+                Some(t),
+                heartbeat_interval * STALE_AFTER_INTERVALS,
+            ) == WorkerStatus::Silent
         })
         .map(|(worker_id, t)| {
             let ago = t.last_seen_millis_ago;
@@ -1539,9 +1478,7 @@ fn worker_silent(
                 ),
             )
         })
-        .collect();
-    out.sort_by(|a, b| a.subject_id.cmp(&b.subject_id));
-    out
+        .collect()
 }
 
 /// A credential that has never produced a thread in the registry. The registry rebuilds from nothing on every
@@ -1549,7 +1486,7 @@ fn worker_silent(
 /// design (design doc, Control plane), which is why it carries no start time.
 fn enrolled_never_heartbeating(snapshot: &[ThreadHealth], credentials: &[WorkerCredentialRecord]) -> Vec<Warning> {
     let known: HashSet<&str> = snapshot.iter().map(|t| t.worker_id.as_str()).collect();
-    let mut out: Vec<Warning> = credentials
+    credentials
         .iter()
         .filter(|c| !c.revoked && !known.contains(c.worker_id.as_str()))
         .map(|c| Warning::new(Condition::WorkerNeverHeartbeated, SubjectKind::Worker, c.worker_id.clone(),
@@ -1559,143 +1496,81 @@ None, Severity::Warning, None, format!(
                  credential",
                 c.worker_id
             )))
-        .collect();
-    out.sort_by(|a, b| a.subject_id.cmp(&b.subject_id));
-    out
+        .collect()
 }
 
 /// A source blocked, under the condition its cause names: records held until the config changes, rows a destination
 /// refused, or a destination it waits on. The message is the reader's own reason, unchanged: it already names the fix
 /// (`Reader::blocked_fact`). It says nothing of how many workers show it: records or a destination block a source,
 /// never a host, and only a worker holding the records can block on them.
-fn source_blocked(snapshot: &[ThreadHealth], starts: &HashMap<FactKey, i64>) -> Vec<Warning> {
-    let mut out: Vec<Warning> = blocked_sources(snapshot)
+fn source_blocked(snapshot: &[ThreadHealth], stale_after: i64) -> Vec<Warning> {
+    blocked_sources(snapshot, stale_after)
         .into_iter()
         .map(|((group, source_id, cause), reason)| {
             let (condition, severity) = block_condition(cause);
-            let since_millis = starts
-                .get(&FactKey::new(condition, scoped_subject(&group, &source_id)))
-                .copied();
             Warning::new(
                 condition,
                 SubjectKind::Source,
                 source_id,
                 Some(group),
                 severity,
-                since_millis,
+                None,
                 reason,
             )
         })
-        .collect();
-    out.sort_by(|a, b| {
-        (
-            a.group.as_deref().unwrap_or(""),
-            a.subject_id.as_str(),
-            a.condition.name(),
-        )
-            .cmp(&(
-                b.group.as_deref().unwrap_or(""),
-                b.subject_id.as_str(),
-                b.condition.name(),
-            ))
-    });
-    out
+        .collect()
 }
 
-/// A source whose consumer cannot reach its broker (E4): distinct from `SourceBlocked`, which is a downstream
-/// destination refusing -- this is the source's own connection. `Failed`, not `Warning`: a source that cannot be
-/// read is not delivering data at all, the same standing `SourceBlocked` gets. The fix suggestion is generic (the
-/// source kind's own reason is quoted first) because the underlying causes share one remedy: check what the source
-/// is configured to reach, and whether the network between here and it agrees.
-fn source_unreachable(snapshot: &[ThreadHealth], starts: &HashMap<FactKey, i64>) -> Vec<Warning> {
-    let mut out: Vec<Warning> = unreachable_sources(snapshot)
+/// A source that cannot read (E4), with its own reason quoted: distinct from `SourceBlocked`, which is a downstream
+/// destination refusing. `Failed`, not `Warning`: a source that cannot be read is not delivering data at all, the same
+/// standing `SourceBlocked` gets. The warning quotes the reason as the source worded it, because only the source knows
+/// whether it could not reach what it reads from or failed after reaching it.
+fn source_errors(snapshot: &[ThreadHealth], stale_after: i64) -> Vec<Warning> {
+    failing_sources(snapshot, stale_after)
         .into_iter()
         .map(|((group, source_id), reason)| {
-            let since_millis = starts
-                .get(&FactKey::new(
-                    Condition::SourceUnreachable,
-                    scoped_subject(&group, &source_id),
-                ))
-                .copied();
-            let reporting = workers_reporting(snapshot, &group, SOURCE_CONNECTION_ERROR, "source", &source_id).len();
-            let running = workers_running(snapshot, &group, "source", &source_id).len();
+            let about = |m: &MetricSampleDto| label(&m.labels, "source") == Some(source_id.as_str());
+            let reporting = workers_showing(snapshot, &group, stale_after, |m| {
+                m.metric == SOURCE_CONNECTION_ERROR && about(m)
+            });
+            let running = workers_showing(snapshot, &group, stale_after, about);
             Warning::new(
                 Condition::SourceUnreachable,
                 SubjectKind::Source,
                 source_id.clone(),
                 Some(group),
                 Severity::Failed,
-                since_millis,
+                None,
                 format!(
-                    "source {source_id} cannot reach its broker: {reason}; check the broker address is correct, \
-                     that it resolves, and that nothing between here and it (a firewall, a security group) is \
-                     blocking the connection; {}",
+                    "source {source_id} fails: {reason}; {}",
                     spread_clause(reporting, running)
                 ),
             )
         })
-        .collect();
-    out.sort_by(|a, b| {
-        (a.group.as_deref().unwrap_or(""), a.subject_id.as_str())
-            .cmp(&(b.group.as_deref().unwrap_or(""), b.subject_id.as_str()))
-    });
-    out
-}
-
-/// Every worker in `group` whose freshest refusal of `dest_id` is still within `stale_after` -- the same freshness
-/// test [`refusing_destinations`] applies, but per worker rather than fleet-wide: `DESTINATION_LAST_REFUSAL` is a
-/// ring of history and stays present long after a refusal has stopped being current, so counting its bare presence
-/// (as [`workers_reporting`] does for the present-or-absent facts) would count a worker that recovered days ago.
-fn workers_refusing(
-    snapshot: &[ThreadHealth],
-    group: &str,
-    dest_id: &str,
-    now_ms: i64,
-    stale_after: i64,
-) -> HashSet<String> {
-    snapshot
-        .iter()
-        .filter(|t| t.report.group_id == group)
-        .filter(|t| {
-            t.report.metrics.iter().any(|m| {
-                m.metric == DESTINATION_LAST_REFUSAL
-                    && label(&m.labels, "destination") == Some(dest_id)
-                    && label(&m.labels, "at_millis")
-                        .and_then(|s| s.parse::<i64>().ok())
-                        .is_some_and(|at| now_ms - at <= stale_after)
-            })
-        })
-        .map(|t| t.worker_id.clone())
         .collect()
 }
 
 /// A destination whose most recent refusal is still fresh -- refusing now, not merely refused at some point in its
 /// kept history (`RefusalRing`).
-fn destination_refusing(
-    snapshot: &[ThreadHealth],
-    starts: &HashMap<FactKey, i64>,
-    now_ms: i64,
-    heartbeat_interval: Duration,
-) -> Vec<Warning> {
+fn destination_refusing(snapshot: &[ThreadHealth], now_ms: i64, heartbeat_interval: Duration) -> Vec<Warning> {
     let stale_after = stale_after_ms(heartbeat_interval);
-    let mut out: Vec<Warning> = refusing_destinations(snapshot, now_ms, heartbeat_interval)
+    refusing_destinations(snapshot, now_ms, heartbeat_interval)
         .into_iter()
         .map(|((group, dest_id), cluster_message)| {
-            let since_millis = starts
-                .get(&FactKey::new(
-                    Condition::DestinationRefusing,
-                    scoped_subject(&group, &dest_id),
-                ))
-                .copied();
-            let reporting = workers_refusing(snapshot, &group, &dest_id, now_ms, stale_after).len();
-            let running = workers_running(snapshot, &group, "destination", &dest_id).len();
+            let about = |m: &MetricSampleDto| label(&m.labels, "destination") == Some(dest_id.as_str());
+            // A refusal stays in the ring after the refusing stops, so only a fresh refusal counts, as in
+            // [`refusing_destinations`].
+            let reporting = workers_showing(snapshot, &group, stale_after, |m| {
+                about(m) && refused_at(m).is_some_and(|at| now_ms - at <= stale_after)
+            });
+            let running = workers_showing(snapshot, &group, stale_after, about);
             Warning::new(
                 Condition::DestinationRefusing,
                 SubjectKind::Destination,
                 dest_id.clone(),
                 Some(group),
                 Severity::Failed,
-                since_millis,
+                None,
                 format!(
                     "destination {dest_id} is refusing records: {cluster_message}; fix the destination's schema or \
                      the pipeline that shapes the record; {}",
@@ -1703,68 +1578,6 @@ fn destination_refusing(
                 ),
             )
         })
-        .collect();
-    out.sort_by(|a, b| {
-        (a.group.as_deref().unwrap_or(""), a.subject_id.as_str())
-            .cmp(&(b.group.as_deref().unwrap_or(""), b.subject_id.as_str()))
-    });
-    out
-}
-
-/// Every worker in `group` whose freshest report of `dest_id`'s `DESTINATION_HEALTHY` gauge is 0 -- unlike
-/// [`workers_refusing`], this reads the gauge's value rather than a ring's freshness, since a healthy egress thread
-/// keeps reporting the same metric at 1.0 rather than falling silent. `stale_after` and the `Egress` check exclude
-/// a thread's row the same two ways [`unreachable_destinations`] does: a frozen row, or a leftover carried forward
-/// under a thread id nothing currently runs, is not this worker's current say.
-fn workers_destination_unhealthy(
-    snapshot: &[ThreadHealth],
-    group: &str,
-    dest_id: &str,
-    stale_after: i64,
-) -> HashSet<String> {
-    snapshot
-        .iter()
-        .filter(|t| {
-            t.report.group_id == group
-                && (t.last_seen_millis_ago as i64) <= stale_after
-                && t.report.kind == Some(ThreadKind::Egress)
-        })
-        .filter(|t| {
-            t.report.metrics.iter().any(|m| {
-                m.metric == DESTINATION_HEALTHY
-                    && label(&m.labels, "destination") == Some(dest_id)
-                    && matches!(m.value, MetricValueDto::Gauge(v) if v == 0.0)
-            })
-        })
-        .map(|t| t.worker_id.clone())
-        .collect()
-}
-
-/// Every worker in `group` currently running an egress thread for `dest_id` at all -- the denominator
-/// [`destination_unreachable`]'s spread clause reads, so "1 of 2" means two workers *currently* run this
-/// destination, not two that once did. Bespoke rather than the shared `workers_running`, which every other
-/// condition's spread clause uses unfiltered: those read text facts a dead thread cannot go on reporting, where
-/// this reads a registry gauge that can (see `unreachable_destinations`).
-fn workers_running_destination(
-    snapshot: &[ThreadHealth],
-    group: &str,
-    dest_id: &str,
-    stale_after: i64,
-) -> HashSet<String> {
-    snapshot
-        .iter()
-        .filter(|t| {
-            t.report.group_id == group
-                && (t.last_seen_millis_ago as i64) <= stale_after
-                && t.report.kind == Some(ThreadKind::Egress)
-        })
-        .filter(|t| {
-            t.report
-                .metrics
-                .iter()
-                .any(|m| label(&m.labels, "destination") == Some(dest_id))
-        })
-        .map(|t| t.worker_id.clone())
         .collect()
 }
 
@@ -1776,30 +1589,24 @@ fn workers_running_destination(
 /// Quotes no reason of its own: `DESTINATION_HEALTHY` is a bare gauge, not a text fact like
 /// `SOURCE_CONNECTION_ERROR` -- `runtime::egress::note_stall` sees the specific error but only logs it, and
 /// [`fold_logged_details`] tells the latest of those on this warning.
-fn destination_unreachable(
-    snapshot: &[ThreadHealth],
-    starts: &HashMap<FactKey, i64>,
-    heartbeat_interval: Duration,
-) -> Vec<Warning> {
+fn destination_unreachable(snapshot: &[ThreadHealth], heartbeat_interval: Duration) -> Vec<Warning> {
     let stale_after = stale_after_ms(heartbeat_interval);
-    let mut out: Vec<Warning> = unreachable_destinations(snapshot, heartbeat_interval)
+    unreachable_destinations(snapshot, heartbeat_interval)
         .into_iter()
         .map(|(group, dest_id)| {
-            let since_millis = starts
-                .get(&FactKey::new(
-                    Condition::DestinationUnreachable,
-                    scoped_subject(&group, &dest_id),
-                ))
-                .copied();
-            let reporting = workers_destination_unhealthy(snapshot, &group, &dest_id, stale_after).len();
-            let running = workers_running_destination(snapshot, &group, &dest_id, stale_after).len();
+            let about = |m: &MetricSampleDto| label(&m.labels, "destination") == Some(dest_id.as_str());
+            let unhealthy = |m: &MetricSampleDto| {
+                about(m) && m.metric == DESTINATION_HEALTHY && matches!(m.value, MetricValueDto::Gauge(v) if v == 0.0)
+            };
+            let reporting = workers_showing(snapshot, &group, stale_after, unhealthy);
+            let running = workers_showing(snapshot, &group, stale_after, about);
             Warning::new(
                 Condition::DestinationUnreachable,
                 SubjectKind::Destination,
                 dest_id.clone(),
                 Some(group),
                 Severity::Failed,
-                since_millis,
+                None,
                 format!(
                     "destination {dest_id} cannot be reached: its egress connection has failed; check the broker \
                      or cluster is up, reachable from the worker, and that its credentials are still valid; {}",
@@ -1807,37 +1614,23 @@ fn destination_unreachable(
                 ),
             )
         })
-        .collect();
-    out.sort_by(|a, b| {
-        (a.group.as_deref().unwrap_or(""), a.subject_id.as_str())
-            .cmp(&(b.group.as_deref().unwrap_or(""), b.subject_id.as_str()))
-    });
-    out
+        .collect()
 }
 
 /// A worker heartbeating for a group the deployed commit holds no subtree for. The worker itself is fine -- it is running the
 /// empty deployment a commit with no subtree for its group always means (`leader::tree::load_group_at`) -- so this
 /// is the silence that condition leaves: nothing else says the group was never approved.
-fn group_not_deployed(
-    snapshot: &[ThreadHealth],
-    deployed_groups: &HashSet<String>,
-    starts: &HashMap<FactKey, i64>,
-) -> Vec<Warning> {
-    let mut out: Vec<Warning> = groups_not_deployed(snapshot, deployed_groups)
+fn group_not_deployed(snapshot: &[ThreadHealth], deployed_groups: &HashSet<String>) -> Vec<Warning> {
+    groups_not_deployed(snapshot, deployed_groups)
         .into_iter()
         .map(|(worker_id, group_id)| {
-            let since_millis = starts
-                .get(&FactKey::new(Condition::GroupNotDeployed, worker_id.clone()))
-                .copied();
-            Warning::new(Condition::GroupNotDeployed, SubjectKind::Worker, worker_id, Some(group_id.clone()), Severity::Warning, since_millis, format!(
+            Warning::new(Condition::GroupNotDeployed, SubjectKind::Worker, worker_id, Some(group_id.clone()), Severity::Warning, None, format!(
                     "worker is heartbeating for group {group_id:?}, but what is deployed holds no configuration for it; \
                      configure and deploy a change that adds groups/{group_id}/system.json, or move the worker to \
                      a group that exists"
                 ))
         })
-        .collect();
-    out.sort_by(|a, b| a.subject_id.cmp(&b.subject_id));
-    out
+        .collect()
 }
 
 /// The longest run of strictly rising values at the end of `points` (oldest first): its length, and the bucket it
@@ -1893,7 +1686,7 @@ fn destinations_memory_bound(store: Option<&RegistryStore>, now_ms: i64) -> Vec<
                 .extend(points.iter().filter(|(_, bytes)| *bytes > 0.0).map(|(at, _)| *at));
         }
     }
-    let mut out: Vec<Warning> = series
+    series
         .into_iter()
         .filter_map(|(subject_key, points)| {
             let labels = subject_labels(&subject_key)?;
@@ -1913,9 +1706,7 @@ fn destinations_memory_bound(store: Option<&RegistryStore>, now_ms: i64) -> Vec<
                     MEMORY_BOUND_FOR.as_secs() / 60
                 )))
         })
-        .collect();
-    out.sort_by(|a, b| (&a.group, &a.subject_id).cmp(&(&b.group, &b.subject_id)));
-    out
+        .collect()
 }
 
 /// A span of time in the largest whole unit that reads naturally.
@@ -1955,12 +1746,12 @@ fn outside_normal<'a>(
     snapshot: &[ThreadHealth],
     heartbeat_interval: Duration,
 ) -> Vec<(&'a throughput::Reading, throughput::Outside)> {
-    let blocked: HashSet<(String, String)> = blocked_sources(snapshot)
+    let stale_after = stale_after_ms(heartbeat_interval);
+    let blocked: HashSet<(String, String)> = blocked_sources(snapshot, stale_after)
         .into_keys()
         .map(|(group, id, _)| (group, id))
-        .chain(unreachable_sources(snapshot).into_keys())
+        .chain(failing_sources(snapshot, stale_after).into_keys())
         .collect();
-    let stale_after = stale_after_ms(heartbeat_interval);
     readings
         .iter()
         .filter(|r| !blocked.contains(&(r.group.clone(), r.source.clone())))
@@ -1975,7 +1766,7 @@ fn outside_normal<'a>(
                         .any(|m| label(&m.labels, "source") == Some(&r.source))
                 })
                 .collect();
-            !running.is_empty() && running.iter().all(|t| t.last_seen_millis_ago as i64 <= stale_after)
+            !running.is_empty() && running.iter().all(|t| is_current(t, stale_after))
         })
         .filter_map(|r| r.outside.map(|side| (r, side)))
         .collect()
@@ -1995,7 +1786,7 @@ fn outside_key(reading: &throughput::Reading, side: throughput::Outside) -> Fact
     FactKey::new(fact, scoped_subject(&reading.group, &reading.source))
 }
 
-/// The facts [`outside_normal_warnings`] times, as [`currently_active_facts`] gives the rest.
+/// The facts [`outside_normal_warnings`] times.
 pub(crate) fn outside_normal_facts(
     readings: &[throughput::Reading],
     snapshot: &[ThreadHealth],
@@ -2458,13 +2249,6 @@ fn lag_climbing(store: Option<&RegistryStore>, now_ms: i64) -> Vec<Warning> {
             "lag series subjects were dropped for naming no group, source, topic or partition"
         );
     }
-    out.sort_by(|a, b| {
-        (a.group.as_deref().unwrap_or(""), a.subject_id.as_str(), a.since_millis).cmp(&(
-            b.group.as_deref().unwrap_or(""),
-            b.subject_id.as_str(),
-            b.since_millis,
-        ))
-    });
     out
 }
 
@@ -2592,7 +2376,7 @@ fn worker_logged_warnings(logged: &[Logged]) -> Vec<Warning> {
             })
             .or_insert((l, l.row.first_ms));
     }
-    let mut out: Vec<Warning> = by_line
+    by_line
         .into_values()
         .map(|(l, first_ms)| {
             let row = &l.row;
@@ -2622,9 +2406,7 @@ fn worker_logged_warnings(logged: &[Logged]) -> Vec<Warning> {
                 )
             }
         })
-        .collect();
-    out.sort_by(|a, b| (&a.subject_id, &a.class, &a.r#type).cmp(&(&b.subject_id, &b.class, &b.r#type)));
-    out
+        .collect()
 }
 
 /// Tell each catalog warning a [`FOLDS`] line repeats the latest detail any worker logged there about its subject.
@@ -2677,7 +2459,7 @@ fn worker_not_deploying_its_target(
     // The group comes from the same row the rest of this does. A worker keeps its rows for every thread id it has
     // ever reported, so one that restarted into another group still has rows naming the old one, and reading the
     // group from all of them would file the failure under whichever the snapshot happened to hold last.
-    let behind: HashMap<&str, BehindTarget<'_>> = freshest_per_worker(snapshot)
+    let behind: BTreeMap<&str, BehindTarget<'_>> = freshest_per_worker(snapshot)
         .into_iter()
         .filter(|(_, t)| t.stopped_at_millis.is_none())
         .filter_map(|(worker_id, t)| {
@@ -2695,7 +2477,7 @@ fn worker_not_deploying_its_target(
         })
         .collect();
 
-    let mut out: Vec<Warning> = behind
+    behind
         .into_iter()
         .filter_map(|(worker_id, behind)| {
             let BehindTarget {
@@ -2731,9 +2513,7 @@ match (failure, running) {
                     (None, _) => format!("worker {worker_id} has found {desired} and is not running it; read its logs"),
                 }))
         })
-        .collect();
-    out.sort_by(|a, b| a.subject_id.cmp(&b.subject_id));
-    out
+        .collect()
 }
 
 /// How long a worker may be behind the commit it found before that is a warning. Longer than the startup budget a
@@ -2741,8 +2521,8 @@ match (failure, running) {
 const NOT_DEPLOYING_AFTER_MS: i64 = 5 * 60 * 1000;
 
 /// The fleet's part of the fixed catalog (design doc, Control plane), read fresh from `snapshot` and `credentials` on
-/// every call. `starts` is the fact clock's answer (`Registry::observe_facts`) for whichever facts need one; a warning
-/// with no entry there carries no start time. `series_store` is the durable registry's series half
+/// every call. `starts` is the fact clock's answer (`Registry::observe_facts`) for [`not_deploying_facts`]; a warning
+/// the clock dates is dated afterwards ([`date_by_clock`]). `series_store` is the durable registry's series half
 /// (`crate::leader::registry::Registry::series`), and `deployed` is every group the deployed commit holds a subtree
 /// for, with what it runs there (`crate::leader::git::ContentId::key`).
 pub(crate) fn derive(
@@ -2757,15 +2537,15 @@ pub(crate) fn derive(
     let deployed_groups: HashSet<String> = deployed.keys().cloned().collect();
     let mut out = worker_silent(snapshot, credentials, now_ms, heartbeat_interval);
     out.extend(enrolled_never_heartbeating(snapshot, credentials));
-    out.extend(source_blocked(snapshot, starts));
-    out.extend(source_unreachable(snapshot, starts));
-    out.extend(destination_refusing(snapshot, starts, now_ms, heartbeat_interval));
-    out.extend(destination_unreachable(snapshot, starts, heartbeat_interval));
+    out.extend(source_blocked(snapshot, stale_after_ms(heartbeat_interval)));
+    out.extend(source_errors(snapshot, stale_after_ms(heartbeat_interval)));
+    out.extend(destination_refusing(snapshot, now_ms, heartbeat_interval));
+    out.extend(destination_unreachable(snapshot, heartbeat_interval));
     out.extend(lag_climbing(series_store, now_ms));
     out.extend(destinations_memory_bound(series_store, now_ms));
     let logged = recent_logs(series_store, credentials, now_ms);
     out.extend(worker_logged_warnings(&logged));
-    out.extend(group_not_deployed(snapshot, &deployed_groups, starts));
+    out.extend(group_not_deployed(snapshot, &deployed_groups));
     out.extend(worker_not_deploying_its_target(snapshot, starts, now_ms));
     out.extend(workers_on_another_build(
         snapshot,
@@ -2783,6 +2563,16 @@ pub(crate) fn derive(
     out.extend(streams_unrouted(series_store, now_ms, deployed));
     fold_logged_details(&mut out, &logged);
     out
+}
+
+/// Returns the key that places `warning` in the catalog: its condition in the catalog's order, then its group, then its
+/// subject. A warning with no group sorts first.
+pub(crate) fn order(warning: &Warning) -> (Condition, &str, &str) {
+    (
+        warning.condition,
+        warning.group.as_deref().unwrap_or(""),
+        warning.subject_id.as_str(),
+    )
 }
 
 /// The fleet held behind `main`'s head by a rollback. Raised for as long as the hold lasts, because a fleet that does
@@ -3289,6 +3079,305 @@ fn deploy_fails_tests(checks: &Findings, starts: &HashMap<FactKey, i64>) -> Vec<
         .collect()
 }
 
+/// The fixed catalog (design doc, Control plane) without its info entries: what every view that judges health reads,
+/// so none of them can count a fact that asks nothing as trouble. [`catalog`] is the whole of it.
+pub async fn warnings_snapshot(state: &AppState) -> Result<Vec<Warning>, StoreError> {
+    let mut out = catalog(state).await?;
+    out.retain(|w| w.severity != Severity::Info);
+    Ok(out)
+}
+
+/// What `GET /api/warnings?info=true`, `GET /api/metrics` and the alert channels are given: the fixed catalog (design
+/// doc, Control plane), info entries and all, derived fresh from the registry and the worker roster on every call --
+/// there is no warning table, so this is the only place the answer lives.
+pub(crate) async fn catalog(state: &AppState) -> Result<Vec<Warning>, StoreError> {
+    let now_ms = now_millis();
+    let heartbeat_interval = crate::startup_config::leader_heartbeat_interval();
+    let snapshot = state.registry.snapshot();
+    let data_dir = state.data_dir.clone();
+    let checks = state.deploy_checks.clone();
+    let (held, findings) = tokio::task::spawn_blocking(move || {
+        let hold = git::hold(&git::repo_path(&data_dir)).ok().flatten();
+        (hold, checks.findings(&data_dir))
+    })
+    .await
+    .unwrap_or_default();
+    let mut active_facts: HashSet<FactKey> = not_deploying_facts(&snapshot).collect();
+    active_facts.extend(deploy_facts(&findings, &state.registry));
+    let readings = throughput::readings(state, now_ms, heartbeat_interval, true).await;
+    active_facts.extend(outside_normal_facts(&readings, &snapshot, heartbeat_interval));
+    let (key, kept, channels, marks) = run_store(state.store.clone(), |s| {
+        Ok((
+            s.key_standing()?,
+            s.kept_certificates()?,
+            alerts::channels(s),
+            marks::Marks::read(s),
+        ))
+    })
+    .await?;
+    // Only to name a channel's secret: unreadable channels are the alerts loop's to report, not every warning's.
+    let channels = channels.unwrap_or_default();
+    active_facts.extend(encryption_key_facts(&key, &channels));
+    // Read, not yet observed: what else is active is known only once the whole catalog is.
+    let starts = state.registry.starts_of(&active_facts, now_ms);
+    if let Some(series) = state.registry.series()
+        && let Err(e) = series.keep_reasons(&below_reasons(&readings, &snapshot, heartbeat_interval))
+    {
+        tracing::warn!(
+            name: "reasons_not_kept", target: "status",
+            error = %e,
+            "could not keep why a warning began, so it shows no reason"
+        );
+    }
+    let key_warnings = encryption_key_warnings(&key, &channels, &kept, &starts);
+    let mut normal_warnings = outside_normal_warnings(&readings, &snapshot, &starts, &marks, heartbeat_interval);
+    if let Some(series) = state.registry.series() {
+        // A crossing the clock has not stamped yet reads as this look's now. A look beside this one reads it as its
+        // own, so it is told from the next look on, once stamped, and is named by one time.
+        let stamped: std::collections::HashMap<FactKey, i64> = starts
+            .iter()
+            .filter(|(_, at)| **at != now_ms)
+            .map(|(k, at)| (k.clone(), *at))
+            .collect();
+        normal_warnings.extend(senders_below_warnings(
+            &readings,
+            &snapshot,
+            &stamped,
+            &marks,
+            heartbeat_interval,
+            |group, source, since| senders_back(series, group, source, since),
+        ));
+    }
+    let credentials = run_store(state.store.clone(), |s| s.list_worker_credentials()).await?;
+    let (signing, rotating) = serving_authority(&state.data_dir);
+    let serving = serving_certificate(&state.data_dir);
+    let presenting = enrollment_codes::Presenting::read(&tls::dir_of(&state.data_dir));
+    // Read only while a rotation is open, which is the only time an enrollment code can be about to be stranded by one.
+    // The steady state is every poll, and it does not pay for a table nothing would say anything about. Asked of the
+    // same value the standing is read from, so the two cannot disagree about what an empty list means.
+    let codes = if presenting.rotating() {
+        run_store(state.store.clone(), move |s| s.list_usable_enrollment_codes(now_ms)).await?
+    } else {
+        Vec::new()
+    };
+    // Off the async runtime: reading the tree and parsing PEM is blocking work, and it is what the cache is for
+    // that it is done once per commit rather than once per poll.
+    let data_dir = state.data_dir.clone();
+    let expiries = state.expiries.clone();
+    let store = state.store.clone();
+    let running = running_deployments(&snapshot, &credentials, heartbeat_interval);
+    let certificates = tokio::task::spawn_blocking(move || {
+        let chain = |name: &str| newest_chain(&store, name).ok().flatten().map(|(_, chain)| chain);
+        deployed_certificates(&data_dir, &expiries, running, &chain)
+    })
+    .await
+    .unwrap_or_default();
+    // Off the async runtime: `worker_logged_warnings` reads the logs table the same way `GET /api/logs` does, and
+    // that handler already makes this same trip through `spawn_blocking` rather than block the runtime on it.
+    let registry = state.registry.clone();
+    let remote_failure = state.remote.state().failure;
+    let newer_release = state.updates.newer();
+    let deploy_warnings = deploy_checked(&findings, &starts);
+    let data_dir = state.data_dir.clone();
+    let (commit, groups) = (findings.commit.clone(), findings.groups.clone());
+    let mut out = tokio::task::spawn_blocking(move || {
+        derive(
+            &snapshot,
+            &credentials,
+            &starts,
+            now_ms,
+            heartbeat_interval,
+            registry.series(),
+            &deployed_configs(&data_dir, &commit, &groups),
+        )
+    })
+    .await
+    .unwrap_or_default();
+    out.extend(authority_aging(signing.as_ref(), &rotating, now_ms));
+    out.extend(enrollment_code_names_outgoing_authority(&codes, &presenting));
+    out.extend(certificate_expiring(&certificates, now_ms));
+    out.extend(held.as_ref().map(deploy_held));
+    out.extend(remote_failure.as_ref().map(remote_not_followed));
+    out.extend(
+        state
+            .alerts
+            .failing()
+            .values()
+            .map(|f| alert_channel_failing(&f.channel, f)),
+    );
+    out.extend(
+        newer_release
+            .as_ref()
+            .zip(crate::version::RELEASE)
+            .map(|(n, own)| self::newer_release(n, own)),
+    );
+    out.extend(deploy_warnings);
+    out.extend(normal_warnings);
+    out.extend(key_warnings);
+    out.extend(super::certificates::issued_certificates_not_renewed(state, now_ms).await?);
+    out.extend(serving.map(|s| leader_certificate(&s, now_ms)).unwrap_or_default());
+    for w in out.iter_mut().filter(|w| w.subject_kind == SubjectKind::Pipeline) {
+        w.area = match findings.shared_pipelines.contains(&w.subject_id) {
+            true => Some(crate::config_file::SHARED_DIR.to_string()),
+            false => w.group.clone(),
+        };
+    }
+    // Every warnings read derives them, so the counts are made only when they will be said.
+    if crate::log_enabled!(name: "derived", target: "status", tracing::Level::TRACE) {
+        let mut by_condition = std::collections::BTreeMap::new();
+        for w in &out {
+            *by_condition.entry(w.condition.name()).or_insert(0usize) += 1;
+        }
+        tracing::trace!(
+            name: "derived", target: "status",
+            warnings = out.len(),
+            by_condition = ?by_condition,
+            "the current issues were worked out"
+        );
+    }
+    out.sort_by(|a, b| order(a).cmp(&order(b)));
+    let issues = issue_facts(&out, &active_facts);
+    active_facts.extend(issues);
+    date_by_clock(&mut out, &state.registry.observe_facts(&active_facts, now_ms));
+    Ok(out)
+}
+
+/// The root this leader signs the certificate it serves under, and whether it is already rotating away from it.
+///
+/// Of however many `ca.pem` holds: the others are there so a worker keeps verifying across a change, and their
+/// dates are nobody's to act on. Both `None` and false where this leader serves plain HTTP, which has no authority
+/// to run out.
+fn serving_authority(data_dir: &std::path::Path) -> (Option<tls::Described>, Rotating) {
+    // A leader behind a proxy has no authority of its own, whatever files an earlier configuration left behind:
+    // warning about one nothing presents is a warning nobody can act on.
+    if !crate::startup_config::leader_tls_enabled() {
+        return (None, Rotating::None);
+    }
+    let dir = tls::dir_of(data_dir);
+    // Which of the three, not merely whether a file is there. A rotation that cannot reach a cutover is when the
+    // operator most needs telling that the authority is running out -- and telling them to start another would
+    // send them to a page that refuses while this one is open.
+    let rotating = match tls::rotation(&dir) {
+        Ok(None) => Rotating::None,
+        Ok(Some(_)) => match tls::cut_over_is_possible(&dir) {
+            Ok(()) => Rotating::UnderWay,
+            Err(why) => Rotating::Stuck(why.message().to_string()),
+        },
+        Err(why) => Rotating::Unreadable(why),
+    };
+    let signing = tls::current(&dir)
+        .ok()
+        // An operator's certificate is issued by an authority this leader does not hold, and rotating it is
+        // theirs to do wherever they issue it. Telling them to use a page that refuses is worse than silence.
+        .filter(|materials| !materials.supplied)
+        .and_then(|materials| tls::signing_root(&materials.ca_pem, &materials.served).ok());
+    (signing, rotating)
+}
+
+/// The certificate this leader serves, for its warnings. `None` where it serves plain HTTP, which has no certificate
+/// to run out, or where what it serves cannot be read, which the Leader certificate tab says.
+fn serving_certificate(data_dir: &std::path::Path) -> Option<Serving> {
+    if !crate::startup_config::leader_tls_enabled() {
+        return None;
+    }
+    let dir = tls::dir_of(data_dir);
+    let served = tls::current(&dir).ok()?.served;
+    Some(Serving {
+        certificate: tls::describe(&served, "the certificate this leader serves").ok()?,
+        source: acme::source(&dir).ok()?,
+        entry: tls::served(&dir).ok().flatten().map(|entry| entry.name),
+        acme: acme::state(&dir).unwrap_or_default(),
+    })
+}
+
+/// Every certificate the fleet's connectors present or trust, with its validity window, from what each `running`
+/// `(group, commit)` says and the chain each presented entry holds now, through `chain`. A commit's answer is
+/// remembered and dropped once nothing runs it. A group whose bundle does not load contributes none -- something
+/// else already says so, and a warning about a certificate inside a bundle nothing can read would be the second
+/// answer to a question already asked.
+fn deployed_certificates(
+    data_dir: &std::path::Path,
+    cache: &Expiries,
+    running: std::collections::HashSet<(String, String)>,
+    chain: &dyn Fn(&str) -> Option<String>,
+) -> Vec<DeployedCertificate> {
+    let repo = git::repo_path(data_dir);
+    if !git::repo_ready(&repo) {
+        return Vec::new();
+    }
+
+    // Rebuilt rather than pruned in place: a commit no worker is running any more must not linger and grow this
+    // cache forever, and the fleet moves on from one every time it redeploys.
+    let mut cached = cache.0.lock();
+    let mut fresh = std::collections::HashMap::with_capacity(running.len());
+    let mut out = Vec::new();
+    for (group, commit) in running {
+        let key = (group.clone(), commit.clone());
+        let found = cached.remove(&key).unwrap_or_else(|| {
+            tree::load_group_at(&repo, &commit, &group)
+                .map(|system| tls_of(&system.topology))
+                .unwrap_or_default()
+        });
+        for deployed in &found {
+            let carried = |half, described: &tls::Described| DeployedCertificate {
+                group: group.clone(),
+                commit: commit.clone(),
+                subject_kind: deployed.subject_kind,
+                subject_id: deployed.subject_id.clone(),
+                half,
+                not_before_millis: described.not_before_millis,
+                not_after_millis: described.not_after_millis,
+            };
+            out.extend(deployed.trusted.iter().map(|c| carried(Half::Trusted, c)));
+            let presented = (deployed.certificate.as_deref().and_then(chain))
+                .and_then(|pem| tls::describe_each(pem.as_bytes(), "it").ok())
+                .unwrap_or_default();
+            out.extend(presented.iter().map(|c| carried(Half::Presented, c)));
+        }
+        fresh.insert(key, found);
+    }
+    *cached = fresh;
+    out
+}
+
+/// What a group's connectors say about their TLS: the list entry each presents and the authorities each trusts.
+/// PEM the connector would refuse is passed over: a bundle holding one never validated, and the save that refused
+/// it is where that is said.
+fn tls_of(topology: &crate::topology::TopologyConfig) -> Vec<DeployedTls> {
+    let sources =
+        (topology.sources.iter()).filter_map(|s| Some((SubjectKind::Source, s.name.as_str(), s.tls.as_ref()?)));
+    let destinations = (topology.destinations.iter())
+        .filter_map(|d| Some((SubjectKind::Destination, d.name.as_str(), d.tls.as_ref()?)));
+    sources
+        .chain(destinations)
+        .map(|(subject_kind, id, tls)| DeployedTls {
+            subject_kind,
+            subject_id: id.to_string(),
+            certificate: tls.certificate.clone(),
+            trusted: (tls.authorities.as_deref())
+                .and_then(|pem| tls::describe_each(pem.as_bytes(), "it").ok())
+                .unwrap_or_default(),
+        })
+        .collect()
+}
+
+/// The TLS each deployed group's connectors speak, remembered per `(group, commit)`. Answering means loading a
+/// bundle and parsing PEM, and the answer changes only when the bundle does -- the same reckoning
+/// [`Entitlements`](super::Entitlements) makes, about the same commit. Keyed by commit rather than overwritten in place: a group
+/// mid-rollout has workers on two commits at once, and each needs its own answer.
+#[derive(Default)]
+pub struct Expiries(crate::sync::Mutex<std::collections::HashMap<(String, String), Vec<DeployedTls>>>);
+
+/// One deployed connector's TLS as its bundle says it: the list entry it presents, by name, and the authorities it
+/// trusts, described. The chain the entry holds is read when it is asked for, since it changes without the bundle.
+#[derive(Clone, Debug)]
+struct DeployedTls {
+    subject_kind: SubjectKind,
+    subject_id: String,
+    certificate: Option<String>,
+    trusted: Vec<tls::Described>,
+}
+
 #[cfg(test)]
 mod tests {
     /// The catalog as it goes over the wire. `gui-frontend/src/api.ts` and `website/src/lib/fleet-demo.ts`
@@ -3418,6 +3507,7 @@ mod tests {
                     recommended: None,
                 },
             )],
+            ..Findings::default()
         };
         let registry = crate::leader::registry::Registry::default();
         let starts: HashMap<FactKey, i64> = deploy_facts(&checks, &registry).into_iter().zip(1..).collect();
@@ -3530,9 +3620,8 @@ mod tests {
     #[test]
     fn a_worker_that_has_just_found_a_commit_is_not_yet_a_warning() {
         let snapshot = vec![behind("w1", Some("older"), "newer", None)];
-        let active = currently_active_facts(&snapshot, NOW, INTERVAL, &deployed_groups());
         assert!(
-            active.contains(&not_deploying_key("w1", "newer")),
+            not_deploying_facts(&snapshot).any(|k| k == not_deploying_key("w1", "newer")),
             "the fact is true from the first beat that names it"
         );
 
@@ -3553,10 +3642,7 @@ mod tests {
         let refusing =
             "source \"in\" presents a certificate whose Extended Key Usage does not permit client authentication";
         let snapshot = vec![behind("w1", Some("newer"), "newer", Some(refusing))];
-        assert!(
-            currently_active_facts(&snapshot, NOW, INTERVAL, &deployed_groups())
-                .contains(&not_deploying_key("w1", "newer"))
-        );
+        assert!(not_deploying_facts(&snapshot).any(|k| k == not_deploying_key("w1", "newer")));
         let stuck = HashMap::from([(not_deploying_key("w1", "newer"), NOW - 600_000)]);
         let warnings = derive(&snapshot, &[], &stuck, NOW, INTERVAL, None, &deployed());
         let raised = (warnings.iter())
@@ -3570,10 +3656,7 @@ mod tests {
         );
 
         let running = vec![behind("w1", Some("newer"), "newer", None)];
-        assert!(
-            !currently_active_facts(&running, NOW, INTERVAL, &deployed_groups())
-                .contains(&not_deploying_key("w1", "newer"))
-        );
+        assert!(!not_deploying_facts(&running).any(|k| k == not_deploying_key("w1", "newer")));
     }
 
     /// The distinction the leader could not draw before a worker said what it was looking for: this one refused a
@@ -3669,11 +3752,7 @@ mod tests {
                 .any(|w| w.condition == Condition::WorkerNotDeployingItsTarget),
             "a worker that is up to date is not behind"
         );
-        assert!(
-            currently_active_facts(&snapshot, NOW, INTERVAL, &deployed_groups())
-                .iter()
-                .all(|k| *k != not_deploying_key("w1", "same"))
-        );
+        assert!(not_deploying_facts(&snapshot).all(|k| k != not_deploying_key("w1", "same")));
     }
 
     fn thread_health(
@@ -3714,8 +3793,8 @@ mod tests {
         }
     }
 
-    /// Like [`thread_health`], but tagged as the egress thread it needs to be to count toward `DESTINATION_HEALTHY`
-    /// ([`unreachable_destinations`], [`workers_destination_unhealthy`], [`workers_running_destination`] all require it).
+    /// Like [`thread_health`], but with the egress thread kind, which `DESTINATION_HEALTHY` counts and
+    /// [`unreachable_destinations`] requires.
     fn egress_thread_health(
         worker_id: &str,
         thread_id: &str,
@@ -4742,10 +4821,6 @@ mod tests {
         HashMap::from([("g".to_string(), "config".to_string())])
     }
 
-    fn deployed_groups() -> HashSet<String> {
-        deployed().into_keys().collect()
-    }
-
     /// The key `registry::subject_key` would produce for `smeltr_source_lag { group, source, topic, partition }` --
     /// labels sorted alphabetically, `thread` already dropped.
     fn lag_subject_key(group: &str, source: &str, topic: &str, partition: &str) -> String {
@@ -5301,15 +5376,16 @@ mod tests {
             NOW - 90_000,
         )]
         .into();
-        let warnings = derive(
+        let mut warnings = derive(
             &snapshot,
             &[credential("w1", false)],
-            &starts,
+            &HashMap::new(),
             NOW,
             INTERVAL,
             Some(&store),
             &deployed(),
         );
+        date_by_clock(&mut warnings, &starts);
 
         assert!(
             warnings.iter().all(|w| w.condition != Condition::WorkerLoggedWarnings),
@@ -5648,6 +5724,22 @@ mod tests {
         );
     }
 
+    /// Each status from the worker's freshest thread, revoked before all of them.
+    #[test]
+    fn a_worker_stands_where_its_freshest_thread_puts_it() {
+        let status = |revoked, t: Option<&ThreadHealth>| WorkerStatus::of(revoked, t, INTERVAL * STALE_AFTER_INTERVALS);
+        let fresh = thread_health("w1", "t0", 500, vec![]);
+        let quiet = thread_health("w1", "t0", stale_after_ms(INTERVAL) as u64 + 1, vec![]);
+        let mut stopped = thread_health("w1", "t0", stale_after_ms(INTERVAL) as u64 + 1, vec![]);
+        stopped.stopped_at_millis = Some(NOW);
+        assert_eq!(status(false, Some(&fresh)), WorkerStatus::Online);
+        assert_eq!(status(false, Some(&quiet)), WorkerStatus::Silent);
+        assert_eq!(status(false, Some(&stopped)), WorkerStatus::Stopped);
+        assert_eq!(status(false, None), WorkerStatus::NeverHeartbeated);
+        assert_eq!(status(true, Some(&fresh)), WorkerStatus::Revoked);
+        assert_eq!(status(true, None), WorkerStatus::Revoked);
+    }
+
     #[test]
     fn worker_silent_excludes_a_revoked_worker() {
         let quiet = vec![thread_health("w1", "t0", 10_000, vec![])];
@@ -5846,8 +5938,7 @@ mod tests {
 
         assert!(derived(std::slice::from_ref(&stopped)).is_empty());
         assert!(
-            !currently_active_facts(std::slice::from_ref(&stopped), NOW, INTERVAL, &deployed_groups())
-                .contains(&not_deploying_key("w1", "newer")),
+            !not_deploying_facts(std::slice::from_ref(&stopped)).any(|k| k == not_deploying_key("w1", "newer")),
             "the clock would age a failure that is not one"
         );
 
@@ -5985,11 +6076,12 @@ mod tests {
             FactKey::new(Condition::SourceBlocked, scoped_subject("g", "7")),
             NOW - 240_000,
         );
-        let warnings = derive(&held, &[], &starts, NOW, INTERVAL, None, &deployed());
+        let mut warnings = derive(&held, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed());
+        date_by_clock(&mut warnings, &starts);
         assert_eq!(warnings[0].since_millis, Some(NOW - 240_000));
 
         // No entry in the clock (as if this were the fact's first heartbeat) leaves it unknown rather than "now".
-        let warnings = derive(&held, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed());
+        date_by_clock(&mut warnings, &HashMap::new());
         assert_eq!(warnings[0].since_millis, None);
     }
 
@@ -6015,7 +6107,7 @@ mod tests {
         assert_eq!(w.subject_id, "7");
         assert_eq!(w.severity, Severity::Failed);
         assert!(w.message.contains("kafka-nowhere.invalid"), "{}", w.message);
-        assert!(w.message.contains("firewall"), "{}", w.message);
+        assert!(w.message.starts_with("source 7 fails: Global error"), "{}", w.message);
 
         // Recovered: the reader stopped reporting the metric (`Reader::connection_error_fact` cleared it), same as
         // `SourceBlocked` clearing once a reader stops reporting a block reason.
@@ -6113,10 +6205,11 @@ mod tests {
             FactKey::new(Condition::SourceUnreachable, scoped_subject("g", "7")),
             NOW - 60_000,
         );
-        let warnings = derive(&unreachable, &[], &starts, NOW, INTERVAL, None, &deployed());
+        let mut warnings = derive(&unreachable, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed());
+        date_by_clock(&mut warnings, &starts);
         assert_eq!(warnings[0].since_millis, Some(NOW - 60_000));
 
-        let warnings = derive(&unreachable, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed());
+        date_by_clock(&mut warnings, &HashMap::new());
         assert_eq!(warnings[0].since_millis, None);
     }
 
@@ -6192,6 +6285,66 @@ mod tests {
         );
     }
 
+    /// A deploy that removes a blocked source stops its reader, and the worker's later heartbeats no longer list
+    /// that thread, but the registry keeps the reader's last row. Past `stale_after` that row says nothing about now,
+    /// so it raises no source warning and starts no fact clock.
+    #[test]
+    fn a_gone_readers_blocked_or_unreachable_source_does_not_raise() {
+        let stale_ago = stale_after_ms(INTERVAL) as u64 + 1;
+        let snapshot = vec![
+            thread_health("w1", "egress-1", 0, vec![]),
+            thread_health(
+                "w1",
+                "reader-orders",
+                stale_ago,
+                vec![
+                    blocked_metric("orders", "held"),
+                    unreachable_metric("orders", "refused"),
+                ],
+            ),
+        ];
+        assert!(
+            !derive(&snapshot, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed())
+                .iter()
+                .any(|w| w.subject_kind == SubjectKind::Source),
+            "a gone reader's row raises no source warning"
+        );
+    }
+
+    /// The registry keeps the row of a source's thread after the worker stops it, and a heartbeat carries registry
+    /// samples under a thread id that no thread runs; the spread clause counts neither, only the workers that run the
+    /// source now.
+    #[test]
+    fn a_source_unreachables_spread_counts_only_workers_running_it_now() {
+        let stale_ago = stale_after_ms(INTERVAL) as u64 + 1;
+        let mut leftover = thread_health(
+            "w3",
+            "reader-orders",
+            0,
+            vec![MetricSampleDto {
+                metric: "smeltr_source_records_total".to_string(),
+                labels: vec![("source".to_string(), "orders".to_string())],
+                value: MetricValueDto::Gauge(1.0),
+            }],
+        );
+        leftover.report.kind = None;
+        let snapshot = vec![
+            leftover,
+            thread_health("w1", "reader-orders", 0, vec![unreachable_metric("orders", "refused")]),
+            thread_health(
+                "w2",
+                "reader-orders",
+                stale_ago,
+                vec![unreachable_metric("orders", "refused")],
+            ),
+        ];
+        let w = derive(&snapshot, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed())
+            .into_iter()
+            .find(|w| w.condition == Condition::SourceUnreachable)
+            .expect("w1 still cannot reach the broker");
+        assert!(w.message.contains("all 1 worker in this group"), "{}", w.message);
+    }
+
     /// A redeploy that drops a destination leaves the registry's last gauge for its old thread id owed;
     /// `worker::report::thread_reports` carries it forward under a perfectly current heartbeat, but with no kind, since
     /// nothing running claims that thread id any more (`RuntimeReport::followed_by`). Staleness alone would not
@@ -6221,10 +6374,11 @@ mod tests {
             FactKey::new(Condition::DestinationUnreachable, scoped_subject("g", "2")),
             NOW - 90_000,
         );
-        let warnings = derive(&down, &[], &starts, NOW, INTERVAL, None, &deployed());
+        let mut warnings = derive(&down, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed());
+        date_by_clock(&mut warnings, &starts);
         assert_eq!(warnings[0].since_millis, Some(NOW - 90_000));
 
-        let warnings = derive(&down, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed());
+        date_by_clock(&mut warnings, &HashMap::new());
         assert_eq!(warnings[0].since_millis, None);
     }
 
@@ -6699,10 +6853,6 @@ mod tests {
                 &deployed_at(&["b"]),
             );
             assert!(of(&only_b, Condition::GroupNotDeployed).is_empty());
-            assert!(
-                !currently_active_facts(&snapshot, NOW, INTERVAL, &HashSet::from(["b".to_string()]))
-                    .contains(&FactKey::new(Condition::GroupNotDeployed, "w1"))
-            );
 
             let only_a = derive(
                 &snapshot,
@@ -6733,21 +6883,32 @@ mod tests {
         let heartbeating = vec![thread_health("w1", "t0", 0, vec![])];
         let mut starts = HashMap::new();
         starts.insert(FactKey::new(Condition::GroupNotDeployed, "w1"), NOW - 60_000);
-        let warnings = derive(&heartbeating, &[], &starts, NOW, INTERVAL, None, &HashMap::new());
+        let mut warnings = derive(
+            &heartbeating,
+            &[],
+            &HashMap::new(),
+            NOW,
+            INTERVAL,
+            None,
+            &HashMap::new(),
+        );
+        date_by_clock(&mut warnings, &starts);
         assert_eq!(warnings[0].since_millis, Some(NOW - 60_000));
     }
 
     #[test]
-    fn currently_active_facts_includes_group_not_deployed() {
+    fn a_group_not_deployed_fact_is_keyed_by_the_worker_alone() {
         let heartbeating = vec![thread_health("w1", "t0", 0, vec![])];
-        let active = currently_active_facts(&heartbeating, NOW, INTERVAL, &HashSet::new());
-        assert!(active.contains(&FactKey::new(Condition::GroupNotDeployed, "w1")));
-
-        let active = currently_active_facts(&heartbeating, NOW, INTERVAL, &deployed_groups());
-        assert!(
-            !active.contains(&FactKey::new(Condition::GroupNotDeployed, "w1")),
-            "a deployed group's fact clears the moment main holds it, same as source_blocked and destination_refusing"
+        let warnings = derive(
+            &heartbeating,
+            &[],
+            &HashMap::new(),
+            NOW,
+            INTERVAL,
+            None,
+            &HashMap::new(),
         );
+        assert!(issue_facts(&warnings, &HashSet::new()).contains(&FactKey::new(Condition::GroupNotDeployed, "w1")));
     }
 
     #[test]
@@ -6873,6 +7034,40 @@ mod tests {
             .find(|w| w.condition == Condition::DestinationRefusing)
             .unwrap();
         assert!(w.message.contains("all 2 workers"), "{}", w.message);
+    }
+
+    #[test]
+    fn a_worker_whose_refusal_is_no_longer_fresh_is_not_counted_as_refusing() {
+        let snapshot = vec![
+            thread_health("w1", "egress-2", 0, vec![refusal_metric("2", NOW - 100, "429")]),
+            thread_health("w2", "egress-2", 0, vec![refusal_metric("2", NOW - 600_000, "429")]),
+        ];
+        let warnings = derive(&snapshot, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed());
+        let w = of(&warnings, Condition::DestinationRefusing)[0];
+        assert!(w.message.contains("1 of 2 workers"), "{}", w.message);
+    }
+
+    #[test]
+    fn of_several_workers_blocked_the_first_by_worker_gives_the_reason() {
+        let snapshot = vec![
+            thread_health(
+                "w2",
+                "reader-7",
+                0,
+                vec![blocked_metric("7", "the second worker's reason")],
+            ),
+            thread_health(
+                "w1",
+                "reader-7",
+                0,
+                vec![blocked_metric("7", "the first worker's reason")],
+            ),
+        ];
+        let warnings = derive(&snapshot, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed());
+        assert_eq!(
+            of(&warnings, Condition::SourceBlocked)[0].message,
+            "the first worker's reason"
+        );
     }
 
     /// The constraint that keeps a capture out of the fleet's alarms. A cold capture opens a throwaway consumer
@@ -7240,5 +7435,224 @@ mod tests {
             issue(Condition::WorkerNotDeployingItsTarget, SubjectKind::Worker, "w2"),
         ];
         assert_eq!(issue_facts(&issues, &clocked), HashSet::new());
+    }
+}
+
+#[cfg(test)]
+pub(super) mod deployed_certificate_tests {
+    use super::*;
+    use crate::config_file::test_fixtures::example_json;
+    use crate::leader::store;
+
+    /// A self-signed certificate good for `days`, in PEM.
+    pub(in crate::leader) fn certificate(days: i64) -> String {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["smeltr-test".to_string()]).unwrap();
+        params.not_before = time::OffsetDateTime::now_utc() - std::time::Duration::from_secs(60);
+        params.not_after = time::OffsetDateTime::now_utc() + std::time::Duration::from_secs(days as u64 * 24 * 60 * 60);
+        params.self_signed(&key).unwrap().pem()
+    }
+
+    /// A bundle whose Kafka source trusts `authorities`.
+    fn deployed(authorities: &str) -> crate::topology::TopologyConfig {
+        let json = example_json().replacen(
+            r#""groupId": "smeltr""#,
+            &format!(
+                r#""groupId": "smeltr", "properties": {{"security.protocol": "SSL"}}, "trustedAuthorities": {}"#,
+                serde_json::to_string(authorities).unwrap()
+            ),
+            1,
+        );
+        crate::config_file::load_str(&json)
+            .expect("a bundle trusting an authority")
+            .topology
+    }
+
+    /// The window comes off the certificate itself, so a warning about it is about a date rather than about when
+    /// anybody looked.
+    #[test]
+    fn a_deployed_connectors_authorities_are_read_off_the_bundle() {
+        let found = tls_of(&deployed(&certificate(90)));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].subject_kind, SubjectKind::Source);
+        assert_eq!(found[0].subject_id, "kafka-main");
+        assert_eq!(found[0].certificate, None);
+        assert_eq!(found[0].trusted.len(), 1);
+        let life = found[0].trusted[0].not_after_millis - found[0].trusted[0].not_before_millis;
+        assert!(
+            (89..=91).contains(&(life / (24 * 60 * 60 * 1000))),
+            "read a life of {life}ms off a 90-day certificate"
+        );
+    }
+
+    /// A trust store holds more than one root, and each is its own answer about when trust runs out.
+    #[test]
+    fn every_authority_in_a_store_is_read_out_of_it() {
+        let store = format!("{}{}", certificate(30), certificate(3650));
+        let found = tls_of(&deployed(&store));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].trusted.len(), 2);
+    }
+
+    pub(in crate::leader) fn temp_dir(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("smeltr-leader-deployed-certs-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// A group's own commit on `main`, with a Kafka source presenting the certificate `acme` and trusting
+    /// `authorities`.
+    pub(in crate::leader) fn commit_group(
+        repo: &std::path::Path,
+        parent: &str,
+        group: &str,
+        authorities: &str,
+        message: &str,
+    ) -> String {
+        let source = format!(
+            r#"[{{"id":"s","type":"kafka","brokers":"b:9092","topics":["t"],"groupId":"g","properties":{{"security.protocol":"SSL"}},"certificate":"acme","trustedAuthorities":{}}}]"#,
+            serde_json::to_string(authorities).unwrap()
+        );
+        let edits = [
+            (format!("groups/{group}/system.json"), br#"{"version":1}"#.to_vec()),
+            (format!("groups/{group}/sources.json"), source.into_bytes()),
+        ]
+        .map(|(path, content)| git::FileEdit {
+            path,
+            content: Some(content),
+        });
+        match git::commit_edits(
+            repo,
+            git::MAIN_BRANCH,
+            parent,
+            Some(parent),
+            &edits,
+            message,
+            &store::Actor::system(),
+        )
+        .unwrap()
+        {
+            git::Committed::At(commit) => commit,
+            _ => panic!("{message} did not land"),
+        }
+    }
+
+    /// The commit changed underneath a worker that has not caught up: `deployed_certificates` must keep answering
+    /// about what that worker actually runs, not about `main`.
+    #[test]
+    fn a_certificate_is_read_off_the_commit_a_worker_reports_not_off_main() {
+        let data = temp_dir("stale-worker");
+        let repo = git::repo_path(&data);
+        git::init_bare_repo(&repo).unwrap();
+        git::ensure_main_commit(&repo).unwrap();
+        let root = git::main_head(&repo).unwrap();
+
+        let old = commit_group(&repo, &root, "g", &certificate(3), "issue a short-lived certificate");
+        // `main` moves on to a replacement, but the worker in this test has not redeployed onto it yet.
+        commit_group(
+            &repo,
+            &old,
+            "g",
+            &certificate(3650),
+            "rotate onto a long-lived certificate",
+        );
+        assert_ne!(
+            git::main_head(&repo).unwrap(),
+            old,
+            "the fixture must have actually moved main"
+        );
+
+        let running = std::collections::HashSet::from([("g".to_string(), old.clone())]);
+        let found = deployed_certificates(&data, &Expiries::default(), running, &|_| None);
+
+        assert_eq!(found.len(), 1, "{found:?}");
+        let life = found[0].not_after_millis - found[0].not_before_millis;
+        assert!(
+            life < 4 * 24 * 60 * 60 * 1000,
+            "read the long-lived replacement off main instead of the commit the worker reports: {life}ms"
+        );
+    }
+
+    /// A group split across a rollout has workers on two commits, and a certificate on either is real: replacing
+    /// one on `main` must not silently drop the warning for a worker still running the one it replaced.
+    #[test]
+    fn a_group_split_across_two_commits_reads_both() {
+        let data = temp_dir("split-rollout");
+        let repo = git::repo_path(&data);
+        git::init_bare_repo(&repo).unwrap();
+        git::ensure_main_commit(&repo).unwrap();
+        let root = git::main_head(&repo).unwrap();
+
+        let old = commit_group(&repo, &root, "g", &certificate(3), "issue a short-lived certificate");
+        let new = commit_group(
+            &repo,
+            &old,
+            "g",
+            &certificate(3650),
+            "rotate onto a long-lived certificate",
+        );
+
+        let running = std::collections::HashSet::from([("g".to_string(), old), ("g".to_string(), new)]);
+        let found = deployed_certificates(&data, &Expiries::default(), running, &|_| None);
+
+        assert_eq!(
+            found.len(),
+            2,
+            "a worker on each commit contributes its own certificate: {found:?}"
+        );
+    }
+
+    /// The certificate a connector presents is read from the list at its newest version, on every poll: it changes
+    /// without the bundle.
+    #[test]
+    fn a_presented_certificate_is_read_from_the_list_as_it_is_now() {
+        let data = temp_dir("presented-from-list");
+        let repo = git::repo_path(&data);
+        git::init_bare_repo(&repo).unwrap();
+        git::ensure_main_commit(&repo).unwrap();
+        let root = git::main_head(&repo).unwrap();
+        let commit = commit_group(&repo, &root, "g", &certificate(3650), "name a certificate");
+        let running = std::collections::HashSet::from([("g".to_string(), commit)]);
+        let cache = Expiries::default();
+
+        let listed = certificate(30);
+        let chain = |name: &str| (name == "acme").then(|| listed.clone());
+        let found = deployed_certificates(&data, &cache, running.clone(), &chain);
+        let presented: Vec<_> = found.iter().filter(|c| c.half == Half::Presented).collect();
+        assert_eq!(presented.len(), 1, "{found:?}");
+        assert_eq!(presented[0].subject_id, "s");
+        let life = presented[0].not_after_millis - presented[0].not_before_millis;
+        assert!(life < 31 * 24 * 60 * 60 * 1000, "{life}ms");
+
+        let renewed = certificate(365);
+        let chain = |name: &str| (name == "acme").then(|| renewed.clone());
+        let found = deployed_certificates(&data, &cache, running, &chain);
+        let presented: Vec<_> = found.iter().filter(|c| c.half == Half::Presented).collect();
+        let life = presented[0].not_after_millis - presented[0].not_before_millis;
+        assert!(
+            life > 364 * 24 * 60 * 60 * 1000,
+            "the cached commit still reads the chain afresh: {life}ms"
+        );
+    }
+
+    /// A commit nothing has deployed yet -- `main` moved, no worker has heartbeated onto it -- must not raise a
+    /// warning about material nobody is running.
+    #[test]
+    fn a_commit_no_worker_reports_running_contributes_nothing() {
+        let data = temp_dir("nobody-running");
+        let repo = git::repo_path(&data);
+        git::init_bare_repo(&repo).unwrap();
+        git::ensure_main_commit(&repo).unwrap();
+        let root = git::main_head(&repo).unwrap();
+        commit_group(
+            &repo,
+            &root,
+            "g",
+            &certificate(3),
+            "issue a certificate nobody has deployed",
+        );
+
+        let found = deployed_certificates(&data, &Expiries::default(), std::collections::HashSet::new(), &|_| None);
+        assert!(found.is_empty(), "{found:?}");
     }
 }

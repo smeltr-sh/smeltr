@@ -6,7 +6,7 @@ use crate::core::id::{DestId, SourceId};
 use crate::format::encoding::Encoding;
 use crate::io::framing::Framing;
 use crate::metrics::MetricsSourceConfig;
-use crate::plan::config::{Answer, OtherKeys, Payload};
+use crate::plan::config::{Answer, HecDefaults, OtherKeys, Payload, Wrap};
 use crate::plan::fields::{DOC_ID, Placement, Signal, SourceMeta};
 
 #[derive(Clone, Debug)]
@@ -249,7 +249,7 @@ pub struct KafkaSourceConfig {
     /// Bytes its client may hold fetched and not yet processed, the largest part of a reader's footprint: half for the
     /// source's queue in the client and half for the client's fetches in flight to its brokers, which the sources of
     /// one client share (`io::kafka::ClientSizing`); the source's inbox holds up to that much again. Sized to the
-    /// worker's memory (`worker::memory::fit`), else [`DEFAULT_FETCH_BYTES`].
+    /// worker's memory (`worker::memory::fit`), and [`DEFAULT_FETCH_BYTES`] outside a deployment.
     pub fetch_bytes: usize,
     pub brokers: String,
     pub topics: Vec<String>,
@@ -303,15 +303,7 @@ pub enum StopPosition {
     Timestamp(i64),
 }
 
-/// What a destination's egress queue holds on a worker that does not know its memory.
-pub(crate) const DEFAULT_BUFFER_BYTES: usize = 64 * 1024 * 1024;
-
-/// What a destination that writes files holds before it forces a commit, on a worker that does not know its memory,
-/// unless its compression needs more (`io::files::CodecBytes::buffer`). Its files are finished early when it fills,
-/// so it bounds them too.
-pub(crate) const FILE_BUFFER_BYTES: usize = 256 * 1024 * 1024;
-
-/// What a Kafka source's client may hold on a worker that does not know its memory: librdkafka's own default.
+/// What a Kafka source's client may hold outside a deployment, as a cold capture reads it: librdkafka's own default.
 pub const DEFAULT_FETCH_BYTES: usize = 64 * 1024 * 1024;
 
 /// The least a worker sizes a Kafka source's client to: one batch (`worker::deploy::TICK_MAX_BYTES`).
@@ -336,10 +328,6 @@ pub struct DestinationConfig {
     /// How long one batch may take to deliver, its acknowledgement included, before it is a stall. For a destination
     /// that writes files, how long one store or catalog call may take, and one commit of its files.
     pub stall_after: std::time::Duration,
-    /// Its egress queue's budget on a worker that does not know its memory: [`DEFAULT_BUFFER_BYTES`], or for a
-    /// destination that writes files, [`FILE_BUFFER_BYTES`]. A worker that knows its memory sizes the queue to it
-    /// (`worker::memory::fit`). A destination that writes files also forces a commit short of it (`io::files`).
-    pub buffer_bytes: usize,
 }
 
 /// Every DLQ a refusal at `dest` can reach, given each destination's own list: its DLQs, theirs, and so on, each once,
@@ -433,7 +421,7 @@ impl DestinationKind {
         }
     }
 
-    /// What this destination writes of each row.
+    /// What this destination writes of each row, as its stream holds it.
     pub fn payload(&self) -> Payload {
         match self {
             DestinationKind::Kafka(KafkaDestinationConfig { avro: Some(a), .. }) => Payload::Avro {
@@ -441,8 +429,8 @@ impl DestinationKind {
             },
             DestinationKind::Kafka(c) => c.payload.clone(),
             DestinationKind::Elasticsearch(_) => Payload::Record,
-            DestinationKind::SplunkHec(c) => c.payload.clone(),
-            DestinationKind::Http(c) => c.payload.clone(),
+            DestinationKind::SplunkHec(c) => c.sent_payload(),
+            DestinationKind::Http(c) => c.sent_payload(),
             DestinationKind::Objects(c) => match &c.format {
                 ObjectFormat::Ndjson | ObjectFormat::Json | ObjectFormat::Parquet { .. } => Payload::Record,
                 ObjectFormat::Avro { other_keys } => Payload::Avro {
@@ -451,8 +439,8 @@ impl DestinationKind {
                 ObjectFormat::Csv { other_keys } => Payload::Csv {
                     other_keys: other_keys.clone(),
                 },
-                ObjectFormat::Text { field, .. } => Payload::Text { field: field.clone() },
-                ObjectFormat::Bytes { field, .. } => Payload::Bytes { field: field.clone() },
+                ObjectFormat::Text { field, newlines } => Payload::text(field).wrapped(Wrap::Line(*newlines)),
+                ObjectFormat::Bytes { field, newlines } => Payload::bytes(field).wrapped(Wrap::Line(*newlines)),
             },
             DestinationKind::Prometheus(_) => Payload::RemoteWrite,
             DestinationKind::Otlp(c) => Payload::Otlp { signal: c.signal },
@@ -496,6 +484,23 @@ impl DestinationKind {
             DestinationKind::Kafka(k) => k.avro.as_ref().map(|a| &a.other_keys),
             _ => None,
         }
+    }
+
+    /// Why a table destination cannot write `records`, with the setting at fault when there is one: they are not one
+    /// record, which a table's one schema needs, or a table created of that record cannot take its `partitionBy`.
+    /// `None` when it can, and for any other destination.
+    pub(crate) fn table_refusal(&self, records: &Records) -> Option<(Option<&'static str>, String)> {
+        let mut all = records.values();
+        let record = all.next()?;
+        let partitions = match self {
+            DestinationKind::Iceberg(c) => crate::io::iceberg::table::partition_refusal(c, record),
+            DestinationKind::Delta(c) => crate::io::delta::table::partition_refusal(c, record),
+            _ => return None,
+        };
+        if all.any(|t| t != record) {
+            return Some((None, crate::io::table::MIXED_RECORDS.into()));
+        }
+        partitions.map(|why| (Some("partitionBy"), why))
     }
 
     /// Whether this destination may hold a variant as Parquet's variant, and so reads its bytes (`parquet::Schema`).
@@ -619,7 +624,26 @@ pub struct SplunkHecDestinationConfig {
     pub max_request_bytes: usize,
 }
 
-/// An Iceberg table in a REST catalog. The route's record is the table's schema; a missing table is created.
+impl SplunkHecDestinationConfig {
+    /// What it sends of each row: on the event endpoint, an event filed by its defaults; on the raw endpoint, the row
+    /// as it is.
+    pub fn sent_payload(&self) -> Payload {
+        if self.endpoint == Endpoint::Raw {
+            return self.payload.clone();
+        }
+        let defaults = std::sync::Arc::new(HecDefaults {
+            sourcetype: self.sourcetype.clone(),
+            source: self.source.clone(),
+            host: self.host.clone(),
+        });
+        match &self.payload {
+            Payload::Record => Payload::Hec { defaults },
+            other => other.clone().wrapped(Wrap::Hec(defaults)),
+        }
+    }
+}
+
+/// An Iceberg table in a REST catalog. The route's record is the table's schema.
 #[derive(Clone, Debug)]
 pub struct IcebergDestinationConfig {
     /// The catalog's base address, before `/v1`.
@@ -644,10 +668,29 @@ pub struct IcebergDestinationConfig {
     pub file_interval: std::time::Duration,
     /// What the table holds of an object's other keys.
     pub other_keys: OtherKeys,
+    pub changes: TableChanges,
+}
+
+/// What a table destination may change of its table. When the table needs a change the destination may not make, the
+/// destination refuses to start and says what the table lacks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TableChanges {
+    /// Whether the destination creates the table from the route's record when the table is missing.
+    pub auto_create: bool,
+    /// Whether the destination adds a column for each field of the record that the table lacks.
+    pub evolve_schema: bool,
+}
+
+impl TableChanges {
+    /// Every change allowed: the destination's default.
+    pub const ALL: TableChanges = TableChanges {
+        auto_create: true,
+        evolve_schema: true,
+    };
 }
 
 /// A Delta table at a path in S3, committed by adding the next entry to its `_delta_log` only where none is. The
-/// route's record is the table's schema; a missing table is created.
+/// route's record is the table's schema.
 #[derive(Clone, Debug)]
 pub struct DeltaDestinationConfig {
     /// The table's root, `s3://bucket/path`. Empty when the table is reached through `unity_catalog`, which gives its
@@ -670,6 +713,7 @@ pub struct DeltaDestinationConfig {
     pub file_interval: std::time::Duration,
     /// What the table holds of an object's other keys.
     pub other_keys: OtherKeys,
+    pub changes: TableChanges,
 }
 
 /// A Databricks Unity Catalog external table, signed in to as a service principal with OAuth client credentials.
@@ -722,6 +766,21 @@ pub struct HttpDestinationConfig {
     pub in_flight: usize,
     /// Bytes of rows one request may carry, before compression, before the destination sends early.
     pub max_request_bytes: usize,
+}
+
+impl HttpDestinationConfig {
+    /// What it sends of each row, as its body holds it: text as a JSON string in a JSON array and on one line in
+    /// lines; bytes as base64 wherever they share a request with other rows.
+    pub fn sent_payload(&self) -> Payload {
+        let wrap = match (&self.payload, self.body) {
+            (_, RequestBody::Single) | (Payload::Record, _) => Wrap::AsIs,
+            (Payload::Text { .. }, RequestBody::JsonArray) => Wrap::JsonString,
+            (Payload::Text { .. }, RequestBody::Lines) => Wrap::Line(self.newlines),
+            (_, RequestBody::JsonArray) => Wrap::Base64String,
+            (_, RequestBody::Lines) => Wrap::Base64Line,
+        };
+        self.payload.clone().wrapped(wrap)
+    }
 }
 
 /// Where a Log Analytics destination sends rows: a stream of a data collection rule, through Azure Monitor's Logs
@@ -858,12 +917,42 @@ pub struct S3Access {
     pub region: Option<String>,
     /// An S3-compatible service's address. `None` is AWS.
     pub endpoint: Option<String>,
-    /// Where credentials are obtained: STS, for assuming a role. `None` is the region's own.
+    /// Where a role is assumed: STS, or IAM Roles Anywhere. `None` means the region's STS, or Roles Anywhere in the
+    /// trust anchor's region.
     pub auth_endpoint: Option<String>,
-    /// `None` takes the host's credentials: its environment, a web identity, the container's or the instance's.
-    pub access_key: Option<AccessKey>,
-    /// A role to assume with the credentials above, for a bucket in another account.
-    pub role: Option<AssumedRole>,
+    pub sign_in: AwsSignIn,
+}
+
+impl S3Access {
+    /// The access key the requests are signed with, or with which the role is assumed through STS.
+    pub fn access_key(&self) -> Option<&AccessKey> {
+        match &self.sign_in {
+            AwsSignIn::Key(key) => Some(key),
+            AwsSignIn::Role(AssumedRole {
+                by: AssumedBy::Sts { key, .. },
+                ..
+            }) => key.as_ref(),
+            AwsSignIn::Host | AwsSignIn::Role(_) => None,
+        }
+    }
+
+    /// The role assumed, if the sign-in names one.
+    pub fn role(&self) -> Option<&AssumedRole> {
+        match &self.sign_in {
+            AwsSignIn::Role(role) => Some(role),
+            AwsSignIn::Host | AwsSignIn::Key(_) => None,
+        }
+    }
+}
+
+/// What AWS requests are signed with.
+#[derive(Clone, Debug, Default)]
+pub enum AwsSignIn {
+    /// The host's credentials: its environment, a web identity, the container's or the instance's.
+    #[default]
+    Host,
+    Key(AccessKey),
+    Role(AssumedRole),
 }
 
 /// A receiver: a source the sender connects to. Every worker of the group listens on `listen`, and the sender, or a
@@ -1202,6 +1291,7 @@ pub enum ObjectQueue {
         poll_interval: std::time::Duration,
         start: ListStart,
         after_commit: AfterCommit,
+        read_when: ReadWhen,
     },
     /// Event Grid's `BlobCreated` events on an Azure Storage queue, from whichever container of `access`'s account
     /// each names.
@@ -1242,6 +1332,17 @@ pub enum ListStart {
     New,
 }
 
+/// When a listing source reads an object it lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadWhen {
+    /// As soon as a listing shows it, for a store or writer that shows only whole objects.
+    Immediately,
+    /// Once two listings in a row find it unchanged.
+    Unchanged,
+    /// Once the poll interval has passed since its modified time.
+    Settled,
+}
+
 /// What a listing source does with an object once every record of it is committed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum AfterCommit {
@@ -1252,6 +1353,13 @@ pub enum AfterCommit {
     Delete,
     /// Copies it under `prefix`, in place of the source's own prefix, then deletes it. As `Delete`, no ledger.
     Move { prefix: String },
+}
+
+impl AfterCommit {
+    /// Returns whether a listing with this `AfterCommit` keeps a ledger of what it has read.
+    pub(crate) fn keeps_ledger(&self) -> bool {
+        *self == AfterCommit::Keep
+    }
 }
 
 /// A Google Cloud Storage bucket. Objects take the bucket's default encryption.
@@ -1358,12 +1466,41 @@ pub struct AccessKey {
     pub secret: SecretRef,
 }
 
-/// A role in another account, assumed through STS.
+/// A role whose credentials sign every request.
 #[derive(Clone, Debug)]
 pub struct AssumedRole {
     pub arn: String,
-    /// What the role's trust policy asks the caller to quote.
-    pub external_id: Option<String>,
+    pub by: AssumedBy,
+}
+
+impl AssumedRole {
+    /// What STS is asked to quote. None through Roles Anywhere, which quotes none.
+    pub fn external_id(&self) -> Option<&str> {
+        match &self.by {
+            AssumedBy::Sts { external_id, .. } => external_id.as_deref(),
+            AssumedBy::RolesAnywhere { .. } => None,
+        }
+    }
+}
+
+/// How a role is assumed.
+#[derive(Clone, Debug)]
+pub enum AssumedBy {
+    /// Through STS, with the access key or the host's credentials.
+    Sts {
+        /// `None` assumes the role with the host's credentials.
+        key: Option<AccessKey>,
+        /// What the role's trust policy asks the caller to quote.
+        external_id: Option<String>,
+    },
+    /// Through IAM Roles Anywhere, with a certificate from Admin -> Certificates, so a host with no AWS identity
+    /// needs no long-term key.
+    RolesAnywhere {
+        /// The certificate's name.
+        certificate: String,
+        trust_anchor_arn: String,
+        profile_arn: String,
+    },
 }
 
 /// What an object holds.
@@ -1379,7 +1516,8 @@ pub enum ObjectFormat {
         newlines: Newlines,
     },
     /// One Parquet file, its columns the record of the route whose rows it holds (`CompiledTopology::records`). With
-    /// `native_variants`, a variant is Parquet's variant rather than JSON text (`parquet::Schema::with_native_variants`).
+    /// `native_variants`, a variant is Parquet's variant rather than a string
+    /// (`parquet::Schema::with_native_variants`).
     Parquet {
         native_variants: bool,
         other_keys: OtherKeys,
@@ -1424,7 +1562,7 @@ impl ObjectFormat {
 }
 
 /// What a row written as one line does when its text or bytes hold a line break.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Newlines {
     /// `\` becomes `\\`, a newline `\n` and a carriage return `\r`. `Framing::EscapedLines` reverses it.
     #[default]

@@ -214,6 +214,28 @@ describe('DemoLeader', () => {
     expect((none.body as { tests: unknown[] }).tests).toEqual([]);
   });
 
+  it("reads a CSV table's columns from the header row of the file the recording read", async () => {
+    const r = recording();
+    r.answers['/api/areas/network/lookups/file?branch=main&path=lookups%2Fsites.csv'] = config({
+      text: 'cidr;site\n10.0.0.0/8;hq\n',
+    });
+    const leader = demoLeader(r, () => RECORDED);
+    const read = await leader.answer(
+      'GET',
+      at(
+        '/api/areas/network/lookups/columns?branch=mine&path=lookups%2Fsites.csv&type=csv&delimiter=%3B',
+      ),
+      null,
+    );
+    expect((read.body as { columns: string[] }).columns).toEqual(['cidr', 'site']);
+    const missing = await leader.answer(
+      'GET',
+      at('/api/areas/network/lookups/columns?branch=main&path=lookups%2Fnone.csv&type=csv'),
+      null,
+    );
+    expect((missing.body as { ok: boolean }).ok).toBe(false);
+  });
+
   it('asks the service for the schema releases it carries', async () => {
     const asked: string[] = [];
     vi.stubGlobal('fetch', async (url: string) => {
@@ -236,6 +258,25 @@ describe('DemoLeader', () => {
     await leader.answer('GET', at('/api/areas/shared/pipelines/p/connections?branch=main'), null);
     expect(asked[0]).toMatchObject({ kind: 'source', id: 'fw', groups: [{ id: 'network' }] });
     expect(asked[1]).toMatchObject({ kind: 'pipeline', groups: [{ id: 'network' }] });
+  });
+
+  it('passes on whether a preview asks for the field dictionary', async () => {
+    const asked: { url: string; body: Record<string, unknown> }[] = [];
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      asked.push({ url, body: JSON.parse(init.body as string) });
+      return new Response(JSON.stringify({ ok: true, errors: [] }));
+    });
+    const leader = demoLeader(recording(), () => RECORDED);
+    const preview = (dictionary?: boolean) =>
+      leader.answer(
+        'POST',
+        at('/api/areas/network/preview/pipeline?branch=main'),
+        JSON.stringify({ config: '{"version":1}', pipeline: null, sample: null, dictionary }),
+      );
+    await preview(true);
+    await preview();
+    expect(asked.map((a) => a.url)).toEqual(['http://service/preview', 'http://service/preview']);
+    expect(asked.map((a) => a.body.dictionary)).toEqual([true, false]);
   });
 
   it("runs a scope's tests in the service with its bundle, samples and tests", async () => {

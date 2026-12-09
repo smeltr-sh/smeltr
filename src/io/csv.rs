@@ -7,7 +7,7 @@
 //! leaf when it drops them. A cell is written:
 //! - `datetime` as ISO 8601 (`1970-01-01T00:00:00.000000Z`); `duration` as microseconds.
 //! - `bytes` as base64, as the JSON writer spells them.
-//! - A variant, an array and the other keys as their JSON text.
+//! - A variant as a string (`json::as_string`); an array and the other keys as their JSON text.
 //! - A null as nothing; an empty string as `""`, so the two differ.
 //!
 //! A value of another type than the record's is converted by the declared-type table, as a Parquet column converts it,
@@ -15,13 +15,13 @@
 //! line break (RFC 4180). Lines end in `\n`.
 
 use super::OwnedRecord;
-use super::files::{FileEncoder, FileFormat, FileRow, Partition};
+use super::files::{FileEncoder, FileFormat, FileRow, Partition, Refused};
 use super::lines;
 use super::other_keys::RowParts;
 use super::parquet::{at, written_type};
 use crate::core::column::DataType;
 use crate::core::time::DateTime;
-use crate::format::json::write_json_string;
+use crate::format::json::{self, write_json_string};
 use crate::format::row_value::{LeafValue, Read, RowValue};
 use crate::io::settings::Compression;
 use crate::plan::config::{OtherKeys, Payload};
@@ -105,10 +105,10 @@ impl CsvFormat {
 }
 
 impl FileFormat for CsvFormat {
-    fn admit(&self, row: &OwnedRecord, partition: &mut Partition) -> Result<FileRow, String> {
+    fn admit(&self, row: &OwnedRecord, partition: &mut Partition) -> Result<FileRow, Refused> {
         let build = |widened: &DataType| CsvSchema::of(widened, &OtherKeys::Each);
         let write = |schema: &CsvSchema, value: RowValue<'_>| schema.write(value, DateTime::now().as_micros());
-        self.parts.admit(row, partition, build, write)
+        Ok(self.parts.admit(row, partition, build, write)?)
     }
 
     fn open(&self, partition: &Partition) -> Box<dyn FileEncoder> {
@@ -157,7 +157,7 @@ impl Cells<'_> {
         let members = value.map(|v| v.members(path)).transpose()?.unwrap_or_default();
         for (name, ty) in fields {
             let path = at(path, name);
-            let v = members.get(name).filter(|v| !v.is_null());
+            let v = members.get(name).filter(|v| v.shows_in_json());
             match ty {
                 DataType::Struct(inner, inner_open) => Cells {
                     now: self.now,
@@ -205,20 +205,15 @@ fn leaf_cell(
         DataType::Variant | DataType::Array(_) => {
             let mut json = Vec::new();
             write_json(ty, value, path, now, other_keys, &mut json)?;
-            write_cell(&json, out);
+            write_cell(json::as_string(&json).as_bytes(), out);
         }
         _ => match value.leaf(ty, path, now)? {
-            LeafValue::Str(text) if text.is_empty() => out.extend_from_slice(b"\"\""),
             LeafValue::Str(text) => write_cell(text.as_bytes(), out),
-            // A number, a time, `true` or base64 holds nothing a cell quotes, and a time or base64 sheds JSON's.
+            // A number, a time, `true` or base64 needs no quoting in a cell.
             leaf => {
                 let mut json = Vec::new();
                 leaf.write_json(&mut json);
-                let bare = json
-                    .strip_prefix(b"\"")
-                    .and_then(|j| j.strip_suffix(b"\""))
-                    .unwrap_or(&json);
-                out.extend_from_slice(bare);
+                out.extend_from_slice(json::as_string(&json).as_bytes());
             }
         },
     }
@@ -226,7 +221,8 @@ fn leaf_cell(
 }
 
 /// `value` as JSON of type `ty`, each value converted as a leaf's is. A null field of a struct is left out, as the JSON
-/// writer leaves it. An open struct's other keys join its members when `other_keys` is true.
+/// writer leaves it, and NaN and the infinities, which JSON cannot hold, are null. An open struct's other keys join
+/// its members when `other_keys` is true.
 fn write_json(
     ty: &DataType,
     value: RowValue,
@@ -235,7 +231,7 @@ fn write_json(
     other_keys: bool,
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
-    if value.is_null() {
+    if !value.shows_in_json() {
         out.extend_from_slice(b"null");
         return Ok(());
     }
@@ -262,12 +258,9 @@ fn write_json(
             out.push(b'{');
             let mut first = true;
             for (name, t) in fields {
-                let Some(v) = members.get(name) else {
+                let Some(v) = members.get(name).filter(|v| v.shows_in_json()) else {
                     continue;
                 };
-                if v.is_null() {
-                    continue;
-                }
                 if !std::mem::take(&mut first) {
                     out.push(b',');
                 }
@@ -294,9 +287,10 @@ fn write_json(
     Ok(())
 }
 
-/// `text` as one cell: quoted, its quotes doubled, when it holds a comma, a quote or a line break.
+/// `text` as one cell: quoted, its quotes doubled, when it is empty, which an unquoted cell would read as null, or
+/// holds a comma, a quote or a line break.
 fn write_cell(text: &[u8], out: &mut Vec<u8>) {
-    if !text.iter().any(|b| matches!(b, b',' | b'"' | b'\n' | b'\r')) {
+    if !text.is_empty() && !text.iter().any(|b| matches!(b, b',' | b'"' | b'\n' | b'\r')) {
         out.extend_from_slice(text);
         return;
     }
@@ -372,6 +366,83 @@ mod tests {
             r#"b,1,"{""j"":2}","{""x"":{""y"":""z""}}""#
         );
         assert_eq!(line_with(&record, &OtherKeys::Drop, json).unwrap(), "b,1");
+    }
+
+    /// A variant is written as a string: a string as itself, `""` when empty, and any other value as its JSON.
+    #[test]
+    fn a_variant_is_a_cell_of_its_string() {
+        let record = of(
+            vec![
+                ("s", DataType::Variant),
+                ("e", DataType::Variant),
+                ("n", DataType::Variant),
+                ("o", DataType::Variant),
+            ],
+            false,
+        );
+        let json = r#"{"s":"a,b","e":"","n":5,"o":{"k":"v"}}"#;
+        assert_eq!(
+            line_with(&record, &OtherKeys::default(), json).unwrap(),
+            r#""a,b","",5,"{""k"":""v""}""#
+        );
+    }
+
+    /// A NaN or an infinity, which JSON cannot hold, is written as a null is: an empty cell, `null` inside a cell's
+    /// JSON, and left out of a struct.
+    #[test]
+    fn a_nan_is_an_empty_cell_and_null_in_json() {
+        use crate::core::variant::{Encoded, begin_array, begin_object, end, put_f64, put_i64, put_key};
+        let record = of(
+            vec![
+                ("f", DataType::F64),
+                ("a", DataType::Array(Box::new(DataType::F64))),
+                ("v", DataType::Array(Box::new(DataType::Variant))),
+                (
+                    "o",
+                    DataType::Array(Box::new(of(vec![("n", DataType::F64), ("k", DataType::I64)], false))),
+                ),
+                ("w", DataType::Variant),
+            ],
+            false,
+        );
+        let mut json = Vec::new();
+        let open = begin_object(&mut json);
+        put_key(&mut json, "f");
+        put_f64(&mut json, f64::NAN);
+        put_key(&mut json, "a");
+        let list = begin_array(&mut json);
+        put_f64(&mut json, 1.5);
+        put_f64(&mut json, f64::INFINITY);
+        end(&mut json, list, 2);
+        put_key(&mut json, "v");
+        let list = begin_array(&mut json);
+        put_f64(&mut json, 1.0);
+        put_f64(&mut json, f64::NAN);
+        end(&mut json, list, 2);
+        put_key(&mut json, "o");
+        let list = begin_array(&mut json);
+        let member = begin_object(&mut json);
+        put_key(&mut json, "n");
+        put_f64(&mut json, f64::NAN);
+        put_key(&mut json, "k");
+        put_i64(&mut json, 1);
+        end(&mut json, member, 2);
+        let member = begin_object(&mut json);
+        put_key(&mut json, "n");
+        put_f64(&mut json, f64::NAN);
+        end(&mut json, member, 1);
+        end(&mut json, list, 2);
+        put_key(&mut json, "w");
+        put_f64(&mut json, f64::NAN);
+        end(&mut json, open, 5);
+        let written = CsvSchema::of(&record, &OtherKeys::default())
+            .unwrap()
+            .write(RowValue::Variant(Encoded::check(&json)), 0)
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(written).unwrap(),
+            r#","[1.5,null]","[1.0,null]","[{""k"":1},null]","#
+        );
     }
 
     #[test]
@@ -513,25 +584,16 @@ mod tests {
         };
         assert!(matches!(format.admit(&row(csv()), &mut partition(0)), Ok(FileRow::Line(l)) if l == b"1"));
         assert!(
-            format
-                .admit(&row(Payload::Record), &mut partition(0))
-                .unwrap_err()
-                .contains("Record")
+            matches!(format.admit(&row(Payload::Record), &mut partition(0)), Err(Refused::Row(why)) if why.contains("Record"))
         );
         let dropped = Payload::Csv {
             other_keys: OtherKeys::Drop,
         };
         assert!(
-            format
-                .admit(&row(dropped), &mut partition(0))
-                .unwrap_err()
-                .contains("Drop")
+            matches!(format.admit(&row(dropped), &mut partition(0)), Err(Refused::Row(why)) if why.contains("Drop"))
         );
         assert!(
-            format
-                .admit(&row(csv()), &mut partition(1))
-                .unwrap_err()
-                .contains("part 1")
+            matches!(format.admit(&row(csv()), &mut partition(1)), Err(Refused::Row(why)) if why.contains("part 1"))
         );
     }
 }

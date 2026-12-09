@@ -86,7 +86,12 @@ fn random_settings(rng: &mut Rng, ipv6: bool) -> Settings {
 }
 
 /// The receivers `settings` names, each opened on the port in turn.
-fn open(settings: &Settings, pki: &Pki, limits: ConnectionLimits) -> Vec<(Signal, Box<dyn Source>)> {
+fn open(
+    settings: &Settings,
+    pki: &Pki,
+    limits: ConnectionLimits,
+    after_delivery: bool,
+) -> Vec<(Signal, Box<dyn Source>)> {
     (settings.receivers.iter())
         .map(|taking| {
             let otlp = Receiver::Otlp(taking.signal);
@@ -101,6 +106,7 @@ fn open(settings: &Settings, pki: &Pki, limits: ConnectionLimits) -> Vec<(Signal
                     pki,
                 );
                 receiver::receiver_of(&mut config).connections = limits;
+                receiver::receiver_of(&mut config).answer_after_delivery = after_delivery;
                 receiver::opened(config, &secrets)
             };
             (taking.signal, source)
@@ -233,26 +239,17 @@ fn read_back(signal: Signal, payloads: &[SourceRecord]) -> Vec<Got> {
             let fields = (meta.record().iter().enumerate())
                 .map(|(i, (name, _))| (name.to_string(), column_t(record.chunk.column(i), record.row as usize)))
                 .collect();
-            let mut filed = Filed::default();
-            for (key, value) in record
-                .chunk
-                .filed(record.row as usize)
-                .into_iter()
-                .flat_map(|f| f.iter())
-            {
-                let text = || String::from_utf8(value.clone()).unwrap();
-                match key.as_str() {
-                    "resource" => filed.resource = Some(variant_t(variant::Encoded::check(value))),
-                    "scope.name" => filed.scope_name = Some(text()),
-                    "scope.version" => filed.scope_version = Some(text()),
-                    "scope.attributes" => filed.scope_attributes = Some(variant_t(variant::Encoded::check(value))),
-                    other => panic!("a record filed under {other}"),
-                }
-            }
+            let text = |name| record.text(name).map(|t| t.into_owned());
+            let filed = Filed {
+                resource: record.variant("__source.resource").map(variant_t),
+                scope_name: text("__source.scope.name"),
+                scope_version: text("__source.scope.version"),
+                scope_attributes: record.variant("__source.scope.attributes").map(variant_t),
+            };
             Got {
                 fields,
                 filed,
-                remote: record.topic.to_string(),
+                remote: record.text("__source.remote").unwrap().to_string(),
             }
         })
         .collect()
@@ -266,8 +263,8 @@ pub struct Gen {
     pub labels: Vec<String>,
     /// Draws only what an OpenTelemetry Collector passes on as it was given.
     pub collected: bool,
-    /// Draws only doubles that a row and an OTLP request each carry as they are: no NaN or infinity, which a row's
-    /// JSON leaves out, and no -0, which protobuf writes as no value.
+    /// Draws only doubles that a row and an OTLP request each carry as they are: no -0, which protobuf writes as no
+    /// value.
     pub exact: bool,
 }
 
@@ -609,9 +606,11 @@ fn double(g: &mut Gen) -> f64 {
         false => *g.pick(DOUBLES),
     };
     // Protobuf writes a -0 as no value, which reads back as 0, as the collector does.
-    match ((g.collected || g.exact) && d == 0.0, g.exact && !d.is_finite()) {
-        (true, _) => 0.0,
-        (_, true) => 1.5,
+    match d {
+        0.0 if g.collected || g.exact => 0.0,
+        // A NaN of its own bits, which a row and a request must carry as it is, drawn only where they are held to it
+        // so that no other fuzzer's seeds move.
+        _ if g.exact && d.is_nan() && g.chance(2) => crate::harness::STALE,
         _ => d,
     }
 }
@@ -3030,7 +3029,8 @@ fn every_setting_answers_random_otlp_exports_as_otlp_does() {
             )
             .chain([0, 200, 400, 401, 404, 405, 413, 415].map(|status| format!("answered {status}")))
             .chain([0, 3, 12, 16].map(|code| format!("grpc-status {code}")))
-            .chain(receiver::CONNECTION_LIMITS.iter().map(|s| s.to_string())),
+            .chain(receiver::CONNECTION_LIMITS.iter().map(|s| s.to_string()))
+            .chain(receiver::ANSWERS.iter().map(|s| s.to_string())),
     );
     fuzz::run(1..151, |seed| {
         let mut g = Gen {
@@ -3054,7 +3054,9 @@ fn every_setting_answers_random_otlp_exports_as_otlp_does() {
         }
         let (limits, limited) = receiver::random_connection_limits(&mut g.rng);
         cov.reach(limited);
-        let mut sources = open(&settings, &pki, limits);
+        let (after_delivery, answered) = receiver::answer_of(seed);
+        cov.reach(answered);
+        let mut sources = open(&settings, &pki, limits, after_delivery);
         let sent: Vec<Sent> = (0..10).map(|_| random_request(&mut g, &settings)).collect();
         let connect = settings.connect;
         let sending = Arc::new((settings, sent));
@@ -3070,14 +3072,20 @@ fn every_setting_answers_random_otlp_exports_as_otlp_does() {
                 .map(|sent| runtime.block_on(exchange(settings, &senders_pki, sent)))
                 .collect::<Vec<Answer>>()
         });
-        // An export is answered once its records are committed, so they are taken as they arrive.
+        // An export answered after delivery waits for its records to be committed, so they are committed as they
+        // arrive. One answered on receipt does not, so nothing is committed until every export is answered.
         let deadline = Instant::now() + Duration::from_secs(120);
         let mut took: Vec<(Signal, Vec<Got>)> = sources.iter().map(|(signal, _)| (*signal, Vec::new())).collect();
+        let mut held: Vec<(usize, fake::Batches)> = Vec::new();
         let mut poll = |sources: &mut Vec<(Signal, Box<dyn Source>)>, wait: u64| {
-            for ((signal, source), (_, took)) in sources.iter_mut().zip(&mut took) {
+            for (i, ((signal, source), (_, took))) in sources.iter_mut().zip(&mut took).enumerate() {
                 let batch = fake::poll(source.as_mut(), 10_000, 1 << 26, Duration::from_millis(wait)).unwrap();
-                commit(source, &batch);
                 took.extend(read_back(*signal, &batch));
+                if after_delivery {
+                    commit(source, &batch);
+                } else {
+                    held.push((i, batch));
+                }
             }
         };
         while !sender.is_finished() {
@@ -3088,6 +3096,9 @@ fn every_setting_answers_random_otlp_exports_as_otlp_does() {
         }
         let answers = sender.join().unwrap();
         poll(&mut sources, 50);
+        for (i, batch) in &held {
+            commit(&mut sources[*i].1, batch);
+        }
 
         let (settings, sent) = &*sending;
         let mut expected_records: Vec<(Signal, Vec<Got>)> =
@@ -3278,7 +3289,7 @@ fn live_collectors_deliver_random_exports_under_random_configurations() {
             "under {:?}, listening on {}, exporting {exporters:?}",
             settings.tls, settings.listen
         );
-        let mut sources = open(&settings, &pki, ConnectionLimits::default());
+        let mut sources = open(&settings, &pki, ConnectionLimits::default(), true);
 
         let scratch = Scratch(std::env::temp_dir().join(format!("smeltr-otlp-fuzz-{}-{seed}", std::process::id())));
         let dir = &scratch.0;

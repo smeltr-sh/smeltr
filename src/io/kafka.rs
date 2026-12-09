@@ -39,9 +39,6 @@ mod kerberos;
 pub use client::Clients;
 pub use kerberos::cache_in_memory;
 
-/// Budget for one metadata call to the broker.
-const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
-
 /// How long one attempt to place newly assigned partitions waits on the broker. A partition not placed in time is
 /// held paused and placed again on a later poll, at most every `PLACE_RETRY_EVERY`, so neither the group's hand-over
 /// nor a poll waits long on a broker that does not answer.
@@ -108,7 +105,7 @@ const REQUEST_BATCHES: usize = 2;
 /// returns to its caller.
 const REPORT_EVENTS_A_POLL: usize = 1024;
 
-/// What a record costs the producer's share of `buffer_bytes` while librdkafka holds it, measured as the memory it
+/// What a record costs the producer's share of its queue budget while librdkafka holds it, measured as the memory it
 /// takes. librdkafka holds the record in its queue until its delivery report, and in the request that carries it until
 /// the broker answers. Each request holds a buffer as large as `message.max.bytes`, up to `REQUEST_BATCHES` batches,
 /// whenever it may copy payloads into it (`message.copy.max.bytes` above 0), and a record pays its share of it:
@@ -227,6 +224,8 @@ fn is_rejection(e: &KafkaError) -> bool {
             | RDKafkaErrorCode::InvalidMessage
             | RDKafkaErrorCode::InvalidMessageSize
             | RDKafkaErrorCode::InvalidRecord
+            | RDKafkaErrorCode::TopicAuthorizationFailed
+            | RDKafkaErrorCode::ClusterAuthorizationFailed
     )
 }
 
@@ -254,38 +253,6 @@ fn is_stale_commit(e: &KafkaError) -> bool {
 pub(crate) fn topic_pattern(topic: &str) -> Option<Result<regex::Regex, regex::Error>> {
     let pattern = topic.strip_prefix('^')?;
     Some(regex::Regex::new(&format!("^(?:{pattern})$")))
-}
-
-/// How many partitions `config`'s topics have in total, asked over `tls`, or `None` if the broker could not be asked.
-pub fn total_partitions(config: &KafkaSourceConfig, tls: Option<&Tls>, secrets: &HeldSecrets) -> Option<usize> {
-    let mut client_config = ClientConfig::new();
-    client_config
-        .set("bootstrap.servers", &config.brokers)
-        .set("group.id", &config.group_id);
-    // The same configuration the source itself gets: a secured broker answers a metadata request no sooner than any
-    // other, so without it this asks anonymously, fails, and the source is sized as `Unknown`.
-    apply_client_config(&mut client_config, &config.props, tls, secrets).ok()?;
-    // A throwaway consumer for one metadata call, not a `KafkaSource`: nothing here reads its connectivity health
-    // back.
-    let _ticket = kerberos::hold(&client_config).ok()?;
-    let consumer: BaseConsumer = client_config.create().ok()?;
-    entra::sign_in_unpolled(consumer.client(), client_config.get("sasl.oauthbearer.config"));
-    let mut total = 0;
-    for topic in &config.topics {
-        let md = match consumer.fetch_metadata(Some(topic), SETUP_TIMEOUT) {
-            Ok(md) => md,
-            Err(e) => {
-                tracing::debug!(name: "size_unknown", target: "sources", %topic, group = %config.group_id, error = %e, "a topic's partitions could not be counted, so the source's size is unknown");
-                return None;
-            }
-        };
-        total += md
-            .topics()
-            .iter()
-            .find(|t| t.name() == topic)
-            .map(|t| t.partitions().len())?;
-    }
-    Some(total)
 }
 
 /// Checks operator-supplied literal properties against the linked librdkafka, one message per bad pair.
@@ -548,14 +515,26 @@ pub struct KafkaSource {
     avro: Option<crate::io::avro::AvroReader>,
 }
 
-/// `msg`'s headers, when `keep` asks for them. A header with no value is left out.
-fn headers_of(msg: &impl Message, keep: bool) -> Option<Vec<(String, Vec<u8>)>> {
-    keep.then(|| match msg.headers() {
-        Some(headers) => headers
+/// The `__source` fields a Kafka source reads beside each record's payload, in the order it pushes them.
+pub(crate) const FIELDS: &[(&str, crate::core::column::DataType)] = &[
+    ("__source.topic", crate::core::column::DataType::Str),
+    ("__source.partition", crate::core::column::DataType::I64),
+    ("__source.offset", crate::core::column::DataType::I64),
+    ("__source.time", crate::core::column::DataType::DateTime),
+    ("__source.headers", crate::core::column::DataType::Variant),
+];
+
+/// Writes `msg`'s headers as one variant object onto `out`, when `keep` asks for them, and returns whether a value was
+/// not UTF-8. A header with no value is left out.
+fn headers_of(msg: &impl Message, keep: bool, out: &mut Vec<u8>) -> Option<bool> {
+    out.clear();
+    keep.then(|| {
+        let headers = msg.headers();
+        let pairs = headers
             .iter()
-            .filter_map(|h| Some((h.key.to_string(), h.value?.to_vec())))
-            .collect(),
-        None => Vec::new(),
+            .flat_map(|h| h.iter())
+            .filter_map(|h| Some((h.key, h.value?)));
+        crate::io::chunk::text_object(out, pairs)
     })
 }
 
@@ -569,12 +548,23 @@ pub struct Offsets {
 }
 
 impl Offsets {
-    /// `batch` holds `records`, each partition's in order.
+    /// `batch` holds `records`, each partition's in order. A record read at no offset is not committed.
     pub fn read(&mut self, batch: BatchId, records: &[SourceRecord]) {
         let mut read = Vec::new();
-        for run in records.chunk_by(|a, b| a.partition == b.partition && Arc::ptr_eq(&a.topic, &b.topic)) {
-            let last = run.iter().map(|r| r.offset).max().expect("a run holds a record");
-            read.push((TopicPartition::new(Arc::clone(&run[0].topic), run[0].partition), last));
+        fn at(r: &SourceRecord) -> (Option<std::borrow::Cow<'_, str>>, Option<i64>) {
+            (r.text("__source.topic"), r.int("__source.partition"))
+        }
+        for run in records.chunk_by(|a, b| at(a) == at(b)) {
+            let Some(last) = run.iter().filter_map(|r| r.int("__source.offset")).max() else {
+                continue;
+            };
+            let (topic, partition) = at(&run[0]);
+            // A partition is read as the `i32` Kafka numbers it with.
+            let partition = partition.and_then(|p| i32::try_from(p).ok()).unwrap_or(0);
+            read.push((
+                TopicPartition::new(Arc::from(topic.as_deref().unwrap_or_default()), partition),
+                last,
+            ));
         }
         self.hold(batch, &read);
     }
@@ -626,6 +616,19 @@ impl KafkaSource {
     /// A source on a client of its own, speaking `tls`.
     pub fn new(config: &KafkaSourceConfig, tls: Option<&Tls>, secrets: &HeldSecrets) -> Result<KafkaSource, IoError> {
         KafkaSource::open(config, tls, secrets, &Arc::new(Clients::default()))
+    }
+
+    /// `true` while this source owns partitions, every one is at its stop, and its fill queues hold nothing a fill
+    /// left. Always `false` with no stop.
+    pub fn is_exhausted(&self) -> bool {
+        if self.stop.is_none() {
+            return false;
+        }
+        let done = {
+            let state = self.slot.lock();
+            !state.owned.is_empty() && state.owned.iter().all(|k| state.exhausted.contains(k))
+        };
+        done && self.slot.left() == 0
     }
 
     /// A source on the client in `clients` that its configuration and `tls` call for.
@@ -852,19 +855,6 @@ impl Drop for KafkaSource {
 }
 
 impl Source for KafkaSource {
-    /// `true` while this source owns partitions, every one is at its stop, and its fill queues hold nothing a fill
-    /// left. Always `false` with no stop.
-    fn is_exhausted(&self) -> bool {
-        if self.stop.is_none() {
-            return false;
-        }
-        let done = {
-            let state = self.slot.lock();
-            !state.owned.is_empty() && state.owned.iter().all(|k| state.exhausted.contains(k))
-        };
-        done && self.slot.left() == 0
-    }
-
     fn waiting(&self) -> usize {
         self.slot.offsets.lock().waiting()
     }
@@ -1103,12 +1093,7 @@ impl Completion {
                     })
                     .rows
                     .push(row),
-                Failure::Refused(reason) => failed.refused.push(Rejection {
-                    doc: row,
-                    reason,
-                    kind: crate::io::RejectionKind::Refused,
-                    record: None,
-                }),
+                Failure::Refused(reason) => failed.refused.push(Rejection::of(&[], row, reason)),
             }
         }
     }
@@ -1181,7 +1166,7 @@ fn publish_stats(stats: &Statistics, destination: &str, metrics: &MetricsHandle)
         throttled.max(0) as f64 / 1e3,
     );
 
-    // What `buffer_bytes` bounds, as librdkafka currently holds it: waiting for a partition, and ready to transmit.
+    // What the queue budget bounds, as librdkafka currently holds it: waiting for a partition, and ready to transmit.
     // Partition -1 is the internal unassigned queue, which a message leaves for a real partition, so nothing is
     // counted twice.
     let buffered: u64 = stats
@@ -1197,8 +1182,8 @@ fn publish_stats(stats: &Statistics, destination: &str, metrics: &MetricsHandle)
     );
 
     // The link as the producer sees it: the mean round trip over the brokers that answered a request this interval.
-    // What `buffer_bytes` reaches over it is bytes in flight over this figure, and the leader draws that beside the
-    // queue.
+    // The queue budget divided by this round trip is the most the producer can deliver each second, so the leader draws
+    // the round trip beside the queue.
     let answered: Vec<i64> = stats
         .brokers
         .values()
@@ -1675,9 +1660,11 @@ fn request_sizes(ceiling: usize) -> (usize, usize) {
 }
 
 impl KafkaDestination {
-    /// Destination `d`, counting into `metrics` as `d`. Panics when `d` is not a Kafka destination.
+    /// Destination `d`, its producer's queue bounded at `queue_most`, counting into `metrics` as `d`. Panics when `d`
+    /// is not a Kafka destination.
     pub fn new(
         d: &DestinationConfig,
+        queue_most: usize,
         metrics: MetricsHandle,
         secrets: &HeldSecrets,
         records: Option<&crate::io::settings::Records>,
@@ -1699,11 +1686,11 @@ impl KafkaDestination {
             )
             .set("acks", config.delivery.acks().as_property())
             // The egress queue in front of this one takes what librdkafka holds of each record with its row
-            // (`sending_cost`), so it keeps this queue within `buffer_bytes`, or within the most the egress queue may
-            // hold when the worker sizes this destination. `queue.buffering.max.kbytes` only keeps librdkafka's own 1 GB
+            // (`sending_cost`), so it keeps this queue within `queue_most`, the most the egress queue may hold.
+            // `queue.buffering.max.kbytes` only keeps librdkafka's own 1 GB
             // default from being the bound if egress's charge ever falls short; a full producer queue fails the
             // hand-over (`produce`).
-            .set("queue.buffering.max.kbytes", (d.buffer_bytes / 1024).to_string())
+            .set("queue.buffering.max.kbytes", (queue_most / 1024).to_string())
             // The egress queue bounds the records by their bytes, so librdkafka's limit on their count, 100,000 by
             // default, is never what stops a link with a long round trip from having as many records in flight as the
             // buffer has room for.
@@ -2129,7 +2116,10 @@ mod tests {
     use rdkafka::consumer::ConsumerContext;
     use rdkafka::producer::BaseRecord;
 
-    /// `config` as destination 7, with no TLS, a 30-second stall and a 64 MiB buffer.
+    /// The egress queue budget these tests build a destination with.
+    const TEST_QUEUE_BYTES: usize = 64 * 1024 * 1024;
+
+    /// `config` as destination 7, with no TLS and a 30-second stall.
     fn destination(config: KafkaDestinationConfig) -> DestinationConfig {
         DestinationConfig {
             id: DestId::new(7),
@@ -2138,19 +2128,11 @@ mod tests {
             on_reject: crate::plan::config::Answer::Block,
             tls: None,
             stall_after: Duration::from_secs(30),
-            buffer_bytes: 64 * 1024 * 1024,
         }
     }
 
     fn at(topic: &Arc<str>, partition: i32, offset: i64) -> SourceRecord {
-        SourceRecord {
-            chunk: crate::io::RecordChunk::of_bytes(b"x"),
-            row: 0,
-            offset,
-            partition,
-            topic: Arc::clone(topic),
-            headers: None,
-        }
+        SourceRecord::of_topic(b"x", &Arc::clone(topic), partition, offset)
     }
 
     /// A partition commits through an offset once every batch holding its records up to it is done, whatever the
@@ -2577,7 +2559,7 @@ mod tests {
     /// The smallest and largest fetch sizes a worker gives a Kafka source build a consumer, with librdkafka's own
     /// `message.max.bytes` or an operator's larger one: librdkafka accepts the request and queue bounds they set.
     #[test]
-    fn every_fetch_buffer_the_loader_allows_builds_a_consumer() {
+    fn every_fetch_buffer_a_worker_gives_builds_a_consumer() {
         let operators = KafkaProps {
             literal: vec![("message.max.bytes".into(), "10000000".into())],
             credentials: Vec::new(),
@@ -2928,7 +2910,11 @@ mod tests {
             assert!(Instant::now() < deadline, "read {} of {n}", read.len());
             let id = crate::io::next_batch_id();
             let batch = source.poll_batch(id, 100, 1 << 20, Duration::from_millis(100)).unwrap();
-            assert!(batch.iter().all(|r| r.topic.as_ref() == topic));
+            assert!(
+                batch
+                    .iter()
+                    .all(|r| r.text("__source.topic").unwrap().as_ref() == topic)
+            );
             if !batch.is_empty() {
                 source.commit(&[id]).unwrap();
             }
@@ -3100,7 +3086,11 @@ mod tests {
             );
             read_b.extend(crate::fake::poll(&mut b, 10, 1 << 20, Duration::from_millis(100)).unwrap());
         }
-        assert!(read_b.iter().all(|r| r.topic.as_ref() == "shared-b"));
+        assert!(
+            read_b
+                .iter()
+                .all(|r| r.text("__source.topic").unwrap().as_ref() == "shared-b")
+        );
 
         a.release().unwrap();
         let mut read_a = Vec::new();
@@ -3147,8 +3137,11 @@ mod tests {
     /// The offsets read from one partition, in the order they were read.
     fn offsets_of(read: &[SourceRecord], topic: &str, partition: i32) -> Vec<i64> {
         read.iter()
-            .filter(|r| r.topic.as_ref() == topic && r.partition == partition)
-            .map(|r| r.offset)
+            .filter(|r| {
+                r.text("__source.topic").unwrap().as_ref() == topic
+                    && r.int("__source.partition") == Some(i64::from(partition))
+            })
+            .map(|r| r.int("__source.offset").unwrap())
             .collect()
     }
 
@@ -3384,6 +3377,7 @@ mod tests {
                     },
                     avro: None,
                 }),
+                TEST_QUEUE_BYTES,
                 MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7"),
                 &Default::default(),
                 None,
@@ -3423,6 +3417,7 @@ mod tests {
                 props: Default::default(),
                 avro: Some(avro),
             }),
+            TEST_QUEUE_BYTES,
             MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7"),
             &Default::default(),
             Some(&records),
@@ -3461,6 +3456,7 @@ mod tests {
                 props: Default::default(),
                 avro: None,
             }),
+            TEST_QUEUE_BYTES,
             MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7"),
             &Default::default(),
             None,
@@ -3555,6 +3551,7 @@ mod tests {
                     avro: None,
                 })
             },
+            TEST_QUEUE_BYTES,
             MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7"),
             &Default::default(),
             None,
@@ -3611,27 +3608,25 @@ mod tests {
 
     use crate::metrics::{MetricValue, Metrics};
 
-    /// A Kafka destination of `topic` on `mock` with `buffer_bytes` of `buffer_bytes`, its metrics in `registry`.
+    /// A Kafka destination of `topic` on `mock`, its queue bounded at `queue_most`, its metrics in `registry`.
     fn full_queue_destination(
         mock: &rdkafka::mocking::MockCluster<'static, rdkafka::producer::DefaultProducerContext>,
         topic: &str,
-        buffer_bytes: usize,
+        queue_most: usize,
         registry: &Arc<Metrics>,
     ) -> KafkaDestination {
         KafkaDestination::new(
-            &DestinationConfig {
-                buffer_bytes,
-                ..destination(KafkaDestinationConfig {
-                    payload: crate::plan::config::Payload::Record,
-                    compression: crate::io::settings::Compression::None,
-                    delivery: crate::io::settings::KafkaDelivery::Acks(crate::io::settings::Acks::All),
-                    brokers: mock.bootstrap_servers(),
-                    default_topic: topic.to_string(),
-                    service: crate::io::settings::KafkaService::Kafka,
-                    props: Default::default(),
-                    avro: None,
-                })
-            },
+            &destination(KafkaDestinationConfig {
+                payload: crate::plan::config::Payload::Record,
+                compression: crate::io::settings::Compression::None,
+                delivery: crate::io::settings::KafkaDelivery::Acks(crate::io::settings::Acks::All),
+                brokers: mock.bootstrap_servers(),
+                default_topic: topic.to_string(),
+                service: crate::io::settings::KafkaService::Kafka,
+                props: Default::default(),
+                avro: None,
+            }),
+            queue_most,
             MetricsHandle::new(registry.clone(), "egress-7"),
             &Default::default(),
             None,
@@ -3694,6 +3689,7 @@ mod tests {
             Box::new(dest),
             Duration::from_secs(30),
             buffer_bytes,
+            crate::memory_bank::MemoryBank::new(buffer_bytes).open(buffer_bytes),
             MetricsHandle::new(registry.clone(), "egress-7"),
         );
         let mut egress = stage.handle();
@@ -3772,6 +3768,7 @@ mod tests {
                 },
                 avro: None,
             }),
+            TEST_QUEUE_BYTES,
             MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7"),
             &Default::default(),
             None,
@@ -3898,6 +3895,7 @@ mod tests {
                 props: Default::default(),
                 avro: None,
             }),
+            TEST_QUEUE_BYTES,
             MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7"),
             &Default::default(),
             None,
@@ -3952,6 +3950,7 @@ mod tests {
                 },
                 avro: None,
             }),
+            TEST_QUEUE_BYTES,
             MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7"),
             &Default::default(),
             None,
@@ -3990,6 +3989,7 @@ mod tests {
                 },
                 avro: None,
             }),
+            TEST_QUEUE_BYTES,
             MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7"),
             &Default::default(),
             None,
@@ -4347,6 +4347,7 @@ mod tests {
                 props: Default::default(),
                 avro: None,
             }),
+            TEST_QUEUE_BYTES,
             MetricsHandle::new(registry.clone(), "egress-7"),
             &Default::default(),
             None,
@@ -4558,6 +4559,20 @@ mod tests {
             KafkaError::MessageProduction(RDKafkaErrorCode::MessageSizeTooLarge),
         ] {
             assert!(!is_stale_commit(&e), "{e} should stay an error");
+        }
+    }
+
+    /// A producer the broker does not let write to the topic stays refused until someone changes its ACLs, so the
+    /// record is refused; a broker it cannot reach, or that is busy, is waited for.
+    #[test]
+    fn a_record_the_broker_does_not_authorize_is_refused() {
+        for (code, refused) in [
+            (RDKafkaErrorCode::TopicAuthorizationFailed, true),
+            (RDKafkaErrorCode::ClusterAuthorizationFailed, true),
+            (RDKafkaErrorCode::MessageTimedOut, false),
+            (RDKafkaErrorCode::NotEnoughReplicas, false),
+        ] {
+            assert_eq!(is_rejection(&KafkaError::MessageProduction(code)), refused, "{code:?}");
         }
     }
 

@@ -17,6 +17,7 @@ import {
 } from '../fleet';
 import { pasted, recordsOf } from '../samples';
 import { openRowMenu } from '../moves/admin';
+import { REPO } from '../demo';
 import type { Download, Page } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -24,6 +25,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 
 const ON = '?branch=work';
+const MMDB_FIXTURE = path.join(REPO, 'src/lookup/test-data/test-city.mmdb');
 
 /** Captures three records in the open capture dialog and saves them as the sample `name`. */
 async function captureThree(page: Page, name: string, enter = false) {
@@ -74,7 +76,8 @@ test('A1: a sample that does not load is listed on the Samples page and can be d
 
   await goto(admin, leader, '#/build');
   const unreadable = admin.getByRole('alert').filter({ hasText: 'shared/samples/old.json' });
-  await expect(unreadable).toContainText('missing field `columns`');
+  await expect(unreadable).toContainText('missing field columns');
+  await expect(unreadable.locator('code', { hasText: 'columns' })).toBeVisible();
   await expect(unreadable.getByRole('link', { name: 'Edit' })).toBeVisible();
   await admin.screenshot({ path: 'results/unreadable-sample.png' });
   await unreadable.getByRole('link', { name: 'Edit' }).click();
@@ -1219,7 +1222,6 @@ test('a sample of more than 100 records shows the first 100 until Show all', asy
   await api.put(`/api/areas/shared/samples/many${ON}`, {
     id: 'many',
     name: 'many records',
-    columns: [{ name: '_raw', type: 'str' }],
     ...pasted(Array.from({ length: 150 }, (_, i) => ({ _raw: `record ${i}` }))),
   });
   await goto(admin, leader, '#/build');
@@ -2706,8 +2708,8 @@ test('A8: a route sends its unparseable rows where the analyst says, and the pre
   );
 });
 
-/** A pipeline that parses `store` and looks it up in `table` by `keyColumn`, writing `valueColumn` as `region`, and
- * a sample of three stores. */
+/** A pipeline that parses `store` and looks it up in `table` by `keyColumn`, writing `valueColumn` under `region`,
+ * and a sample of three stores. */
 async function storesPipeline(api: Api, table: string, keyColumn: string, valueColumn: string) {
   await api.put(`/api/areas/shared/pipelines/stores${ON}`, {
     id: 'stores',
@@ -2728,7 +2730,8 @@ async function storesPipeline(api: Api, table: string, keyColumn: string, valueC
         matchKind: 'exact',
         multiplicity: 'first',
         keyColumn,
-        outputs: [{ source: valueColumn, field: 'region' }],
+        into: 'region',
+        outputs: [valueColumn],
       },
     ],
   });
@@ -2771,6 +2774,19 @@ test('A9: a lookup table typed in by hand enriches the records of a pipeline tha
   await admin.getByLabel('row 1 value').fill('west');
   await admin.getByLabel('row 2 key').fill('s2');
   await admin.getByLabel('row 2 value').fill('east');
+  // A column keeps its type through a rename.
+  await admin.getByRole('combobox', { name: 'value type' }).selectOption('str');
+  const name = admin.getByLabel('column name').nth(1);
+  await name.fill('region');
+  await expect(admin.getByRole('combobox', { name: 'region type' })).toHaveValue('str');
+  await name.fill('value');
+  // Renaming `key` through `value` and `valuex` neither changes `value`'s type nor gives `key` its type.
+  const key = admin.getByLabel('column name').nth(0);
+  await key.fill('');
+  await key.pressSequentially('valuex');
+  await key.fill('key');
+  await expect(admin.getByRole('combobox', { name: 'value type' })).toHaveValue('str');
+  await expect(admin.getByRole('combobox', { name: 'key type' })).toHaveValue('variant');
   await admin.getByRole('button', { name: 'Save', exact: true }).click();
   // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
   await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
@@ -2785,6 +2801,7 @@ test('A9: a lookup table typed in by hand enriches the records of a pipeline tha
         ['s1', 'west'],
         ['s2', 'east'],
       ],
+      fields: [{ name: 'value', type: 'str' }],
     },
   ]);
 
@@ -2844,14 +2861,14 @@ test('a grok pattern added on its page is named by a grok step in a pipeline', a
 });
 
 // A9, reference data. Choosing the file commits it; the Save after it must not read that commit as somebody
-// else's.
+// else's. Each column is saved with the type its cells are guessed to have.
 test('A9: an uploaded CSV lookup table enriches the records of a pipeline that names it', async ({
   admin,
   leader,
   api,
 }, testInfo) => {
   const file = testInfo.outputPath('stores.csv');
-  fs.writeFileSync(file, 'store,region\ns1,west\ns2,east\n');
+  fs.writeFileSync(file, 'store,region,floor\ns1,west,1\ns2,east,2\n');
 
   await goto(admin, leader, '#/build/lookups');
   await admin.getByRole('button', { name: '+ Add table' }).click();
@@ -2871,12 +2888,214 @@ test('A9: an uploaded CSV lookup table enriches the records of a pipeline that n
   await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
 
   const saved = await api.get(`/api/areas/shared${ON}`);
-  expect(saved.config.lookupTables).toMatchObject([
-    { id: 'store-regions', type: 'csv', headers: ['store', 'region'] },
+  expect(saved.config.lookupTables).toMatchObject([{ id: 'store-regions', type: 'csv' }]);
+  expect(saved.config.lookupTables[0].fields).toEqual([
+    { name: 'store', type: 'str' },
+    { name: 'region', type: 'str' },
+    { name: 'floor', type: 'i64' },
   ]);
 
   await storesPipeline(api, 'store-regions', 'store', 'region');
   await expectRegions(admin, leader);
+  // The table saves no copy of the file's columns: the step reads them from the file.
+  await openLookupStep(admin);
+  const key = admin.getByRole('combobox', { name: 'key / match column' });
+  await expect(key).toHaveValue('store');
+  await expect(key.getByRole('option')).toHaveText([
+    '(choose a column)',
+    'store',
+    'region',
+    'floor',
+  ]);
+
+  // A group's pipeline may name the shared table, whose file is read from `shared/`.
+  await api.post(`/api/worker-groups${ON}`, { id: 'west', name: 'west', hue: null });
+  await api.put(`/api/areas/west/pipelines/west-stores${ON}`, {
+    id: 'west-stores',
+    name: 'west-stores',
+    steps: [
+      {
+        type: 'parser',
+        id: 'body',
+        input: '_raw',
+        kind: { type: 'json' },
+        declared: [{ name: 'store', type: 'str' }],
+      },
+      {
+        type: 'lookup',
+        id: 'west-region',
+        input: 'store',
+        table: 'store-regions',
+        matchKind: 'exact',
+        multiplicity: 'first',
+        keyColumn: 'store',
+        into: 'region',
+        outputs: ['region'],
+      },
+    ],
+  });
+  await admin.evaluate(() => localStorage.setItem('smeltr-scope', 'west'));
+  await goto(admin, leader, '#/build/pipelines/west-stores');
+  await admin.reload();
+  await openLookupStep(admin);
+  await expect(key.getByRole('option')).toHaveText([
+    '(choose a column)',
+    'store',
+    'region',
+    'floor',
+  ]);
+});
+
+/** Opens the pipeline's lookup step, on the page the pipeline is open on. */
+async function openLookupStep(page: Page) {
+  const card = page.locator('.card', {
+    has: page.locator('.card-head', { hasText: /^\s*lookup/i }),
+  });
+  await card.locator(':scope > .card-head > .expander').click({ position: { x: 8, y: 8 } });
+}
+
+// A9, reference data. A long column name and a long destination each shrink, so neither covers the other and the
+// destination stays inside the list.
+test('A9: a lookup output with a long name and destination keeps both on its row', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  const long = 'a_column_name_long_enough_to_run_past_the_edge_of_the_step_card_on_its_own';
+  await api.put(`/api/areas/shared/lookups${ON}`, [
+    { id: 'users', type: 'inline', headers: ['user', long], rows: [['alice', 'x']] },
+  ]);
+  await api.put(`/api/areas/shared/pipelines/owners${ON}`, {
+    id: 'owners',
+    name: 'owners',
+    steps: [
+      {
+        type: 'parser',
+        id: 'body',
+        input: '_raw',
+        kind: { type: 'json' },
+        declared: [{ name: 'user', type: 'str' }],
+      },
+      {
+        type: 'lookup',
+        id: 'owner',
+        input: 'user',
+        table: 'users',
+        matchKind: 'exact',
+        multiplicity: 'best',
+        keyColumn: 'user',
+        into: 'enrichment.from_the_user_directory.owner_details',
+        outputs: [long],
+      },
+    ],
+  });
+  await goto(admin, leader, '#/build/pipelines/owners');
+  await openLookupStep(admin);
+  const name = (await admin
+    .getByRole('checkbox', { name: long, exact: true })
+    .locator('..')
+    .boundingBox())!;
+  const to = (await admin.getByText(/^→ enrichment\./).boundingBox())!;
+  const list = (await admin.getByRole('group', { name: 'Fields' }).boundingBox())!;
+  expect(name.x + name.width).toBeLessThanOrEqual(to.x);
+  expect(to.x + to.width).toBeLessThanOrEqual(list.x + list.width);
+  // Each carries its full text as a title, so hovering shows it whole.
+  await expect(admin.getByTitle(long, { exact: true })).toBeVisible();
+  await expect(
+    admin.getByTitle(`enrichment.from_the_user_directory.owner_details.${long}`, { exact: true }),
+  ).toBeVisible();
+});
+
+// A9, reference data. An MMDB lookup's outputs are ticked in a tree of the paths the file's records hold, and one
+// the file does not hold says so.
+test('A9: an MMDB lookup ticks its outputs in the paths the file holds', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await goto(admin, leader, '#/build/lookups');
+  await admin.getByRole('button', { name: '+ Add table' }).click();
+  const dialog = admin.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'MaxMind DB (MMDB) file' }).click();
+  await dialog.getByLabel('id').fill('geo');
+  await dialog.getByRole('button', { name: 'Add' }).click();
+  await expect(dialog).toBeHidden();
+  await admin.getByRole('tab', { name: 'File' }).click();
+  await admin.getByLabel(/^MMDB file/).setInputFiles(MMDB_FIXTURE);
+  await expect(admin.getByText('already committed to the branch')).toBeVisible();
+  // Each path its records hold is guessed the type of its values, and a guess can be changed.
+  await admin.getByRole('tab', { name: 'Fields' }).click();
+  await expect(admin.getByRole('combobox', { name: 'country.iso_code type' })).toHaveValue('str');
+  await admin.getByRole('combobox', { name: 'city.names.en type' }).selectOption('variant');
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  const saved = await api.get(`/api/areas/shared${ON}`);
+  expect(saved.config.lookupTables[0].fields).toEqual([
+    { name: 'country.iso_code', type: 'str' },
+    { name: 'country.names.en', type: 'str' },
+  ]);
+
+  await api.put(`/api/areas/shared/pipelines/geoip${ON}`, {
+    id: 'geoip',
+    name: 'geoip',
+    steps: [
+      {
+        type: 'parser',
+        id: 'body',
+        input: '_raw',
+        kind: { type: 'json' },
+        declared: [{ name: 'ip', type: 'str' }],
+      },
+      {
+        type: 'lookup',
+        id: 'geo',
+        input: 'ip',
+        table: 'geo',
+        matchKind: 'cidr',
+        multiplicity: 'best',
+        keyColumn: '',
+        into: 'geo',
+        outputs: ['country.iso_code', 'country.nosuch'],
+      },
+    ],
+  });
+  await api.put(`/api/areas/shared/samples/geo-sample${ON}`, {
+    id: 'geo-sample',
+    name: 'addresses',
+    ...pasted([{ _raw: '{"ip":"10.1.5.5"}' }]),
+  });
+  await goto(admin, leader, '#/build/pipelines/geoip/for/geo-sample');
+  await openLookupStep(admin);
+  // Every path the fixture's records give a value at, and the one the file does not hold.
+  for (const path of ['city.names.en', 'country.iso_code', 'country.names.en', 'country.nosuch'])
+    await expect(admin.getByRole('checkbox', { name: path, exact: true })).toBeVisible();
+  await expect(
+    admin.getByRole('checkbox', { name: 'country.iso_code', exact: true }),
+  ).toBeChecked();
+  await expect(admin.getByRole('checkbox', { name: 'country', exact: true })).not.toBeChecked();
+  await expect(admin.getByText('(not in this table)')).toBeVisible();
+  await expect(admin.getByText('→ geo.country.iso_code', { exact: true })).toBeVisible();
+  // Each destination starts where the others do, whatever its length.
+  const left = async (text: string) =>
+    (await admin.getByText(text, { exact: true }).boundingBox())?.x;
+  expect(await left('→ geo.country.nosuch')).toBeCloseTo(
+    (await left('→ geo.country.iso_code'))!,
+    0,
+  );
+
+  const row = admin
+    .getByRole('table')
+    .filter({ hasText: 'geo' })
+    .last()
+    .getByRole('row', { name: /^row 0 / });
+  await expect(row).toContainText('US', { timeout: 15_000 });
+  await expect(row).not.toContainText('United States');
+  // Ticking the country ticks each value under it.
+  await admin.getByRole('checkbox', { name: 'country', exact: true }).check();
+  await expect(
+    admin.getByRole('checkbox', { name: 'country.names.en', exact: true }),
+  ).toBeChecked();
+  await expect(row).toContainText('United States', { timeout: 15_000 });
 });
 
 // A10, sources and destinations from a form.
@@ -3005,6 +3224,9 @@ test('A10: an S3 source that lists its bucket is added from its form and saved a
   await dialog.getByRole('textbox', { name: /^prefix/ }).fill('incoming/');
   await dialog.getByRole('combobox', { name: /^after commit/ }).selectOption('move');
   await dialog.getByRole('textbox', { name: /^move prefix/ }).fill('done/');
+  await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
+  await expect(dialog.getByRole('combobox', { name: /^read when/ })).toHaveValue('immediately');
+  await dialog.getByRole('combobox', { name: /^read when/ }).selectOption('settled');
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
   await admin.getByRole('button', { name: 'Save', exact: true }).click();
@@ -3020,6 +3242,7 @@ test('A10: an S3 source that lists its bucket is added from its form and saved a
       prefix: 'incoming/',
       afterCommit: 'move',
       movePrefix: 'done/',
+      readWhen: 'settled',
     },
   ]);
 
@@ -3135,7 +3358,10 @@ test('A10: a MySQL source takes its own port, and a Run that cannot connect says
   await dialog.getByRole('button', { name: /^Pull, one worker/ }).click();
   await dialog.getByRole('button', { name: 'MySQL / MariaDB', exact: true }).click();
   await expect(dialog.getByRole('heading', { name: 'new MySQL / MariaDB source' })).toBeVisible();
-  await expect(dialog.getByRole('spinbutton', { name: /^port/ })).toHaveValue('3306');
+  await expect(dialog.getByRole('spinbutton', { name: /^port/ })).toHaveAttribute(
+    'placeholder',
+    '3306',
+  );
   await dialog.getByRole('textbox', { name: /^id/ }).fill('orders');
   await dialog.getByRole('textbox', { name: /^host/ }).fill('127.0.0.1');
   await dialog.getByRole('spinbutton', { name: /^port/ }).fill('1');
@@ -3847,18 +4073,30 @@ test('A10: a Delta destination is added from its form and saved as the leader ac
   await expect(dialog.getByText("Give the table's root in S3, as s3://bucket/path.")).toBeVisible();
   await location.fill('s3://lake/tables/web');
   await expect(dialog.getByText("Give the table's root in S3, as s3://bucket/path.")).toBeHidden();
+  await dialog.getByRole('button', { name: /^Table\b/ }).click();
   const partitions = dialog.getByRole('group', { name: /^partition by/ }).getByRole('textbox');
   await partitions.fill('host');
   await partitions.press('Enter');
+  await expect(dialog.getByRole('switch', { name: 'auto-create' })).toBeChecked();
+  const evolve = dialog.getByRole('switch', { name: 'evolve schema' });
+  await expect(evolve).toBeChecked();
+  await evolve.click();
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
   await admin.getByRole('button', { name: 'Save', exact: true }).click();
   // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
   await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
 
+  // A switch left on stays out of the file; one turned off is named.
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.destinations).toEqual([
-    { id: 'lake-web', type: 'delta', location: 's3://lake/tables/web', partitionBy: ['host'] },
+    {
+      id: 'lake-web',
+      type: 'delta',
+      location: 's3://lake/tables/web',
+      partitionBy: ['host'],
+      evolveSchema: false,
+    },
   ]);
 
   await admin.reload();
@@ -3910,6 +4148,9 @@ test('A10: a Unity Catalog Delta destination is added from its form and saved as
   await expect(dialog.getByText('as catalog.schema.table')).toBeHidden();
   await dialog.getByRole('textbox', { name: /^region/ }).fill('us-west-2');
   await expect(dialog.getByText("Name the bucket's region")).toBeHidden();
+  // A Unity Catalog table's log at its location may be missing, which auto-create makes.
+  await dialog.getByRole('button', { name: /^Table\b/ }).click();
+  await expect(dialog.getByRole('switch', { name: 'auto-create' })).toBeChecked();
   await dialog.getByRole('textbox', { name: /^client id/ }).fill('smeltr-writer');
   await dialog
     .getByRole('combobox', { name: 'client secret source' })
@@ -4025,7 +4266,7 @@ test('A10: an Event Hubs destination signs in as a service principal or the host
   const credential = dialog.getByRole('combobox', { name: /^credential/ });
   await expect(credential).toHaveValue('connectionString');
   await expect(credential.locator('option')).toHaveText([
-    "the host's managed identity",
+    "each worker's managed identity",
     'a user-assigned managed identity',
     'a connection string',
     'a service principal',
@@ -4418,7 +4659,7 @@ test('A10: a Log Analytics workspace destination is added from its form, signed 
   const credential = dialog.getByRole('combobox', { name: /^credential/ });
   await expect(credential).toHaveValue('host');
   await expect(credential.locator('option')).toHaveText([
-    "the host's managed identity",
+    "each worker's managed identity",
     'a user-assigned managed identity',
     'a service principal',
   ]);
@@ -4483,9 +4724,13 @@ test('A10: an Elasticsearch destination sends from each zone to its own address,
   await urls.last().fill('https://es-b.internal:9200');
   await expect(dialog.getByText('Name the zone this URL is for.')).toBeVisible();
   await zones.last().fill('us-east-1a');
-  await expect(dialog.getByText(/^This zone is listed twice/)).toBeVisible();
+  await expect(
+    dialog.getByText('Another zone above has this name, so this one is not saved.'),
+  ).toBeVisible();
   await zones.last().fill('us-east-1b');
-  await expect(dialog.getByText(/^This zone is listed twice/)).toBeHidden();
+  await expect(
+    dialog.getByText('Another zone above has this name, so this one is not saved.'),
+  ).toBeHidden();
   await expect(dialog.getByRole('textbox', { name: /^zone attribute/ })).toHaveCount(0);
   await dialog.getByRole('switch', { name: 'sniff nodes' }).click();
   await dialog.getByRole('textbox', { name: /^zone attribute/ }).fill('rack');
@@ -4602,6 +4847,9 @@ test('A10: an S3 destination writes unmodified source bytes, which an S3 source 
   await dialog.getByRole('button', { name: 'S3 listing', exact: true }).click();
   await dialog.getByRole('textbox', { name: /^id/ }).fill('replay');
   await dialog.getByRole('textbox', { name: /^bucket/ }).fill('archive-zone');
+  // An object's framing has a default that is nearly always right, so it waits under Advanced.
+  await expect(dialog.getByRole('combobox', { name: /^framing/ })).toHaveCount(0);
+  await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
   await dialog.getByRole('combobox', { name: /^framing/ }).selectOption('escapedLines');
   await dialog.screenshot({ path: test.info().outputPath('source-escaped-lines.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
@@ -4616,6 +4864,10 @@ test('A10: an S3 destination writes unmodified source bytes, which an S3 source 
   expect(saved.config.sources).toMatchObject([
     { id: 'replay', type: 's3List', framing: 'escapedLines' },
   ]);
+  // A framing set off its default opens the fold that holds it.
+  await admin.reload();
+  await admin.getByRole('button', { name: /^replay\b/ }).click();
+  await expect(admin.getByRole('combobox', { name: /^framing/ })).toHaveValue('escapedLines');
 });
 
 // A10, sources and destinations from a form.

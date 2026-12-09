@@ -63,6 +63,8 @@ pub struct IcebergDestinationDto {
     /// The column `"column"` writes the other keys in. Absent is `rest`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     other_keys_column: Option<String>,
+    #[serde(flatten)]
+    changes: TableChangesDto,
     #[serde(flatten, default)]
     unknown: NoUnknownKeys,
 }
@@ -94,6 +96,7 @@ impl DestinationSpec for IcebergDestinationDto {
             file_interval_secs,
             other_keys,
             other_keys_column,
+            changes: _,
         } = self;
         let id = d.id.as_str();
         check_compression_level(id, *compression, *compression_level, Compressor::Parquet, errors);
@@ -119,14 +122,10 @@ impl DestinationSpec for IcebergDestinationDto {
         check_file_limits(id, *in_flight, errors);
         let what = format!("destination {id:?}");
         let blank = |v: &str| v.trim().is_empty();
-        if token_url.as_deref().is_some_and(blank) {
-            errors
-                .at("tokenUrl")
-                .push(format!("{what} has an empty tokenUrl; name one, or leave it out"));
-        }
+        check_not_blank(token_url.as_deref(), "tokenUrl", "token URL", &what, errors);
         if token.is_some() && client_id.is_some() {
             errors.at("token").push(format!(
-                "{what} names both a token and a clientId. Name a token, or clientId and clientSecret, not both"
+                "{what} names both a `token` and a `client id`. Name a `token`, or `client id` and `client secret`, not both"
             ));
         }
         if let Some(name) = signing_name
@@ -149,7 +148,7 @@ impl DestinationSpec for IcebergDestinationDto {
         }
         if signing_name.is_some() && (token.is_some() || client_id.is_some()) {
             errors.at("signingName").push(format!(
-                "{what} names a signingName beside a token or clientId. A catalog signed in to with AWS signatures takes \
+                "{what} names a `signing service` beside a `token` or `client id`. A catalog signed in to with AWS signatures takes \
                  neither"
             ));
         }
@@ -160,29 +159,25 @@ impl DestinationSpec for IcebergDestinationDto {
                 "clientSecret"
             };
             errors.at(missing).push(format!(
-                "{what} names half of its client credentials. Name both clientId and clientSecret, or neither"
+                "{what} names half of its client credentials. Name both `client id` and `client secret`, or neither"
             ));
         }
         if (token_url.is_some() || scope.is_some()) && client_id.is_none() {
             let field = if token_url.is_some() { "tokenUrl" } else { "scope" };
             errors.at(field).push(format!(
-                "{what} has a tokenUrl or scope and no clientId; both serve signing in with client credentials"
+                "{what} has a `token URL` or `scope` and no `client id`; both serve signing in with client credentials"
             ));
         }
-        for (field, value) in [
-            ("warehouse", warehouse),
-            ("clientId", client_id),
-            ("scope", scope),
-            ("signingName", signing_name),
+        for (field, label, value) in [
+            ("warehouse", "warehouse", warehouse),
+            ("clientId", "client id", client_id),
+            ("scope", "scope", scope),
+            ("signingName", "signing service", signing_name),
         ] {
-            if value.as_deref().is_some_and(blank) {
-                errors
-                    .at(field)
-                    .push(format!("{what} has an empty {field}; name one, or leave it out"));
-            }
+            check_not_blank(value.as_deref(), field, label, &what, errors);
         }
         if blank(namespace) {
-            errors.at("namespace").push(format!("{what} names no namespace"));
+            errors.at("namespace").push(format!("{what} names no `namespace`"));
         } else if namespace.trim().split('.').any(blank) {
             errors.at("namespace").push(format!(
                 "{what} names the namespace {namespace:?}, which has an empty level. Join its levels with single dots, \
@@ -190,20 +185,20 @@ impl DestinationSpec for IcebergDestinationDto {
             ));
         }
         if blank(table) {
-            errors.at("table").push(format!("{what} names no table"));
+            errors.at("table").push(format!("{what} names no `table`"));
         }
         let mut names = std::collections::HashSet::new();
         for term in partition_by {
             match crate::io::iceberg::transform::partition_term(term) {
                 Err(why) => errors
                     .at("partitionBy")
-                    .push(format!("{what} has a partitionBy term it cannot read: {why}")),
+                    .push(format!("{what} has a `partition by` term it cannot read: {why}")),
                 // Iceberg names each partition field once: a catalog refuses to create a table with a second of a name.
                 Ok((transform, path)) => {
                     let name = crate::io::iceberg::transform::partition_name(&transform, &path);
                     if names.contains(&name) {
                         errors.at("partitionBy").push(format!(
-                            "{what} has two partitionBy terms naming the partition field {name:?}; keep one"
+                            "{what} has two `partition by` terms naming the partition field {name:?}; keep one"
                         ));
                     }
                     names.insert(name);
@@ -241,6 +236,7 @@ impl DestinationSpec for IcebergDestinationDto {
             file_interval_secs,
             other_keys,
             other_keys_column,
+            changes,
         } = self;
         DestinationKind::Iceberg(IcebergDestinationConfig {
             catalog: catalog.trim().to_string(),
@@ -273,6 +269,7 @@ impl DestinationSpec for IcebergDestinationDto {
             max_object_bytes: max_object_bytes.0,
             file_interval: std::time::Duration::from_secs(file_interval_secs.0),
             other_keys: to_other_keys(*other_keys, other_keys_column),
+            changes: changes.to_plan(),
         })
     }
 
@@ -320,11 +317,11 @@ impl DestinationSpec for IcebergDestinationDto {
         Some(self.tls.clone())
     }
 
-    fn stall_after(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(self.stall_after_secs.0)
+    fn access_certificates(&self) -> Vec<(&'static str, &str)> {
+        self.access.certificates()
     }
 
-    fn buffer_bytes(&self) -> usize {
-        crate::io::settings::FILE_BUFFER_BYTES
+    fn stall_after(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.stall_after_secs.0)
     }
 }

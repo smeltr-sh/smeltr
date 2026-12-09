@@ -13,7 +13,7 @@
 //! everything here holds for every cloud.
 
 use crate::sync::{Condvar, Mutex, MutexGuard};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,19 +24,21 @@ use futures_util::StreamExt;
 use object_store::path::Path;
 use object_store::{GetOptions, GetRange, ObjectStore};
 
+use crate::core::column::DataType;
 use crate::io::avro;
 use crate::io::avro::SchemaId;
 use crate::io::avro::container::Container;
 use crate::io::framing::{Framed, Framer, Framing, unreadable};
+use crate::io::pacer::Backoff;
 use crate::io::reads::Reads;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{AfterCommit, ListPlace, ObjectQueue, ObjectSourceConfig, Tls};
 use crate::io::{
-    BatchId, ChunkRows, IoError, PAYLOAD_RESERVE, PartitionLag, Progress, RecordChunk, RecordChunkBuilder, Source,
+    BatchId, ChunkRows, IoError, Meta, PAYLOAD_RESERVE, PartitionLag, Progress, RecordChunk, Source, SourceColumn,
     SourceRecord, TopicPartition,
 };
 use crate::logs::Relog;
-use crate::memory_bank::{MemoryAccount, MemoryBank, MemoryGrant};
+use crate::memory_bank::{Claim, MemoryAccount, MemoryBank, MemoryGrant, Refused};
 
 /// How much of an object one GET fetches: what the source holds of an object at most, before decompression.
 const CHUNK: u64 = 8 * 1024 * 1024;
@@ -107,7 +109,13 @@ pub trait Queue: Send + Sync {
     /// not, and why.
     fn extend(&self, handles: &[String], visibility: Duration) -> Vec<(String, String)>;
 
-    /// Deletes each of `handles`. Answers each handle it could not, and why.
+    /// Every record the message `handle` names is committed. Notes that in memory at once, for
+    /// [`Queue::take_progress`], and answers whether the message is still to be deleted. By default it is.
+    fn record(&self, _handle: &str) -> bool {
+        true
+    }
+
+    /// Deletes each of `handles`, the ones `record` answered true for. Answers each handle it could not, and why.
     fn delete(&self, handles: &[String]) -> Vec<(String, String)>;
     /// What an operator calls this queue: its URL or subscription, for the lines about it.
     fn name(&self) -> &str;
@@ -200,6 +208,7 @@ pub fn open(
     tls: Option<&Tls>,
     secrets: &HeldSecrets,
     sources: &Arc<MemoryBank>,
+    ledgers: &std::path::Path,
 ) -> Result<Box<dyn Source>, IoError> {
     let runtime = crate::io::objects::runtime()?;
     let entered = runtime.clone();
@@ -225,6 +234,7 @@ pub fn open(
             poll_interval,
             start,
             after_commit,
+            read_when,
         } => {
             let (store, bucket) = match place {
                 ListPlace::S3 { bucket, access } => {
@@ -252,20 +262,21 @@ pub fn open(
                     (sftp, &f.directory)
                 }
             };
-            let mut queue = crate::io::listing::Listing::new(
+            let settings = crate::io::listing::Settings {
+                poll_interval: *poll_interval,
+                start: *start,
+                after_commit: after_commit.clone(),
+                read_when: *read_when,
+            };
+            let queue = crate::io::listing::Listing::new(
                 store.clone(),
                 bucket,
                 prefix,
-                *poll_interval,
-                *start,
-                after_commit.clone(),
+                settings,
                 runtime.clone(),
+                sources,
+                ledgers,
             )?;
-            // An Azure append blob grows, and a file server shows an upload under way: an object there is read once
-            // it has stopped changing. S3 and GCS show an object only once it is whole.
-            if matches!(place, ListPlace::Azure(_) | ListPlace::Sftp(_)) {
-                queue = queue.when_steady();
-            }
             let stores = move |_: &str| Ok(store.clone());
             (Arc::new(queue), Box::new(stores))
         }
@@ -321,13 +332,28 @@ pub fn open(
 /// The store a bucket is read from, built on its first object.
 type Stores = Box<dyn FnMut(&str) -> Result<Arc<dyn ObjectStore>, IoError> + Send>;
 
-/// A message received and not yet deleted.
+/// A message received and not yet recorded or deleted. It is kept hidden until it is recorded and, where the queue still deletes
+/// it, its delete succeeds, so no one reads it again.
 struct Held {
     handle: String,
     /// When it shows again to every other worker unless extended.
     until: Instant,
-    /// Its objects not yet read to the end and committed.
+    /// Its objects not yet read to the end and committed. At none, the message is finished: it is recorded, and then waits for its delete if the queue deletes it.
     open: usize,
+    /// The backoff of its failed delete: when it is tried again.
+    delete: Backoff,
+}
+
+impl Held {
+    /// Whether it is read and committed, so it waits only for its delete.
+    fn finished(&self) -> bool {
+        self.open == 0
+    }
+
+    /// Whether it is finished and not waiting out a failed delete.
+    fn due(&self) -> bool {
+        self.finished() && !self.delete.retrying()
+    }
 }
 
 /// The object being read now.
@@ -350,8 +376,20 @@ impl Current {
     }
 }
 
-/// A receive under way, the time it started and where its answer arrives.
-type Receiving = (Instant, Receiver<Result<Vec<Message>, IoError>>);
+/// One call to the queue under way on a thread of its own, so the reader never waits on the queue: when it started,
+/// and where its answer arrives. A call that panics ends the process, so every call answers.
+type Call<T> = (Instant, Receiver<T>);
+
+/// Runs `body` on a thread named `name`, and answers where its result arrives.
+fn call<T: Send + 'static>(name: &str, body: impl FnOnce() -> T + Send + 'static) -> Result<Call<T>, IoError> {
+    let (tx, answer) = std::sync::mpsc::channel();
+    crate::sync::spawn(name, move || tx.send(body()))
+        .map_err(|e| IoError::transient(format!("could not start {name}: {e}")))?;
+    Ok((Instant::now(), answer))
+}
+
+/// How many messages a delete deleted, and the handles it failed on, each with the reason.
+type Deleted = (usize, Vec<(String, String)>);
 
 /// Messages held, by this source's number for each. Shared with the thread that extends them.
 type HeldMap = Arc<Mutex<HashMap<u64, Held>>>;
@@ -393,8 +431,6 @@ pub struct ObjectSource {
     /// Each object being read, finished once read to the end and every batch holding its records is done, whatever
     /// the others do. It carries its message.
     reads: Reads<u64>,
-    /// Handles of finished messages a delete has not yet taken.
-    finished: Vec<String>,
     blocked: bool,
     /// Objects and messages this source could not read since it opened, carried by each report of one.
     unreadable: u64,
@@ -402,10 +438,12 @@ pub struct ObjectSource {
     receive_error: Option<String>,
     /// The one receive waiting on the queue. It waits on a thread of its own so an idle source asks rarely, while
     /// the reader keeps polling at its own pace.
-    receiving: Option<Receiving>,
+    receiving: Option<Call<Result<Vec<Message>, IoError>>>,
+    /// The one delete of finished messages under way, on a thread of its own: a delete can take minutes.
+    deleting: Option<Call<Deleted>>,
     /// A receive failing, said once per change and on the interval.
     receive_failing: Relog,
-    /// Deleting finished messages failing, said once per change and on the interval: every tend tries again.
+    /// Whether deleting finished messages is failing; this is said once per change and on the interval.
     delete_failing: Relog,
 }
 
@@ -455,11 +493,11 @@ impl ObjectSource {
             ahead_target: 1,
             current: None,
             reads: Reads::each_on_its_own(),
-            finished: Vec::new(),
             blocked: false,
             unreadable: 0,
             receive_error: None,
             receiving: None,
+            deleting: None,
             receive_failing: Relog::default(),
             delete_failing: Relog::default(),
         })
@@ -483,13 +521,38 @@ impl ObjectSource {
         self.delete_finished();
     }
 
+    /// Takes what the delete under way answered, then, if none is under way, starts a delete of every finished
+    /// message not waiting out its backoff. A delete whose thread cannot start backs off each message it would have
+    /// deleted.
     fn delete_finished(&mut self) {
-        if self.finished.is_empty() {
-            return;
+        if let Some(deleting) = &self.deleting {
+            let Ok(deleted) = deleting.1.try_recv() else {
+                return;
+            };
+            self.deleting = None;
+            self.deleted(deleted);
         }
-        let finished = std::mem::take(&mut self.finished);
-        let failed = self.queue.delete(&finished);
-        self.messages_finished += finished.len().saturating_sub(failed.len()) as u64;
+        if self.held.lock().values().any(Held::due) {
+            let (queue, held) = (self.queue.clone(), self.held.clone());
+            match call("object-source-delete", move || delete(&*queue, &held, Held::due)) {
+                Ok(deleting) => self.deleting = Some(deleting),
+                Err(e) => {
+                    self.held
+                        .lock()
+                        .values_mut()
+                        .filter(|h| h.due())
+                        .for_each(|h| h.delete.failed(None));
+                    tracing::warn!(name: "delete_failed", target: "sources", error = %e.message,
+                        "a source could not start deleting its finished messages; trying again");
+                }
+            }
+        }
+    }
+
+    /// Counts what a delete deleted, and reports the ones that failed. A message whose delete failed stays kept
+    /// hidden, and a tend tries it again once its own backoff has passed.
+    fn deleted(&mut self, (deleted, failed): Deleted) {
+        self.messages_finished += deleted as u64;
         match failed.first() {
             Some((_, why)) => {
                 if let Some(error) = self.delete_failing.fail_due(why.clone()) {
@@ -506,34 +569,21 @@ impl ObjectSource {
                 self.delete_failing.clear();
             }
         }
-        for (handle, _) in failed {
-            self.finished.push(handle);
-        }
     }
 
     /// Takes what the receive under way answers within `timeout` into `held` and `waiting`, starting one first if
     /// `ask` and none is.
     fn receive(&mut self, timeout: Duration, ask: bool) -> Result<(), IoError> {
         if self.receiving.is_none() && ask {
-            let (tx, rx) = std::sync::mpsc::channel();
             let (queue, visibility) = (self.queue.clone(), self.visibility);
-            std::thread::Builder::new()
-                .name("object-source-receive".to_string())
-                .spawn(move || {
-                    let _ = tx.send(queue.receive(RECEIVE_MAX, RECEIVE_WAIT, visibility));
-                })
-                .map_err(|e| IoError::transient(format!("could not start a receive: {e}")))?;
-            self.receiving = Some((Instant::now(), rx));
+            let receive = move || queue.receive(RECEIVE_MAX, RECEIVE_WAIT, visibility);
+            self.receiving = Some(call("object-source-receive", receive)?);
         }
         let Some((started, rx)) = &self.receiving else {
             return Ok(());
         };
-        let answer = match rx.recv_timeout(timeout) {
-            Ok(answer) => answer,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Ok(()),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                Err(IoError::transient("a receive ended without an answer".to_string()))
-            }
+        let Ok(answer) = rx.recv_timeout(timeout) else {
+            return Ok(());
         };
         // Visibility runs from when the receive began, the earliest SQS can have started it.
         let until = *started + self.visibility;
@@ -561,8 +611,10 @@ impl ObjectSource {
                     continue;
                 }
             };
-            if objects.is_empty() {
-                self.finished.push(message.handle);
+            // A message that names no object is finished at once, as `settle` finishes a message when it has read the last
+            // of its objects.
+            if objects.is_empty() && !self.queue.record(&message.handle) {
+                self.messages_finished += 1;
                 continue;
             }
             let id = self.next_message;
@@ -573,6 +625,7 @@ impl ObjectSource {
                     handle: message.handle,
                     until,
                     open: objects.len(),
+                    delete: Backoff::default(),
                 },
             );
             self.waiting.extend(objects.into_iter().map(|o| (id, o)));
@@ -638,17 +691,14 @@ impl ObjectSource {
                 *next = next.wrapping_add(1);
                 Cutting::Avro(id, longest)
             }
-            None => Cutting::Frames(Framer::refusing(
-                self.framing.clone(),
-                usize::try_from(longest).unwrap_or(usize::MAX),
-            )),
+            None => Cutting::Frames(self.framing.clone(), usize::try_from(longest).unwrap_or(usize::MAX)),
         };
         let (tx, blocks) = std::sync::mpsc::channel();
         let shared = Arc::new(Shared::new(self.room.clone(), self.account.clone()));
-        let (runtime, version, counted) = (self.runtime.clone(), object.version.clone(), shared.clone());
+        let (runtime, object, counted) = (self.runtime.clone(), object.clone(), shared.clone());
         std::thread::Builder::new()
             .name("object-source-fetch".to_string())
-            .spawn(move || fetch(store, runtime, path, version, cutting, &tx, counted))
+            .spawn(move || fetch(store, runtime, path, &object, cutting, &tx, counted))
             .map_err(|e| format!("could not start its fetch: {e}"))?;
         Ok(Fetched { blocks, shared })
     }
@@ -680,9 +730,9 @@ impl ObjectSource {
             let mut held = self.held.lock();
             if let Some(h) = held.get_mut(&message) {
                 h.open -= 1;
-                if h.open == 0 {
-                    let h = held.remove(&message).expect("held");
-                    self.finished.push(h.handle);
+                if h.open == 0 && !self.queue.record(&h.handle) {
+                    held.remove(&message);
+                    self.messages_finished += 1;
                 }
             }
         }
@@ -693,12 +743,19 @@ impl Drop for ObjectSource {
     /// Shows every message this source holds again at once, rather than when its visibility lapses, those a receive
     /// still under way returns among them.
     fn drop(&mut self) {
-        // Stopped first, so it extends nothing shown again below.
+        // The delete under way, then a delete of what finished meanwhile, while the keeper still extends.
+        if let Some((_, deleting)) = self.deleting.take()
+            && let Ok(deleted) = deleting.recv()
+        {
+            self.deleted(deleted);
+        }
+        let deleted = delete(&*self.queue, &self.held, Held::finished);
+        self.deleted(deleted);
+        // The keeper stops before the rest is shown again below, so it extends none of it.
         if let Some((stop, thread)) = self.keeper.take() {
             drop(stop);
             let _ = thread.join();
         }
-        self.delete_finished();
         let mut handles = Vec::new();
         self.queue.stop();
         if let Some((_, rx)) = self.receiving.take()
@@ -707,7 +764,15 @@ impl Drop for ObjectSource {
         {
             handles.extend(messages.into_iter().map(|m| m.handle));
         }
-        handles.extend(self.held.lock().drain().map(|(_, h)| h.handle));
+        // A finished message whose delete failed is not given back: it is committed, and shows again only when its
+        // visibility runs out.
+        handles.extend(
+            self.held
+                .lock()
+                .drain()
+                .filter(|(_, h)| h.open > 0)
+                .map(|(_, h)| h.handle),
+        );
         if let Some((_, why)) = self.queue.extend(&handles, Duration::ZERO).first() {
             tracing::warn!(
                 name: "extend", target: "sources",
@@ -716,6 +781,27 @@ impl Drop for ObjectSource {
             );
         }
     }
+}
+
+/// Deletes each message in `held` that `which` picks, and drops each one deleted from `held` at once, so the keeper never
+/// extends a message already deleted; one that failed waits its backoff. Returns how many it deleted, and which ones
+/// failed.
+fn delete(queue: &dyn Queue, held: &Mutex<HashMap<u64, Held>>, which: fn(&Held) -> bool) -> Deleted {
+    let (ids, handles): (Vec<u64>, Vec<String>) = (held.lock().iter().filter(|(_, h)| which(h)))
+        .map(|(id, h)| (*id, h.handle.clone()))
+        .unzip();
+    let failed = queue.delete(&handles);
+    let undeleted: HashSet<&String> = failed.iter().map(|(h, _)| h).collect();
+    let mut held = held.lock();
+    let mut deleted = 0;
+    for (id, handle) in ids.iter().zip(&handles) {
+        if !undeleted.contains(handle) {
+            deleted += usize::from(held.remove(id).is_some());
+        } else if let Some(h) = held.get_mut(id) {
+            h.delete.failed(None);
+        }
+    }
+    (deleted, failed)
 }
 
 /// Extends each message in `held` before it shows again, until `stop` disconnects. On a thread of its own, so a read
@@ -827,16 +913,8 @@ impl Source for ObjectSource {
                     if !records.is_empty() && bytes + size > max_bytes {
                         break;
                     }
-                    let (offset, partition, topic) = self.reads.hand_out(batch);
-                    let (chunk, row) = rows.take();
-                    records.push(SourceRecord {
-                        chunk,
-                        row,
-                        offset,
-                        partition,
-                        topic,
-                        headers: None,
-                    });
+                    self.reads.hand_out(batch);
+                    records.push(rows.take());
                     bytes += size;
                 }
                 Ok(false) => self.end_current(),
@@ -923,8 +1001,10 @@ enum Fetch {
 }
 
 /// How a fetch cuts an object into records.
+#[derive(Clone)]
 enum Cutting {
-    Frames(Framer),
+    /// As this framing cuts it, no record longer than this many bytes.
+    Frames(Framing, usize),
     /// As an Avro container file: each value framed with this id for its schema, none longer than this many bytes.
     Avro(SchemaId, u64),
 }
@@ -937,6 +1017,9 @@ pub(crate) enum Stop {
     ReaderGone,
     /// Why its object is unreadable.
     Unreadable(String),
+    /// The object being read got no room past its reserve: it gives back what it holds and is read again once it has
+    /// `need` bytes ([`Shared::wait_for_room`]).
+    NoRoom { need: usize },
 }
 
 impl Stop {
@@ -972,46 +1055,109 @@ impl std::fmt::Display for Stop {
         match self {
             Stop::ReaderGone => f.write_str("its reader is gone"),
             Stop::Unreadable(why) => f.write_str(why),
+            Stop::NoRoom { need } => write!(f, "no room for {need} bytes now"),
         }
     }
 }
 
 impl std::error::Error for Stop {}
 
-/// Reads the object at `path` to its end, decompressed, frames it as `cutting` says and sends it into `tx`, counting in
-/// `shared` the bytes sent and not yet taken, whether it waited for the reader, and what it holds besides. An error,
-/// after the records before it, says why it is unreadable. Ends early once the receiver of `tx` is dropped.
+/// Reads `object`, at `path` in its store, to its end, decompressed, frames it as `cutting` says and sends it into
+/// `tx`, each record with its bucket, key and place in the object, counting in `shared` the bytes sent and not yet
+/// taken, whether it waited for the reader, and what it holds besides. An error, after the records before it, says why
+/// it is unreadable. Ends early once the receiver of `tx` is dropped.
 fn fetch(
     store: Arc<dyn ObjectStore>,
     runtime: Arc<tokio::runtime::Runtime>,
     path: Path,
-    version: Option<String>,
+    object: &ObjectRef,
     cutting: Cutting,
     tx: &Sender<Result<Fetch, String>>,
     shared: Arc<Shared>,
 ) {
+    let sent = std::cell::Cell::new(0);
     let send = |fetch: Fetch| -> Result<(), Stop> {
-        if let Fetch::Rows(_, size) = &fetch {
-            shared.wait_for_reader()?;
-            shared.queue(*size as u64)?;
-        }
+        let fetch = match fetch {
+            Fetch::Rows(chunk, payloads) => {
+                let from = sent.get();
+                sent.set(from + chunk.len() as i64);
+                let offsets = (from..sent.get()).map(Meta::I64);
+                let chunk = (chunk.with_constant("__source.bucket", Meta::Str(object.bucket.as_bytes())))
+                    .with_constant("__source.key", Meta::Str(object.key.as_bytes()))
+                    .with_source(SourceColumn::of("__source.offset", DataType::I64, offsets));
+                // What the payloads hold is held already; what the fields beside them hold is not.
+                let size = (0..chunk.len()).map(|row| chunk.row_size(row)).sum::<usize>();
+                shared.hold(size.saturating_sub(payloads) as u64, &runtime)?;
+                shared.wait_for_reader()?;
+                shared.queue(size as u64)?;
+                Fetch::Rows(chunk, size)
+            }
+            Fetch::End => Fetch::End,
+        };
         tx.send(Ok(fetch)).map_err(|_| Stop::ReaderGone)
     };
     let hold = {
         let (shared, runtime) = (shared.clone(), runtime.clone());
         move |bytes: u64| shared.hold(bytes, &runtime)
     };
-    let cut = hold(CHUNK)
-        .and_then(|()| open_object(store, runtime.clone(), path, version, hold.clone()))
-        .and_then(|mut lines| match cutting {
-            Cutting::Frames(framer) => frames(&mut *lines, framer, &send, &shared, &runtime),
-            Cutting::Avro(id, max_record) => values(&mut *lines, id, max_record, &send, &shared, &runtime),
-        });
-    shared.release();
+    let (records_sent, mut e_tag) = (Sent::default(), None);
+    let cut = loop {
+        let cut = hold(CHUNK)
+            .and_then(|()| {
+                let (store, path, version) = (store.clone(), path.clone(), object.version.clone());
+                open_object(store, runtime.clone(), path, version, &mut e_tag, hold.clone())
+            })
+            .and_then(|mut lines| match &cutting {
+                Cutting::Frames(framing, longest) => {
+                    let framer = Framer::refusing(framing.clone(), *longest);
+                    frames(&mut *lines, framer, &send, &records_sent, &shared, &runtime)
+                }
+                Cutting::Avro(id, max_record) => {
+                    values(&mut *lines, *id, *max_record, &send, &records_sent, &shared, &runtime)
+                }
+            });
+        shared.release();
+        match cut {
+            // The object is read again from its start once there is room, and the records already sent are skipped by
+            // count. The read is pinned to the object's version or ETag. A store that gives neither cannot pin the read,
+            // so an object that changed between the reads loses or repeats records.
+            Err(Stop::NoRoom { need }) => match shared.wait_for_room(need, &runtime) {
+                Ok(()) => records_sent.restart(),
+                Err(stop) => break Err(stop),
+            },
+            cut => break cut,
+        }
+    };
+    shared.end_claim();
     match cut {
         Ok(()) => drop(send(Fetch::End)),
         Err(Stop::ReaderGone) => {}
-        Err(Stop::Unreadable(why)) => drop(tx.send(Err(why))),
+        Err(stop @ (Stop::Unreadable(_) | Stop::NoRoom { .. })) => drop(tx.send(Err(stop.to_string()))),
+    }
+}
+
+/// The records a fetch has sent of its object, and how many a fetch read again from the start sends none of.
+#[derive(Default)]
+struct Sent {
+    sent: std::cell::Cell<usize>,
+    skip: std::cell::Cell<usize>,
+}
+
+impl Sent {
+    /// `records`, less those a read from the start already sent before, and counts the rest as sent.
+    fn unsent(&self, records: Framed) -> Framed {
+        let skip = self.skip.get().min(records.len());
+        self.skip.set(self.skip.get() - skip);
+        self.sent.set(self.sent.get() + records.len() - skip);
+        match skip {
+            0 => records,
+            _ => records.without_first(skip),
+        }
+    }
+
+    /// The object is read again from its start: every record sent so far is sent no more.
+    fn restart(&self) {
+        self.skip.set(self.sent.get());
     }
 }
 
@@ -1022,6 +1168,7 @@ fn frames(
     lines: &mut dyn BufRead,
     mut framer: Framer,
     send: &impl Fn(Fetch) -> Result<(), Stop>,
+    sent: &Sent,
     shared: &Shared,
     runtime: &tokio::runtime::Runtime,
 ) -> Result<(), Stop> {
@@ -1042,8 +1189,9 @@ fn frames(
             0 => framer.finish(&mut records),
             _ => framer.cut(&mut records).map(|()| 0),
         };
-        shared.free(copy - records.size() as u64);
-        send_rows(records.into_records(), send)?;
+        let records = sent.unsent(records);
+        shared.free(copy - records.payload_bytes() as u64);
+        send_rows(records, send)?;
         unreadable(cut)?;
         if n == 0 {
             return Ok(());
@@ -1060,6 +1208,7 @@ fn values(
     id: SchemaId,
     max_record: u64,
     send: &impl Fn(Fetch) -> Result<(), Stop>,
+    sent: &Sent,
     shared: &Shared,
     runtime: &tokio::runtime::Runtime,
 ) -> Result<(), Stop> {
@@ -1068,11 +1217,14 @@ fn values(
     }
     let container = Container::open(lines)?;
     // Each chunk carries the file's schema, so the schema is held only while the file's records are.
-    let rows = |out: RecordChunkBuilder| {
+    let rows = |records: Framed| {
+        let framed = records.payload_bytes();
+        let out = sent.unsent(records);
+        shared.free((framed - out.payload_bytes()) as u64);
         if out.is_empty() {
             return Ok(());
         }
-        let size = out.size();
+        let size = out.payload_bytes();
         send(Fetch::Rows(
             out.into_chunk().written_with(id, container.schema.clone()),
             size,
@@ -1104,38 +1256,41 @@ fn values(
             }
             ahead -= size;
             records.push_parts(&[&prefix, value]);
-            match records.size() >= READ_AHEAD {
-                true => rows(std::mem::take(&mut records).into_records()),
+            match records.payload_bytes() >= READ_AHEAD {
+                true => rows(std::mem::take(&mut records)),
                 false => Ok(()),
             }
         })?;
-        rows(records.into_records())?;
+        rows(records)?;
         shared.free(ahead + block.held);
     }
     Ok(())
 }
 
 /// Sends the records pushed to `out` as one chunk, if there are any.
-fn send_rows(out: RecordChunkBuilder, send: &impl Fn(Fetch) -> Result<(), Stop>) -> Result<(), Stop> {
+fn send_rows(out: Framed, send: &impl Fn(Fetch) -> Result<(), Stop>) -> Result<(), Stop> {
     if out.is_empty() {
         return Ok(());
     }
-    let size = out.size();
+    let size = out.payload_bytes();
     send(Fetch::Rows(out.into_chunk(), size))
 }
 
 /// The object at `path`, read at the version named and the ETag its head returned, decompressed as its first bytes
-/// say, once `hold` has room for its decoder.
+/// say, once `hold` has room for its decoder. `e_tag` is the ETag a read of it before returned, which a read again
+/// must match, so a read again sees the same bytes; else it is set to the one this read returned.
 fn open_object(
     store: Arc<dyn ObjectStore>,
     runtime: Arc<tokio::runtime::Runtime>,
     path: Path,
     version: Option<String>,
+    e_tag: &mut Option<String>,
     hold: impl Fn(u64) -> Result<(), Stop> + Send + 'static,
 ) -> Result<Box<dyn BufRead + Send>, Stop> {
     // One GET reads the first chunk, and the whole of an object no larger, with the size and version the ranges after
     // it need. Unranged, since a range of an empty object is refused, and some stores answer a range with all of it.
     let get = GetOptions {
+        if_match: e_tag.clone(),
         version: version.clone(),
         ..GetOptions::default()
     };
@@ -1152,7 +1307,10 @@ fn open_object(
         }
         Ok::<_, object_store::Error>((meta, chunk))
     };
-    let (meta, chunk) = within(&runtime, GET_TIMEOUT, first)?.map_err(|e| e.to_string())?;
+    let (meta, chunk) = runtime
+        .block_on(within(GET_TIMEOUT, first))?
+        .map_err(|e| e.to_string())?;
+    e_tag.clone_from(&meta.e_tag);
     let mut raw = Ranges {
         store,
         runtime,
@@ -1227,6 +1385,9 @@ struct Waiting {
     ahead: MemoryGrant,
     /// What it took once its object was the one read.
     reading: MemoryGrant,
+    /// The claim that holds the source's place in line for room past its reserve, from a read that got none until its
+    /// object is read whole.
+    claim: Option<Claim>,
 }
 
 impl Waiting {
@@ -1235,11 +1396,17 @@ impl Waiting {
     }
 
     /// Gives back `bytes` it holds, what it took ahead first, so the room ahead is free for the next fetch soonest.
+    /// While the reader holds a claim, the bytes it gives back return to the claim, so a read again reaches the record
+    /// that had no room with all the room the claim was granted.
     fn give(&mut self, bytes: u64) {
         let bytes = usize::try_from(bytes).expect("it gives back no more than it holds");
         let ahead = bytes.min(self.ahead.bytes());
         drop(self.ahead.split(ahead));
-        drop(self.reading.split(bytes - ahead));
+        let read = self.reading.split(bytes - ahead);
+        match self.claim.as_mut() {
+            Some(claim) => claim.keep(read),
+            None => drop(read),
+        }
     }
 }
 
@@ -1251,6 +1418,7 @@ impl Shared {
                 gone: false,
                 ahead: ahead.grant(),
                 reading: reading.grant(),
+                claim: None,
             }),
             taken: Condvar::default(),
             changed: tokio::sync::Notify::new(),
@@ -1271,8 +1439,8 @@ impl Shared {
     }
 
     /// Takes `bytes` more, waiting on `runtime` until they fit: while its object is fetched ahead, in the room ahead;
-    /// once it is the one read, of its reserve and what the sources' bank lends. Err once its reader is gone, or when
-    /// the object being read needs more than its source could ever hold.
+    /// once it is the one read, of its reserve and what it may borrow from the sources' bank. Err once its reader is
+    /// gone, or when the object being read needs more than its source could ever hold.
     fn hold(&self, bytes: u64, runtime: &tokio::runtime::Runtime) -> Result<(), Stop> {
         let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
         loop {
@@ -1283,16 +1451,24 @@ impl Shared {
             freed.as_mut().enable();
             let current = self.current.load(Ordering::Relaxed);
             if current {
-                // The object's one grant grows in place, under the lock its reader gives back through, so it keeps
-                // the bank's turn while it grows past its reserve: two objects read at once never split the bank
-                // between them and both wait.
+                // The object's one grant grows in place, under the lock its reader gives back through, taking what its
+                // claim was granted first.
                 {
                     let mut waiting = self.waiting();
                     if waiting.gone {
                         return Err(Stop::ReaderGone);
                     }
-                    if waiting.reading.try_grow(bytes).map_err(|e| Stop::from(e.to_string()))? {
-                        return Ok(());
+                    let Waiting { reading, claim, .. } = &mut *waiting;
+                    match reading.try_grow_from(claim.as_mut(), bytes) {
+                        Ok(()) => return Ok(()),
+                        Err(Refused::TooLarge(e)) => return Err(Stop::from(e.to_string())),
+                        // Past its reserve it never waits holding what it took (`memory_bank`, rule 5): it gives back
+                        // all but the records it queued, which its reader takes meanwhile, and is read again.
+                        Err(Refused::NoRoom { need }) if need > self.reading.reserve() => {
+                            let besides = usize::try_from(waiting.held() - waiting.bytes).unwrap_or(usize::MAX);
+                            return Err(Stop::NoRoom { need: besides + bytes });
+                        }
+                        Err(Refused::NoRoom { .. }) => {}
                     }
                 }
                 runtime.block_on(async {
@@ -1306,14 +1482,12 @@ impl Shared {
             if self.waiting().gone {
                 return Err(Stop::ReaderGone);
             }
-            let took = runtime.block_on(async {
-                tokio::select! {
-                    took = self.ahead.take(bytes) => Some(took),
-                    () = changed.as_mut() => None,
-                }
-            });
-            match took {
-                Some(Ok(grant)) => {
+            // The room ahead is a bank of its own, which only fetches ahead take of, and the object being read gives
+            // its room back as it reads: a fetch ahead waits for it holding what it took.
+            let mut ahead_freed = std::pin::pin!(self.ahead.freed());
+            ahead_freed.as_mut().enable();
+            match self.ahead.try_take(bytes) {
+                Ok(Some(grant)) => {
                     let mut waiting = self.waiting();
                     if waiting.gone {
                         return Err(Stop::ReaderGone);
@@ -1321,9 +1495,14 @@ impl Shared {
                     waiting.ahead.join(grant);
                     return Ok(());
                 }
+                Ok(None) => runtime.block_on(async {
+                    tokio::select! {
+                        () = ahead_freed.as_mut() => {}
+                        () = changed.as_mut() => {}
+                    }
+                }),
                 // More than the room ahead: it waits to be the one read.
-                Some(Err(_)) => runtime.block_on(changed),
-                None => {}
+                Err(_) => runtime.block_on(changed),
             }
         }
     }
@@ -1387,6 +1566,42 @@ impl Shared {
         waiting.give(held);
     }
 
+    /// Waits in line for `need` bytes of room, holding only the records it queued, which its reader takes and gives
+    /// back meanwhile. Err once the reader is gone, or when `need` could never fit.
+    fn wait_for_room(&self, need: usize, runtime: &tokio::runtime::Runtime) -> Result<(), Stop> {
+        let mut claim = self.waiting().claim.take().unwrap_or_else(|| self.reading.claim());
+        loop {
+            // Enabled before it looks, so a reader gone between the look and the wait still wakes it.
+            let mut changed = std::pin::pin!(self.changed.notified());
+            changed.as_mut().enable();
+            let mut waiting = self.waiting();
+            if waiting.gone {
+                return Err(Stop::ReaderGone);
+            }
+            drop(waiting);
+            let waited = runtime.block_on(async {
+                tokio::select! {
+                    waited = claim.wait(need) => Some(waited),
+                    () = changed.as_mut() => None,
+                }
+            });
+            match waited {
+                Some(Ok(())) => {
+                    waiting = self.waiting();
+                    waiting.claim = Some(claim);
+                    return Ok(());
+                }
+                Some(Err(e)) => return Err(Stop::from(e.to_string())),
+                None => {}
+            }
+        }
+    }
+
+    /// Its object is read whole, or no more: what its claim was granted and it did not take goes back.
+    fn end_claim(&self) {
+        self.waiting().claim = None;
+    }
+
     /// Its reader is gone: everything it took is given back, what it queued dropped, and its fetch, should it wait for
     /// room or the reader, ends.
     fn forget(&self) {
@@ -1395,6 +1610,7 @@ impl Shared {
         waiting.bytes = 0;
         waiting.ahead = self.ahead.grant();
         waiting.reading = self.reading.grant();
+        waiting.claim = None;
         drop(waiting);
         self.changed.notify_waiters();
         self.taken.notify_one();
@@ -1612,15 +1828,10 @@ fn read_buffered(from: &mut impl BufRead, out: &mut [u8]) -> std::io::Result<usi
     Ok(n)
 }
 
-/// What `call` answers on `runtime`, or why it gave none within `limit`.
-pub(crate) fn within<T>(
-    runtime: &tokio::runtime::Runtime,
-    limit: Duration,
-    call: impl std::future::Future<Output = T>,
-) -> Result<T, String> {
-    runtime
-        .block_on(async { tokio::time::timeout(limit, call).await })
-        .map_err(|_| format!("no answer within {limit:?}"))
+/// What `call` answers, or why it gave none within `limit`.
+pub(crate) async fn within<T>(limit: Duration, call: impl std::future::Future<Output = T>) -> Result<T, String> {
+    let answer = tokio::time::timeout(limit, call).await;
+    answer.map_err(|_| format!("no answer within {limit:?}"))
 }
 
 /// An object read one ranged GET at a time, each pinned to the version first seen: one replaced mid-read fails rather
@@ -1656,7 +1867,9 @@ impl BufRead for Ranges {
             // The chunk read is let go first, so only one is held at a time.
             self.chunk = bytes::Bytes::new();
             let get = async { self.store.get_opts(&self.path, options).await?.bytes().await };
-            let chunk = within(&self.runtime, GET_TIMEOUT, get)
+            let chunk = self
+                .runtime
+                .block_on(within(GET_TIMEOUT, get))
                 .map_err(std::io::Error::other)?
                 .map_err(std::io::Error::other)?;
             if chunk.is_empty() {
@@ -1763,11 +1976,10 @@ mod tests {
         assert_eq!(accounts.held(), 0, "what a reader never took is given back with it");
     }
 
-    /// Two sources each reading an object past its reserve: the first holds the bank's turn while it grows, so the
-    /// second waits holding only its reserve, and the first can finish. Taking each read as a grant of its own would
-    /// let the turn go between reads, and each could take half the bank and wait on the other.
+    /// Two sources each reading an object past its reserve: the one refused room waits for none holding what it took.
+    /// It stops, gives back all but the records it queued, and waits in line for what it needs to read again.
     #[test]
-    fn an_object_read_past_its_reserve_keeps_the_banks_turn_until_it_is_done() {
+    fn an_object_read_refused_room_past_its_reserve_waits_in_line_holding_nothing() {
         const RESERVE: usize = 10;
         let bank = MemoryBank::new(2 * RESERVE + 100);
         let room = MemoryBank::new(0).open(0);
@@ -1778,19 +1990,78 @@ mod tests {
         first.make_current();
         second.make_current();
         first.hold(RESERVE as u64 + 50, &runtime).unwrap();
-        second.hold(RESERVE as u64, &runtime).unwrap();
+        second.hold(RESERVE as u64 + 50, &runtime).unwrap();
+        assert_eq!(
+            second.hold(1, &runtime),
+            Err(Stop::NoRoom { need: RESERVE + 51 }),
+            "past its half of the bank"
+        );
+        second.release();
+        first.hold(40, &runtime).unwrap();
+        assert_eq!(bank.borrowed(), 90, "the second gave back all it took");
         let waiter = {
             let (second, runtime) = (second.clone(), runtime.clone());
-            std::thread::spawn(move || second.hold(1, &runtime))
+            std::thread::spawn(move || second.wait_for_room(RESERVE + 51, &runtime))
         };
         std::thread::sleep(SETTLE);
-        assert!(!waiter.is_finished(), "the first object's read has the bank's turn");
-        first.hold(50, &runtime).unwrap();
-        assert_eq!(bank.lent(), 100, "the first object grew into the whole bank");
+        assert!(!waiter.is_finished(), "the first holds all but 10 of the bank");
+        assert_eq!(bank.borrowed(), 90, "the second waits holding nothing");
         first.release();
         waiter.join().unwrap().unwrap();
+        second.hold(RESERVE as u64 + 51, &runtime).unwrap();
+        assert_eq!(bank.borrowed(), 51, "it read into the room its claim was granted");
+        second.end_claim();
         second.release();
-        assert_eq!(bank.lent(), 0);
+        assert_eq!(bank.borrowed(), 0);
+    }
+
+    /// While a read again skips the records it already sent, the bytes it takes and gives back return to its claim, so
+    /// the read gets past the record that had no room, even while another source borrows.
+    #[test]
+    fn a_read_again_keeps_its_claims_room_while_it_skips() {
+        const RESERVE: usize = 10;
+        let bank = MemoryBank::new(2 * RESERVE + 100);
+        let room = MemoryBank::new(0).open(0);
+        let (a, b) = (bank.open(RESERVE), bank.open(RESERVE));
+        let first = Arc::new(Shared::new(room.clone(), a));
+        let second = Arc::new(Shared::new(room, b));
+        let runtime = Arc::new(tokio::runtime::Builder::new_current_thread().build().unwrap());
+        first.make_current();
+        second.make_current();
+        second.wait_for_room(RESERVE + 51, &runtime).unwrap();
+        second.hold(30, &runtime).unwrap();
+        second.free(30);
+        first.hold(RESERVE as u64 + 40, &runtime).unwrap();
+        assert_eq!(
+            second.hold(RESERVE as u64 + 51, &runtime),
+            Ok(()),
+            "the claim still holds all it was granted"
+        );
+        second.end_claim();
+        second.release();
+        first.release();
+        assert_eq!(bank.borrowed(), 0);
+    }
+
+    /// An object read again from its start sends none of the records it sent before.
+    #[test]
+    fn a_read_again_sends_none_of_the_records_sent_before() {
+        let framed = |lines: &[&str]| Framed::of(|f| lines.iter().for_each(|l| f.push(l.as_bytes())));
+        let sent = Sent::default();
+        assert_eq!(sent.unsent(framed(&["a", "b"])).strings(), ["a", "b"]);
+        sent.restart();
+        assert!(sent.unsent(framed(&["a"])).is_empty(), "sent before");
+        assert_eq!(
+            sent.unsent(framed(&["b", "c"])).strings(),
+            ["c"],
+            "b was sent before, c was not"
+        );
+        sent.restart();
+        assert!(
+            sent.unsent(framed(&["a", "b", "c"])).is_empty(),
+            "all three were sent before"
+        );
+        assert_eq!(sent.unsent(framed(&["d"])).strings(), ["d"]);
     }
 
     #[test]
@@ -2059,6 +2330,7 @@ mod tests {
             SchemaId::new(1),
             PAYLOAD_RESERVE,
             &send,
+            &Sent::default(),
             &shared,
             &runtime,
         );
@@ -2101,7 +2373,12 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let fetching = {
             let (second, runtime) = (second.clone(), runtime.clone());
-            std::thread::spawn(move || fetch(store, runtime, path, None, cutting, &tx, second))
+            let object = ObjectRef {
+                bucket: "bucket".into(),
+                key: "object".into(),
+                version: None,
+            };
+            std::thread::spawn(move || fetch(store, runtime, path, &object, cutting, &tx, second))
         };
         let deadline = Instant::now() + REACH;
         while second.waiting().held() <= before {
@@ -2145,8 +2422,7 @@ mod tests {
     #[test]
     fn a_zstd_object_whose_reader_goes_while_it_waits_for_its_window_ends_without_an_error() {
         let file = zstd_with_a_large_window(b"a\nb\n");
-        let framer = Framer::refusing(Framing::Lines, 1024);
-        let sent = sent_once_the_reader_goes(file, Cutting::Frames(framer), CHUNK);
+        let sent = sent_once_the_reader_goes(file, Cutting::Frames(Framing::Lines, 1024), CHUNK);
         assert!(
             sent.is_empty(),
             "a fetch whose reader had gone sent {:?}",

@@ -10,6 +10,7 @@
 //! refused; the receiver holds to its connection limits, serves others while some connections idle or stall, never
 //! panics, and serves a fresh connection afterwards.
 
+use smeltr::core::time::now_millis;
 use smeltr::sync::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -189,10 +190,7 @@ fn write_request(marker: &str) -> Vec<u8> {
     let mut label = Vec::new();
     field(&mut label, 1, b"__name__");
     field(&mut label, 2, marker.as_bytes());
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64;
+    let now = u64::try_from(now_millis()).expect("a clock after the epoch");
     let mut sample = vec![0x09];
     sample.extend(1.0f64.to_le_bytes());
     sample.push(0x10);
@@ -343,6 +341,10 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How long a connection stalled partway pauses.
 const STALL: Duration = Duration::from_millis(800);
+
+/// How long the held connections are given to be admitted before any that send open. Nothing outside the receiver
+/// sees it admit one, so this is a margin for its accept thread rather than a wait for an event.
+const ADMITTED_WITHIN: Duration = Duration::from_millis(300);
 
 /// The address senders connect from, another the receiver's networks admit, and one they do not.
 const FROM: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 1);
@@ -554,7 +556,7 @@ fn misbehaving_senders_never_get_a_record_invented_lost_or_taken_twice() {
         }
         // An HTTP receiver admits the connections it accepts in any order, so the held ones are let in first.
         if !held.is_empty() {
-            std::thread::sleep(Duration::from_millis(300));
+            std::thread::sleep(ADMITTED_WITHIN);
         }
         let opened_at = Instant::now();
 

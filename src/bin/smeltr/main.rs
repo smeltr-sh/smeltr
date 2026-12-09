@@ -44,6 +44,7 @@ mod test_api;
 mod worker_groups_api;
 
 use smeltr::config_file;
+use smeltr::core::time::now_millis;
 use smeltr::leader::envelope::{ApiError, Envelope, Refusal};
 use smeltr::leader::preview::{
     FormatRequest, Formatted, LineBreakerRequest, Preview, PreviewRequest, RoutePreview, RoutePreviewRequest,
@@ -167,7 +168,7 @@ async fn get_map(
         Ok(read) => read,
         Err(e) => return Envelope::refused(e),
     };
-    let warnings = match smeltr::leader::warnings_snapshot(&state).await {
+    let warnings = match smeltr::leader::warnings::warnings_snapshot(&state).await {
         Ok(w) => w,
         Err(e) => return Envelope::refused(e),
     };
@@ -204,13 +205,13 @@ async fn get_map_measurements(
 ) -> Envelope<smeltr::leader::measurements::Measurements> {
     use smeltr::leader::measurements::Measurements;
     let branch = q.name().to_string();
-    let warnings = match smeltr::leader::warnings_snapshot(&state).await {
+    let warnings = match smeltr::leader::warnings::warnings_snapshot(&state).await {
         Ok(w) => w,
         Err(e) => return Envelope::refused(e),
     };
     let readings = smeltr::leader::throughput::readings(
         &state,
-        smeltr::leader::warnings::now_millis(),
+        now_millis(),
         smeltr::startup_config::leader_heartbeat_interval(),
         true,
     )
@@ -249,7 +250,7 @@ async fn get_map_measurements(
                     reading_now: &reading_now,
                 },
                 live,
-                smeltr::leader::warnings::now_millis(),
+                now_millis(),
             )
             .with_expected(&readings)
             .visible_to(&access)
@@ -678,10 +679,7 @@ fn merge_shared_into(req: &mut PreviewRequest, reading: &config_api::Reading) ->
 
 /// `config`, a scope's own bundle as the editor sent it. `None` when it does not parse.
 fn own_bundle(config: &str) -> Option<config_file::RawBundle> {
-    Some(config_file::RawBundle {
-        file: serde_json::from_str(config).ok()?,
-        unreadable: Vec::new(),
-    })
+    Some(config_file::RawBundle::current(serde_json::from_str(config).ok()?))
 }
 
 // -- lookup file upload ------------------------------------------------
@@ -693,9 +691,6 @@ struct Upload {
     /// The path a lookup table should name, relative to the bundle it is declared in.
     #[serde(skip_serializing_if = "Option::is_none")]
     path: Option<String>,
-    /// The header row of a CSV; `None` for an MMDB.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    headers: Option<Vec<String>>,
     /// The commit the file landed in, so the editor saving a table that names it works from the same base.
     #[serde(skip_serializing_if = "Option::is_none")]
     commit: Option<String>,
@@ -763,8 +758,8 @@ async fn upload_lookup(
     saved
 }
 
-/// Name an upload in the store and commit its pointer into the lookup directory `writing` names. A CSV's headers are
-/// read with `delimiter`. Blocking.
+/// Name an upload in the store and commit its pointer into the lookup directory `writing` names. A CSV is read with
+/// `delimiter`. Blocking.
 fn save_lookup_file(
     writing: &config_api::Writing,
     filename: &str,
@@ -789,8 +784,7 @@ fn save_lookup_file(
         author,
     ) {
         Ok(commit) => Envelope::ok(Upload {
-            path: Some(stored.path),
-            headers: stored.headers,
+            path: Some(stored.path.to_string()),
             commit: Some(commit),
         }),
         Err(e) => {
@@ -952,7 +946,7 @@ fn mint_embedded_enrollment_code(
         .mints_against()
         .to_string();
     let secret = smeltr::leader::auth::generate_secret();
-    let now_ms = smeltr::leader::warnings::now_millis();
+    let now_ms = now_millis();
     store
         .create_enrollment_code(&smeltr::leader::store::NewEnrollmentCode {
             id: format!("ec_embedded_{now_ms}"),
@@ -974,7 +968,7 @@ fn mint_embedded_enrollment_code(
             "" => smeltr::enrollment_code::Authority::System,
             fingerprint => smeltr::enrollment_code::Authority::Pinned(fingerprint.to_string()),
         },
-        secret,
+        secret: smeltr::leader::secrets::Secret::from(secret),
     }
     .to_string()
 }
@@ -1031,7 +1025,13 @@ fn start_worker(
     // Every setting here can refuse, so all are read before anything says a worker is starting.
     cfg::worker_listen_address();
     let thread_limit = cfg::worker_thread_limit();
-    let memory = smeltr::worker::deploy::memory_to_fit();
+    let memory = smeltr::worker::deploy::memory_to_fit().unwrap_or_else(|| {
+        eprintln!(
+            "smeltr: refusing to start -- this worker cannot read its container's memory limit or its host's \
+             memory; set worker.runtime.memory"
+        );
+        std::process::exit(1);
+    });
     let stop_after_unreachable_secs = cfg::worker_stop_after_unreachable_secs();
     let exit_after_blocked_secs = cfg::worker_exit_after_blocked_secs();
     let leader_trust_public = cfg::leader_trust_public();
@@ -1145,7 +1145,7 @@ async fn setup_leader(
     }
     smeltr::sync::keep_running("leader-logs", {
         let state = state.clone();
-        move || smeltr::leader::keep_own_logs(state.clone())
+        move || smeltr::leader::series::keep_own_logs(state.clone())
     });
 
     // A cutover changes the files and then withdraws the enrollment codes that named the root it retired. A process
@@ -1896,9 +1896,6 @@ fn start() {
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .expect("install rustls crypto provider (called exactly once, at startup)");
-    // Before any thread, as setting the environment needs; every HTTP client reads it when it builds a request.
-    let own = smeltr::startup_config::leader_enabled().then(|| reached_at(&smeltr::startup_config::gui_bind()));
-    smeltr::startup_config::never_proxy_this_host(own);
     smeltr::io::kafka::cache_in_memory();
 
     // A runtime is neither role: it is one deployment, started by the worker that supervises it and ended when
@@ -1924,6 +1921,9 @@ fn start() {
         load_and_apply_config_file();
         smeltr::startup_config::check_lazy_settings();
     }
+    // Before any thread, as setting the environment needs; every HTTP client reads it when it builds a request.
+    let own = smeltr::startup_config::leader_enabled().then(|| reached_at(&smeltr::startup_config::gui_bind()));
+    smeltr::startup_config::never_proxy_this_host(own);
     // After the environment is set: `ctrlc` starts a thread, and `set_var` must run before any thread exists.
     ctrlc::set_handler(on_signal).expect("install the signal handler (called exactly once, at startup)");
 
@@ -2264,6 +2264,7 @@ async fn run_leader() {
         .route("/api/preview/format", post(format))
         .route("/api/areas/:area/lookups/file", get(config_api::get_lookup_file))
         .route("/api/areas/:area/lookups/mmdb", get(config_api::get_lookup_mmdb))
+        .route("/api/areas/:area/lookups/columns", get(config_api::get_lookup_columns))
         // GET/POST `/api/worker-groups` and PUT `/api/worker-groups/:id/hue` are on `stateful_routes` instead:
         // both need `State<AppState>`, which only that router carries.
         .route(
@@ -3274,12 +3275,7 @@ mod tests {
         let data = std::env::temp_dir().join(format!("smeltr-upload-pointer-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         let first = upload(&data, b"ip,host\n10.0.0.1,web\n", b',');
-        assert_eq!(
-            first.headers,
-            Some(vec!["ip".to_string(), "host".to_string()]),
-            "{:?}",
-            first.errors
-        );
+        assert!(first.errors.is_empty(), "{:?}", first.errors);
         let path = first.path.clone().unwrap();
         assert_eq!(
             upload(&data, b"ip,host\n10.0.0.1,web\n", b',').path.as_ref(),
@@ -3302,15 +3298,6 @@ mod tests {
         };
         assert!(file.pointer().unwrap().is_some(), "the commit holds a pointer");
         assert_eq!(&file.map().unwrap()[..], b"ip,host\n10.0.0.1,web\n");
-        std::fs::remove_dir_all(&data).ok();
-    }
-
-    #[test]
-    fn an_upload_reads_its_headers_with_the_delimiter_it_names() {
-        let data = std::env::temp_dir().join(format!("smeltr-upload-delimiter-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&data);
-        let r = upload(&data, b"ip;host\n10.0.0.1;web\n", b';');
-        assert_eq!(r.body.headers.expect("headers"), ["ip", "host"]);
         std::fs::remove_dir_all(&data).ok();
     }
 
@@ -3353,12 +3340,8 @@ mod tests {
                         match_kind: config_file::MatchKindDto::Exact,
                         multiplicity: Default::default(),
                         key_column: "city_id".to_string(),
-                        outputs: vec![config_file::LookupOutputDto {
-                            source: "country".to_string(),
-                            field: "country".to_string(),
-                            default: None,
-                            ty: None,
-                        }],
+                        into: "$".to_string(),
+                        outputs: vec!["country".to_string()],
                     },
                 ],
                 produces: vec![],
@@ -3402,10 +3385,10 @@ mod tests {
             .unwrap(),
             lookup_tables: vec![LookupTableDto {
                 id: "geo".to_string(),
+                fields: Vec::new(),
                 source: LookupSourceDto::Csv {
-                    path: "lookups/geo.csv".to_string(),
+                    path: Some("lookups/geo.csv".to_string().try_into().unwrap()),
                     delimiter: ",".to_string(),
-                    headers: vec![],
                 },
             }],
             pipelines: vec![PipelineDto {
@@ -4178,26 +4161,23 @@ mod tests {
             steps,
             produces: vec![],
         };
-        let raw = RawBundle {
-            file: FileConfig {
-                version: smeltr::config_file::CURRENT_VERSION,
-                sources: vec![],
-                destinations: vec![],
-                pipelines: vec![
-                    pipeline("orders", vec![calls("enrich-geo")]),
-                    pipeline("clicks", vec![calls("enrich-geo")]),
-                    pipeline("audit", vec![calls("enrich-geo")]),
-                    pipeline("enrich-geo", vec![]),
-                ],
-                routes: vec![],
-                lookup_tables: vec![],
-                grok_patterns: vec![],
-                on_exception: None,
-                name: None,
-                schemas: vec![],
-            },
-            unreadable: Vec::new(),
-        };
+        let raw = RawBundle::current(FileConfig {
+            version: smeltr::config_file::CURRENT_VERSION,
+            sources: vec![],
+            destinations: vec![],
+            pipelines: vec![
+                pipeline("orders", vec![calls("enrich-geo")]),
+                pipeline("clicks", vec![calls("enrich-geo")]),
+                pipeline("audit", vec![calls("enrich-geo")]),
+                pipeline("enrich-geo", vec![]),
+            ],
+            routes: vec![],
+            lookup_tables: vec![],
+            grok_patterns: vec![],
+            on_exception: None,
+            name: None,
+            schemas: vec![],
+        });
 
         let response = super::run_pipeline_callers(raw);
 

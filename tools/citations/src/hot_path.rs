@@ -27,6 +27,10 @@ const ALLOWED: &[(&str, &str)] = &[
     ("src/heartbeat.rs", "one message per heartbeat"),
     ("src/releases.rs", "the release fixtures, a test-only module"),
     (
+        "src/iceberg_read_back.rs",
+        "the Iceberg fuzzers' reader, a test-only module",
+    ),
+    (
         "src/plan/dictionary.rs",
         "a sample's types, read when a pipeline compiles",
     ),
@@ -49,6 +53,7 @@ const ALLOWED: &[(&str, &str)] = &[
     ("src/io/client_credentials.rs", "a token, once per expiry"),
     ("src/io/discovery.rs", "an OpenID provider's document, once per sign-in"),
     ("src/io/oauth.rs", "a token, once per expiry"),
+    ("src/io/roles_anywhere.rs", "a Roles Anywhere session, once per expiry"),
     ("src/io/pubsub.rs", "Pub/Sub's API, once per poll and ack"),
     ("src/io/sqs.rs", "SQS's API, once per poll and ack"),
     ("src/io/storage_queue.rs", "a storage notification, once per object"),

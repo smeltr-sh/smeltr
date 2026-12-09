@@ -114,27 +114,28 @@ record's.
 
 ## Regions
 
-A block a row can leave early is a region: an `if` branch, a loop and each
-of its trips, an inlined function's body, a `try`. A region's guard is a
-mask of the rows still in it. Leaving clears a row's bit in every region
-from the innermost out to the one it leaves: `continue` the trip, `break`
-the loop, `return` the body, and a failure the nearest `try` with a
-`catch`, or with none the outermost `try`. A row that left blends its prior
-value for every later write, as a row the guard never took does. A
-`finally` runs on every row that entered its `try`. A `while` tests its
-condition before the loop and at the end of each trip, outside the trip, so
-a row the test fails takes no further trip and a `continue` still reaches
-the test.
+A block a row can leave early is a region: the pipeline, an `if` branch, a
+loop and each of its trips, an inlined function's body, a `try`. A region's
+guard is a mask of the rows still in it. The pipeline's mask is the batch's
+first slot, which no name in a pipeline reaches. Leaving clears a row's bit
+in every region from the innermost out to the one it leaves: `drop()` the
+pipeline, `continue` the trip, `break` the loop, `return` the body, and a
+failure the nearest `try` with a `catch`, or with none the outermost `try`.
+A row that left blends its prior value for every later write, as a row the
+guard never took does. A `finally` runs on every row that entered its `try`.
+A `while` tests its condition before the loop and at the end of each trip,
+outside the trip, so a row the test fails takes no further trip and a
+`continue` still reaches the test.
 
 ## The record a source hands
 
 A source declares its record's fields by name and type, and a batch's slots
-begin with them: the liveness mask, then the record, then the kind's
+begin with them: the pipeline's mask, then the record, then the kind's
 `__source` fields.
 
 ```mermaid
 flowchart LR
-  live["__live"] --> record["the record: _raw, or one field per typed column"] --> meta["__source fields"] --> rest["what the pipeline writes"]
+  live["the pipeline's mask"] --> record["the record: _raw, or one field per typed column"] --> meta["__source fields"] --> rest["what the pipeline writes"]
 ```
 
 Every source hands each poll's records as one chunk of columns, and each
@@ -208,7 +209,11 @@ each in a variant column of its own, named by its key; or not at all. A key's
 own column is added the first time the key arrives, and stays: a file closes
 and the next opens with it, a table adds it to its schema, and a Kafka
 destination registers the wider schema. Each new key costs a file closed early
-or a schema change, and a column kept from then on. A config is refused at load if a declared field has that column's
+or a schema change, and a column kept from then on. A table can hold a string
+column named for a key before the key arrives, and partition on it: a row's
+partition is then the key's value as a string, or the column's write default
+where the row lacks the key or holds null for it.
+A config is refused at load if a declared field has that column's
 name, or if an open object with no fields drops its unclaimed fields and so
 writes nothing.
 

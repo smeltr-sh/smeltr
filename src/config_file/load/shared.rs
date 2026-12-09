@@ -14,13 +14,13 @@ pub(super) use crate::io::framing::{ByteOrder, Counts, LengthPrefix};
 pub(super) use crate::io::line_breaker::{LineBreaker, PER_LINE};
 pub(super) use crate::io::logs::LogsSourceConfig;
 pub(super) use crate::io::settings::{
-    AccessKey, Acknowledgement, Address, AfterCommit, AssumedRole, AzureAccess, AzureCredential, BulkAction,
-    CatalogSignIn, Cloud, ConnectionLimits, DeltaDestinationConfig, DestinationKind, Endpoint, EntraSignIn, GcsAccess,
-    HttpDestinationConfig, IcebergDestinationConfig, KafkaDelivery, KafkaDestinationConfig, KafkaProps, KafkaService,
-    KafkaSourceConfig, ListPlace, ListStart, LogAnalyticsDestinationConfig, Newlines, ObjectFormat, ObjectQueue,
-    ObjectSourceConfig, ObjectsDestinationConfig, OktaSignIn, OtlpDestinationConfig, PrometheusDestinationConfig,
-    RemoteWriteVersion, RequestBody, S3Access, SftpAccess, SftpCredential, SftpStore, SourceKind,
-    SplunkHecDestinationConfig, StartPosition, StopPosition, Tls, Transport, UnityCatalogTable,
+    AccessKey, Acknowledgement, Address, AfterCommit, AssumedBy, AssumedRole, AwsSignIn, AzureAccess, AzureCredential,
+    BulkAction, CatalogSignIn, Cloud, ConnectionLimits, DeltaDestinationConfig, DestinationKind, Endpoint, EntraSignIn,
+    GcsAccess, HttpDestinationConfig, IcebergDestinationConfig, KafkaDelivery, KafkaDestinationConfig, KafkaProps,
+    KafkaService, KafkaSourceConfig, ListPlace, ListStart, LogAnalyticsDestinationConfig, Newlines, ObjectFormat,
+    ObjectQueue, ObjectSourceConfig, ObjectsDestinationConfig, OktaSignIn, OtlpDestinationConfig,
+    PrometheusDestinationConfig, ReadWhen, RemoteWriteVersion, RequestBody, S3Access, SftpAccess, SftpCredential,
+    SftpStore, SourceKind, SplunkHecDestinationConfig, StartPosition, StopPosition, Tls, Transport, UnityCatalogTable,
 };
 pub(super) use crate::io::trust::Side;
 pub(super) use crate::metrics::MetricsSourceConfig;
@@ -247,7 +247,7 @@ pub(crate) const RESERVED_KAFKA_PROPS: &[(&str, &str)] = &[
         "metadata.broker.list",
         "another name for bootstrap.servers, which is set from the `brokers` field",
     ),
-    ("group.id", "set from this source's `groupId` field"),
+    ("group.id", "set from this source's `group id` field"),
     ("client.rack", "each worker sets it from its zone"),
     ("group.instance.id", "each worker sets it from its own id"),
     // smeltr commits explicitly once a batch's destinations have acknowledged it; letting librdkafka auto-commit would
@@ -263,7 +263,7 @@ pub(crate) const RESERVED_KAFKA_PROPS: &[(&str, &str)] = &[
         "auto.commit.enable",
         "it does nothing on the consumer smeltr runs, and smeltr keeps auto-commit off",
     ),
-    ("auto.offset.reset", "set from this source's `start` field"),
+    ("auto.offset.reset", "set from this source's `start at` field"),
     // That field offers exactly the codecs this build can produce.
     ("compression.type", "set from this destination's `compression` field"),
     (
@@ -402,9 +402,19 @@ pub(super) fn listed(queue: ObjectQueue, framing: &FramingSettingsDto) -> Source
 
 /// The listing of `prefix` in `place`.
 pub(super) fn to_list(place: ListPlace, listing: &ListingDto) -> ObjectQueue {
+    let read_when = match listing.read_when {
+        Some(ReadWhenDto::Immediately) => ReadWhen::Immediately,
+        Some(ReadWhenDto::Unchanged) => ReadWhen::Unchanged,
+        Some(ReadWhenDto::Settled) => ReadWhen::Settled,
+        None => match place {
+            ListPlace::S3 { .. } | ListPlace::Gcs(_) => ReadWhen::Immediately,
+            ListPlace::Azure(_) | ListPlace::Sftp(_) => ReadWhen::Unchanged,
+        },
+    };
     ObjectQueue::List {
+        read_when,
         place,
-        prefix: listing.prefix.to_string(),
+        prefix: listed_prefix(&listing.prefix).to_string(),
         poll_interval: Duration::from_secs(listing.poll_interval_secs.0),
         start: match listing.start {
             ListStartDto::Everything => ListStart::Everything,
@@ -415,9 +425,28 @@ pub(super) fn to_list(place: ListPlace, listing: &ListingDto) -> ObjectQueue {
             AfterCommitDto::Delete => AfterCommit::Delete,
             // Validation refused a move with no prefix before any of this ran.
             AfterCommitDto::Move => AfterCommit::Move {
-                prefix: listing.move_prefix.clone().unwrap_or_default(),
+                prefix: move_target(
+                    listed_prefix(&listing.prefix),
+                    listing.move_prefix.as_deref().unwrap_or_default(),
+                ),
             },
         },
+    }
+}
+
+/// The prefix a listing matches keys by. A key never starts with `/`, so a leading one is dropped.
+fn listed_prefix(prefix: &str) -> &str {
+    prefix.trim_start_matches('/')
+}
+
+/// Where a move puts what follows `prefix` in a key: `to` with no leading `/`, ending in `/` exactly when `prefix`
+/// does, so the `/` between the prefix and the rest of a key is kept in the moved key.
+fn move_target(prefix: &str, to: &str) -> String {
+    let stem = to.trim_matches('/');
+    if prefix.ends_with('/') {
+        format!("{stem}/")
+    } else {
+        stem.to_string()
     }
 }
 
@@ -498,18 +527,36 @@ pub(super) fn to_s3_access(dto: &S3AccessDto) -> S3Access {
         region: dto.region.clone(),
         endpoint: dto.endpoint.clone(),
         auth_endpoint: dto.auth_endpoint.clone(),
-        access_key: match (&dto.access_key_id, &dto.secret_access_key) {
-            (Some(id), Some(secret)) => Some(AccessKey {
-                id: to_secret_ref(id),
-                secret: to_secret_ref(secret),
-            }),
-            // Half a key is refused where the fields are checked.
-            _ => None,
+        sign_in: {
+            let key = match (&dto.access_key_id, &dto.secret_access_key) {
+                (Some(id), Some(secret)) => Some(AccessKey {
+                    id: to_secret_ref(id),
+                    secret: to_secret_ref(secret),
+                }),
+                // Half a key is refused where the fields are checked.
+                _ => None,
+            };
+            match (&dto.role_arn, key) {
+                (None, None) => AwsSignIn::Host,
+                (None, Some(key)) => AwsSignIn::Key(key),
+                // Part of a Roles Anywhere sign-in, or an access key beside one, is refused where the fields are
+                // checked.
+                (Some(arn), key) => AwsSignIn::Role(AssumedRole {
+                    arn: arn.clone(),
+                    by: match (&dto.roles_anywhere_certificate, &dto.trust_anchor_arn, &dto.profile_arn) {
+                        (Some(certificate), Some(trust_anchor_arn), Some(profile_arn)) => AssumedBy::RolesAnywhere {
+                            certificate: certificate.trim().to_string(),
+                            trust_anchor_arn: trust_anchor_arn.clone(),
+                            profile_arn: profile_arn.clone(),
+                        },
+                        _ => AssumedBy::Sts {
+                            key,
+                            external_id: dto.external_id.clone(),
+                        },
+                    },
+                }),
+            }
         },
-        role: dto.role_arn.as_ref().map(|arn| AssumedRole {
-            arn: arn.clone(),
-            external_id: dto.external_id.clone(),
-        }),
     }
 }
 
@@ -519,7 +566,7 @@ pub(super) const QUEUE_NAME_MAX: usize = 63;
 /// Refuses an object source's empty queue URL, and a visibility the queue would refuse.
 pub(super) fn check_queue(queue_url: &str, visibility: VisibilitySecs, what: &str, errors: &mut ItemErrors<'_>) {
     if queue_url.trim().is_empty() {
-        errors.at("queueUrl").push(format!("{what} names no queueUrl"));
+        errors.at("queueUrl").push(format!("{what} names no `queue URL`"));
     }
     check_visibility(visibility, VisibilitySecs::MAX, what, errors);
 }
@@ -528,7 +575,7 @@ pub(super) fn check_queue(queue_url: &str, visibility: VisibilitySecs, what: &st
 pub(super) fn check_visibility(visibility: VisibilitySecs, max: u64, what: &str, errors: &mut ItemErrors<'_>) {
     if !(VisibilitySecs::MIN..=max).contains(&visibility.0) {
         errors.at("visibilitySecs").push(format!(
-            "{what} hides a received message for {}s; visibilitySecs must be between {} and {max}",
+            "{what} hides a received message for {}s; `visibility seconds` must be between {} and {max}",
             visibility.0,
             VisibilitySecs::MIN,
         ));
@@ -540,62 +587,34 @@ pub(super) fn check_listing(listing: &ListingDto, what: &str, errors: &mut ItemE
     let ListingDto {
         prefix,
         poll_interval_secs: poll_interval,
-        start,
+        start: _,
         after_commit,
         move_prefix,
+        read_when: _,
     } = listing;
-    let (poll_interval, start, after_commit) = (*poll_interval, *start, *after_commit);
+    let (poll_interval, after_commit) = (*poll_interval, *after_commit);
     if poll_interval.0 == 0 {
         errors.at("pollIntervalSecs").push(format!(
-            "{what} lists its bucket every 0 seconds; pollIntervalSecs is at least 1"
+            "{what} lists its bucket every 0 seconds; `poll interval (seconds)` is at least 1"
         ));
     }
-    if start == ListStartDto::New && after_commit != AfterCommitDto::Keep {
-        errors.at("start").push(format!(
-            "{what} starts at new objects and does not keep what it reads. Only the ledger that afterCommit \
-             \"keep\" writes records the first listing as read; with no ledger every object it found would be read \
-             again"
-        ));
-    }
-    if prefix.starts_with('/') {
-        errors.at("prefix").push(format!(
-            "{what} has the prefix {prefix:?}, which starts with \"/\" and so matches no key; drop the leading \"/\""
-        ));
-    }
-    match (after_commit, move_prefix) {
+    let prefix = listed_prefix(prefix);
+    match (after_commit, move_prefix.as_deref().map(|to| move_target(prefix, to))) {
         (AfterCommitDto::Move, None) => {
             errors.at("movePrefix").push(format!(
-                "{what} moves what it reads and names no movePrefix to move it under"
+                "{what} moves what it reads and names no `move prefix` to move it under"
             ));
         }
-        (AfterCommitDto::Move, Some(to)) if to.trim().is_empty() => {
-            errors
-                .at("movePrefix")
-                .push(format!("{what} has an empty movePrefix; name where a read object goes"));
-        }
-        (AfterCommitDto::Move, Some(to)) if to.starts_with('/') => {
+        (AfterCommitDto::Move, Some(to)) if to.trim_end_matches('/').trim().is_empty() => {
             errors.at("movePrefix").push(format!(
-                "{what} moves what it reads under {to:?}, which starts with \"/\"; drop the leading \"/\""
+                "{what} has an empty `move prefix`; name where a read object goes"
             ));
         }
-        // A moved key is `movePrefix` + what follows `prefix` in it, so a `/` on one and not the other doubles or
-        // drops the `/` between them.
-        (AfterCommitDto::Move, Some(to)) if (prefix.is_empty() || prefix.ends_with('/')) != to.ends_with('/') => {
-            let listed = if prefix.is_empty() {
-                "the whole bucket".to_string()
-            } else {
-                format!("the prefix {prefix:?}")
-            };
-            errors.at("movePrefix").push(format!(
-                "{what} lists {listed} and moves what it reads under {to:?}, so a moved key gains or loses a \"/\". \
-                 End both in \"/\" or neither; an empty prefix ends in \"/\""
-            ));
-        }
-        // `Path::parse` takes `done//` by dropping both `/`s, yet refuses the key `done//x`, so a stem it rewrites
-        // is refused.
+        // `Path::parse` takes some stems by rewriting them, yet refuses the keys under the stem as written, so a stem
+        // it rewrites is refused.
         (AfterCommitDto::Move, Some(to))
             if {
-                let stem = to.strip_suffix('/').unwrap_or(to);
+                let stem = to.strip_suffix('/').unwrap_or(&to);
                 !object_store::path::Path::parse(stem).is_ok_and(|p| p.as_ref() == stem)
             } =>
         {
@@ -613,12 +632,12 @@ pub(super) fn check_listing(listing: &ListingDto, what: &str, errors: &mut ItemE
             };
             errors.at("movePrefix").push(format!(
                 "{what} moves what it reads under {to:?}, which overlaps {listed}, so it would list every moved \
-                 object again. Name a movePrefix outside it"
+                 object again. Name a `move prefix` outside it"
             ));
         }
         (AfterCommitDto::Keep | AfterCommitDto::Delete, Some(_)) => {
             errors.at("movePrefix").push(format!(
-                "{what} names a movePrefix and does not move what it reads; drop it, or set afterCommit to \"move\""
+                "{what} names a `move prefix` and does not move what it reads; drop it, or set `after commit` to \"move\""
             ));
         }
         _ => {}
@@ -634,7 +653,9 @@ pub(super) fn check_subscription(subscription: &str, what: &str, errors: &mut It
     let named = matches!(parts.as_slice(), ["projects", project, "subscriptions", name]
         if !project.is_empty() && !name.is_empty());
     if subscription.trim().is_empty() {
-        errors.at("subscription").push(format!("{what} names no subscription"));
+        errors
+            .at("subscription")
+            .push(format!("{what} names no `subscription`"));
     } else if !named {
         errors.at("subscription").push(format!(
             "{what} has the subscription {subscription:?}. Name it in full, as \
@@ -655,43 +676,49 @@ pub(crate) fn web_url(url: &str) -> Option<reqwest::Url> {
 pub(super) fn check_web_url(url: &str, field: &'static str, what: &str, errors: &mut ItemErrors<'_>) {
     if !url.trim().is_empty() && web_url(url).is_none() {
         errors.at(field).push(format!(
-            "{what} has {field} {url:?}; give a whole http:// or https:// URL"
+            "{what} has {url:?}, which is not a whole http:// or https:// URL"
         ));
     }
 }
 
-/// Refuses a GCS access block with an endpoint that is named but empty. `what` names the connector, and `field`
-/// the endpoint's.
-pub(super) fn check_endpoint(endpoint: Option<&str>, field: &'static str, what: &str, errors: &mut ItemErrors<'_>) {
-    if endpoint.is_some_and(|e| e.trim().is_empty()) {
+/// Refuses an optional setting that is given but empty. `what` names the connector, `field` the setting and `label`
+/// its name on the form.
+pub(super) fn check_not_blank(
+    value: Option<&str>,
+    field: &'static str,
+    label: &str,
+    what: &str,
+    errors: &mut ItemErrors<'_>,
+) {
+    if value.is_some_and(|v| v.trim().is_empty()) {
         errors
             .at(field)
-            .push(format!("{what} has an empty {field}; name one, or leave it out"));
+            .push(format!("{what} has an empty `{label}`; name one, or leave it out"));
     }
 }
 
 /// Refuses an SFTP access block that cannot reach or sign in to its server as written. `what` names the connector.
 pub(super) fn check_sftp_access(a: &SftpAccessDto, what: &str, errors: &mut ItemErrors<'_>) {
     if a.host.trim().is_empty() {
-        errors.at("host").push(format!("{what} names no host"));
+        errors.at("host").push(format!("{what} names no `host`"));
     }
     if a.port == 0 || a.port > u32::from(u16::MAX) {
         errors.at("port").push(format!(
-            "{what} has port {}; name the server's port, 1 to 65535, 22 by default",
+            "{what} has `port` {}; name the server's port, 1 to 65535, 22 by default",
             a.port
         ));
     }
     if a.username.trim().is_empty() {
-        errors.at("username").push(format!("{what} names no username"));
+        errors.at("username").push(format!("{what} names no `username`"));
     }
     if a.password.is_some() == a.private_key.is_some() {
         errors.at("password").push(format!(
-            "{what} must name exactly one of password and privateKey to sign in with"
+            "{what} must name exactly one of `password` and `private key` to sign in with"
         ));
     }
     if let Err(e) = russh::keys::PublicKey::from_openssh(a.host_key.trim()) {
         errors.at("hostKey").push(format!(
-            "{what} has a hostKey that is not a public key as OpenSSH writes it (\"ssh-ed25519 AAAA…\"): {e}. \
+            "{what} has a `host key` that is not a public key as OpenSSH writes it (\"ssh-ed25519 AAAA…\"): {e}. \
              Copy the server's line from its known_hosts entry or from ssh-keyscan, without the host name"
         ));
     }
@@ -969,7 +996,7 @@ pub(super) fn to_connection_limits(dto: &ConnectionLimitsDto) -> crate::io::sett
 pub(super) fn check_tls(tls: &TlsDto, what: &str, errors: &mut ItemErrors<'_>) {
     if tls.certificate.as_deref().is_some_and(|c| c.trim().is_empty()) {
         errors.at("certificate").push(format!(
-            "{what} names a certificate by a blank name. Choose one from the list"
+            "{what} names a `certificate` by a blank name. Choose one from the list"
         ));
     }
     if tls.certificate.is_none() && tls.trusted_authorities.is_none() && tls.trust_public == Some(true) {
@@ -1175,12 +1202,12 @@ pub(super) fn check_read(kind: &SourceKindDto, id: &str, errors: &mut ItemErrors
     let Some(SourceFormatDto::Avro) = read.format else {
         if kind.schema_registry().is_some() {
             errors.at("schemaRegistry").push(format!(
-                "{what} names a schema registry but reads no Avro; set format to \"avro\""
+                "{what} names a `schema registry` but reads no Avro; set `format` to \"avro\""
             ));
         }
         if !read.fields.is_empty() {
             errors.at("fields").push(format!(
-                "{what} declares fields but reads no Avro; set format to \"avro\""
+                "{what} declares fields but reads no Avro; set `format` to \"avro\""
             ));
         }
         return;
@@ -1192,13 +1219,13 @@ pub(super) fn check_read(kind: &SourceKindDto, id: &str, errors: &mut ItemErrors
     }
     if kind.encoding() != Encoding::default() {
         errors.at("encoding").push(format!(
-            "{what} reads Avro, whose strings are UTF-8; leave encoding at {:?}",
+            "{what} reads Avro, whose strings are UTF-8; leave `encoding` at {:?}",
             EncodingLabel::DEFAULT
         ));
     }
     if framing.is_some_and(|f| f.framing_or(FramingDto::Lines) != FramingDto::Lines || f.line_breaker.is_some()) {
         errors.at("framing").push(format!(
-            "{what} reads Avro container files, each its own records; remove framing and lineBreaker"
+            "{what} reads Avro container files, each its own records; remove `framing` and `line breaker`"
         ));
     }
     if let Err(why) = SqlFieldDto::open_meta(crate::plan::fields::SourceMeta::NONE, &read.fields) {
@@ -1250,13 +1277,13 @@ pub(super) fn check_framing(check: FramingCheck<'_>, errors: &mut ItemErrors<'_>
             check_line_breaker(&what, line_breaker, errors.at("lineBreaker"));
         } else {
             errors.at("lineBreaker").push(format!(
-                "{what} sets lineBreaker, which only lines and syslog framing read"
+                "{what} sets `line breaker`, which only lines and syslog framing read"
             ));
         }
     }
     match (framing, dto.length_prefix) {
         (FramingDto::LengthPrefix, None) => errors.at("lengthPrefix").push(format!(
-            "{what} cuts {unit}s by a length prefix; give the length's size in bytes, and its offset if any, in lengthPrefix"
+            "{what} cuts {unit}s by a length prefix; give the length's size in bytes in `length size`, and its offset if any in `length offset`"
         )),
         (FramingDto::LengthPrefix, Some(prefix)) => {
             if !(1..=8).contains(&prefix.bytes) {
@@ -1273,13 +1300,13 @@ pub(super) fn check_framing(check: FramingCheck<'_>, errors: &mut ItemErrors<'_>
             }
         }
         (_, Some(_)) => errors.at("lengthPrefix").push(format!(
-            "{what} sets lengthPrefix, which only lengthPrefix framing reads"
+            "{what} sets `length size`, which only `lengthPrefix` framing reads"
         )),
         (_, None) => {}
     }
     match (framing, dto.fixed_bytes) {
         (FramingDto::Fixed, None) => errors.at("fixedBytes").push(format!(
-            "{what} cuts {unit}s by a fixed size; give how many bytes in fixedBytes"
+            "{what} cuts {unit}s by a fixed size; give how many bytes in `record size`"
         )),
         (FramingDto::Fixed, Some(size)) if size == 0 || size > max => errors.at("fixedBytes").push(format!(
             "{what} cuts a {unit} every {size} bytes; it must be 1 to {}, the largest {unit}",
@@ -1288,7 +1315,7 @@ pub(super) fn check_framing(check: FramingCheck<'_>, errors: &mut ItemErrors<'_>
         (FramingDto::Fixed, Some(_)) | (_, None) => {}
         (_, Some(_)) => errors
             .at("fixedBytes")
-            .push(format!("{what} sets fixedBytes, which only fixed framing reads")),
+            .push(format!("{what} sets `record size`, which only fixed framing reads")),
     }
 }
 
@@ -1321,7 +1348,7 @@ pub(super) fn check_line_breaker(what: &str, pattern: &str, mut errors: ItemErro
 /// a line breaker is typed, so its verdict is the save's.
 pub(crate) fn line_breaker_refusal(what: &str, pattern: &str) -> Option<String> {
     if pattern.trim().is_empty() {
-        return Some(format!("{what} names a blank lineBreaker pattern"));
+        return Some(format!("{what} names a blank `line breaker` pattern"));
     }
     match regex::bytes::Regex::new(pattern) {
         Err(e) => Some(format!(
@@ -1460,7 +1487,7 @@ pub(super) fn check_managed_identity_client_id(client_id: Option<&str>, what: &s
     };
     if !client_id.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
         errors.at("managedIdentityClientId").push(format!(
-            "{what} has managedIdentityClientId {client_id:?}, which is not a client id. Give the managed identity's \
+            "{what} has the `client id` {client_id:?}, which is not a client id. Give the managed identity's \
              client id, a GUID, not its name or resource id"
         ));
     }
@@ -1496,13 +1523,13 @@ pub(super) fn check_log_analytics_rule(
     let hex = rule.strip_prefix("dcr-").unwrap_or_default();
     if hex.len() != 32 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
         errors.at("ruleId").push(format!(
-            "destination {id:?} has ruleId {rule_id:?}; give the data collection rule's immutable id, \"dcr-\" and \
+            "destination {id:?} has the `rule id` {rule_id:?}; give the data collection rule's immutable id, \"dcr-\" and \
              32 hex digits, from the rule's JSON view"
         ));
     }
     if stream.trim().is_empty() {
         errors.at("stream").push(format!(
-            "destination {id:?} names no stream; give the rule's stream, such as \"Custom-Events_CL\""
+            "destination {id:?} names no `stream`; give the rule's stream, such as \"Custom-Events_CL\""
         ));
     }
     if names_a_path(endpoint) {
@@ -1526,11 +1553,12 @@ pub(super) fn check_event_hubs_sign_in(
     } else {
         &[]
     };
-    check_entra_sign_in(a, named, &["connectionString"], what, errors);
+    check_entra_sign_in(a, named, &["connection string"], what, errors);
 }
 
 /// Refuses an Entra sign-in that names more than one credential, part of a service principal, or an empty or unused
-/// field. `takes` are the kind's own credentials it may name in place of Entra's, and `named` those of them it does.
+/// field. `takes` are the labels of the kind's own credentials it may name in place of Entra's, and `named` the
+/// settings of them it names.
 pub(super) fn check_entra_sign_in(
     a: &EntraSignInDto,
     named: &[&'static str],
@@ -1546,8 +1574,8 @@ pub(super) fn check_entra_sign_in(
             _ => "clientSecret",
         };
         errors.at(missing).push(format!(
-            "{what} names part of a service principal. Name tenantId, clientId and clientSecret together, or none \
-             of them"
+            "{what} names part of a service principal. Name `tenant id`, `client id` and `client secret` \
+             together, or none of them"
         ));
     }
     let managed = a.managed_identity_client_id.is_some();
@@ -1558,35 +1586,31 @@ pub(super) fn check_entra_sign_in(
         } else {
             named.first().copied().unwrap_or("clientSecret")
         };
-        let others: String = takes.iter().map(|o| format!("{o}, ")).collect();
+        let others: String = takes.iter().map(|o| format!("`{o}`, ")).collect();
         errors.at(field).push(format!(
             "{what} names more than one credential. Name one of {others}a service principal and \
-             managedIdentityClientId, or none to use the host's managed identity"
+             a managed identity's `client id`, or none to use the host's managed identity"
         ));
     }
     if a.auth_endpoint.is_some() && a.client_secret.is_none() {
         errors.at("clientSecret").push(format!(
-            "{what} has an authEndpoint and no clientSecret; only a service principal obtains a token there"
+            "{what} has an `auth endpoint` and no `client secret`; only a service principal obtains a token there"
         ));
     }
     if let Some(endpoint) = a.auth_endpoint.as_deref().filter(|e| names_a_path(e)) {
         errors.at("authEndpoint").push(format!(
-            "{what} has authEndpoint {endpoint:?}; give the sign-in host alone, such as \
-             \"https://login.microsoftonline.us\": the tenant follows it from tenantId"
+            "{what} has `auth endpoint` {endpoint:?}; give the sign-in host alone, such as \
+             \"https://login.microsoftonline.us\": the tenant follows it from `tenant id`"
         ));
     }
     check_managed_identity_client_id(a.managed_identity_client_id.as_deref(), what, errors);
-    for (field, value) in [
-        ("authEndpoint", &a.auth_endpoint),
-        ("tenantId", &a.tenant_id),
-        ("clientId", &a.client_id),
-        ("managedIdentityClientId", &a.managed_identity_client_id),
+    for (field, label, value) in [
+        ("authEndpoint", "auth endpoint", &a.auth_endpoint),
+        ("tenantId", "tenant id", &a.tenant_id),
+        ("clientId", "client id", &a.client_id),
+        ("managedIdentityClientId", "client id", &a.managed_identity_client_id),
     ] {
-        if value.as_deref().is_some_and(|v| v.trim().is_empty()) {
-            errors
-                .at(field)
-                .push(format!("{what} has an empty {field}; name one, or leave it out"));
-        }
+        check_not_blank(value.as_deref(), field, label, what, errors);
     }
 }
 
@@ -1780,7 +1804,7 @@ pub(super) fn check_objects(id: &str, o: &ObjectSettingsDto, url: &str, tls: &Tl
     if let Err(why) = crate::io::objects::check_prefix(&o.prefix.0) {
         errors
             .at("prefix")
-            .push(format!("destination {id:?} has the prefix {:?}: {why}", o.prefix.0));
+            .push(format!("destination {id:?} has the `prefix` {:?}: {why}", o.prefix.0));
     }
     check_field(
         id,
@@ -1790,12 +1814,12 @@ pub(super) fn check_objects(id: &str, o: &ObjectSettingsDto, url: &str, tls: &Tl
     );
     if o.newlines.is_some() && !matches!(o.format, ObjectFormatDto::Text | ObjectFormatDto::Bytes) {
         errors.at("newlines").push(format!(
-            "destination {id:?} names newlines, which only the \"text\" and \"bytes\" formats read"
+            "destination {id:?} names `newlines`, which only the \"text\" and \"bytes\" formats read"
         ));
     }
     if o.variant.is_some() && o.format != ObjectFormatDto::Parquet {
         errors.at("variant").push(format!(
-            "destination {id:?} names variant, which only the \"parquet\" format reads"
+            "destination {id:?} names `variant`, which only the \"parquet\" format reads"
         ));
     }
     let writes_record = matches!(
@@ -1833,7 +1857,7 @@ pub(super) fn check_file_interval(
 ) {
     if file_interval.0 < FileInterval::MIN || file_interval.0 > FileInterval::MAX {
         errors.at("fileIntervalSecs").push(format!(
-            "{what} has fileIntervalSecs {}; it must be between {} and {} seconds. A file stays open that long, \
+            "{what} has a `file interval (seconds)` of {}; it must be between {} and {} seconds. A file stays open that long, \
              and its batches are acknowledged only when it is {finished}, so a source waits up to that long for \
              them and, after a crash, reads that much again.",
             file_interval.0,
@@ -1859,32 +1883,43 @@ pub(super) fn check_unity_catalog(uc: &UnityCatalogDto, access: &S3AccessDto, wh
     }
     if access.region.as_deref().is_none_or(blank) {
         errors.at("region").push(format!(
-            "{what} names no region beside a unityCatalog table; name the bucket's region, as us-west-2"
+            "{what} names no `region` beside a Unity Catalog table; name the bucket's `region`, such as us-west-2"
         ));
     }
     let table = &uc.table;
     let parts: Vec<&str> = table.trim().split('.').collect();
     if parts.len() != 3 || parts.iter().copied().any(blank) {
         errors.at("unityCatalog.table").push(format!(
-            "{what} names the Unity Catalog table {table:?}; name it by its three parts, as catalog.schema.table"
+            "{what} names the Unity Catalog `table` {table:?}; name it by its three parts, as catalog.schema.table"
         ));
     }
     if blank(&uc.client_id) {
         errors.at("unityCatalog.clientId").push(format!(
-            "{what} names no clientId; name the OAuth client id of the service principal it signs in as"
+            "{what} names no `client id`; name the OAuth client id of the service principal it signs in as"
         ));
     }
     // Unity Catalog vends the credentials for the table's storage, so storage credentials of its own go unused.
     let own = [
-        ("accessKeyId", access.access_key_id.is_some()),
-        ("secretAccessKey", access.secret_access_key.is_some()),
-        ("roleArn", access.role_arn.is_some()),
-        ("authEndpoint", access.auth_endpoint.is_some()),
+        ("accessKeyId", "access key ID", access.access_key_id.is_some()),
+        (
+            "secretAccessKey",
+            "secret access key",
+            access.secret_access_key.is_some(),
+        ),
+        ("roleArn", "role ARN", access.role_arn.is_some()),
+        ("authEndpoint", "auth endpoint", access.auth_endpoint.is_some()),
+        (
+            "rolesAnywhereCertificate",
+            "certificate",
+            access.roles_anywhere_certificate.is_some(),
+        ),
+        ("trustAnchorArn", "trust anchor ARN", access.trust_anchor_arn.is_some()),
+        ("profileArn", "profile ARN", access.profile_arn.is_some()),
     ];
-    for (field, _) in own.into_iter().filter(|(_, set)| *set) {
+    for (field, label, _) in own.into_iter().filter(|(_, _, set)| *set) {
         errors.at(field).push(format!(
-            "{what} names {field} beside a unityCatalog table. Unity Catalog gives the credentials for the table's \
-             storage; take {field} out"
+            "{what} sets `{label}` beside a Unity Catalog table. Unity Catalog gives the credentials for the \
+             table's storage; take the `{label}` out"
         ));
     }
 }
@@ -1895,15 +1930,19 @@ pub(super) const SIGNING_NAMES: [&str; 2] = ["glue", "s3tables"];
 
 /// A cloud destination's storage class is one of `classes`, the cloud's own.
 pub(super) fn check_storage_class(id: &str, cloud: &CloudSettingsDto, classes: &[&str], errors: &mut ItemErrors<'_>) {
-    match &cloud.storage_class {
-        Some(class) if class.trim().is_empty() => errors.at("storageClass").push(format!(
-            "destination {id:?} has an empty storageClass; name one, or leave it out"
-        )),
-        Some(class) if !classes.contains(&class.as_str()) => errors.at("storageClass").push(format!(
+    let class = cloud.storage_class.as_deref();
+    check_not_blank(
+        class,
+        "storageClass",
+        "storage class",
+        &format!("destination {id:?}"),
+        errors,
+    );
+    if let Some(class) = class.filter(|c| !blank(c) && !classes.contains(c)) {
+        errors.at("storageClass").push(format!(
             "destination {id:?} has the storage class {class:?}, which is none of {}",
             classes.join(", ")
-        )),
-        _ => {}
+        ));
     }
 }
 
@@ -1946,13 +1985,13 @@ pub(super) fn check_other_keys(
     }
     match (other_keys, column.as_deref().map(str::trim)) {
         (Some(OtherKeysDto::Drop), Some(_)) => errors.at("otherKeysColumn").push(format!(
-            "{what} names a column for its other keys, and drops them; leave otherKeysColumn out, or set otherKeys to \"column\""
+            "{what} names a column for its other keys, and drops them; leave `column name` out, or set `other keys` to \"column\""
         )),
         (Some(OtherKeysDto::Each), Some(_)) => errors.at("otherKeysColumn").push(format!(
-            "{what} sets otherKeys to \"each\", which writes a column for each key, and names a column for them; leave otherKeysColumn out, or set otherKeys to \"column\""
+            "{what} sets `other keys` to \"each\", which writes a column for each key, and names a column for them; leave `column name` out, or set `other keys` to \"column\""
         )),
         (_, Some("")) => errors.at("otherKeysColumn").push(format!(
-            "{what} has an empty otherKeysColumn; name one, or leave it out for `{}`",
+            "{what} has an empty `column name`; name one, or leave it out for `{}`",
             OtherKeys::COLUMN
         )),
         (_, Some(name)) if name.starts_with("__") => errors.at("otherKeysColumn").push(format!(
@@ -1998,7 +2037,7 @@ pub(super) fn check_stream_avro(
 pub(super) fn refuse_avro(format: FormatDto, id: &str, errors: &mut ItemErrors<'_>) {
     if format == FormatDto::Avro {
         errors.at("format").push(format!(
-            "destination {id:?} writes format \"avro\", which only a stream or an object destination writes"
+            "destination {id:?} writes `format` \"avro\", which only a stream or an object destination writes"
         ));
     }
 }
@@ -2008,12 +2047,8 @@ pub(super) fn to_payload(format: FormatDto, field: &Option<String>) -> Payload {
     match format {
         // An Avro destination writes its record by its own encoder, which `KafkaDestinationConfig::avro` holds.
         FormatDto::Json | FormatDto::Avro => Payload::Record,
-        FormatDto::Text => Payload::Text {
-            field: text_field(field).into(),
-        },
-        FormatDto::Bytes => Payload::Bytes {
-            field: bytes_field(field).into(),
-        },
+        FormatDto::Text => Payload::text(&text_field(field)),
+        FormatDto::Bytes => Payload::bytes(&bytes_field(field)),
     }
 }
 
@@ -2186,14 +2221,18 @@ pub(super) fn check_connection_limits(
         idle_timeout_secs,
     } = connections;
     let set = [
-        ("maxConnections", max_connections.is_some()),
-        ("maxConnectionsPerSender", max_connections_per_sender.is_some()),
-        ("idleTimeoutSecs", idle_timeout_secs.is_some()),
+        ("maxConnections", "max connections", max_connections.is_some()),
+        (
+            "maxConnectionsPerSender",
+            "max connections per sender",
+            max_connections_per_sender.is_some(),
+        ),
+        ("idleTimeoutSecs", "idle timeout seconds", idle_timeout_secs.is_some()),
     ];
-    for (field, set) in set {
+    for (field, label, set) in set {
         if set && !tcp {
             errors.at(field).push(format!(
-                "{what} sets {field}, which only TCP reads: over UDP no connection is held open"
+                "{what} sets `{label}`, which only TCP reads: over UDP no connection is held open"
             ));
         }
     }
@@ -2202,7 +2241,7 @@ pub(super) fn check_connection_limits(
         && !(1..=most).contains(n)
     {
         errors.at("maxConnections").push(format!(
-            "{what} holds up to {n} connections; maxConnections is between 1 and {most}"
+            "{what} holds up to {n} connections; `max connections` is between 1 and {most}"
         ));
     }
     if let Some(n) = max_connections_per_sender
@@ -2210,17 +2249,17 @@ pub(super) fn check_connection_limits(
     {
         errors.at("maxConnectionsPerSender").push(match max_connections {
             Some(max) => format!(
-                "{what} holds up to {n} connections from one sender; maxConnectionsPerSender is between 1 and its \
-                 maxConnections, {max}"
+                "{what} holds up to {n} connections from one sender; `max connections per sender` is between 1 and its \
+                 `max connections`, {max}"
             ),
             None => format!(
-                "{what} holds up to {n} connections from one sender; maxConnectionsPerSender is between 1 and {most}"
+                "{what} holds up to {n} connections from one sender; `max connections per sender` is between 1 and {most}"
             ),
         });
     }
     if *idle_timeout_secs == Some(0) {
         errors.at("idleTimeoutSecs").push(format!(
-            "{what} closes a connection idle for 0 seconds; idleTimeoutSecs is at least 1"
+            "{what} closes a connection idle for 0 seconds; `idle timeout seconds` is at least 1"
         ));
     }
 }
@@ -2276,7 +2315,7 @@ pub(super) fn check_listener(
     if *port == 0 {
         errors
             .at("port")
-            .push(format!("{what} listens on port 0; give the port senders connect to"));
+            .push(format!("{what} listens on port 0; give the `port` senders connect to"));
     }
     if tls.is_set() && tls.certificate.is_none() {
         errors.at("certificate").push(format!(
@@ -2286,7 +2325,7 @@ pub(super) fn check_listener(
     }
     if max_request_bytes.0 < MaxRequestBytes::MIN {
         errors.at("maxRequestBytes").push(format!(
-            "{what} reads requests of up to {} bytes; maxRequestBytes is at least {}",
+            "{what} reads requests of up to {} bytes; `request size` is at least {}",
             max_request_bytes.0,
             MaxRequestBytes::MIN
         ));
@@ -2366,7 +2405,8 @@ pub(super) fn check_receiver_ports(file: &FileConfig, attributed: &mut Vec<Valid
                 } else if to_connection_limits(connections) != to_connection_limits(their_limits) {
                     Some(format!(
                         "source {:?} shares port {port} with source {:?}, which serves it; give both the same \
-                         maxConnections, maxConnectionsPerSender and idleTimeoutSecs, or this one another port",
+                         `max connections`, `max connections per sender` and `idle timeout seconds`, or this one \
+                         another port",
                         s.id, first.id
                     ))
                 } else {
@@ -2453,13 +2493,13 @@ impl SqlRead<'_> {
             .map(|f| (f.name.as_str(), crate::expr::parse::parse_type(&f.ty).ok()))
             .collect();
         if self.poll_interval_secs.0 == 0 {
-            errors
-                .at("pollIntervalSecs")
-                .push(format!("{what} polls every 0 seconds; pollIntervalSecs is at least 1"));
+            errors.at("pollIntervalSecs").push(format!(
+                "{what} polls every 0 seconds; `poll every (seconds)` is at least 1"
+            ));
         }
         if !(1..=SqlBatch::MAX).contains(&self.batch.0) {
             errors.at("batch").push(format!(
-                "{what} reads {} rows a poll; batch is between 1 and {}",
+                "{what} reads {} rows a poll; `batch` is between 1 and {}",
                 self.batch.0,
                 SqlBatch::MAX
             ));
@@ -2525,22 +2565,22 @@ impl SqlRead<'_> {
                 if settle_secs.is_some() && first_type.as_ref().is_some_and(|t| *t != DataType::DateTime) {
                     errors.at("mode").push(format!(
                         "{what} waits for late commits by `{first}`, which is not a time; only a time can wait. \
-                         Take settleSecs off"
+                         Take `wait for late commits (seconds)` off"
                     ));
                 }
                 match (start, start_from) {
                     (SqlStartDto::From, None) => errors
                         .at("mode")
-                        .push(format!("{what} starts from a value it does not give; give startFrom")),
+                        .push(format!("{what} starts from a value it does not give; give the `start from` value")),
                     (SqlStartDto::From, Some(value)) => {
                         if let Some(ty) = &first_type
                             && let Err(why) = sql_start_value(value, ty)
                         {
-                            errors.at("mode").push(format!("{whose} startFrom: {why}"));
+                            errors.at("mode").push(format!("{whose} `start from` value: {why}"));
                         }
                     }
                     (SqlStartDto::Now | SqlStartDto::Beginning, Some(_)) => errors.at("mode").push(format!(
-                        "{what} gives startFrom but does not start from it; take startFrom off, or set start to from"
+                        "{what} gives a `start from` value but does not start from it; take the value off, or set `start from` to \"a value\""
                     )),
                     (SqlStartDto::Now | SqlStartDto::Beginning, None) => {}
                 }
@@ -2655,7 +2695,7 @@ impl SqlRead<'_> {
         // The query and the columns its mode remembers by decide what the stored progress means, so either changing
         // starts afresh. A digest keeps the place short whatever the query's length.
         let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, format!("{by}\n{}", self.query).as_bytes());
-        let digest: String = digest.as_ref()[..8].iter().map(|b| format!("{b:02x}")).collect();
+        let digest = crate::format::bytes_text::BytesForm::Hex.text(&digest.as_ref()[..8]);
         let meta = SqlFieldDto::meta(kind, self.fields)
             .unwrap_or_else(|why| unreachable!("validation refuses fields that declare no record: {why}"));
         crate::io::settings::SqlConfig {
@@ -2685,9 +2725,9 @@ pub(super) fn check_api_source(
 ) -> Option<reqwest::Url> {
     check_tls_reaches(tls, &[(field, url)], what, errors);
     if poll_interval.0 == 0 {
-        errors
-            .at("pollIntervalSecs")
-            .push(format!("{what} asks every 0 seconds; pollIntervalSecs is at least 1"));
+        errors.at("pollIntervalSecs").push(format!(
+            "{what} asks every 0 seconds; `poll interval seconds` is at least 1"
+        ));
     }
     if url.trim().is_empty() {
         errors.at(field).push(format!("{what} names no {field}"));
@@ -2738,29 +2778,29 @@ pub(super) fn check_app_sign_in(
     let given = |v: &Option<String>| v.as_deref().is_some_and(|v| !v.trim().is_empty());
     if !given(&sign_in.client_id) {
         errors.at("clientId").push(format!(
-            "{what} names part of an app's sign-in and no clientId; give the app's clientId, or drop the rest"
+            "{what} names part of an app's sign-in and no `client id`; give the app's `client id`, or drop the rest"
         ));
     }
     match (&sign_in.client_secret, &sign_in.private_key) {
         (Some(_), Some(_)) => errors.at("clientSecret").push(format!(
-            "{what} names both a clientSecret and a privateKey; give the one the app signs in with"
+            "{what} names both a `client secret` and a `private key`; give the one the app signs in with"
         )),
         (None, None) => errors.at("clientSecret").push(format!(
-            "{what} signs in as an app and names no clientSecret or privateKey; give the one the app signs in with"
+            "{what} signs in as an app and names no `client secret` or `private key`; give the one the app signs in with"
         )),
         _ => {}
     }
     if sign_in.key_id.is_some() && sign_in.private_key.is_none() {
         errors.at("keyId").push(format!(
-            "{what} names a keyId with no privateKey; give it beside privateKey, or drop it"
+            "{what} names a `key id` with no `private key`; give it beside `private key`, or drop it"
         ));
     }
     match (given(&sign_in.token_url), given(&sign_in.issuer)) {
         (true, true) => errors.at("tokenUrl").push(format!(
-            "{what} names both a tokenUrl and an issuer; give the token endpoint, or the issuer that names it"
+            "{what} names both a `token URL` and an `issuer`; give the token endpoint, or the issuer that names it"
         )),
         (false, false) => errors.at("tokenUrl").push(format!(
-            "{what} signs in as an app and names no tokenUrl or issuer; give the token endpoint, or the issuer \
+            "{what} signs in as an app and names no `token URL` or `issuer`; give the token endpoint, or the issuer \
              that names it"
         )),
         _ => {}
@@ -2915,7 +2955,7 @@ impl RequestCompressionDto {
         } = self;
         if !matches!(compression, CompressionDto::None | CompressionDto::Gzip) {
             errors.at("compression").push(format!(
-                "destination {id:?} compresses with {compression:?}; set compression to none or gzip"
+                "destination {id:?} compresses with {compression:?}; set `compression` to none or gzip"
             ));
         }
         check_compression_level(id, *compression, *compression_level, Compressor::Smeltr, errors);
@@ -2930,12 +2970,6 @@ impl RequestCompressionDto {
             other => unreachable!("check refused a request compressed with {other:?}"),
         }
     }
-}
-
-/// What egress may hold for an HTTP destination on a worker that does not know its memory: the default, or one whole
-/// request if that is larger, so a destination can always hand a request over.
-pub(super) fn effective_buffer_bytes(request_bytes: usize) -> usize {
-    crate::io::settings::DEFAULT_BUFFER_BYTES.max(request_bytes)
 }
 
 /// What `newlines` names, where absent is `escape`.
@@ -2978,4 +3012,94 @@ pub(super) fn to_objects(cloud: Cloud, o: &ObjectSettingsDto, settings: &CloudSe
         max_object_bytes: o.max_object_bytes.0,
         file_interval: std::time::Duration::from_secs(o.file_interval_secs.0),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SOURCE_HEADERS, move_target, to_list};
+    use crate::config_file::dto::{AfterCommitDto, AppSignInDto, ListingDto, SecretRefDto};
+    use crate::io::settings::{AfterCommit, ListPlace, ObjectQueue, S3Access};
+
+    #[test]
+    fn a_listing_drops_the_leading_slash_from_both_its_prefixes() {
+        let listing = ListingDto {
+            prefix: "/in/".into(),
+            after_commit: AfterCommitDto::Move,
+            move_prefix: Some("/done/".into()),
+            ..ListingDto::default()
+        };
+        let place = ListPlace::S3 {
+            bucket: "archive".into(),
+            access: S3Access::default(),
+        };
+        let ObjectQueue::List {
+            prefix,
+            after_commit: AfterCommit::Move { prefix: to },
+            ..
+        } = to_list(place, &listing)
+        else {
+            panic!("a listing that moves what it reads");
+        };
+        assert_eq!((prefix.as_str(), to.as_str()), ("in/", "done/"));
+    }
+
+    /// The GUI's `APP_SIGN_IN` (`gui-frontend/src/http.ts`) names every field of an app sign-in, as the load reads them.
+    #[test]
+    fn the_gui_knows_every_field_of_an_app_sign_in() {
+        let source = include_str!("../../../gui-frontend/src/http.ts");
+        let list = &source[source.find("APP_SIGN_IN = [").expect("APP_SIGN_IN")..];
+        let list = &list[list.find('[').expect("its list") + 1..list.find(']').expect("its end")];
+        // Prettier may end the list with a comma.
+        let mut offered: Vec<&str> = list
+            .split(',')
+            .map(|f| f.trim().trim_matches('\''))
+            .filter(|f| !f.is_empty())
+            .collect();
+        let fields = serde_json::to_value(AppSignInDto {
+            client_id: Some(String::new()),
+            client_secret: Some(SecretRefDto::WorkerLocal(String::new())),
+            private_key: Some(SecretRefDto::WorkerLocal(String::new())),
+            key_id: Some(String::new()),
+            token_url: Some(String::new()),
+            issuer: Some(String::new()),
+            scope: Some(String::new()),
+        })
+        .expect("a sign-in serializes");
+        let mut want: Vec<&str> = fields
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        want.sort_unstable();
+        offered.sort_unstable();
+        assert_eq!(offered, want);
+    }
+
+    /// The GUI's `SOURCE_OWNED_HEADERS` (`gui-frontend/src/http.ts`) refuses, in the row, the headers the load
+    /// refuses.
+    #[test]
+    fn the_gui_refuses_the_headers_an_api_source_sets_itself() {
+        let source = include_str!("../../../gui-frontend/src/http.ts");
+        let set = &source[source
+            .find("SOURCE_OWNED_HEADERS = new Set([")
+            .expect("SOURCE_OWNED_HEADERS")..];
+        let set = &set[set.find('[').expect("its list") + 1..set.find(']').expect("its end")];
+        let offered: Vec<&str> = set.split(',').map(|h| h.trim().trim_matches('\'')).collect();
+        assert_eq!(offered, SOURCE_HEADERS);
+    }
+
+    #[test]
+    fn a_move_keeps_the_slash_the_listed_key_had_whatever_slashes_the_move_prefix_carries() {
+        for (prefix, to, moved) in [
+            ("in/", "done/", "done/"),
+            ("in/", "done", "done/"),
+            ("in/", "/done/", "done/"),
+            ("in", "done/", "done"),
+            ("in", "done", "done"),
+            ("app/", "archive/app/", "archive/app/"),
+        ] {
+            assert_eq!(move_target(prefix, to), moved, "{prefix} -> {to}");
+        }
+    }
 }

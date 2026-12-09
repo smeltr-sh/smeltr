@@ -1049,7 +1049,7 @@ fn temporality(r: &mut Reader) -> Result<i32, String> {
 }
 
 /// `aggregationTemporality`'s names, by number.
-const TEMPORALITIES: &[&str] = &[
+pub(super) const TEMPORALITIES: &[&str] = &[
     "AGGREGATION_TEMPORALITY_UNSPECIFIED",
     "AGGREGATION_TEMPORALITY_DELTA",
     "AGGREGATION_TEMPORALITY_CUMULATIVE",
@@ -1745,9 +1745,9 @@ mod tests {
             // Seven lists of one: the resource's, the gauge's metadata, its point's and its exemplar's, the
             // exponential point's, and each of the two histogram exemplars'.
             + (4 * 7) * size_of::<KeyValue>();
-        // Seven numbers in all: three bucket counts, two bounds and two exponential bucket counts, each eight bytes
-        // and as much again of spare room.
-        let numbers = 7 * 16;
+        // Seven numbers in three vectors: three bucket counts, two bounds and two exponential bucket counts, each eight
+        // bytes and as much again of spare room, and sixteen more for each vector, as a vector takes room for four.
+        let numbers = 7 * 16 + 3 * 16;
         assert_eq!(size, body.len() + structs + numbers);
         assert_eq!(
             Export::protobuf(Signal::Metrics, &body).unwrap().decoded_size(),
@@ -1785,7 +1785,7 @@ mod tests {
             many.len() - none.len() < 1100,
             "a byte each, and the lengths around them"
         );
-        assert_eq!(size(&many) - size(&none), (many.len() - none.len()) + 1000 * 16);
+        assert_eq!(size(&many) - size(&none), (many.len() - none.len()) + 1000 * 16 + 16);
     }
 
     /// A metric's points are rendered as they are taken, not all at once.
@@ -1818,5 +1818,66 @@ mod tests {
             unreachable!()
         };
         assert_eq!((offset, shown(&counts)), (3, json!([2.0])));
+    }
+
+    /// The point a destination makes of a row of `fields`, as `export::payload` reads them.
+    fn point_of(fields: &[(&str, RowValue)]) -> Result<(Metric, DataPoint), String> {
+        let mut row = PointRow::default();
+        for (key, value) in fields {
+            assert!(row.field(key, *value).unwrap(), "{key} is a point's field");
+        }
+        row.point()
+    }
+
+    /// A NaN or an infinity is sent as it is, a NaN with its bits: a summary of no observations has NaN quantiles.
+    #[test]
+    fn a_nan_or_an_infinity_is_sent_as_it_is() {
+        use crate::core::column::Scalar;
+        use crate::core::variant::Encoded;
+        let stale = crate::io::prometheus::STALE;
+        let (nan, inf, time) = (Scalar::F64(stale), Scalar::F64(f64::NEG_INFINITY), Scalar::DateTime(1));
+        let name = Scalar::Str("m".into());
+        let is_stale = |d: f64| d.to_bits() == stale.to_bits();
+
+        for (kind, value, sent) in [("gauge", &nan, stale), ("sum", &inf, f64::NEG_INFINITY)] {
+            let kind = Scalar::Str(kind.into());
+            let point = point_of(&[
+                ("name", RowValue::Scalar(&name)),
+                ("type", RowValue::Scalar(&kind)),
+                ("time", RowValue::Scalar(&time)),
+                ("value", RowValue::Scalar(value)),
+            ]);
+            let Ok((_, DataPoint::Number(p))) = point else {
+                panic!("{point:?}")
+            };
+            assert!(
+                matches!(p.value, Some(PointValue::AsDouble(d)) if d.to_bits() == sent.to_bits()),
+                "{p:?}"
+            );
+        }
+
+        let quantiles = variant_of(|out| {
+            let list = begin_array(out);
+            let q = begin_object(out);
+            put_key(out, "quantile");
+            put_f64(out, 0.5);
+            put_key(out, "value");
+            put_f64(out, stale);
+            end(out, q, 2);
+            end(out, list, 1);
+        });
+        let summary = Scalar::Str("summary".into());
+        let point = point_of(&[
+            ("name", RowValue::Scalar(&name)),
+            ("type", RowValue::Scalar(&summary)),
+            ("time", RowValue::Scalar(&time)),
+            ("sum", RowValue::Scalar(&nan)),
+            ("quantileValues", RowValue::Variant(Encoded::check(&quantiles))),
+        ]);
+        let Ok((_, DataPoint::Summary(p))) = point else {
+            panic!("{point:?}")
+        };
+        assert!(is_stale(p.sum), "{p:?}");
+        assert!(is_stale(p.quantile_values[0].value), "{p:?}");
     }
 }

@@ -20,6 +20,7 @@
 </script>
 
 <script lang="ts">
+  import Ticked from './Ticked.svelte';
   import { Busy } from './busy.svelte';
   import Button, { BUSY, SAVE_FIRST } from './Button.svelte';
   import Dialog from './Dialog.svelte';
@@ -30,10 +31,12 @@
     currentScope,
     moveObjects,
     previewMove,
+    errorMessage,
+    type MoveResult,
     type MoveRow,
   } from './api';
   import { editableAreas, type Area } from './areas';
-  import { reported } from './errors.svelte';
+  import { bareError, reported } from './errors.svelte';
   import { untrack } from 'svelte';
 
   let {
@@ -75,6 +78,7 @@
   const busy = new Busy();
 
   const key = (r: { part: ImportPart; id: string }) => `${r.part}\u0000${r.id}`;
+  const STANDINGS = { new: 'New', same: 'Same as there', taken: 'Replaced' };
   const nameOf = (area: string) => areas.find((a) => a.id === area)?.name ?? area;
 
   $effect(() => {
@@ -88,10 +92,12 @@
   async function list(ticked: { part: ImportPart; id: string }[] | undefined) {
     if (!to) return;
     const mine = ++asked;
-    const res = await previewMove({ part, id, to, also: moving?.also, ticked }, readAt);
-    if (mine !== asked || !res.ok) return;
+    const res = await previewMove({ part, id, to, also: moving?.also, ticked }, readAt).catch(
+      (e: unknown): MoveResult => ({ ok: false, errors: [bareError(errorMessage(e))] }),
+    );
+    if (mine !== asked) return;
     rows = res.rows ?? [];
-    exceptions = res.exceptions ?? [];
+    exceptions = [...(res.exceptions ?? []), ...res.errors.map((e) => e.message)];
   }
 
   const ticks = () => rows.filter((r) => r.ticked).map((r) => ({ part: r.part, id: r.id }));
@@ -121,8 +127,8 @@
   const blocked = $derived.by(() => {
     if (busy.on) return BUSY;
     if (dirty) return SAVE_FIRST;
-    if (rows.length === 0) return BUSY;
     if (exceptions.length > 0) return 'Resolve the exceptions above to move.';
+    if (rows.length === 0) return BUSY;
     return '';
   });
 
@@ -153,9 +159,7 @@
         {/each}
       </select>
     </Field>
-    {#if rows.length === 0}
-      <p class="dim">Loading…</p>
-    {:else}
+    {#if rows.length > 0}
       <table>
         <thead>
           <tr><th>Kind</th><th>Name</th><th>In {nameOf(to)}</th><th>Move</th></tr>
@@ -166,11 +170,7 @@
               <td>{PART_NAMES[r.part]}</td>
               <td class="mono">{r.name ?? r.id}</td>
               <td class:dim={r.standing === 'same'} class:taken={r.standing === 'taken'}
-                >{r.standing === 'new'
-                  ? 'New'
-                  : r.standing === 'same'
-                    ? 'Same as there'
-                    : 'Replaced'}</td
+                >{STANDINGS[r.standing]}</td
               >
               {#if r.part === 'sample' && !(r.part === part && r.id === id)}
                 <td class="dim">With its tests</td>
@@ -189,9 +189,11 @@
           {/each}
         </tbody>
       </table>
+    {:else if exceptions.length === 0}
+      <p class="dim">Loading…</p>
     {/if}
     {#each exceptions as e (e)}
-      <p class="exception">{e}</p>
+      <p class="exception"><Ticked text={e} /></p>
     {/each}
   </div>
   {#snippet actions()}

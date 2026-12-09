@@ -2,6 +2,7 @@
 // field that holds an error, and the popup a failed deploy opens first (`docs/gui-design.md`, "Errors").
 import { test, expect, goto } from '../fleet';
 import type { Page } from '@playwright/test';
+import { openRowMenu } from '../moves/admin';
 
 /** The error bar, which shows what every call refused or failed. */
 function errorBar(page: Page) {
@@ -233,8 +234,8 @@ test('a refused receiver setting is counted on the fold that holds it, folded or
   await advanced.click();
   const limits = admin.getByRole('button', { name: /^Limits\b/ });
   await limits.click();
-  // The form bounds each field as it is typed, so the test puts a per-sender limit above the total by lowering the
-  // total after it.
+  // The form refuses a per-sender limit above the total as it is typed and keeps it out of the source, so the test
+  // puts one there by lowering the total after it.
   const most = admin.getByRole('spinbutton', { name: 'max connections', exact: true });
   await most.fill('100');
   await admin
@@ -257,4 +258,86 @@ test('a refused receiver setting is counted on the fold that holds it, folded or
   await advanced.click();
   await encoding.fill('utf-8');
   await expect(advanced).not.toContainText('error');
+});
+
+test('a number field marked wrong holds back Save and Add until it is fixed', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await api.put(`/api/areas/shared/destinations?branch=work`, [
+    { id: 'archive', type: 's3', bucket: 'archive-bucket', stallAfterSecs: 60 },
+  ]);
+  await goto(admin, leader, '#/build/destinations');
+  await admin.getByRole('button', { name: /^archive\b/ }).click();
+  const stall = admin.getByRole('spinbutton', { name: /^stall after/ });
+  const save = admin.getByRole('button', { name: 'Save', exact: true });
+  // Save shows once the destination holds a change.
+  await stall.fill('90');
+  await stall.fill('5000');
+  await expect(save).toBeDisabled();
+  await expect(save).toHaveAttribute('data-why', 'Fill in or correct the fields first.');
+  await stall.fill('120');
+  await expect(save).toBeEnabled();
+
+  // Closed, the field keeps what it showed: Save sends it, and the leader's refusal opens the fold onto it.
+  await stall.fill('5000');
+  const fold = admin.getByRole('button', { name: /^Endpoint and delivery/i });
+  await fold.click();
+  await expect(stall).toBeHidden();
+  await save.click();
+  await expect(stall).toHaveValue('5000');
+  await expect(stall).toBeFocused();
+
+  await goto(admin, leader, '#/build/sources');
+  await admin.getByRole('button', { name: '+ Add source' }).click();
+  await admin.getByRole('button', { name: /^Push, all workers/ }).click();
+  await admin.getByRole('button', { name: 'Syslog receiver', exact: true }).click();
+  const form = admin.getByRole('dialog', { name: /new Syslog receiver source/ });
+  await form.getByRole('textbox', { name: /^id/ }).fill('syslog-in');
+  const add = form.getByRole('button', { name: 'Add', exact: true });
+  const port = form.getByRole('spinbutton', { name: /^port\b/ });
+  await port.fill('70000');
+  await expect(add).toBeDisabled();
+  await port.fill('5514');
+  await expect(add).toBeEnabled();
+});
+
+test('a move the leader cannot preview says why in place of its rows', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  await api.post('/api/worker-groups?branch=work', { id: 'west', name: 'west', hue: null });
+  await api.put('/api/areas/shared/sources?branch=work', [{ id: 'orders', type: 'logs' }]);
+  // The first preview is refused; the next never gets an answer.
+  let previews = 0;
+  await admin.route('**/api/areas/shared/preview/moves*', (r) =>
+    previews++ === 0
+      ? r.fulfill({
+          status: 409,
+          json: {
+            ok: false,
+            rows: [],
+            exceptions: [],
+            errors: [{ message: 'the branch moved on since this page read it' }],
+          },
+        })
+      : r.abort(),
+  );
+
+  await goto(admin, leader, '#/build/sources');
+  await openRowMenu(admin, 'More actions for orders');
+  await admin.getByRole('button', { name: 'Move to…' }).click();
+  const dialog = admin.getByRole('dialog', { name: 'move source orders' });
+  await expect(dialog.locator('.exception')).toHaveText(
+    'the branch moved on since this page read it',
+  );
+  await expect(dialog.getByText('Loading…')).toBeHidden();
+  await expect(dialog.getByRole('button', { name: 'Move', exact: true })).toBeDisabled();
+
+  await dialog.getByRole('combobox', { name: 'move to' }).selectOption('west');
+  await expect(dialog).not.toContainText('the branch moved on');
+  await expect(dialog.locator('.exception')).toHaveCount(1);
+  await expect(dialog.getByText('Loading…')).toBeHidden();
 });

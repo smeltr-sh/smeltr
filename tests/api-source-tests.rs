@@ -80,6 +80,7 @@ fn source(url: String, follow_links: bool) -> Box<dyn Source> {
         &subjects,
         &secrets,
         &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
     )
     .expect("opens")
 }
@@ -106,8 +107,11 @@ fn a_poll_asks_with_the_credential_follows_the_next_link_and_moves_on_delivery()
         raw,
         [br#"{"data":[{"n":1},{"n":2}]}"#.as_slice(), br#"{"data":[{"n":3}]}"#]
     );
-    assert_eq!(&*records[0].topic, format!("{url}/v1/events"));
-    assert_eq!(&*records[1].topic, format!("{url}/v1/events?page=2"));
+    assert_eq!(&*records[0].text("__source.url").unwrap(), format!("{url}/v1/events"));
+    assert_eq!(
+        &*records[1].text("__source.url").unwrap(),
+        format!("{url}/v1/events?page=2")
+    );
 
     let heads = served.join().unwrap();
     assert!(heads[0].starts_with("get /v1/events http/1.1"), "{}", heads[0]);
@@ -178,6 +182,7 @@ fn okta(org: String) -> Box<dyn Source> {
         &subjects,
         &secrets,
         &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
     )
     .expect("opens")
 }
@@ -513,6 +518,7 @@ fn an_okta_service_app_signs_in_with_dpop_and_replaces_a_refused_token() {
         &subjects,
         &secrets,
         &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
     )
     .expect("opens");
 
@@ -579,13 +585,14 @@ fn a_refused_service_app_says_what_to_check_of_its_keys() {
         &subjects,
         &secrets,
         &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
     )
     .expect("opens");
     fake::poll(s.as_mut(), 100, 1 << 20, Duration::from_millis(200)).unwrap();
     served.join().unwrap();
     let error = s.connection_error().unwrap();
     assert!(
-        error.contains("signature is invalid") && error.contains("keyId"),
+        error.contains("signature is invalid") && error.contains("`key id`"),
         "{error}"
     );
 }
@@ -623,6 +630,7 @@ fn signed_in(
         &subjects,
         &secrets,
         &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
     )
     .expect("opens")
 }

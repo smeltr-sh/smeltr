@@ -11,6 +11,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::framing::Framed;
+use super::{Meta, RecordChunk, SourceColumn, elastic_receiver, otlp};
+use crate::core::column::DataType;
 use crate::format::json_scan::{Malformed, Next, Reader};
 
 /// Where a HEC receiver answers whether it takes requests, as Splunk does.
@@ -27,6 +29,47 @@ pub(crate) const TIME: &str = "time";
 /// The key an OTLP or remote_write request's payload files its content type under, by which transform decodes it.
 pub(crate) const CONTENT_TYPE: &str = "content-type";
 pub(crate) const FIELDS: &str = "fields";
+
+/// Each key of [`Filed`], as the `__source` field it is read as. The content type is read by transform's decoding,
+/// not by a pipeline.
+const FILED_AS: [(&str, &str, DataType); 13] = [
+    ("host", "__source.host", DataType::Str),
+    ("source", "__source.source", DataType::Str),
+    ("sourcetype", "__source.sourcetype", DataType::Str),
+    ("index", "__source.index", DataType::Str),
+    (TIME, "__source.time", DataType::DateTime),
+    (FIELDS, "__source.fields", DataType::Variant),
+    (elastic_receiver::ID, "__source.id", DataType::Str),
+    (elastic_receiver::PIPELINE, "__source.pipeline", DataType::Str),
+    (otlp::RESOURCE, "__source.resource", DataType::Variant),
+    (otlp::SCOPE_NAME, "__source.scope.name", DataType::Str),
+    (otlp::SCOPE_VERSION, "__source.scope.version", DataType::Str),
+    (otlp::SCOPE_ATTRIBUTES, "__source.scope.attributes", DataType::Variant),
+    (CONTENT_TYPE, CONTENT_TYPE, DataType::Str),
+];
+
+/// `chunk` with what each of its rows is filed under, `filed`, as its `__source` fields: a field for each key any row
+/// is filed under, null in a row filed under no such key.
+pub(crate) fn with_filed(mut chunk: RecordChunk, filed: &[Arc<Filed>]) -> RecordChunk {
+    fn at<'a>(filed: &'a Filed, key: &str) -> Option<&'a [u8]> {
+        filed.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_slice())
+    }
+    for (key, name, data_type) in &FILED_AS {
+        if !filed.iter().any(|f| at(f, key).is_some()) {
+            continue;
+        }
+        let values = filed.iter().map(|under| match (at(under, key), data_type) {
+            (None, _) => Meta::Null,
+            (Some(time), DataType::DateTime) => {
+                (std::str::from_utf8(time).ok().and_then(|t| t.parse().ok())).map_or(Meta::Null, Meta::Time)
+            }
+            (Some(object), DataType::Variant) => Meta::Variant(object, false),
+            (Some(text), _) => Meta::Str(text),
+        });
+        chunk = chunk.with_source(SourceColumn::of(name, data_type.clone(), values));
+    }
+    chunk
+}
 
 /// Why HEC refuses a body: its code, its text, and the envelope it refuses, counted from 0.
 #[derive(Debug, PartialEq)]
@@ -239,6 +282,10 @@ const SWEEP_EVERY: Duration = Duration::from_secs(1);
 /// forgotten hears `false` and sends its request again: a duplicate, never a loss.
 const MAX_DELIVERED: usize = 1_000_000;
 
+/// The most bytes a receiver's `ackId`s hold: for each delivered ID, what a B-tree takes per ID at its emptiest, with
+/// its share of the nodes above it; and for each channel, its name and state.
+pub(crate) const ACKS_HELD: usize = MAX_DELIVERED * 24 + MAX_CHANNELS * 256;
+
 /// The `ackId`s a receiver has given, by channel. Each is pending until its request is delivered, then delivered until
 /// its sender asks after it. One no channel here knows is never delivered: it was given by another worker, or by this
 /// one before it restarted, and its sender sends it again. A channel's IDs start at a random number, so an ID another
@@ -333,16 +380,15 @@ impl Acks {
             .is_some_and(|f| f.delivered.pop_first().is_some())
     }
 
-    /// Whether each of `ids` on `channel` is delivered. One that is, is forgotten once asked after.
+    /// Whether each of `ids` on `channel` is delivered. One that is, is forgotten once asked after, so `ids` names each
+    /// ID once: a second asking would turn its `true` false.
     pub(crate) fn ask(&mut self, channel: &str, ids: &[u64], now: Instant) -> Vec<(u64, bool)> {
         let mut open = self.channels.get_mut(channel);
         if let Some(open) = open.as_deref_mut() {
             open.used = now;
         }
-        // An ID asked after twice in one ask is answered once, so its second asking cannot turn its `true` false.
-        let asked: Vec<(u64, bool)> = (ids.iter().copied().collect::<BTreeSet<u64>>())
-            .into_iter()
-            .map(|id| (id, open.as_deref_mut().is_some_and(|c| c.delivered.remove(&id))))
+        let asked: Vec<(u64, bool)> = (ids.iter())
+            .map(|&id| (id, open.as_deref_mut().is_some_and(|c| c.delivered.remove(&id))))
             .collect();
         self.delivered -= asked.iter().filter(|(_, done)| *done).count();
         asked
@@ -522,16 +568,6 @@ mod tests {
             [(first, false), (first + 1, true)]
         );
         assert_eq!(acks.delivered, MAX_DELIVERED - 2);
-    }
-
-    #[test]
-    fn an_id_asked_after_twice_in_one_ask_reads_true_once() {
-        let (mut acks, now) = (Acks::default(), Instant::now());
-        let c: Arc<str> = Arc::from("c");
-        let id = acks.give(&c, now).unwrap();
-        acks.deliver("c", id);
-        assert_eq!(acks.ask("c", &[id, id], now), [(id, true)]);
-        assert_eq!(acks.delivered, 0);
     }
 
     #[test]

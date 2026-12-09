@@ -43,6 +43,8 @@ pub struct DeltaDestinationDto {
     /// The column `"column"` writes the other keys in. Absent is `rest`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     other_keys_column: Option<String>,
+    #[serde(flatten)]
+    changes: TableChangesDto,
     #[serde(flatten, default)]
     unknown: NoUnknownKeys,
 }
@@ -66,6 +68,7 @@ impl DestinationSpec for DeltaDestinationDto {
             file_interval_secs,
             other_keys,
             other_keys_column,
+            changes: _,
         } = self;
         let id = d.id.as_str();
         check_compression_level(id, *compression, *compression_level, Compressor::Parquet, errors);
@@ -147,6 +150,7 @@ impl DestinationSpec for DeltaDestinationDto {
             file_interval_secs,
             other_keys,
             other_keys_column,
+            changes,
         } = self;
         DestinationKind::Delta(DeltaDestinationConfig {
             // Naming both, or neither, is refused where the fields are checked.
@@ -164,6 +168,7 @@ impl DestinationSpec for DeltaDestinationDto {
             max_object_bytes: max_object_bytes.0,
             file_interval: std::time::Duration::from_secs(file_interval_secs.0),
             other_keys: to_other_keys(*other_keys, other_keys_column),
+            changes: changes.to_plan(),
         })
     }
 
@@ -196,11 +201,11 @@ impl DestinationSpec for DeltaDestinationDto {
         Some(self.tls.clone())
     }
 
-    fn stall_after(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(self.stall_after_secs.0)
+    fn access_certificates(&self) -> Vec<(&'static str, &str)> {
+        self.access.certificates()
     }
 
-    fn buffer_bytes(&self) -> usize {
-        crate::io::settings::FILE_BUFFER_BYTES
+    fn stall_after(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.stall_after_secs.0)
     }
 }

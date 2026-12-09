@@ -23,7 +23,6 @@
     putSources,
     type SourceDto,
     type SecretDto,
-    type NodeReadingDto,
     fieldCatalogs,
     NO_KAFKA_FACTS,
     type KafkaFacts,
@@ -36,6 +35,7 @@
   import NewSource from './NewSource.svelte';
   import ObjectList from './ObjectList.svelte';
   import { SOURCE_KIND } from './sourceKinds';
+  import { Polled } from './poll.svelte';
   import {
     isSql,
     isStream,
@@ -104,27 +104,15 @@
   let secrets: SecretDto[] = $state([]);
   void fieldCatalogs(holdsSomewhere('editor')).then((c) => ({ secrets, kafka } = c));
 
+  const measured = new Polled(getMapMeasurements, {
+    // As the map does: once per bucket the leader reports (`bucketMillis`).
+    every: (): number => measured.value?.bucketMillis ?? 10_000,
+  });
   /** Each source's current readings, by id, for the worker holding a listing source: this scope's group's, or under
    * `shared/`, which runs in every group, each group's. Best-effort: a page without readings still edits. */
-  let readings = $state(new Map<string, NodeReadingDto[]>());
-  /** How often they are read again, as the map does: once per bucket the leader reports in. */
-  let readEveryMs = $state(10_000);
-  function readHolders() {
-    getMapMeasurements()
-      .then((m) => {
-        const by = new Map<string, NodeReadingDto[]>();
-        for (const n of sourceReadings(m.nodes, currentScope()))
-          by.set(n.id, [...(by.get(n.id) ?? []), n]);
-        readings = by;
-        readEveryMs = m.bucketMillis;
-      })
-      .catch(() => {});
-  }
-  readHolders();
-  $effect(() => {
-    const id = setInterval(readHolders, readEveryMs);
-    return () => clearInterval(id);
-  });
+  let readings = $derived(
+    Map.groupBy(sourceReadings(measured.value?.nodes ?? [], currentScope()), (n) => n.id),
+  );
 
   /** Every id a new one may not take: this scope's and `shared`'s. */
   const unavailable = () => [...sources, ...sharedSources].map((s) => s.id);

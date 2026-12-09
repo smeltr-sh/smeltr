@@ -7,9 +7,10 @@ use std::time::Duration;
 use crate::harness::fake::AsyncDestination;
 use crate::harness::tick::Target;
 use smeltr::core::buffer::MemoryBudget;
+use smeltr::core::column::DataType;
 use smeltr::core::id::{DestId, FunctionId, SourceId};
 use smeltr::heartbeat::SenderFields;
-use smeltr::io::SourceRecord;
+use smeltr::io::{Meta, RecordChunkBuilder, SourceRecord};
 use smeltr::metrics::{Metrics, MetricsHandle};
 use smeltr::plan::config::{Answer, FunctionConfig, FunctionKind, OnException, PipelineConfig, Step};
 use smeltr::runtime::handoff::{Handed, Ready};
@@ -85,14 +86,7 @@ fn transform_with(
 }
 
 fn record(offset: i64, value: &[u8]) -> SourceRecord {
-    SourceRecord {
-        chunk: smeltr::io::RecordChunk::of_bytes(value),
-        row: 0,
-        offset,
-        partition: 0,
-        topic: "orders".into(),
-        headers: None,
-    }
+    SourceRecord::of_topic(value, "orders", 0, offset)
 }
 
 fn push(lane: &Lane, batch: u64, records: Vec<SourceRecord>) {
@@ -278,6 +272,36 @@ fn each_record_counts_once_for_each_sender_field() {
         report.senders.iter().all(|s| s.field != "action"),
         "an undeclared field names no sender: {report:?}"
     );
+}
+
+/// A poll's records, all of one batch, count each topic from the batch's column: a topic's count is the rows that
+/// hold it.
+#[test]
+fn a_polls_records_count_each_topic_by_its_rows() {
+    let streams = Arc::new(Streams::new(
+        1,
+        vec!["normalize".to_string()],
+        Duration::from_secs(3600),
+        Default::default(),
+    ));
+    let (mut transform, lane, _dest) = transform(&streams);
+    let fields = [("__source.topic", DataType::Str), ("__source.offset", DataType::I64)];
+    let mut poll = RecordChunkBuilder::new(&fields, 0);
+    for (topic, offset) in [("orders", 0), ("orders", 1), ("refunds", 2), ("orders", 3)] {
+        poll.push(&[b"{}"], &[Meta::Str(topic.as_bytes()), Meta::I64(offset)]);
+    }
+    push(&lane, 1, poll.finish());
+    transform.step(Duration::from_millis(5)).unwrap();
+
+    let report = streams.drain().expect("senders were counted");
+    let topics = report
+        .senders
+        .iter()
+        .find(|s| s.field == "__source.topic")
+        .expect("topics");
+    let mut rows: Vec<(&str, u64)> = topics.values.iter().map(|v| (v.value.as_str(), v.rows)).collect();
+    rows.sort();
+    assert_eq!(rows, [("orders", 3), ("refunds", 1)]);
 }
 
 /// An editor's edits reach the count: a field unchecked is counted no more, and a field added is read by its name,

@@ -82,14 +82,28 @@ pub(crate) fn run(default: Range<u64>, mut check: impl FnMut(u64) -> Result<(), 
 /// Runs `check` on each of `seeds(default)` as [`run`] does, but on every hardware thread at once, so the seeds must
 /// share nothing. Returns what each seed answered, in seed order, once every seed has passed.
 pub(crate) fn run_parallel<T: Send>(default: Range<u64>, check: impl Fn(u64) -> Result<T, String> + Sync) -> Vec<T> {
-    parallel(seeds(default), check)
+    run_parallel_on(hardware_threads(), default, check)
 }
 
-/// Runs `check` on exactly `seeds`, as [`run_parallel`] does, whatever `SMELTR_FUZZ_SEED` and `SMELTR_FUZZ_SEEDS` ask
-/// for.
-fn parallel<T: Send>(seeds: Range<u64>, check: impl Fn(u64) -> Result<T, String> + Sync) -> Vec<T> {
+/// [`run_parallel`] on `threads` threads, which may be more than the hardware has: for seeds that spend most of their
+/// time waiting.
+pub(crate) fn run_parallel_on<T: Send>(
+    threads: usize,
+    default: Range<u64>,
+    check: impl Fn(u64) -> Result<T, String> + Sync,
+) -> Vec<T> {
+    parallel(threads, seeds(default), check)
+}
+
+/// How many threads this machine runs at once.
+pub(crate) fn hardware_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, usize::from)
+}
+
+/// Runs `check` on exactly `seeds`, on `threads` threads, as [`run_parallel_on`] does, whatever `SMELTR_FUZZ_SEED`
+/// and `SMELTR_FUZZ_SEEDS` ask for.
+fn parallel<T: Send>(threads: usize, seeds: Range<u64>, check: impl Fn(u64) -> Result<T, String> + Sync) -> Vec<T> {
     let total = seeds.end - seeds.start;
-    let threads = std::thread::available_parallelism().map_or(1, usize::from);
     let next = std::sync::atomic::AtomicU64::new(seeds.start);
     let mut outcomes: Vec<(u64, Result<T, String>)> = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..threads)
@@ -196,24 +210,24 @@ mod tests {
     #[test]
     fn a_parallel_run_answers_what_each_seed_answered_in_seed_order() {
         assert_eq!(
-            parallel(0..20, |seed| Ok(seed * 2)),
+            parallel(hardware_threads(), 0..20, |seed| Ok(seed * 2)),
             (0..20).map(|s| s * 2).collect::<Vec<_>>()
         );
     }
 
     #[test]
     fn a_parallel_run_runs_its_seeds_at_once() {
-        let threads = std::thread::available_parallelism().map_or(1, usize::from);
-        // The barrier opens only once every seed waits on it at the same time, so this passes only if the seeds run at
-        // once (otherwise it hangs).
+        // Uses more threads than any machine this runs on has, as for seeds that wait. The barrier opens only when
+        // every seed waits on it at once, so this passes only if the seeds run at once; otherwise it hangs.
+        let threads = hardware_threads() + 8;
         let together = std::sync::Barrier::new(threads);
-        parallel(0..threads as u64, |_| Ok(together.wait()));
+        parallel(threads, 0..threads as u64, |_| Ok(together.wait()));
     }
 
     #[test]
     fn a_parallel_run_fails_naming_every_seed_that_failed_or_panicked() {
         let run = catch_unwind(|| {
-            parallel(0..6, |seed| match seed {
+            parallel(hardware_threads(), 0..6, |seed| match seed {
                 1 | 3 => Err("wrong".to_string()),
                 4 => panic!("broke"),
                 _ => Ok(()),

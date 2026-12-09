@@ -17,8 +17,12 @@ use std::time::Duration;
 
 pub mod api;
 mod app_sign_in;
+mod arn;
 pub mod avro;
 mod batch_wait;
+mod chunk;
+pub(crate) use chunk::{ChunkRows, SourceColumn, gather_source, own_rows};
+pub use chunk::{Meta, RecordChunk, RecordChunkBuilder, SourceRecord};
 pub(crate) mod client_credentials;
 mod columns;
 pub(crate) use columns::str_column;
@@ -33,6 +37,7 @@ pub mod elastic_nodes;
 mod elastic_receiver;
 pub(crate) mod entra;
 pub mod files;
+pub mod forms;
 pub mod framing;
 mod gzip;
 pub(crate) mod hec;
@@ -41,6 +46,7 @@ mod http_api;
 pub mod http_post;
 pub mod iceberg;
 pub mod kafka;
+pub(crate) mod ledger;
 pub mod line_breaker;
 pub mod lines;
 pub mod listing;
@@ -64,6 +70,7 @@ pub mod raw;
 mod reads;
 pub mod receiver;
 pub mod remote_write;
+pub(crate) mod roles_anywhere;
 pub mod s2s;
 mod s2s_receiver;
 pub mod secrets;
@@ -77,7 +84,7 @@ pub mod sql_source;
 pub mod sqs;
 pub mod storage_queue;
 mod stored;
-mod table;
+pub(crate) mod table;
 pub mod trust;
 pub mod values;
 mod vended;
@@ -90,13 +97,15 @@ pub const PAYLOAD_RESERVE: u64 = 64 * 1024 * 1024;
 
 /// Opens `source` as a live source. `secrets` is what this worker can obtain a credential from; one it cannot is an
 /// error here, never a connection that silently fails to authenticate. A metrics source labels its subjects by the
-/// names in `subjects`. A receiver borrows above its reserve from `sources`, the bank the deployment's sources share.
+/// names in `subjects`. A receiver borrows above its reserve from `sources`, the bank the deployment's sources share. A
+/// source that keeps a ledger keeps it in `ledgers`, a folder on the worker's disk.
 pub fn build_source(
     source: &crate::io::settings::SourceConfig,
     registry: &std::sync::Arc<crate::metrics::Metrics>,
     subjects: &std::sync::Arc<crate::metrics::Subjects>,
     secrets: &crate::io::secrets::HeldSecrets,
     sources: &std::sync::Arc<crate::memory_bank::MemoryBank>,
+    ledgers: &std::path::Path,
 ) -> Result<Box<dyn Source>, IoError> {
     use crate::io::settings::SourceKind;
     let tls = source.tls.as_ref();
@@ -106,7 +115,7 @@ pub fn build_source(
             crate::metrics::MetricsSource::new(registry.clone(), *cfg).with_subjects(subjects.clone()),
         )),
         SourceKind::Logs(cfg) => Ok(Box::new(logs::LogsSource::new(*cfg))),
-        SourceKind::Objects(cfg) => object_source::open(cfg, tls, secrets, sources),
+        SourceKind::Objects(cfg) => object_source::open(cfg, tls, secrets, sources, ledgers),
         SourceKind::Api(cfg) => api::open(cfg, tls, secrets, sources),
         SourceKind::Receiver(cfg) => receiver::open(cfg, tls, secrets, sources),
         SourceKind::Sql(cfg) => match &cfg.database {
@@ -114,37 +123,34 @@ pub fn build_source(
                 postgres::PostgresDriver::new(connection.clone(), tls, secrets)?,
                 cfg.source.clone(),
                 sources,
+                ledgers,
             ))),
             crate::io::settings::SqlDatabase::MySql(connection) => Ok(Box::new(sql_source::SqlSource::new(
                 mysql::MySqlDriver::new(connection.clone(), tls, secrets)?,
                 cfg.source.clone(),
                 sources,
+                ledgers,
             ))),
         },
     }
-}
-
-/// Where a destination takes the memory a sender it spawns holds, from its egress queue's memory account: see
-/// [`Destination::lend`].
-pub trait Lender: Send + Sync {
-    /// Take what one more sender holds, past those the destination started with. Held for as long as the destination
-    /// lives.
-    fn take_sender(&self) -> bool;
 }
 
 /// What sending a delivery unit's rows holds beside the rows themselves until they are acknowledged, measured from the
 /// rows: see [`Destination::sending_cost`].
 pub type SendingCost = std::sync::Arc<dyn Fn(&[OwnedRecord]) -> usize + Send + Sync>;
 
-/// Opens `destination` as a live destination. `records` is what it writes, route by route, which only a Parquet
-/// destination needs (`CompiledTopology::records`). Every kind is compiled into every build, so any binary can run any
-/// bundle.
+/// Opens `destination` as a live destination whose memory is held on `account`, its egress queue's: a Kafka producer's
+/// own queue is bounded at what the account may hold, a file destination commits within its share, and the senders an
+/// HTTP destination spawns past those it starts with take their memory from it. `records` is what it writes, route by
+/// route, which only a Parquet destination needs (`CompiledTopology::records`). Every kind is compiled into every
+/// build, so any binary can run any bundle.
 ///
 /// `metrics` reaches a transport that reports on itself: librdkafka's statistics arrive on its own thread, and an HTTP
 /// destination's senders each run on one, not on the egress thread that owns this client. What an Elasticsearch or
 /// Prometheus store says it did not write is in its answer, which only the protocol reads.
 pub fn build_destination(
     destination: &crate::io::settings::DestinationConfig,
+    account: &Arc<crate::memory_bank::MemoryAccount>,
     metrics: crate::metrics::MetricsHandle,
     secrets: &crate::io::secrets::HeldSecrets,
     records: Option<&crate::io::settings::Records>,
@@ -152,474 +158,22 @@ pub fn build_destination(
     use crate::io::settings::DestinationKind;
     let d = destination;
     match &d.kind {
-        DestinationKind::Kafka(_) => Ok(Box::new(kafka::KafkaDestination::new(d, metrics, secrets, records)?)),
-        DestinationKind::Elasticsearch(c) => elastic::open(c, d, metrics, secrets),
-        DestinationKind::SplunkHec(c) => splunk::open(c, d, metrics, secrets),
-        DestinationKind::Http(c) => http_post::open(c, d, metrics, secrets),
-        DestinationKind::LogAnalytics(c) => http_post::open_log_analytics(c, d, metrics, secrets),
-        DestinationKind::Otlp(c) => otlp::export::open(c, d, metrics, secrets),
-        DestinationKind::Prometheus(c) => remote_write::open(c, d, metrics, secrets),
-        DestinationKind::Objects(c) => objects::open(c, d, records, secrets),
-        DestinationKind::Iceberg(c) => Ok(Box::new(iceberg::table::destination(c, d, records, secrets)?)),
-        DestinationKind::Delta(c) => Ok(Box::new(delta::table::destination(c, d, records, secrets)?)),
-    }
-}
-
-/// One record read from a source: its row of the chunk its poll's records share, and the coordinates it commits
-/// against. Which of those coordinates a pipeline may read is the source kind's to declare
-/// (`plan::fields::SourceMeta`). `topic` is an `Arc<str>` so a source interns each name once per poll.
-#[derive(Clone, Debug)]
-pub struct SourceRecord {
-    /// What the source read, as one row of `chunk`. Every record one `Source::poll_batch` of typed rows returns points
-    /// into the same chunk; a poll of bytes may point into several.
-    pub chunk: Arc<RecordChunk>,
-    pub row: u32,
-    pub offset: i64,
-    pub partition: i32,
-    pub topic: Arc<str>,
-    /// Each header's key and value, in the record's order. A header with no value is left out. `None` where the source
-    /// was not keeping them (`Source::keep_headers`), so a record without headers is told apart from one whose headers
-    /// were not read.
-    pub headers: Option<Vec<(String, Vec<u8>)>>,
-}
-
-impl SourceRecord {
-    /// The bytes this record read, if its source reads bytes.
-    pub fn bytes(&self) -> Option<&[u8]> {
-        self.chunk.bytes(self.row as usize)
-    }
-
-    /// The bytes of what this record read: its own row's values, not the whole chunk it points into.
-    pub(crate) fn read_size(&self) -> usize {
-        self.chunk.row_size(self.row as usize)
-    }
-
-    /// The bytes this record holds: what it read, every header it kept, and what its chunk files it under, which a
-    /// reader that needs rows copies to each. What batch and queue limits count.
-    pub fn size(&self) -> usize {
-        let filed: usize = (self.chunk.filed(self.row as usize).into_iter().flat_map(|f| f.iter()))
-            .map(|(k, v)| k.len() + v.len())
-            .sum();
-        self.read_size() + headers_size(&self.headers) + filed
-    }
-}
-
-/// Point `records` at chunks of their own rows only, where they share a chunk with records not among them: a record
-/// kept past its batch would otherwise keep its whole poll in memory. Records that are every row of their chunk keep
-/// it, and records that shared a chunk share the new one.
-pub(crate) fn own_rows(records: &mut [SourceRecord]) {
-    let mut chunks: Vec<(Arc<RecordChunk>, Vec<usize>)> = Vec::new();
-    for (i, record) in records.iter().enumerate() {
-        match chunks.iter_mut().find(|(c, _)| Arc::ptr_eq(c, &record.chunk)) {
-            Some((_, at)) => at.push(i),
-            None => chunks.push((record.chunk.clone(), vec![i])),
-        }
-    }
-    for (chunk, at) in chunks {
-        if at.len() == chunk.len() {
-            continue;
-        }
-        let rows: Vec<u32> = at.iter().map(|&i| records[i].row).collect();
-        let own = Arc::new(chunk.take_rows(&rows));
-        for (row, i) in at.into_iter().enumerate() {
-            records[i].chunk = own.clone();
-            records[i].row = row as u32;
-        }
-    }
-}
-
-/// The bytes `headers` hold, as `SourceRecord::size` counts them.
-pub(crate) fn headers_size(headers: &Option<Vec<(String, Vec<u8>)>>) -> usize {
-    headers.iter().flatten().map(|(k, v)| k.len() + v.len()).sum()
-}
-
-/// Where a record was read, as `SourceRecord` carries it: its offset, partition, topic and headers.
-type ReadAt = (i64, i32, Arc<str>, Option<Vec<(String, Vec<u8>)>>);
-
-/// A reader thread's buffers for the chunks it builds. Each chunk gives its buffers back when its last record lets go,
-/// on whatever thread that is, so a reader's next poll reuses them rather than mapping fresh pages; and the next poll
-/// reserves what the last one took, so it does not grow by copying.
-struct Home {
-    pool: crate::core::buffer::BufferPool,
-    rows: usize,
-    bytes: usize,
-}
-
-thread_local! {
-    static HOME: Arc<crate::sync::Mutex<Home>> = Arc::new(crate::sync::Mutex::new(Home {
-        pool: crate::core::buffer::BufferPool::new(),
-        rows: 0,
-        bytes: 0,
-    }));
-}
-
-/// Builds one poll's records of a byte source: each record's bytes go into the chunk the poll's records share, copied
-/// once from wherever the source read them.
-pub struct RecordChunkBuilder {
-    home: Arc<crate::sync::Mutex<Home>>,
-    raw: crate::core::column::StrBuilder,
-    at: Vec<ReadAt>,
-    /// Each record's time as its source stamped it, in microseconds since the epoch.
-    time: Vec<Option<i64>>,
-    size: usize,
-}
-
-impl Default for RecordChunkBuilder {
-    fn default() -> Self {
-        let home = HOME.with(Arc::clone);
-        let (raw, rows) = {
-            let mut h = home.lock();
-            let (rows, bytes) = (h.rows, h.bytes);
-            let raw = crate::core::column::StrBuilder::growing_with(
-                &mut h.pool,
-                crate::core::column::VarType::Bytes,
-                rows,
-                bytes,
-            );
-            (raw, rows)
-        };
-        RecordChunkBuilder {
-            home,
-            raw,
-            at: Vec::with_capacity(rows),
-            time: Vec::with_capacity(rows),
-            size: 0,
-        }
-    }
-}
-
-impl RecordChunkBuilder {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// A record of `raw`, read at `offset` of `partition` of `topic`, with `headers`.
-    pub fn push(
-        &mut self,
-        raw: &[u8],
-        offset: i64,
-        partition: i32,
-        topic: Arc<str>,
-        headers: Option<Vec<(String, Vec<u8>)>>,
-    ) {
-        self.push_stamped(raw, offset, partition, topic, headers, None);
-    }
-
-    /// A record as `push` takes it, stamped by its source at `time`, in microseconds since the epoch.
-    pub(crate) fn push_stamped(
-        &mut self,
-        raw: &[u8],
-        offset: i64,
-        partition: i32,
-        topic: Arc<str>,
-        headers: Option<Vec<(String, Vec<u8>)>>,
-        time: Option<i64>,
-    ) {
-        self.put(&[raw], time, (offset, partition, topic, headers));
-    }
-
-    /// A record of `parts` written one after another, read from `topic` at no offset or partition and with no headers,
-    /// so a caller that frames a record need not join the parts in a copy of its own.
-    pub(crate) fn push_parts(&mut self, parts: &[&[u8]], topic: Arc<str>) {
-        self.put(parts, None, (0, 0, topic, None));
-    }
-
-    fn put(&mut self, parts: &[&[u8]], time: Option<i64>, at: ReadAt) {
-        let len: usize = parts.iter().map(|p| p.len()).sum();
-        self.time.push(time);
-        if self.raw.fits(len) {
-            self.raw.push_parts(parts);
-        } else {
-            let mut home = self.home.lock();
-            self.raw.push_parts_grow(&mut home.pool, parts);
-        }
-        self.size += len + headers_size(&at.3);
-        self.at.push(at);
-    }
-
-    pub fn len(&self) -> usize {
-        self.at.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.at.is_empty()
-    }
-
-    /// The bytes of the records pushed, as `SourceRecord::size` counts each.
-    fn size(&self) -> usize {
-        self.size
-    }
-
-    /// Take back the record last pushed: its bytes, and its offset, partition, topic and headers.
-    pub(crate) fn pop(&mut self) -> Option<(Vec<u8>, ReadAt)> {
-        let at = self.at.pop()?;
-        self.time.pop();
-        let raw = self.raw.last().to_vec();
-        self.raw.pop_last();
-        self.size -= raw.len() + headers_size(&at.3);
-        Some((raw, at))
-    }
-
-    /// The records pushed, in order, sharing one chunk.
-    pub fn finish(self) -> Vec<SourceRecord> {
-        let (chunk, at) = self.split();
-        let chunk = Arc::new(chunk);
-        at.into_iter()
-            .enumerate()
-            .map(|(row, (offset, partition, topic, headers))| SourceRecord {
-                chunk: chunk.clone(),
-                row: row as u32,
-                offset,
-                partition,
-                topic,
-                headers,
-            })
-            .collect()
-    }
-
-    /// The records pushed, in order, as one chunk, without where each was read.
-    fn into_chunk(self) -> RecordChunk {
-        self.split().0
-    }
-
-    fn split(self) -> (RecordChunk, Vec<ReadAt>) {
-        let column = {
-            let mut home = self.home.lock();
-            let bytes = self.size - self.at.iter().map(|at| headers_size(&at.3)).sum::<usize>();
-            (home.rows, home.bytes) = (self.at.len(), bytes);
-            let column = self.raw.finish_growing();
-            // Frees what the polls before outgrew: the next poll reserves its room up front.
-            home.pool.trim();
-            column
-        };
-        let mut chunk = RecordChunk::new(vec![column], Vec::new());
-        chunk.home = Some(self.home);
-        // A source that stamps nothing pays nothing past the poll.
-        if self.time.iter().any(Option::is_some) {
-            chunk.time = Some(self.time);
-        }
-        (chunk, self.at)
-    }
-}
-
-/// The rows of a chunk cut where its records arrived, which its source's reader hands out in order.
-struct ChunkRows {
-    chunk: Arc<RecordChunk>,
-    at: usize,
-}
-
-impl ChunkRows {
-    fn new(chunk: RecordChunk) -> ChunkRows {
-        ChunkRows {
-            chunk: Arc::new(chunk),
-            at: 0,
-        }
-    }
-
-    /// The row taken next.
-    fn at(&self) -> usize {
-        self.at
-    }
-
-    fn is_done(&self) -> bool {
-        self.at == self.chunk.len()
-    }
-
-    /// What the next row holds.
-    fn next_size(&self) -> usize {
-        self.chunk.row_size(self.at)
-    }
-
-    /// What the rows not yet taken hold.
-    fn untaken(&self) -> usize {
-        (self.at..self.chunk.len()).map(|row| self.chunk.row_size(row)).sum()
-    }
-
-    /// Takes the next row.
-    fn take(&mut self) -> (Arc<RecordChunk>, u32) {
-        let row = self.at as u32;
-        self.at += 1;
-        (self.chunk.clone(), row)
-    }
-}
-
-/// One poll's rows of a source whose data arrives already in typed columns: a column per field the source declares,
-/// in declaration order, and each value that could not be read as its field's type. Lives as long as any record that
-/// points into it.
-pub struct RecordChunk {
-    columns: Vec<crate::core::column::Column>,
-    /// Each value that is not its field's type, null in its column: its row, its field's index, and the value as the
-    /// source spelled it, by row ascending.
-    failed: Vec<(u32, usize, String)>,
-    /// Where its buffers go back to: the reader thread's that built it, if one did.
-    home: Option<Arc<crate::sync::Mutex<Home>>>,
-    /// What its records are filed under (`hec::Filed`), where its source files them: none, one value every record
-    /// shares, or one a row. A record's own `headers` are `None` then.
-    filed: Vec<Arc<hec::Filed>>,
-    /// Each row's time as its source stamped it, in microseconds since the epoch, where its source stamps one.
-    time: Option<Vec<Option<i64>>>,
-    /// What each row's values hold, counted once when the chunk is made: every limit asks it of each record.
-    sizes: Vec<u32>,
-    /// The writer's schema each row's value is framed with, where the chunk carries its own: an Avro container file's,
-    /// which no registry holds. It lives as long as a batch holds a row of the chunk.
-    avro: Option<(avro::SchemaId, Arc<avro::Parsed>)>,
-}
-
-impl RecordChunk {
-    /// A chunk of `columns`, each as long as the others, in the order the source declares its fields.
-    pub(crate) fn new(columns: Vec<crate::core::column::Column>, mut failed: Vec<(u32, usize, String)>) -> RecordChunk {
-        let rows = columns.first().map_or(0, crate::core::column::Column::len);
-        assert!(
-            columns.iter().all(|c| c.len() == rows),
-            "every column of a chunk has the chunk's rows"
-        );
-        failed.sort_by_key(|(row, field, _)| (*row, *field));
-        let mut sizes = vec![0; rows];
-        for column in &columns {
-            column.add_row_sizes(&mut sizes);
-        }
-        RecordChunk {
-            sizes,
-            columns,
-            failed,
-            home: None,
-            filed: Vec::new(),
-            time: None,
-            avro: None,
-        }
-    }
-
-    /// This chunk, each row's value framed with `id`, the id of `schema`.
-    pub(crate) fn written_with(mut self, id: avro::SchemaId, schema: Arc<avro::Parsed>) -> RecordChunk {
-        self.avro = Some((id, schema));
-        self
-    }
-
-    /// The writer's schema this chunk carries for its rows, and the id they are framed with.
-    pub(crate) fn avro_schema(&self) -> Option<&(avro::SchemaId, Arc<avro::Parsed>)> {
-        self.avro.as_ref()
-    }
-
-    /// This chunk, its every record filed under `filed`.
-    #[cfg(test)]
-    pub(crate) fn filed_under(mut self, filed: Arc<hec::Filed>) -> RecordChunk {
-        self.filed = vec![filed];
-        self
-    }
-
-    /// This chunk, each row filed under its own of `filed`.
-    pub fn filed_each(mut self, filed: Vec<Arc<hec::Filed>>) -> RecordChunk {
-        assert_eq!(filed.len(), self.len(), "a value per row");
-        self.filed = filed;
-        self
-    }
-
-    /// What row `row` is filed under, where its source files it.
-    pub fn filed(&self, row: usize) -> Option<&Arc<hec::Filed>> {
-        match &self.filed[..] {
-            [shared] => Some(shared),
-            each => each.get(row),
-        }
-    }
-
-    /// Row `row`'s time as its source stamped it, in microseconds since the epoch, or `None` where it stamped none.
-    pub(crate) fn time(&self, row: usize) -> Option<i64> {
-        self.time.as_ref()?[row]
-    }
-
-    /// The rows the chunk holds.
-    fn len(&self) -> usize {
-        self.columns.first().map_or(0, crate::core::column::Column::len)
-    }
-
-    /// A one-row chunk of `raw`, as a byte source's poll of one record makes.
-    pub fn of_bytes(raw: impl AsRef<[u8]>) -> Arc<RecordChunk> {
-        let mut pool = crate::core::buffer::BufferPool::new();
-        let mut b = crate::core::column::StrBuilder::new(&mut pool, crate::core::column::VarType::Bytes, 1);
-        b.push_grow(&mut pool, raw.as_ref());
-        Arc::new(RecordChunk::new(vec![b.finish()], Vec::new()))
-    }
-
-    /// Row `row`'s bytes, where this is a byte source's chunk: one column, of the bytes each record read.
-    fn bytes(&self, row: usize) -> Option<&[u8]> {
-        self.read().map(|v| v.get(row))
-    }
-
-    /// Every row's bytes, where this is a byte source's chunk.
-    pub(crate) fn read(&self) -> Option<crate::core::column::VarLen<'_>> {
-        match &self.columns[..] {
-            [column] if column.data_type() == DataType::Bytes => column.varlen().ok(),
-            _ => None,
-        }
-    }
-
-    /// A chunk of only `rows` of this one, in that order, each failed value moved with its row.
-    fn take_rows(&self, rows: &[u32]) -> RecordChunk {
-        let mut pool = crate::core::buffer::BufferPool::new();
-        let columns = self.columns.iter().map(|c| c.gather(&mut pool, rows)).collect();
-        let failed = rows
-            .iter()
-            .enumerate()
-            .flat_map(|(to, &row)| {
-                let from = self.failed.partition_point(|(r, _, _)| *r < row);
-                self.failed[from..]
-                    .iter()
-                    .take_while(move |(r, _, _)| *r == row)
-                    .map(move |(_, field, value)| (to as u32, *field, value.clone()))
-            })
-            .collect();
-        let mut chunk = RecordChunk::new(columns, failed);
-        chunk.filed = match &self.filed[..] {
-            [_, _, ..] => rows.iter().map(|&row| self.filed[row as usize].clone()).collect(),
-            shared => shared.to_vec(),
-        };
-        chunk.avro = self.avro.clone();
-        chunk.time = (self.time.as_ref()).map(|time| rows.iter().map(|&row| time[row as usize]).collect());
-        chunk
-    }
-
-    pub fn column(&self, field: usize) -> &crate::core::column::Column {
-        &self.columns[field]
-    }
-
-    /// Each value that is not its field's type: its row, its field's index, and the value as the source spelled it.
-    pub fn failed(&self) -> &[(u32, usize, String)] {
-        &self.failed
-    }
-
-    /// What one row's values hold, as `Column::add_row_sizes` counts them. A chunk of no columns holds nothing.
-    fn row_size(&self, row: usize) -> usize {
-        self.sizes.get(row).map_or(0, |&size| size as usize)
-    }
-}
-
-impl fmt::Debug for RecordChunk {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.debug_struct("RecordChunk")
-            .field("columns", &self.columns.len())
-            .field("failed", &self.failed)
-            .finish()
-    }
-}
-
-impl Drop for RecordChunk {
-    /// The last record to let go of a chunk may be on any thread: its columns go back to the reader that built it, or
-    /// to a pool of their own.
-    fn drop(&mut self) {
-        match &self.home {
-            Some(home) => {
-                let mut home = home.lock();
-                for column in self.columns.drain(..) {
-                    column.reclaim(&mut home.pool);
-                }
-            }
-            None => {
-                let mut pool = crate::core::buffer::BufferPool::new();
-                for column in self.columns.drain(..) {
-                    column.reclaim(&mut pool);
-                }
-            }
-        }
+        DestinationKind::Kafka(_) => Ok(Box::new(kafka::KafkaDestination::new(
+            d,
+            account.largest(),
+            metrics,
+            secrets,
+            records,
+        )?)),
+        DestinationKind::Elasticsearch(c) => elastic::open(c, d, account, metrics, secrets),
+        DestinationKind::SplunkHec(c) => splunk::open(c, d, account, metrics, secrets),
+        DestinationKind::Http(c) => http_post::open(c, d, account, metrics, secrets),
+        DestinationKind::LogAnalytics(c) => http_post::open_log_analytics(c, d, account, metrics, secrets),
+        DestinationKind::Otlp(c) => otlp::export::open(c, d, account, metrics, secrets),
+        DestinationKind::Prometheus(c) => remote_write::open(c, d, account, metrics, secrets),
+        DestinationKind::Objects(c) => objects::open(c, d, account, records, secrets),
+        DestinationKind::Iceberg(c) => Ok(Box::new(iceberg::table::destination(c, d, account, records, secrets)?)),
+        DestinationKind::Delta(c) => Ok(Box::new(delta::table::destination(c, d, account, records, secrets)?)),
     }
 }
 
@@ -732,6 +286,17 @@ impl IoError {
         }
     }
 
+    /// What a service's answer of `status` means, when nothing else in the answer says: a 4xx is a rejection, since the
+    /// service answers alike until someone changes what the request is sent with; any other status, and a 408 or 429,
+    /// which say to wait, is transient.
+    pub(crate) fn of_status(status: u16, message: String) -> IoError {
+        match status {
+            408 | 429 => IoError::transient(message),
+            400..=499 => IoError::rejected(message),
+            _ => IoError::transient(message),
+        }
+    }
+
     pub fn is_rejection(&self) -> bool {
         self.kind == IoErrorKind::Rejected
     }
@@ -790,8 +355,8 @@ pub(crate) fn entra_authority(address: &str) -> &'static str {
         .map_or("https://login.microsoftonline.com", |(_, authority)| authority)
 }
 
-/// The value of the credential `what` takes its `name` from. One this worker cannot obtain is an error, in the one
-/// sentence every connector gives for it, never a connection that silently goes without.
+/// The value of the credential `what` takes from the setting labelled `name` on its form. One this worker cannot
+/// obtain is an error, in the one sentence every connector gives for it, never a connection that silently goes without.
 fn held(
     secrets: &crate::io::secrets::HeldSecrets,
     reference: &crate::io::settings::SecretRef,
@@ -800,7 +365,7 @@ fn held(
 ) -> Result<String, IoError> {
     secrets.value(reference).ok_or_else(|| {
         IoError::transient(format!(
-            "{what} takes its {name} from {}, which this worker does not have",
+            "{what} takes its `{name}` from {}, which this worker does not have",
             reference.describe()
         ))
     })
@@ -901,8 +466,8 @@ pub trait Source: Send {
         0
     }
 
-    /// The bytes it holds now that its reader has not taken: what senders sent a receiver, its reserve's and what it
-    /// shares, or what a poll or an object read and has not handed out.
+    /// The bytes it holds now: what senders sent a receiver and its reader has not taken, its reserve's and what it
+    /// shares, what a poll or an object read and has not handed out, and its ledger.
     /// `None` for a source that holds nothing of its own.
     fn held_bytes(&self) -> Option<u64> {
         None
@@ -942,12 +507,6 @@ pub trait Source: Send {
         Ok(())
     }
 
-    /// `true` once this source will never produce another record: every partition it reads is at its stop. A source
-    /// with no stop never is. Read by one-shot drivers, not by the runtime.
-    fn is_exhausted(&self) -> bool {
-        false
-    }
-
     /// Every `(topic, partition)` this source owns, for the heartbeat.
     fn assigned_partitions(&self) -> Vec<(String, i32)> {
         Vec::new()
@@ -974,11 +533,11 @@ pub trait Source: Send {
         Ok(())
     }
 
-    /// This source's most recent client-connectivity error, if it has not proven itself reachable since (E4): a
-    /// broker that does not resolve, refuses the connection, or is unreachable behind a firewall -- the failure a
-    /// source with nothing to read is otherwise indistinguishable from. `None` for a source kind that cannot
-    /// observe this at the client level, or one that is currently healthy; the common case, so this costs nothing
-    /// for most polls and for every source kind that has not overridden it.
+    /// Why this source cannot read, if it has not read since the failure (E4): what it reads from could not be
+    /// reached, or was reached and failed. Without this reason, a source that cannot read looks the same as one with
+    /// nothing to read. The warning quotes the reason as the source worded it. `None` for a source kind that cannot
+    /// observe this, or one that is healthy; the common case, so this costs nothing for most polls and for every source
+    /// kind that has not overridden it.
     fn connection_error(&self) -> Option<String> {
         None
     }
@@ -1224,11 +783,14 @@ impl OwnedRecord {
 /// Why a row has no `payload` form to write. Only a text field the row lacks is missing from a row egress made.
 pub(crate) fn no_form(payload: &Payload) -> String {
     match payload {
-        Payload::Text { field } => format!("it has no {field} to write as text"),
-        Payload::Record | Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro { .. } | Payload::Csv { .. } => {
-            "it carries no record".to_string()
-        }
-        Payload::Bytes { field } => format!("it has no {field} to write as bytes"),
+        Payload::Text { field, .. } => format!("it has no {field} to write as text"),
+        Payload::Record
+        | Payload::Otlp { .. }
+        | Payload::RemoteWrite
+        | Payload::Avro { .. }
+        | Payload::Csv { .. }
+        | Payload::Hec { .. } => "it carries no record".to_string(),
+        Payload::Bytes { field, .. } => format!("it has no {field} to write as bytes"),
     }
 }
 
@@ -1264,43 +826,6 @@ impl RowSchemas {
             }
         }
         schemas
-    }
-}
-
-/// `record` encoded as `payload`, a format with its own fields, or why its destination could never send it. `None`
-/// for a payload of another kind. `schemas` is the route's `RowSchemas`, which Avro and CSV write with (`Columnar`). A
-/// time in text with no year takes its year from `now`.
-pub(crate) fn encode_fields(
-    payload: &Payload,
-    record: crate::format::row_value::RowValue,
-    schemas: Option<&RowSchemas>,
-    now: i64,
-) -> Option<Result<Vec<u8>, String>> {
-    match payload {
-        Payload::Otlp { signal } => Some(otlp::export::payload(*signal, record)),
-        Payload::RemoteWrite => Some(remote_write::payload(record)),
-        // Its keys are written where it is delivered, each a column of the destination's (`other_keys::RowParts`).
-        Payload::Avro {
-            other_keys: OtherKeys::Each,
-        }
-        | Payload::Csv {
-            other_keys: OtherKeys::Each,
-        } => {
-            let mut out = Vec::new();
-            record.write_variant(&mut out);
-            Some(Ok(out))
-        }
-        Payload::Avro { other_keys } => Some(match schemas.and_then(|s| s.avro.get(other_keys)) {
-            Some(Ok(schema)) => schema.write(record, now),
-            Some(Err(why)) => Err(why.clone()),
-            None => Err("this row's record type cannot be written as Avro".to_string()),
-        }),
-        Payload::Csv { other_keys } => Some(match schemas.and_then(|s| s.csv.get(other_keys)) {
-            Some(Ok(schema)) => schema.write(record, now),
-            Some(Err(why)) => Err(why.clone()),
-            None => Err("this row's record type cannot be written as CSV".to_string()),
-        }),
-        Payload::Record | Payload::Text { .. } | Payload::Bytes { .. } => None,
     }
 }
 
@@ -1404,10 +929,11 @@ pub trait Destination: Send + Sync {
     /// committed.
     fn poll_completions(&self) -> Result<Vec<BatchCompletion>, IoError>;
 
-    /// Where a destination takes what a sender it spawns past those it started with holds. Given once, before the
-    /// first delivery unit is sent, and only when its queue borrows from a memory bank. One that spawns none ignores
-    /// it.
-    fn lend(&self, _lender: std::sync::Arc<dyn Lender>) {}
+    /// How much of its egress queue's account the senders it spawned past those it started with hold, which its
+    /// delivery units cannot take. 0 for a destination that spawns none.
+    fn senders_held(&self) -> usize {
+        0
+    }
 
     /// What sending a delivery unit's rows holds beside them, such as the copies Kafka's client keeps until they are
     /// acknowledged, or the open files a file destination encodes them into. Its egress queue takes it with the rows, in
@@ -1532,62 +1058,5 @@ mod tests {
             entra_authority("https://acme.servicebus.usgovcloudapi.net/.default"),
             "https://login.microsoftonline.us"
         );
-    }
-
-    fn poll(raws: &[&[u8]]) -> Vec<SourceRecord> {
-        let mut b = RecordChunkBuilder::new();
-        for (i, raw) in raws.iter().enumerate() {
-            b.push(raw, i as i64, 0, Arc::from("t"), None);
-        }
-        b.finish()
-    }
-
-    /// A poll's records share one chunk, each reading back exactly the bytes it was given, invalid UTF-8 included.
-    #[test]
-    fn a_polls_records_share_one_chunk_and_keep_their_bytes() {
-        let records = poll(&[b"a", b"\xff\xfe", b""]);
-        assert!(records.iter().all(|r| Arc::ptr_eq(&r.chunk, &records[0].chunk)));
-        let read: Vec<&[u8]> = records.iter().map(|r| r.bytes().unwrap()).collect();
-        assert_eq!(read, [&b"a"[..], b"\xff\xfe", b""]);
-        assert_eq!(
-            records.iter().map(SourceRecord::read_size).collect::<Vec<_>>(),
-            [1, 2, 0]
-        );
-    }
-
-    /// A record taken back leaves the chunk as if it was never pushed, and comes back whole.
-    #[test]
-    fn a_record_taken_back_comes_back_whole() {
-        let mut b = RecordChunkBuilder::new();
-        b.push(b"one", 1, 0, Arc::from("t"), None);
-        b.push(b"two", 2, 3, Arc::from("u"), Some(vec![("k".into(), b"v".to_vec())]));
-        assert_eq!(b.size(), 3 + 3 + 2);
-        let (raw, (offset, partition, topic, headers)) = b.pop().unwrap();
-        assert_eq!((&raw[..], offset, partition, &*topic), (&b"two"[..], 2, 3, "u"));
-        assert_eq!(headers, Some(vec![("k".into(), b"v".to_vec())]));
-        assert_eq!(b.size(), 3);
-        let records = b.finish();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].bytes(), Some(&b"one"[..]));
-    }
-
-    /// Records kept past their batch hold only their own rows; records that are their whole chunk keep it.
-    #[test]
-    fn records_kept_hold_only_their_own_rows() {
-        let records = poll(&[b"a", b"b", b"c", b"d"]);
-        let mut whole = records.clone();
-        own_rows(&mut whole);
-        assert!(Arc::ptr_eq(&whole[0].chunk, &records[0].chunk), "a whole chunk is kept");
-
-        let mut some = vec![records[3].clone(), records[1].clone()];
-        own_rows(&mut some);
-        assert_eq!(some[0].chunk.len(), 2);
-        assert!(
-            Arc::ptr_eq(&some[0].chunk, &some[1].chunk),
-            "records that shared a chunk share the new one"
-        );
-        let read: Vec<&[u8]> = some.iter().map(|r| r.bytes().unwrap()).collect();
-        assert_eq!(read, [&b"d"[..], b"b"]);
-        assert_eq!((some[0].offset, some[1].offset), (3, 1));
     }
 }

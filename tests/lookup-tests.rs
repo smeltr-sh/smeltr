@@ -14,7 +14,7 @@ use smeltr::core::column::{Column, DataType};
 use smeltr::core::error::ExceptionKind;
 use smeltr::plan::compile::{Plan, compile};
 use smeltr::plan::config::{
-    CompileError, FunctionKind, LookupAt, LookupFile, LookupOutput, LookupSource, MatchKind, Multiplicity,
+    CompileError, FunctionKind, LookupAt, LookupFile, LookupSource, LookupStep, LookupTable, MatchKind, Multiplicity,
     PipelineConfig, Step,
 };
 
@@ -31,7 +31,13 @@ fn pipeline_with(body: Vec<Step>, tables: &[(&str, LookupSource)]) -> PipelineCo
     PipelineConfig {
         lookup_tables: tables
             .iter()
-            .map(|(id, source)| (id.to_string(), Ok(source.clone())))
+            .map(|(id, source)| {
+                let table = LookupTable {
+                    source: source.clone(),
+                    fields: Vec::new(),
+                };
+                (id.to_string(), Ok(table))
+            })
             .collect::<HashMap<_, _>>(),
         ..pipeline(body)
     }
@@ -222,7 +228,7 @@ fn chaining_two_lookups_works_like_any_other_field_reference() {
         vec![code(
             0,
             &(STATUS_TEXT.to_owned()
-                + r#" Object.assign($, lookup("severities", status_text, {column: "message", fields: {severity: "level"}}));"#),
+                + r#" status_text: str = status_text as str; Object.assign($, lookup("severities", status_text, {column: "message", fields: {severity: "level"}}));"#),
         )],
         &[("codes", csv(&text_path)), ("severities", csv(&severity_path))],
     );
@@ -273,20 +279,15 @@ fn a_lookup_step_writes_under_a_closed_object() {
     let path = temp_lookup_file("ip,country\n10.0.0.1,US\n");
     let lookup = func(
         1,
-        FunctionKind::Lookup {
+        FunctionKind::Lookup(LookupStep {
             input: "destination.ip".into(),
+            into: "destination.geo".into(),
             table: "geo".into(),
             match_kind: MatchKind::Exact,
             multiplicity: Multiplicity::Best,
             key_column: "ip".into(),
-            outputs: vec![LookupOutput {
-                source: "country".into(),
-                field: "destination.geo.country".into(),
-                default: None,
-                ty: DataType::Str,
-                time_source: None,
-            }],
-        },
+            outputs: vec!["country".into()],
+        }),
     );
     let plan = compile_ok_with(
         vec![code(0, r#"destination: {ip: str} = {ip: "10.0.0.1"};"#), lookup],
@@ -300,6 +301,32 @@ fn a_lookup_step_writes_under_a_closed_object() {
     assert_eq!(rows[0]["destination"]["geo"]["country"], "US", "{}", rows[0]);
     b.reclaim(&mut env.pool);
     std::fs::remove_file(path).unwrap();
+}
+
+/// A Lookup step writes an MMDB path at that path under `into`, each key an object.
+#[test]
+fn a_lookup_step_writes_an_mmdb_path_nested() {
+    let lookup = func(
+        1,
+        FunctionKind::Lookup(LookupStep {
+            input: "ip".into(),
+            into: "geo".into(),
+            table: "geo".into(),
+            match_kind: MatchKind::Cidr,
+            multiplicity: Multiplicity::Best,
+            key_column: String::new(),
+            outputs: vec!["city.names.en".into()],
+        }),
+    );
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/lookup/test-data/test-city.mmdb");
+    let plan = compile_ok_with(vec![code(0, r#"ip = "10.1.5.5";"#), lookup], &[("geo", mmdb(path))]);
+    let mut env = Env::new();
+    let mut b = Batch::new(&plan.slot_layout, 1, 0);
+    seed_raw_empty(&mut env, &mut b, 1);
+
+    let rows = env.run_json(&plan, &mut b);
+    assert_eq!(rows[0]["geo"]["city"]["names"]["en"], "Springfield", "{}", rows[0]);
+    b.reclaim(&mut env.pool);
 }
 
 #[test]
@@ -459,6 +486,44 @@ fn every_match_under_all_is_typed() {
     seed_raw_empty(&mut env, &mut b, 1);
     let rows = env.run_json(&plan, &mut b);
     assert_eq!(rows[0]["ns"], serde_json::json!([1, 2]), "{}", rows[0]);
+    b.reclaim(&mut env.pool);
+}
+
+/// An i64 output reads a cell, a default and an MMDB value as `lookup::fits` checked them: a decimal text or a float
+/// rounds, half away from zero.
+#[test]
+fn an_i64_output_rounds_a_decimal_as_it_was_checked() {
+    let plan = compile_ok_with(
+        vec![code(
+            0,
+            r#"k = __source.offset == 2 ? "z" : __source.offset == 0 ? "a" : "b"; n: i64;
+            Object.assign($, lookup("t", k, {column: "k", first: true, fields: {n: ["n", "1.5"]}}));"#,
+        )],
+        &[("t", inline(&["k", "n"], &[&["a", "2.0"], &["b", "2.5"]]))],
+    );
+    let mut env = Env::new();
+    let mut b = Batch::new(&plan.slot_layout, 3, 0);
+    seed_offset(&mut env, &mut b, &[0, 1, 2]);
+    seed_raw_empty(&mut env, &mut b, 3);
+    let rows = env.run_json(&plan, &mut b);
+    let ns: Vec<_> = rows.iter().map(|r| r["n"].clone()).collect();
+    assert_eq!(ns, [2, 3, 2], "{rows:?}");
+    assert!(env.errors.entries().is_empty(), "{:?}", env.errors.entries());
+    b.reclaim(&mut env.pool);
+
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/lookup/test-data/every-type.mmdb");
+    let plan = compile_ok_with(
+        vec![code(
+            0,
+            r#"ip = "10.1.5.5"; f: i64; Object.assign($, lookup("geo", ip, {match: "cidr", fields: {f: "f64"}}));"#,
+        )],
+        &[("geo", mmdb(path))],
+    );
+    let mut b = Batch::new(&plan.slot_layout, 1, 0);
+    seed_raw_empty(&mut env, &mut b, 1);
+    let rows = env.run_json(&plan, &mut b);
+    assert_eq!(rows[0]["f"], -98, "{}", rows[0]);
+    assert!(env.errors.entries().is_empty(), "{:?}", env.errors.entries());
     b.reclaim(&mut env.pool);
 }
 
@@ -624,4 +689,31 @@ fn a_shared_source_key_matches_on_each_row() {
     assert_eq!(rows[0]["team"], "infra", "{}", rows[0]);
     assert_eq!(rows[1]["team"], "infra", "{}", rows[1]);
     b.reclaim(&mut env.pool);
+}
+
+/// The code an old lookup step becomes (`config_file::upgrade`) writes what the step wrote: each output nested where
+/// its name nests it, at its type, and its default on a miss.
+#[test]
+fn the_code_an_old_lookup_step_becomes_writes_what_it_wrote() {
+    let apps = inline(&["name", "risk", "seen"], &[&["web", "7", "2026-01-02"]]);
+    let upgraded = "Object.assign($, lookup(\"apps\", app, {match: \"exact\", column: \"name\", first: true, \
+                    fields: {\"panw\": {\"app_risk\": [\"risk\", \"0\"]}, \"seen\": [\"seen\", null]}}));\n\
+                    panw.app_risk: i64 = panw.app_risk as i64;\n\
+                    seen: datetime = parseTime(seen as str, \"%Y-%m-%d\");";
+    for (app, risk, seen) in [("web", 7, "2026-01-02T00:00:00.000000Z"), ("mail", 0, "")] {
+        let plan = compile_ok_with(
+            vec![code(0, &format!("app = \"{app}\";")), code(1, upgraded)],
+            &[("apps", apps.clone())],
+        );
+        let mut env = Env::new();
+        let mut b = Batch::new(&plan.slot_layout, 1, 0);
+        seed_raw_empty(&mut env, &mut b, 1);
+        let row = &env.run_json(&plan, &mut b)[0];
+        assert_eq!(row["panw"]["app_risk"], risk, "{row}");
+        match seen {
+            "" => assert!(row.get("seen").is_none_or(serde_json::Value::is_null), "{row}"),
+            seen => assert_eq!(row["seen"], seen, "{row}"),
+        }
+        b.reclaim(&mut env.pool);
+    }
 }

@@ -13,8 +13,108 @@ use crate::fuzz::{Coverage, Rng};
 /// Each pool pairs a value, as JSON text, with whether the loader must refuse it at its own field.
 pub(crate) type Pool = &'static [(&'static str, bool)];
 
+/// A table destination's switches (`TableChangesDto`), each of which takes either value.
+pub(crate) const TABLE_CHANGES: [(&str, Pool); 2] = [
+    ("autoCreate", &[("true", false), ("false", false)]),
+    ("evolveSchema", &[("true", false), ("false", false)]),
+];
+
 pub(crate) fn parse(json: &str) -> Value {
     serde_json::from_str(json).unwrap()
+}
+
+/// The fields of an AWS access's IAM Roles Anywhere sign-in, each with the values it is drawn from.
+pub(crate) const ROLES_ANYWHERE: [(&str, Pool); 3] = [
+    (
+        "rolesAnywhereCertificate",
+        &[(r#""worker-1""#, false), (r#"" worker-1 ""#, false), (r#"" ""#, true)],
+    ),
+    (
+        "trustAnchorArn",
+        &[
+            (
+                r#""arn:aws:rolesanywhere:us-west-2:123456789012:trust-anchor/ta""#,
+                false,
+            ),
+            (
+                r#""arn:aws-cn:rolesanywhere:cn-north-1:123456789012:trust-anchor/ta""#,
+                false,
+            ),
+            (r#""arn:aws:rolesanywhere:us-west-2:123456789012:profile/p""#, true),
+            (r#""arn:aws:rolesanywhere::123456789012:trust-anchor/ta""#, true),
+            (r#""ta""#, true),
+            (r#"" ""#, true),
+        ],
+    ),
+    (
+        "profileArn",
+        &[
+            (r#""arn:aws:rolesanywhere:us-west-2:123456789012:profile/p""#, false),
+            (
+                r#""arn:aws:rolesanywhere:us-west-2:123456789012:alias/profile/p""#,
+                false,
+            ),
+            (
+                r#""arn:aws:rolesanywhere:us-west-2:123456789012:trust-anchor/ta""#,
+                true,
+            ),
+            (r#""p""#, true),
+            (r#""""#, true),
+        ],
+    ),
+];
+
+/// Adds to `refused` each field a Roles Anywhere sign-in refuses. Its own: each one `drawn` bad, and each one left
+/// out when any is drawn. Beside it: a missing `roleArn`, and each of `beside` it names, which the sign-in replaces.
+/// `drawn` pairs each field drawn with whether its value is bad.
+fn refuse_roles_anywhere(
+    drawn: &[(&'static str, bool)],
+    role: bool,
+    beside: &[(&'static str, bool)],
+    refused: &mut BTreeSet<&'static str>,
+) {
+    if drawn.is_empty() {
+        return;
+    }
+    for (field, _) in ROLES_ANYWHERE {
+        if drawn.iter().all(|(d, _)| *d != field) {
+            refused.insert(field);
+        }
+    }
+    refused.extend(drawn.iter().filter(|(_, bad)| *bad).map(|(field, _)| *field));
+    if !role {
+        refused.insert("roleArn");
+    }
+    refused.extend(beside.iter().filter(|(_, named)| *named).map(|(field, _)| *field));
+}
+
+/// A Roles Anywhere sign-in, when `drawn`, as the fields to set; adds to `refused` each field the loader must refuse.
+/// A `clean` case names all three fields, each from its good values; any other case leaves each field out one time in
+/// four. `unwanted` refuses every field drawn, for a destination that takes no Roles Anywhere sign-in. `role` is
+/// whether a `roleArn` is set, and `beside` the fields beside it, each with whether it is set
+/// (`refuse_roles_anywhere`).
+pub(crate) fn draw_roles_anywhere(
+    rng: &mut Rng,
+    drawn: bool,
+    clean: bool,
+    unwanted: bool,
+    role: bool,
+    beside: &[(&'static str, bool)],
+    refused: &mut BTreeSet<&'static str>,
+) -> Vec<(&'static str, Value)> {
+    let mut fields = Vec::new();
+    if drawn {
+        for (field, pool) in ROLES_ANYWHERE {
+            if clean || !rng.chance(4) {
+                let good: Vec<_> = pool.iter().filter(|(_, bad)| !clean || !bad).collect();
+                let (json, bad) = rng.pick(&good);
+                fields.push((field, parse(json), *bad || unwanted));
+            }
+        }
+    }
+    let bad: Vec<_> = fields.iter().map(|(field, _, bad)| (*field, *bad)).collect();
+    refuse_roles_anywhere(&bad, role, beside, refused);
+    fields.into_iter().map(|(field, value, _)| (field, value)).collect()
 }
 
 /// Text pasted from up to seven of `pieces`, the fuzzer's own cuts of what breaks its fields' parsers.
@@ -125,13 +225,50 @@ fn check<C: Fuzzed>(case: &C, json: &str) -> Result<Verdict, String> {
         }
     }
     match loaded {
-        Ok(system) => case.built(&system).map(|()| Verdict::Accepted),
+        Ok(system) => {
+            unchanged_by_every_step::<C>(case.item())?;
+            case.built(&system).map(|()| Verdict::Accepted)
+        }
         Err(_) => Ok(Verdict::Refused),
     }
 }
 
+/// Err when an upgrade step changes `item`: a step leaves a current item as it is, and an accepted item is current.
+/// `shared/` names no version, so its items take every step each time they are read: a step that changed a current
+/// item would change it on every read.
+fn unchanged_by_every_step<C: Fuzzed>(item: &Value) -> Result<(), String> {
+    let mut upgraded = [item.clone()];
+    super::upgrade::array(&format!("{}.json", C::SECTION), 0, &mut upgraded);
+    if &upgraded[0] != item {
+        return Err(format!("the steps changed a current {} to {}", C::NOUN, upgraded[0]));
+    }
+    Ok(())
+}
+
 fn messages(errors: &[ValidationError]) -> Vec<String> {
     errors.iter().map(|e| format!("{:?}: {}", e.field, e.message)).collect()
+}
+
+/// The example bundle with the table destination `dest` in it and, when `routed`, a route delivering it a record
+/// with every column the table fuzzers partition by.
+pub(crate) fn table_bundle(dest: &Value, routed: bool) -> String {
+    let mut file = parse(super::test_fixtures::example_json());
+    file["destinations"].as_array_mut().unwrap().push(dest.clone());
+    if routed {
+        let body = r#"$.host = "h"; $.day = "d"; $.region = "r"; $.ts = now(); $.ts_day = "d"; $.id = 1; $.name = "n";
+                      $.http.host = "h"; $.event.ts = now();"#;
+        file["pipelines"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": "table", "name": "table",
+            "steps": [{"id": "columns", "type": "code", "body": body}]}));
+        file["routes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": "table", "source": "kafka-main", "pipeline": "table",
+            "deliver": [{"to": [dest["id"]]}]}));
+    }
+    file.to_string()
 }
 
 /// Every refusal names the generated item and one of its fields: nothing else in the bundle is wrong.

@@ -16,7 +16,7 @@ use crate::live;
 use smeltr::io::settings::{DestinationConfig, GzipLevel, IgzipLevel};
 
 use std::io::Read;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
@@ -24,8 +24,8 @@ use smeltr::core::column::DataType;
 use smeltr::io::parquet::Columns;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
-    AccessKey, AssumedRole, AzureAccess, AzureCredential, AzureStore, Cloud, Compression, DestinationKind, GcsAccess,
-    GcsStore, ObjectFormat, ObjectsDestinationConfig, S3Access, S3Store, SecretRef,
+    AccessKey, AssumedBy, AssumedRole, AwsSignIn, AzureAccess, AzureCredential, AzureStore, Cloud, Compression,
+    DestinationKind, GcsAccess, GcsStore, ObjectFormat, ObjectsDestinationConfig, S3Access, S3Store, SecretRef,
 };
 use smeltr::io::{Destination, OwnedRecord};
 
@@ -64,11 +64,10 @@ fn config(endpoint: &str, bucket: &str) -> ObjectsDestinationConfig {
             region: Some("us-east-1".to_string()),
             endpoint: Some(endpoint.to_string()),
             auth_endpoint: Some(endpoint.to_string()),
-            access_key: Some(AccessKey {
+            sign_in: AwsSignIn::Key(AccessKey {
                 id: stored("key-id"),
                 secret: stored("key"),
             }),
-            role: None,
         },
     }))
 }
@@ -107,7 +106,14 @@ fn writing(config: ObjectsDestinationConfig, record: Option<&DataType>) -> Box<d
         stall_after: Duration::from_secs(60),
         ..crate::harness::destination(DestinationKind::Objects(config))
     };
-    smeltr::io::build_destination(&destination, metrics, &secrets, records.as_ref()).expect("built")
+    smeltr::io::build_destination(
+        &destination,
+        &crate::harness::queue_account(),
+        metrics,
+        &secrets,
+        records.as_ref(),
+    )
+    .expect("built")
 }
 
 fn row(value: &str, prefix: Option<&str>) -> OwnedRecord {
@@ -336,17 +342,11 @@ fn live_an_avro_object_lands_and_is_read_back() {
         &subjects,
         &secrets,
         &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
     )
     .expect("built");
     source.resume(smeltr::io::Progress::default()).expect("resumed");
-    let mut records = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while records.len() < 2 {
-        assert!(Instant::now() < deadline, "only {} records", records.len());
-        records.extend(
-            crate::harness::fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(500)).expect("polled"),
-        );
-    }
+    let records = read(source.as_mut(), 2);
     let meta = loaded.meta();
     let rows: Vec<serde_json::Value> = (records.iter())
         .map(|r| serde_json::from_slice(&meta.record_json(r)).unwrap())
@@ -370,9 +370,12 @@ fn live_an_assumed_role_writes() {
     make_bucket(&endpoint, &bucket);
     let mut c = config(&endpoint, &bucket);
     let Cloud::S3(s3) = &mut c.cloud else { unreachable!() };
-    s3.access.role = Some(AssumedRole {
+    s3.access.sign_in = AwsSignIn::Role(AssumedRole {
         arn: "arn:aws:iam::000000000000:role/writer".to_string(),
-        external_id: Some("smeltr-live".to_string()),
+        by: AssumedBy::Sts {
+            key: s3.access.access_key().cloned(),
+            external_id: Some("smeltr-live".to_string()),
+        },
     });
     let mut d = open(c);
 
@@ -545,11 +548,10 @@ fn live_an_announced_object_is_read_and_its_message_deleted() {
                 region: Some("us-east-1".to_string()),
                 endpoint: Some(endpoint.clone()),
                 auth_endpoint: None,
-                access_key: Some(AccessKey {
+                sign_in: AwsSignIn::Key(AccessKey {
                     id: stored("key-id"),
                     secret: stored("key"),
                 }),
-                role: None,
             },
         },
         framing: smeltr::io::framing::Framing::Lines,
@@ -573,6 +575,7 @@ fn live_an_announced_object_is_read_and_its_message_deleted() {
         &subjects,
         &secrets,
         &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
     )
     .expect("built");
     let name = queue.rsplit('/').next().unwrap();
@@ -582,17 +585,10 @@ fn live_an_announced_object_is_read_and_its_message_deleted() {
         "the message waits"
     );
 
-    let mut records = harness::fake::Batches::default();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while records.len() < 3 {
-        assert!(Instant::now() < deadline, "only {:?}", records.records);
-        records.extend(
-            crate::harness::fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(500)).expect("polled"),
-        );
-    }
+    let records = read(source.as_mut(), 3);
     let lines: Vec<&[u8]> = records.iter().map(|r| r.bytes().unwrap()).collect();
     assert_eq!(lines, [&b"one"[..], b"two", b"three"]);
-    assert_eq!(&*records[0].topic, format!("{bucket}/{key}"));
+    assert_eq!(crate::harness::object_of(&records[0]), format!("{bucket}/{key}"));
 
     source.commit(&records.ids).expect("committed");
     // Received and not deleted, it would still count, hidden.
@@ -636,16 +632,16 @@ fn live_a_listed_object_is_read_and_deleted_once_committed() {
                     region: Some("us-east-1".to_string()),
                     endpoint: Some(endpoint.clone()),
                     auth_endpoint: None,
-                    access_key: Some(AccessKey {
+                    sign_in: AwsSignIn::Key(AccessKey {
                         id: stored("key-id"),
                         secret: stored("key"),
                     }),
-                    role: None,
                 },
             },
             prefix: "in/2024".to_string(),
             poll_interval: Duration::from_secs(1),
             start: smeltr::io::settings::ListStart::Everything,
+            read_when: smeltr::io::settings::ReadWhen::Immediately,
             after_commit: smeltr::io::settings::AfterCommit::Delete,
         },
         framing: smeltr::io::framing::Framing::Lines,
@@ -669,34 +665,34 @@ fn live_a_listed_object_is_read_and_deleted_once_committed() {
         &subjects,
         &secrets,
         &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
     )
     .expect("built");
     source.resume(smeltr::io::Progress::default()).expect("resumed");
 
-    let mut records = harness::fake::Batches::default();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while records.len() < 2 {
-        assert!(Instant::now() < deadline, "only {:?}", records.records);
-        records.extend(
-            crate::harness::fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(500)).expect("polled"),
-        );
-    }
+    let records = read(source.as_mut(), 2);
     let lines: Vec<&[u8]> = records.iter().map(|r| r.bytes().unwrap()).collect();
     assert_eq!(lines, [&b"one"[..], b"two"]);
-    assert_eq!(&*records[0].topic, format!("{bucket}/in/2024-01.log"));
+    assert_eq!(
+        crate::harness::object_of(&records[0]),
+        format!("{bucket}/in/2024-01.log")
+    );
 
     source.commit(&records.ids).expect("committed");
     assert_eq!(source.take_progress(), None, "a deleting listing keeps no ledger");
-    let listing = ureq::get(format!("{endpoint}/{bucket}?list-type=2"))
-        .call()
-        .expect("listed")
+    // The source deletes what it finished on a thread of its own, started as it tends its messages.
+    let listing = harness::wait_for("the read object to be deleted", Duration::from_secs(10), || {
+        source.keep_membership(Duration::ZERO).expect("kept");
+        let listing = (ureq::get(format!("{endpoint}/{bucket}?list-type=2"))
+            .call()
+            .expect("listed"))
         .body_mut()
         .read_to_string()
         .unwrap();
-    assert!(
-        !listing.contains("<Key>in/2024-01.log</Key>") && listing.contains("<Key>other.log</Key>"),
-        "the read object was deleted: {listing}"
-    );
+        Some(listing).filter(|l| !l.contains("<Key>in/2024-01.log</Key>"))
+    })
+    .unwrap_or_else(|late| panic!("{late}"));
+    assert!(listing.contains("<Key>other.log</Key>"), "{listing}");
 }
 
 /// `method` on `url` with `headers` and `body`, signed with Azurite's account key: the answer's status, headers and
@@ -778,6 +774,7 @@ fn azure_source(queue: &str, blobs: &str, visibility: Duration, max_deliveries: 
         &subjects,
         &secrets,
         &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
     )
     .expect("built")
 }
@@ -823,17 +820,13 @@ fn live_an_announced_blob_is_read_and_its_message_deleted() {
         (name.to_string(), 0, 1),
         "the message waits"
     );
-    let mut records = harness::fake::Batches::default();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while records.len() < 3 {
-        assert!(Instant::now() < deadline, "only {:?}", records.records);
-        records.extend(
-            crate::harness::fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(500)).expect("polled"),
-        );
-    }
+    let records = read(source.as_mut(), 3);
     let lines: Vec<&[u8]> = records.iter().map(|r| r.bytes().unwrap()).collect();
     assert_eq!(lines, [&b"one"[..], b"two", b"three"]);
-    assert_eq!(&*records[0].topic, format!("{container}/in/a b.log"));
+    assert_eq!(
+        crate::harness::object_of(&records[0]),
+        format!("{container}/in/a b.log")
+    );
 
     source.commit(&records.ids).expect("committed");
     // Received and not deleted, it would still count, hidden.
@@ -854,14 +847,17 @@ fn live_a_message_received_too_often_is_moved_to_the_poison_queue() {
 
     let mut source = azure_source(&queue, &blobs, Duration::from_secs(1), 1);
     let poison = format!("{queue}-poison");
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while azure_count(&poison) != Some(1) {
-        assert!(Instant::now() < deadline, "the message was never moved to {poison}");
-        let records =
-            crate::harness::fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(500)).expect("polled");
-        assert!(records.is_empty(), "{records:?}");
-    }
-    assert_eq!(azure_count(&queue), Some(0), "the message left its queue");
+    harness::wait_until(
+        &format!("the message to move to {poison}"),
+        Duration::from_secs(30),
+        || {
+            let records =
+                crate::harness::fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(500)).expect("polled");
+            assert!(records.is_empty(), "{records:?}");
+            // Copied to the poison queue first, then deleted from its own.
+            azure_count(&poison) == Some(1) && azure_count(&queue) == Some(0)
+        },
+    );
     let (_, _, peeked) = azure("GET", &format!("{poison}/messages?peekonly=true"), &[], "");
     assert!(peeked.contains(&text), "{peeked}");
 }
@@ -962,20 +958,14 @@ fn live_an_announced_gcs_object_is_read_at_its_generation_and_acknowledged() {
         &subjects,
         &secrets,
         &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
     )
     .expect("built");
 
-    let mut records = harness::fake::Batches::default();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while records.len() < 3 {
-        assert!(Instant::now() < deadline, "only {:?}", records.records);
-        records.extend(
-            crate::harness::fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(500)).expect("polled"),
-        );
-    }
+    let records = read(source.as_mut(), 3);
     let lines: Vec<&[u8]> = records.iter().map(|r| r.bytes().unwrap()).collect();
     assert_eq!(lines, [&b"one"[..], b"two", b"three"]);
-    assert_eq!(&*records[0].topic, format!("{bucket}/{key}"));
+    assert_eq!(crate::harness::object_of(&records[0]), format!("{bucket}/{key}"));
 
     source.commit(&records.ids).expect("committed");
     drop(source);
@@ -998,12 +988,19 @@ fn listing_source(
     prefix: &str,
     after_commit: smeltr::io::settings::AfterCommit,
 ) -> Box<dyn smeltr::io::Source> {
+    // Azure lists a blob while it is still being written; S3 and GCS list only whole objects.
+    let read_when = if matches!(place, smeltr::io::settings::ListPlace::Azure(_)) {
+        smeltr::io::settings::ReadWhen::Unchanged
+    } else {
+        smeltr::io::settings::ReadWhen::Immediately
+    };
     let config = smeltr::io::settings::ObjectSourceConfig {
         queue: smeltr::io::settings::ObjectQueue::List {
             place,
             prefix: prefix.to_string(),
             poll_interval: Duration::from_secs(1),
             start: smeltr::io::settings::ListStart::Everything,
+            read_when,
             after_commit,
         },
         framing: smeltr::io::framing::Framing::Lines,
@@ -1027,6 +1024,7 @@ fn listing_source(
         &subjects,
         &secrets,
         &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
     )
     .expect("built");
     source.resume(smeltr::io::Progress::default()).expect("resumed");
@@ -1035,17 +1033,26 @@ fn listing_source(
 
 /// Reads `source` until it gives exactly `want` lines, checks they came from `topic`, and commits the last.
 fn read_and_commit(source: &mut dyn smeltr::io::Source, topic: &str, want: &[&[u8]]) {
-    let mut records = harness::fake::Batches::default();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while records.len() < want.len() {
-        assert!(Instant::now() < deadline, "only {:?}", records.records);
-        records.extend(crate::harness::fake::poll(source, 100, 1 << 20, Duration::from_millis(500)).expect("polled"));
-    }
+    let records = read(source, want.len());
     let lines: Vec<&[u8]> = records.iter().map(|r| r.bytes().unwrap()).collect();
     assert_eq!(lines, want);
-    assert!(records.iter().all(|r| &*r.topic == topic), "{records:?}");
+    assert!(
+        records.iter().all(|r| crate::harness::object_of(r) == topic),
+        "{records:?}"
+    );
 
     source.commit(&records.ids).expect("committed");
+}
+
+/// At least `n` records from `source`. Each poll waits half a second: after shorter ones, a commit of the records
+/// left their message in its queue.
+fn read(source: &mut dyn smeltr::io::Source, n: usize) -> harness::fake::Batches {
+    let mut records = harness::fake::Batches::default();
+    harness::wait_until(&format!("{n} records"), Duration::from_secs(30), || {
+        records.extend(harness::fake::poll(source, 100, 1 << 20, Duration::from_millis(500)).expect("polled"));
+        records.len() >= n
+    });
+    records
 }
 
 /// Every key in `store`.
@@ -1272,6 +1279,7 @@ fn sftp_source(
             prefix: prefix.to_string(),
             poll_interval: Duration::from_secs(1),
             start: smeltr::io::settings::ListStart::Everything,
+            read_when: smeltr::io::settings::ReadWhen::Unchanged,
             after_commit,
         },
         framing: smeltr::io::framing::Framing::Lines,
@@ -1290,6 +1298,7 @@ fn sftp_source(
         &subjects,
         &sftp_secrets(),
         &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
     )
     .expect("built");
     source.resume(smeltr::io::Progress::default()).expect("resumed");
@@ -1469,13 +1478,13 @@ fn live_an_sftp_server_with_another_host_key_is_refused() {
     sftp_put(&store, "app.log", "one\n");
 
     let mut source = sftp_source(store, "", smeltr::io::settings::AfterCommit::Keep);
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let error = loop {
-        assert!(Instant::now() < deadline, "no error");
+    let error = harness::wait_for("an error", Duration::from_secs(30), || {
         match crate::harness::fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(500)) {
             Ok(records) => assert!(records.is_empty(), "read through a wrong host key: {records:?}"),
-            Err(e) => break e.to_string(),
+            Err(e) => return Some(e.to_string()),
         }
-    };
+        None
+    })
+    .unwrap();
     assert!(error.contains("host key"), "{error}");
 }

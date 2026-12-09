@@ -6,6 +6,8 @@
 //! Its second half declares PostgreSQL, MySQL and MariaDB sources from any options a file can hold, sound or not: each loads or is
 //! refused, and none panics.
 
+use std::collections::HashMap;
+
 use crate::sync::Mutex;
 
 use super::*;
@@ -178,14 +180,9 @@ impl Driver for Fake {
         self.dialect
     }
 
-    fn run(
-        &mut self,
-        statement: &Statement,
-        values: &[Value],
-        account: &Arc<MemoryAccount>,
-    ) -> Result<(Rows, MemoryGrant), String> {
+    fn run(&mut self, statement: &Statement, values: &[Value], held: &DriverGrant) -> Result<Rows, String> {
         let rows = self.rows(statement, values)?;
-        held_whole(account, rows)
+        held_whole(held, rows)
     }
 
     fn describe(&mut self, _: &Statement) -> Result<Vec<Described>, String> {
@@ -517,7 +514,12 @@ impl Run<'_> {
             db: self.db.clone(),
             dialect: self.case.dialect,
         };
-        self.source = SqlSource::new(driver, self.config.clone(), &MemoryBank::new(0));
+        self.source = SqlSource::new(
+            driver,
+            self.config.clone(),
+            &MemoryBank::new(0),
+            &crate::io::ledger::tests::folder("sql-fuzz"),
+        );
         let known = self.source.from_known;
         self.source
             .resume(self.kept.clone())
@@ -601,7 +603,12 @@ fn engine_seed(seed: u64, coverage: &mut Coverage) -> Result<(), String> {
     let mut run = Run {
         rng,
         coverage,
-        source: SqlSource::new(driver, config.clone(), &MemoryBank::new(0)),
+        source: SqlSource::new(
+            driver,
+            config.clone(),
+            &MemoryBank::new(0),
+            &crate::io::ledger::tests::folder("sql-fuzz"),
+        ),
         config,
         db,
         next_id: 1,

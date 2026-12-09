@@ -15,7 +15,7 @@ import {
   type Leader,
   withKey,
 } from '../fleet';
-import type { Rng } from '../fuzz';
+import type { Nothing, Rng } from '../fuzz';
 import { MODEL_CONTEXT, MODEL_KEY, request, say, type FakeModel } from '../model';
 import { CLIENT_ID, CLIENT_SECRET, type Provider } from '../oidc';
 import type { FakeElasticsearch } from '../sinks';
@@ -105,6 +105,8 @@ export type World = {
   certificates: Map<string, Pki>;
   /** For names nothing has used yet. */
   made: number;
+  /** Each Elasticsearch destination's index, which it keeps after it is removed, for a rollback that runs it again. */
+  indexes: Map<string, string>;
   /** The schemas added with fields, whose fields the Elasticsearch view can map. */
   fielded: string[];
   /** When the administrator signed in, the API's own sign-in among them: the leader allows five a minute. */
@@ -148,6 +150,7 @@ export function newWorld(): World {
     held: false,
     change: null,
     closed: false,
+    indexes: new Map(),
     workers: new Map(),
     secrets: new Map(),
     certificates: new Map(),
@@ -196,19 +199,20 @@ export type Move = {
   weight: (w: World) => number;
   /** The moves it makes possible. */
   leadsTo?: readonly string[];
-  /** Does it through the GUI and checks it. Answers what it drew. */
-  run: (j: Journey) => Promise<string>;
+  /** Does it through the GUI and checks it. Answers what it drew, or why there was nothing to do. */
+  run: (j: Journey) => Promise<string | Nothing>;
 };
 
 /** A rate the GUI prints that is above zero. */
 const MOVING = /(0\.\d*[1-9]|[1-9][\d.]*) rows\/s/;
 
-/** The metrics sources the fleet runs with no route, which no edit has routed since. */
+/** The metrics sources the fleet runs with no route, which the branch still holds and no edit has routed since. */
 const streamless = (w: World) => {
   const running = w.deploys[w.running].config;
   return running.sources.filter(
     (s) =>
       s.startsWith('src-') &&
+      w.editing.sources.includes(s) &&
       !running.routes.some((r) => r.source === s) &&
       !w.editing.routes.some((r) => r.source === s),
   );
@@ -290,6 +294,24 @@ async function editingIsSaved(j: Journey) {
   expect(sorted(on), `branch ${j.world.branch} holds what was saved`).toEqual(
     sorted(j.world.editing),
   );
+}
+
+/** What `area` holds on `branch`, by default the branch being edited, or main before there is one. */
+async function areaConfig(j: Journey, area: string, branch = j.world.branch ?? 'main') {
+  return (await (await j.truth()).get(`/api/areas/${area}?branch=${encodeURIComponent(branch)}`))
+    .config;
+}
+
+type Kind = 'sources' | 'destinations' | 'lookupTables' | 'schemas';
+
+/** The `id` of `kind` that `shared` holds on the branch being edited. */
+async function savedOn(j: Journey, kind: Kind, id: string) {
+  return (await areaConfig(j, 'shared'))[kind].find((x: { id: string }) => x.id === id);
+}
+
+/** Expects the `id` of `kind` that the branch being edited holds to have `fields`, as the move drew and typed them. */
+async function savedWith(j: Journey, kind: Kind, id: string, fields: Record<string, unknown>) {
+  expect(await savedOn(j, kind, id), `${id} holds what was typed`).toMatchObject(fields);
 }
 
 /** Answers the GUI's ask for a branch, if it asks: an edit made on main names a new one. */
@@ -524,6 +546,7 @@ const addSource: Move = {
     await save(j, unsaved(page));
     world.editing.sources.push(id);
     await editingIsSaved(j);
+    await savedWith(j, 'sources', id, { bucketSeconds: seconds });
     return `add source ${id}, every ${seconds}s`;
   },
 };
@@ -746,9 +769,7 @@ const fillAvro: Move = {
     await save(j, unsaved(page));
     world.editing.sources.push(id);
     await editingIsSaved(j);
-    const on = encodeURIComponent(world.branch!);
-    const res = await (await j.truth()).get(`/api/areas/shared?branch=${on}`);
-    const saved = res.config.sources.find((s: { id: string }) => s.id === id);
+    const saved = await savedOn(j, 'sources', id);
     expect(saved.fields, `${id} declares the file's fields`).toEqual(fields);
     return `add Avro source ${id}, its fields filled from a message${typed ? ', total typed str first' : ''}`;
   },
@@ -757,6 +778,7 @@ const fillAvro: Move = {
 /** Fills the add-destination dialog, opened at its type catalog, as an Elasticsearch destination at the sink,
  * and presses Add. */
 async function addElasticsearch(j: Journey, id: string, index: string) {
+  j.world.indexes.set(id, index);
   const { page, sink } = j;
   await page.getByRole('button', { name: 'Elasticsearch', exact: true }).click();
   const form = page.getByRole('dialog', { name: /new Elasticsearch destination/ });
@@ -833,6 +855,7 @@ const addDestination: Move = {
     await save(j, unsaved(page));
     world.editing.destinations.push(id);
     await editingIsSaved(j);
+    await savedWith(j, 'destinations', id, { url: j.sink.url, defaultIndex: index });
     return `add destination ${id}, index ${index}`;
   },
 };
@@ -849,7 +872,7 @@ const duplicateDestination: Move = {
     const original = rng.pick(world.editing.destinations);
     const id = `${original.split('-')[0]}-${world.made++}`;
     await goto(page, leader, '#/build/destinations');
-    await page.getByRole('button', { name: `More actions for ${original}` }).click();
+    await page.getByRole('button', { name: `More actions for ${original}`, exact: true }).click();
     await page.getByRole('button', { name: 'Duplicate', exact: true }).click();
     const form = page.getByRole('dialog', { name: /^new .* destination$/ });
     const idField = form.getByRole('textbox', { name: 'id', exact: true });
@@ -858,6 +881,8 @@ const duplicateDestination: Move = {
     await form.getByRole('button', { name: 'Add', exact: true }).click();
     await save(j, unsaved(page));
     world.editing.destinations.push(id);
+    const index = world.indexes.get(original);
+    if (index !== undefined) world.indexes.set(id, index);
     await editingIsSaved(j);
     const on = encodeURIComponent(world.branch!);
     const res = await (await j.truth()).get(`/api/areas/shared?branch=${on}`);
@@ -894,7 +919,9 @@ async function thereAndBack(
     await saveBy(j, go, () => expect(dialog).toBeHidden());
     // A group's page lists what `shared` declares too, so only `shared`'s own page loses the row.
     if (to !== 'shared')
-      await expect(page.getByRole('button', { name: `More actions for ${name}` })).toHaveCount(0);
+      await expect(
+        page.getByRole('button', { name: `More actions for ${name}`, exact: true }),
+      ).toHaveCount(0);
     expect(await holds(to), `${name} moved to ${to}`).toEqual(held);
     expect(await holds(from), `${from} keeps none of it`).toEqual(none);
     await editingIsSaved(j);
@@ -917,10 +944,7 @@ const moveSource: Move = {
   weight: (w) => (w.password && w.editing.sources.length ? 1 : 0),
   run: async (j) => {
     const { rng, world } = j;
-    const truth = await j.truth();
-    const config = async (area: string) =>
-      (await truth.get(`/api/areas/${area}?branch=${encodeURIComponent(world.branch ?? 'main')}`))
-        .config;
+    const config = (area: string) => areaConfig(j, area);
     const startingAt = (c: { routes: { id: string; source: string }[] }, source: string) =>
       c.routes
         .filter((r) => r.source === source)
@@ -930,7 +954,7 @@ const moveSource: Move = {
     const declared = world.editing.sources.filter((s) =>
       shared.sources.some((x: { id: string }) => x.id === s),
     );
-    if (!declared.length) return 'no source in shared to move';
+    if (!declared.length) return { nothing: 'no source in shared to move' };
     const source = rng.pick(declared);
     const routes = startingAt(shared, source);
     const holds = async (area: string) => {
@@ -952,10 +976,7 @@ const moveDestination: Move = {
   weight: (w) => (w.password && w.editing.destinations.length ? 1 : 0),
   run: async (j) => {
     const { rng, world } = j;
-    const truth = await j.truth();
-    const config = async (area: string) =>
-      (await truth.get(`/api/areas/${area}?branch=${encodeURIComponent(world.branch ?? 'main')}`))
-        .config;
+    const config = (area: string) => areaConfig(j, area);
     const shared = await config('shared');
     const delivered = new Set<string>();
     for (const area of ['shared', 'default', ...world.editing.groups])
@@ -964,7 +985,7 @@ const moveDestination: Move = {
     const free = world.editing.destinations.filter(
       (d) => !delivered.has(d) && shared.destinations.some((x: { id: string }) => x.id === d),
     );
-    if (!free.length) return 'no destination in shared that no route delivers to';
+    if (!free.length) return { nothing: 'no destination in shared that no route delivers to' };
     const destination = rng.pick(free);
     const routes = async () =>
       [(await config('shared')).routes, (await config('default')).routes].map(
@@ -1133,7 +1154,7 @@ const refusedRoute: Move = {
     await page.getByRole('button', { name: 'Save', exact: true }).click();
     // The leader says why, and the edit stays to be put right or discarded.
     await expect(
-      page.getByRole('alert').filter({ hasText: '`_raw` is not a field this source declares' }),
+      page.getByRole('alert').filter({ hasText: '_raw is not a field this source declares' }),
     ).toBeVisible();
     await expect(page.getByText('Unsaved', { exact: true }).first()).toBeVisible();
     await page.getByRole('button', { name: 'Discard' }).click();
@@ -1276,8 +1297,11 @@ const rowsArrive: Move = {
   weight: (w) => (flowing(w).length && heartbeating(w, 'default').length ? 6 : 0),
   run: async (j) => {
     const { page, leader, sink, world } = j;
-    const before = sink.indexed;
     const route = flowing(world)[0];
+    // The destination's own index takes the rows, since no move's pipeline names another.
+    const index = route.to === null ? undefined : world.indexes.get(route.to);
+    if (index === undefined) throw new Error(`no Elasticsearch destination ${route.to} was added`);
+    const before = sink.byIndex.get(index) ?? 0;
     await goto(page, leader, '#/map');
     const band = page.getByRole('region', { name: 'default', exact: true });
     await expect(band.getByRole('link', { name: new RegExp(`^${route.source} `) })).toContainText(
@@ -1286,8 +1310,10 @@ const rowsArrive: Move = {
         timeout: 60_000,
       },
     );
-    await expect.poll(() => sink.indexed, { timeout: 60_000 }).toBeGreaterThan(before);
-    return `rows flow from ${route.source} to ${route.to}`;
+    await expect
+      .poll(() => sink.byIndex.get(index) ?? 0, { timeout: 60_000 })
+      .toBeGreaterThan(before);
+    return `rows flow from ${route.source} to ${route.to}, index ${index}`;
   },
 };
 
@@ -1381,7 +1407,7 @@ const rollBack: Move = {
               (t) =>
                 t.workerId === w &&
                 (t.commit === history.deployed ||
-                  (t.supervising?.desiredCommit === history.deployed && !!t.supervising.failure)),
+                  (t.supervising?.desiredCommit === history.deployed && !!t.supervising?.failure)),
             ),
           );
         },
@@ -1649,7 +1675,8 @@ const declareFromProduction: Move = {
       .filter({ has: page.getByRole('button', { name: 'Add', exact: true }) })
       .filter({ hasNotText: 'not in production' });
     const rows = await offered.count();
-    if (rows === 0) return `nothing production read of "${pipeline}" is left to declare`;
+    if (rows === 0)
+      return { nothing: `nothing production read of "${pipeline}" is left to declare` };
     const row = offered.nth(rng.below(rows));
     const field = await row.getByRole('textbox').inputValue();
     const type = await row.getByRole('combobox').inputValue();
@@ -1749,6 +1776,7 @@ const addReceiver: Move = {
     await save(j, unsaved(page));
     world.editing.sources.push(id);
     await editingIsSaved(j);
+    await savedWith(j, 'sources', id, { port, allowFrom: ['127.0.0.0/8'] });
     return `add syslog receiver ${id} on port ${port}`;
   },
 };
@@ -1785,11 +1813,7 @@ const admitSenders: Move = {
     await page.keyboard.press('Enter');
     await save(j, unsaved(page));
     await editingIsSaved(j);
-    const on = encodeURIComponent(world.branch!);
-    const sources: { id: string; certificate?: string; senderFingerprints?: string[] }[] = (
-      await (await j.truth()).get(`/api/areas/shared?branch=${on}`)
-    ).config.sources;
-    const saved = sources.find((s) => s.id === id)!;
+    const saved = await savedOn(j, 'sources', id);
     expect(saved.certificate, `${id} serves the leader's certificate`).toBe('leader');
     expect(saved.senderFingerprints, `${id} admits ${fingerprint}`).toContain(fingerprint);
     return `${id} admits a sender by its fingerprint`;
@@ -1809,13 +1833,14 @@ const addOtherDestination: Move = {
     await page.getByRole('button', { name: kind, exact: true }).click();
     const form = page.getByRole('dialog', { name: new RegExp(`new ${kind} destination`) });
     await form.getByRole('textbox', { name: /^id/ }).fill(id);
-    if (kind === 'HTTP')
-      await form.getByRole('textbox', { name: /^url/ }).fill(`http://127.0.0.1:9/${id}`);
-    else await form.getByRole('textbox', { name: /^bucket/ }).fill(`bucket-${id}`);
+    const [field, value] =
+      kind === 'HTTP' ? ['url', `http://127.0.0.1:9/${id}`] : ['bucket', `bucket-${id}`];
+    await form.getByRole('textbox', { name: new RegExp(`^${field}`) }).fill(value);
     await form.getByRole('button', { name: 'Add', exact: true }).click();
     await save(j, unsaved(page));
     world.editing.destinations.push(id);
     await editingIsSaved(j);
+    await savedWith(j, 'destinations', id, { [field]: value });
     return `add ${kind} destination ${id}`;
   },
 };
@@ -1843,9 +1868,9 @@ const addLookup: Move = {
     await save(j, unsaved(page));
     world.editing.lookups.push(id);
     await editingIsSaved(j);
-    const res = await (await j.truth()).get(`/api/areas/shared?branch=${world.branch}`);
-    const table = res.config.lookupTables.find((t: { id: string }) => t.id === id);
-    expect(table.rows).toHaveLength(rows);
+    await savedWith(j, 'lookupTables', id, {
+      rows: Array.from({ length: rows }, (_, r) => [`k${r + 1}`, `v${r + 1}`]),
+    });
     return `add lookup table ${id} of ${rows} row(s)`;
   },
 };
@@ -2060,8 +2085,7 @@ const addSchema: Move = {
     world.editing.schemas.push(id);
     if (fields.length) world.fielded.push(id);
     await editingIsSaved(j);
-    const res = await (await j.truth()).get(`/api/areas/shared?branch=${world.branch}`);
-    const saved = res.config.schemas.find((s: { id: string }) => s.id === id);
+    const saved = await savedOn(j, 'schemas', id);
     expect(saved.fields, `${id} from ${format}`).toEqual(fields);
     return `add schema ${id} from ${format}, of ${fields.length} field(s)`;
   },
@@ -2117,8 +2141,7 @@ const addBuiltInSchema: Move = {
     await save(j, unsaved(page));
     world.editing.schemas.push(id);
     await editingIsSaved(j);
-    const res = await truth.get(`/api/areas/shared?branch=${world.branch}`);
-    const saved = res.config.schemas.find((s: { id: string }) => s.id === id);
+    const saved = await savedOn(j, 'schemas', id);
     const read = await truth.post('/api/preview/schema-read', {
       id,
       format,
@@ -2152,7 +2175,7 @@ const mapSchemaField: Move = {
     for (let i = 0; i < (await selects.count()); i++) {
       if ((await selects.nth(i).locator('option').count()) > 1) choices.push(i);
     }
-    if (!choices.length) return `map nothing: every field of ${id} maps one way only`;
+    if (!choices.length) return { nothing: `map nothing: every field of ${id} maps one way only` };
     const select = selects.nth(rng.pick(choices));
     const field = (await select.getAttribute('aria-label'))!.replace('Elasticsearch type of ', '');
     // Another than it shows, so the choice is an edit. The first is its type's own, which saves no mapping.
@@ -2164,9 +2187,7 @@ const mapSchemaField: Move = {
     await select.selectOption(type);
     await save(j, unsaved(page));
     await editingIsSaved(j);
-    const truth = await j.truth();
-    const res = await truth.get(`/api/areas/shared?branch=${world.branch}`);
-    const schema = res.config.schemas.find((s: { id: string }) => s.id === id);
+    const schema = await savedOn(j, 'schemas', id);
     const saved = schema.fields.find((f: { field: string }) => f.field === field);
     // An integer's date in seconds is a date its format reads as seconds.
     const mapping =
@@ -2177,6 +2198,7 @@ const mapSchemaField: Move = {
       type === offered[0] ? undefined : mapping,
     );
     // The export maps it as chosen, or, a variant that says nothing, as the first type it allows.
+    const truth = await j.truth();
     const exported = await truth.post('/api/preview/schema-export', {
       schema,
       format: 'elasticsearch',
@@ -2271,8 +2293,7 @@ const makeSchemaInPlace: Move = {
     await newSchemaFrom(j, 'Add a schema it accepts', id, accepts ?? []);
     await save(j, unsaved(page));
     await editingIsSaved(j);
-    const res = await (await j.truth()).get(`/api/areas/shared?branch=${world.branch}`);
-    const saved = res.config.destinations.find((d: { id: string }) => d.id === destination);
+    const saved = await savedOn(j, 'destinations', destination);
     expect(saved.accepts, `${destination} accepts the schema made from it`).toContain(id);
     return `make schema ${id} from what ${destination} accepts`;
   },
@@ -2331,7 +2352,8 @@ const fixSchemaType: Move = {
       .flatMap((s) => (s.type === 'parser' ? s.declared! : []))
       .map((d) => d.name);
     const typed = schemaTyped(config.schemas, produces).filter((f) => !declared.includes(f.field));
-    if (!typed.length) return `nothing "${pipeline}" produces types a field other than str`;
+    if (!typed.length)
+      return { nothing: `nothing "${pipeline}" produces types a field other than str` };
     const { field, type } = rng.pick(typed);
     await goto(page, leader, '#/build/pipelines');
     await page.getByRole('link', { name: pipeline, exact: true }).click();
@@ -2517,6 +2539,117 @@ const editSample: Move = {
     return `edit ${name}${scope === 'shared' ? '' : ` in ${scope}`}: ${done.join(', ')}`;
   },
 };
+
+/** A kind of object a remove move takes out of the branch: where its page is, which of it the world holds, the
+ * routes that still name one, and what goes from the world with it. */
+type Removable = {
+  kind: 'source' | 'destination' | 'pipeline' | 'lookup table' | 'route';
+  at: string;
+  ids: (w: World) => string[];
+  routes: (w: World, id: string) => Config['routes'];
+  take: (c: Config, id: string) => void;
+};
+
+const REMOVABLES: readonly Removable[] = [
+  {
+    kind: 'source',
+    at: '#/build/sources',
+    ids: (w) => w.editing.sources,
+    routes: (w, id) => w.editing.routes.filter((r) => r.source === id),
+    take: (c, id) => (c.sources = c.sources.filter((s) => s !== id)),
+  },
+  {
+    kind: 'destination',
+    at: '#/build/destinations',
+    ids: (w) => w.editing.destinations,
+    routes: (w, id) => w.editing.routes.filter((r) => r.to === id),
+    take: (c, id) => (c.destinations = c.destinations.filter((d) => d !== id)),
+  },
+  {
+    kind: 'pipeline',
+    at: '#/build/pipelines',
+    ids: (w) => w.editing.pipelines,
+    routes: (w, id) => w.editing.routes.filter((r) => r.pipeline === id),
+    take: (c, id) => {
+      const of = (ps: string) => ps.startsWith(`${id}:`);
+      c.pipelines = c.pipelines.filter((p) => p !== id);
+      c.steps = c.steps.filter((s) => !of(s));
+      c.produces = c.produces.filter((p) => !of(p));
+      c.parses = c.parses.filter((p) => p !== id);
+    },
+  },
+  {
+    kind: 'lookup table',
+    at: '#/build/lookups',
+    ids: (w) => w.editing.lookups,
+    // No move's step looks a table up.
+    routes: () => [],
+    take: (c, id) => (c.lookups = c.lookups.filter((l) => l !== id)),
+  },
+  {
+    // The routes page holds a source's routes on one card, and removes them together.
+    kind: 'route',
+    at: '#/build/routes',
+    ids: (w) => [...new Set(w.editing.routes.map((r) => r.source))],
+    routes: () => [],
+    take: (c, id) => (c.routes = c.routes.filter((r) => r.source !== id)),
+  },
+];
+
+/** Removes an object of `r`'s kind from its page. One a route still names, the leader refuses to save, and the edit is
+ * discarded; this is drawn only on a branch already saved, so the refused save names none. */
+function removeMove(r: Removable): Move {
+  const named = (w: World) => r.ids(w).filter((id) => r.routes(w, id).length);
+  const free = (w: World) => r.ids(w).filter((id) => !r.routes(w, id).length);
+  return {
+    name: `remove-${r.kind.replace(' ', '-')}`,
+    weight: (w) =>
+      w.password && (free(w).length || (w.branch !== null && w.branchSaved && named(w).length))
+        ? 1
+        : 0,
+    run: async (j) => {
+      const { page, leader, rng, world } = j;
+      const refused = world.branch !== null && world.branchSaved && named(world).length > 0;
+      const id = rng.pick(
+        refused && (!free(world).length || rng.chance(2)) ? named(world) : free(world),
+      );
+      const routes = r.routes(world, id);
+      const before = routes.length ? await configOn(await j.truth(), world.branch!) : null;
+      await goto(page, leader, r.at);
+      if (r.kind === 'lookup table')
+        await page.getByRole('button', { name: new RegExp(`^${id}\\b`) }).click();
+      await openRowMenu(page, `More actions for ${id}`);
+      if (r.kind === 'pipeline') {
+        // Deleting saves at once.
+        await page.getByRole('button', { name: 'Delete', exact: true }).click();
+        const ask = page.getByRole('dialog', { name: 'delete pipeline' });
+        const go = ask.getByRole('button', { name: 'Delete' });
+        if (routes.length) await go.click();
+        else await saveBy(j, go, () => expect(ask).toBeHidden());
+      } else {
+        await page.getByRole('button', { name: 'Remove', exact: true }).click();
+        if (!routes.length) await save(j, unsaved(page));
+      }
+      if (before) {
+        // The leader says which route names it, and holds what it held.
+        if (r.kind !== 'pipeline')
+          await page.getByRole('button', { name: 'Save', exact: true }).click();
+        await expect(
+          page.getByRole('alert').filter({ hasText: `references unknown ${r.kind}` }),
+        ).toBeVisible();
+        if (r.kind !== 'pipeline') {
+          await page.getByRole('button', { name: 'Discard' }).click();
+          await unsaved(page)();
+        }
+        expect(await configOn(await j.truth(), world.branch!)).toEqual(before);
+        return `remove ${r.kind} ${id}, refused while ${routes.length} route(s) name it`;
+      }
+      r.take(world.editing, id);
+      await editingIsSaved(j);
+      return `remove ${r.kind} ${id}`;
+    },
+  };
+}
 
 const deleteSample: Move = {
   name: 'delete-sample',
@@ -2730,11 +2863,14 @@ const capture: Move = {
   },
 };
 
-/** The running routes from a metrics source whose pipeline the branch still holds: a capture from its editor's sample
- * menu reads the source on the workers running it. */
+/** The running routes from a metrics source whose source and pipeline the branch still holds: a capture from its
+ * editor's sample menu reads the source on the workers running it. */
 const capturable = (w: World) =>
   w.deploys[w.running].config.routes.filter(
-    (r) => r.source.startsWith('src-') && w.editing.pipelines.includes(r.pipeline),
+    (r) =>
+      r.source.startsWith('src-') &&
+      w.editing.sources.includes(r.source) &&
+      w.editing.pipelines.includes(r.pipeline),
   );
 
 /** Runs a pipeline over a capture of its source without saving it, then saves that input as a sample from the menu
@@ -3396,6 +3532,8 @@ const restartConversation: Move = {
     const title = rng.pick(world.conversations.filter((t) => !world.restarted.includes(t)));
     await openAgent(page);
     await conversationLink(page, title).click();
+    // The conversation, once read, lays its composer out anew, and the gauge with it.
+    await settled(page);
     const summarize = rng.chance(2);
     const summary = `Summary ${world.made++}`;
     if (summarize) model.answer([say(summary)]);
@@ -3852,7 +3990,7 @@ const bringCurrent: Move = {
   },
 };
 
-/** Seeds a run takes when nothing asks for more: one long journey, which makes every move. */
+/** Seeds a run takes when nothing asks for more: one long journey, which makes only some of the moves. */
 export const JOURNEY_SEEDS = 1;
 
 /** Every move. */
@@ -3904,6 +4042,7 @@ export const MOVES: readonly Move[] = [
   pasteSample,
   editSample,
   deleteSample,
+  ...REMOVABLES.map(removeMove),
   saveOutputSample,
   capture,
   saveInputSample,

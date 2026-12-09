@@ -489,7 +489,8 @@ fuzz-demo: build-dev (fresh-tmp "fuzz-demo")
 # `package.json`, and it never writes one. It empties `node_modules` first, so
 # a dev server running from it breaks.
 
-# prettier, svelte-check/tsc, the production build and the frontend tests.
+# prettier, svelte-check/tsc, the production build and the frontend tests, then
+# tsc and prettier over the GUI's Playwright tests, whose types reach the GUI's.
 [private]
 check-frontend: need-node
     npm --prefix gui-frontend ci
@@ -497,6 +498,8 @@ check-frontend: need-node
     npm --prefix gui-frontend run check
     npm --prefix gui-frontend run build -- --outDir ../target/gui-check --emptyOutDir
     npm --prefix gui-frontend test
+    npm --prefix tests/gui ci
+    npm --prefix tests/gui run check
 
 # Needs cargo-deny, and the network for the advisory database. A new advisory
 # fails this with no change here.

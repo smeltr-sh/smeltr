@@ -40,10 +40,10 @@ Each engine is set up for throughput with its documented settings only, at the v
 where it advises none, at the value past which more stopped adding speed. Its pipelines are in `tests/engines/`, under
 its name, and its transports and settings in `tests/engines/mod.rs`.
 
-- **smeltr** runs its defaults, as one process holding its leader and a worker, except that its worker's threads are
-  limited to the hyperthreads it has.
-- **Logstash** runs a worker for each hyperthread, batches of 1,000 and no ordering. Its heap is half the container's
-  memory. The timeout of each grok covers the whole event, not each pattern (`timeout_scope => "event"`),
+- **smeltr** runs its defaults, as one process holding its leader and a worker.
+- **Logstash** runs batches of 1,000 events, larger than its default 125, as its tuning guide advises. Its heap is half
+  the container's memory and at most 8 GB, the most its JVM settings guide advises. Its HTTP input lets 1,024 requests
+  wait, more than the sender's 256 open, because at its default 200 it would answer the rest busy. The timeout of each grok covers the whole event, not each pattern (`timeout_scope => "event"`),
   which the grok documentation calls usually better.
 - **Vector** runs a worker thread for each hyperthread.
 - **NiFi** runs a flow the harness builds through its REST API: the transport's consumer, the mapping, and the
@@ -51,8 +51,7 @@ its name, and its transports and settings in `tests/engines/mod.rs`.
   for each hyperthread, the producer two for each hyperthread over Kafka and eight for each over HTTP, past which more
   stopped adding speed, and the thread pool has four threads for each hyperthread, the most NiFi's administration guide
   advises. A mapping that reads records is given their schema rather than inferring one. A delivery that fails goes back to
-  the producer, as the other engines retry it. Content archiving, which keeps sent content for replay, is off: with it
-  on, NiFi stops taking records while the disk is more than half full. Its heap is half the container's memory.
+  the producer, as the other engines retry it. Its heap is half the container's memory.
 
 ## Transports
 
@@ -69,9 +68,9 @@ its name, and its transports and settings in `tests/engines/mod.rs`.
   the offset where the last two runs' worth begins, so the run consumes exactly those records, to the topic's end. Each run produces to a topic of its own,
   which the harness counts by its offsets.
   Each engine uses its own Kafka client, with a consumer thread for each hyperthread where it has them, the producer
-  batching as the client batches by default, every write acknowledged by the broker, and no transactions. Logstash's
-  producer is told to batch as librdkafka does, up to a megabyte waiting up to 5 ms, since by default it waits for no
-  batch to fill. Every producer, the harness's and each engine's, compresses its batches with zstd at level 3, which
+  batching as the client batches by default, every write acknowledged by the broker, and no transactions. Every topic
+  has one replica, so a write that all its replicas acknowledge is acknowledged by one broker. Every producer, the
+  harness's and each engine's, compresses its batches with zstd at level 3, which
   is the Java clients' own level: Logstash's and NiFi's Kafka outputs offer the codec but not its level.
 
 ## Pipelines
@@ -144,7 +143,7 @@ keeps. More is a duplicate and less is a loss, and either fails the run.
 
   A row faster than 70% of its ceiling may be the harness's speed, so it is reported as harness-bound, not as the
   engine's.
-- **Memory.** Every container gets the same limit, 4 GB unless `ENGINE_MEMORY_GB` says otherwise.
+- **Memory.** Every container gets the same limit, 8 GB unless `ENGINE_MEMORY_GB` says more.
 - **Disk.** A run fails when less than 5 GB of the disk is free, before or while it runs: NiFi keeps its queues on the
   disk and slows as it fills.
 - **The clock** starts when the engine has warmed: it has delivered a tenth of the run's records, has run for at least
@@ -194,6 +193,8 @@ The engines are built differently, and some of the difference cannot be set away
 - **Service cores** is what the service at the other end used: the Kafka broker, or the object store. Near the number
   of cores the harness has, the service set the run's speed.
 - **Harness busy** is how busy the harness's cores were, the broker included.
+- **gzip ratio** is the bytes the engine's compressor took in for each byte it delivered, on a row that delivers over
+  HTTP or to an object store; there every engine gzips at its own default level.
 - **Of harness ceiling** is the row's records/s as a share of the harness's ceiling for its input. Over 70%, the row
   reads harness-bound.
 

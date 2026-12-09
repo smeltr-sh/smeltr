@@ -1836,10 +1836,7 @@ impl<'a> Matching<'a> {
         let mut ids = Vec::new();
         for (record, object) in batch.iter().zip(meta.objects(batch, Some("s2s"))) {
             let raw = record.bytes().unwrap();
-            let filed: Vec<(String, Vec<u8>)> = (record.headers.iter().flatten())
-                .filter(|(key, _)| key != "fields")
-                .cloned()
-                .collect();
+            let filed = crate::harness::filed(record);
             let fields = object.get("fields").filter(|f| !f.is_null()).cloned();
             let Some(queue) = self.queues.iter_mut().find(|queue| {
                 queue.front().is_some_and(|next| {

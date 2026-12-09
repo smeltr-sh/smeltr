@@ -92,12 +92,11 @@ pub struct SymbolTable {
     reads_only: bool,
 }
 
-/// A local's binding, opened before the local is bound and closed when its block ends. Opening hides an object bound
-/// at the name outside the block; closing puts back what the name was.
+/// A local's binding, opened before the local is bound and closed when its block ends. A local's name is its own
+/// (`inline::lexical`), so nothing outside the block is bound at it.
 #[derive(Clone, Debug)]
 pub struct Scope {
     name: String,
-    saved: Option<Node>,
     /// Which local this is: two of one name, nested or one after the other, have two serials.
     serial: usize,
 }
@@ -178,9 +177,12 @@ impl SymbolTable {
             under: Object::default(),
             reads_only: false,
         };
-        for (place, ty) in ingest {
+        for (i, (place, ty)) in ingest.iter().enumerate() {
             let slot = t.layout.push(ty.clone());
             match place {
+                // The prefix is the runtime's own: laid out and named in the plan's origins, but bound to no name in
+                // any scope.
+                _ if i < crate::core::batch::PREFIX_SLOTS => {}
                 Place::Unclaimed(object) => t.set_unclaimed(object, Some(slot)),
                 Place::Leaf(name) => {
                     t.root.put(name, Node::Leaf(slot));
@@ -201,27 +203,15 @@ impl SymbolTable {
         &self.root
     }
 
-    /// The record as `$` names it: the root, less the engine's own fields (`tree::is_internal`) and the open locals.
+    /// The record as `$` names it: the root, less the fields whose names start with `__`: the engine's own and the open
+    /// locals (`tree::is_internal`).
     pub(crate) fn record(&self) -> Object {
-        let mut o = self.root.clone();
-        o.fields.retain(|k, _| !tree::is_internal(k) && !self.is_local(k));
-        o
+        self.root.without_internal()
     }
 
     /// The slot of the leaf `name`.
     pub(crate) fn lookup(&self, name: &str) -> Option<SlotId> {
         self.root.leaf(name)
-    }
-
-    /// The slot of the record's own leaf `name`, a top-level name, where a local hides it too.
-    pub(crate) fn field_lookup(&self, name: &str) -> Option<SlotId> {
-        match self.open.iter().find(|s| s.name == name) {
-            Some(scope) => match &scope.saved {
-                Some(Node::Leaf(s)) => Some(*s),
-                _ => None,
-            },
-            None => self.lookup(name),
-        }
     }
 
     /// The node `name` is: a leaf or an object.
@@ -259,13 +249,8 @@ impl SymbolTable {
     }
 
     pub(crate) fn open_scope(&mut self, name: &str) -> Scope {
-        let saved = self.root.get(name).cloned();
-        if let Some(Node::Object(_)) = saved {
-            self.root.take(name);
-        }
         let scope = Scope {
             name: name.to_string(),
-            saved,
             serial: self.opened,
         };
         self.opened += 1;
@@ -273,21 +258,22 @@ impl SymbolTable {
         scope
     }
 
-    /// Close `scope`, putting back what its name was: what the scope saved, or what `field_bind` bound there since.
+    /// Close `scope`: its name is no longer bound.
     pub(crate) fn close_scope(&mut self, scope: &Scope) {
-        let saved = match self.open.iter().rposition(|s| s.name == scope.name) {
-            Some(i) => self.open.remove(i).saved,
-            None => scope.saved.clone(),
-        };
-        self.root.take(&scope.name);
-        if let Some(node) = saved {
-            self.root.put(&scope.name, node);
+        if let Some(i) = self.open.iter().rposition(|s| s.name == scope.name) {
+            self.open.remove(i);
         }
+        self.root.take(&scope.name);
     }
 
     /// Whether `name` is an open local's name or a path under it.
     pub(crate) fn is_local(&self, name: &str) -> bool {
         self.local_index(name).is_some()
+    }
+
+    /// Whether the head of `name` (`x` of `x.y`) is what the user wrote for an open local.
+    pub(crate) fn names_a_local(&self, name: &str) -> bool {
+        (self.open.iter()).any(|s| crate::expr::inline::user_names(&s.name) == tree::head(name))
     }
 
     /// Where the open local `name` names, or is a path under, stands among the open locals: the `local_count` when it
@@ -315,36 +301,6 @@ impl SymbolTable {
     /// Whether `o` is known to hold no key besides its fields, so a read of another is a compile error.
     pub(crate) fn no_keys(&self, o: &Object) -> bool {
         o.unclaimed.is_none_or(|u| self.is_null(u))
-    }
-
-    /// Every slot an open local hides, which its block's end puts back.
-    pub(crate) fn hidden_slots(&self) -> Vec<SlotId> {
-        let mut out = Vec::new();
-        for scope in &self.open {
-            match &scope.saved {
-                Some(Node::Leaf(s)) => out.push(*s),
-                Some(Node::Object(o)) => out.extend(o.slots()),
-                None => {}
-            }
-        }
-        out
-    }
-
-    /// The slots of the record's fields an open local hides, less smeltr's own `__` fields. A local that hides a
-    /// local outside it hides no field.
-    pub(crate) fn hidden_field_slots(&self) -> Vec<SlotId> {
-        let mut out = Vec::new();
-        for (i, scope) in self.open.iter().enumerate() {
-            if scope.name.starts_with("__") || self.open[..i].iter().any(|outer| outer.name == scope.name) {
-                continue;
-            }
-            match &scope.saved {
-                Some(Node::Leaf(s)) => out.push(*s),
-                Some(Node::Object(o)) => out.extend(o.slots()),
-                None => {}
-            }
-        }
-        out
     }
 
     /// How many locals are open.
@@ -455,17 +411,6 @@ impl SymbolTable {
             self.local_slots.insert(slot);
         }
         self.root.put(name, Node::Leaf(slot));
-        slot
-    }
-
-    /// Bind the record's own leaf `name`, a top-level name, to a fresh slot, where a local hides it too: the block's
-    /// end puts that slot back.
-    pub(crate) fn field_bind(&mut self, name: &str, ty: DataType, origin: Origin) -> SlotId {
-        let Some(i) = self.open.iter().position(|s| s.name == name) else {
-            return self.bind(name, ty, origin);
-        };
-        let slot = self.alloc(name.to_string(), ty, origin);
-        self.open[i].saved = Some(Node::Leaf(slot));
         slot
     }
 
@@ -1242,6 +1187,20 @@ fn check_ir(ir: Ir, e: &Expr, to: &DataType, site: &Site, span: Span, syms: &Sym
 /// Whether a value of `from` may stand where `to` is declared, by `check_ir`'s rule. A closed value has no unclaimed
 /// fields, so it fits an open object, which may have some; an open one does not fit a closed object.
 pub(crate) fn fits(from: &DataType, to: &DataType) -> bool {
+    fits_with(from, to, Unnamed::Refused)
+}
+
+/// What [`fits_with`] does with a field of `from` that `to` has no name for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unnamed {
+    /// `from` does not fit `to`.
+    Refused,
+    /// The field joins the unclaimed fields of `to`, an open object.
+    JoinsUnclaimed,
+}
+
+/// [`fits`], where `unnamed` decides what happens to a field of `from` that `to` has no name for.
+pub(crate) fn fits_with(from: &DataType, to: &DataType, unnamed: Unnamed) -> bool {
     use DataType::*;
     match (from, to) {
         _ if from == to => true,
@@ -1249,12 +1208,12 @@ pub(crate) fn fits(from: &DataType, to: &DataType) -> bool {
         // A variant holds any value as it is.
         (_, Variant) => true,
         (I64, F64) => true,
-        (Array(f), Array(t)) => fits(f, t),
+        (Array(f), Array(t)) => fits_with(f, t, unnamed),
         (Struct(have, open), Struct(want, wanted)) => {
             (!*open || *wanted)
                 && have.iter().all(|(n, f)| match want.iter().find(|(m, _)| m == n) {
-                    Some((_, t)) => fits(f, t),
-                    None => false,
+                    Some((_, t)) => fits_with(f, t, unnamed),
+                    None => *wanted && unnamed == Unnamed::JoinsUnclaimed,
                 })
         }
         _ => false,
@@ -1793,7 +1752,7 @@ pub(crate) fn member_ir(name: &str, span: Span, syms: &SymbolTable) -> Result<Op
 /// `keys` read in turn under `ir`, the value at `receiver`: a variant gives a member, a variant; a struct its field,
 /// or where it is open and has no such field, the key's value in its unclaimed fields. A path under a scalar is a
 /// compile error, and so is a key a closed struct lacks.
-fn path_under<'k>(
+pub(crate) fn path_under<'k>(
     mut ir: Ir,
     receiver: &str,
     keys: impl Iterator<Item = Cow<'k, str>>,
@@ -2217,10 +2176,36 @@ mod tests {
     use crate::ops::stdfuncs::{Arg, ROWS, StdFunc};
     use crate::ops::testing::rows_of;
 
+    /// A field that `to`, an open object, has no name for fits only as one that joins its unclaimed fields; a field it
+    /// names fits by its type either way, and a closed object takes no field it has no name for.
+    #[test]
+    fn an_unnamed_field_fits_an_open_object_only_where_it_joins_the_unclaimed_fields() {
+        let object = |fields: &[(&str, DataType)], open| {
+            DataType::Struct(fields.iter().map(|(n, t)| (n.to_string(), t.clone())).collect(), open)
+        };
+        let from = object(&[("a", DataType::I64), ("b", DataType::Str)], false);
+        let open = object(&[("a", DataType::F64)], true);
+        let closed = object(&[("a", DataType::F64)], false);
+        assert!(!fits_with(&from, &open, Unnamed::Refused));
+        assert!(fits_with(&from, &open, Unnamed::JoinsUnclaimed));
+        assert!(!fits_with(&from, &closed, Unnamed::JoinsUnclaimed));
+        let wrong = object(&[("a", DataType::Bool)], true);
+        assert!(!fits_with(
+            &object(&[("a", DataType::I64)], false),
+            &wrong,
+            Unnamed::JoinsUnclaimed
+        ));
+        assert!(fits_with(
+            &DataType::Array(Box::new(from)),
+            &DataType::Array(Box::new(open)),
+            Unnamed::JoinsUnclaimed
+        ));
+    }
+
     fn table() -> SymbolTable {
         let leaf = |name: &str, ty| (Place::Leaf(name.to_string()), ty);
         SymbolTable::new(&[
-            leaf("__live", DataType::Bool),
+            leaf("<live>", DataType::Bool),
             leaf("__source.offset", DataType::I64),
             leaf("_raw", DataType::Str),
             leaf("__source.topic", DataType::Str),

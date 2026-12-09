@@ -165,6 +165,8 @@ pub fn run_cold_capture(
         &secrets,
         // A capture's source holds only its reserve.
         &crate::memory_bank::MemoryBank::new(0),
+        // A capture commits nothing, so its source keeps no ledger.
+        &std::env::temp_dir(),
     ) {
         Ok(source) => source,
         Err(e) => {
@@ -384,7 +386,13 @@ fn run_sql_capture_on<D: crate::io::sql_source::Driver + 'static>(
             start: crate::io::sql_source::Start::Beginning,
         });
     }
-    let mut source = SqlSource::new(driver, config, &crate::memory_bank::MemoryBank::new(0));
+    // A capture commits nothing, so its source keeps no ledger.
+    let mut source = SqlSource::new(
+        driver,
+        config,
+        &crate::memory_bank::MemoryBank::new(0),
+        &std::env::temp_dir(),
+    );
     // Only a mode that reads past the last row can be served by an index; the others read the whole result by design.
     let verdict = match reads_past.then(|| source.plan()).flatten() {
         Some(Ok(crate::io::sql_source::Verdict::Indexed { indexes, rows })) => {
@@ -481,6 +489,7 @@ pub fn source_config_of(dto: crate::config_file::SourceDto) -> Result<crate::io:
 mod tests {
     use super::*;
     use crate::worker::capture::session::tests::{deployed_here, held};
+    use crate::worker::capture::tests::with_room;
 
     use std::collections::HashSet;
     use std::sync::Arc;
@@ -520,7 +529,7 @@ mod tests {
             chain: Some(server_only),
         }];
 
-        let captures = Arc::new(Captures::default());
+        let captures = Arc::new(with_room());
         let admitted = captures.admit(&[inv]).remove(0);
         run_cold_capture(
             &captures,
@@ -529,7 +538,7 @@ mod tests {
             &Default::default(),
         );
 
-        let reports = captures.finished("w1");
+        let reports = captures.reports("w1");
         assert_eq!(reports.len(), 1);
         match &reports[0].finished {
             Some(CaptureEnd::Failed(reason)) => {
@@ -546,11 +555,11 @@ mod tests {
     /// record happens to arrive.
     #[test]
     fn a_session_on_a_silent_source_finishes_at_its_deadline() {
-        let captures = Arc::new(Captures::default());
+        let captures = Arc::new(with_room());
         captures.admit(&[invitation("s1", 100, 1_000_000, 0)]);
         assert!(!captures.watching("orders"), "already past its deadline");
 
-        let reports = captures.finished("w1");
+        let reports = captures.reports("w1");
         assert_eq!(reports.len(), 1);
         assert!(reports[0].batches.is_empty());
         assert_eq!(reports[0].finished, Some(CaptureEnd::Deadline));
@@ -560,7 +569,7 @@ mod tests {
     /// `CaptureEnd::Failed`'s reason.
     #[test]
     fn a_capture_whose_source_will_not_open_reports_why() {
-        let captures = Arc::new(Captures::default());
+        let captures = Arc::new(with_room());
         let mut bad = invitation("s1", 10, 1_000_000, 60);
         let SourceKindDto::Kafka(KafkaSourceDto { topics, .. }) = &mut bad.source.as_mut().unwrap().kind else {
             panic!("still a kafka source");
@@ -571,7 +580,7 @@ mod tests {
         let registry = Arc::new(crate::metrics::Metrics::new());
         run_cold_capture(&captures, &admitted, &registry, &Default::default());
 
-        let reports = captures.finished("w1");
+        let reports = captures.reports("w1");
         assert_eq!(reports.len(), 1);
         match &reports[0].finished {
             Some(CaptureEnd::Failed(reason)) => assert!(reason.contains("topic"), "{reason}"),
@@ -583,7 +592,7 @@ mod tests {
     /// capture on the same registry still reads every count.
     #[test]
     fn a_cold_capture_of_a_metrics_source_reports_the_process_counters() {
-        let captures = Arc::new(Captures::default());
+        let captures = Arc::new(with_room());
         let mut inv = invitation("s1", 1, 1_000_000, 10);
         inv.source = Some(SourceDto {
             id: "self".to_string(),
@@ -595,7 +604,7 @@ mod tests {
         registry.incr("smeltr_rows_in_total", &[("thread", "reader-0")], 5);
         run_cold_capture(&captures, &first, &registry, &Default::default());
 
-        let reports = captures.finished("w1");
+        let reports = captures.reports("w1");
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].finished, Some(CaptureEnd::Matches), "one wanted, one caught");
         let parsed: serde_json::Value =
@@ -611,7 +620,7 @@ mod tests {
         let second = captures.admit(&[second]).remove(0);
         run_cold_capture(&captures, &second, &registry, &Default::default());
 
-        let reports = captures.finished("w1");
+        let reports = captures.reports("w1");
         let report = reports
             .iter()
             .find(|r| r.session == "s2")
@@ -636,7 +645,7 @@ mod tests {
             .local_addr()
             .unwrap()
             .port();
-        let captures = Arc::new(Captures::default());
+        let captures = Arc::new(with_room());
         let mut inv = invitation("s1", 1, 1_000_000, 20);
         inv.source = Some(syslog_receiver(port));
         inv.raw = true;
@@ -648,9 +657,9 @@ mod tests {
         });
 
         let deadline = Instant::now() + Duration::from_secs(10);
-        let finished = loop {
-            if let Some(report) = captures.finished("w1").pop() {
-                break report.finished;
+        let report = loop {
+            if let Some(report) = captures.reports("w1").into_iter().find(|r| r.finished.is_some()) {
+                break report;
             }
             assert!(Instant::now() < deadline, "nothing arrived");
             if let Ok(mut sender) = std::net::TcpStream::connect(("127.0.0.1", port)) {
@@ -660,9 +669,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
         };
         driver.join().unwrap();
-        assert_eq!(finished, Some(CaptureEnd::Matches));
-        let batches = held(&captures, "s1");
-        assert_eq!(column(&batches, "_raw")[0], "not syslog at all");
+        assert_eq!(report.finished, Some(CaptureEnd::Matches));
+        assert_eq!(column(&report.batches, "_raw")[0], "not syslog at all");
     }
 
     /// A cold capture never joins the group the configuration names: doing so would rebalance production the moment
@@ -708,7 +716,7 @@ mod tests {
     /// for one worker means the leader keeps whichever lands first rather than the fuller one.
     #[test]
     fn a_cold_capture_is_retired_once_a_deployment_reads_its_source() {
-        let captures = Arc::new(Captures::default());
+        let captures = Arc::new(with_room());
         let s1 = captures.admit(&[invitation("s1", 10, 1_000_000, 60)]).remove(0);
         assert!(!deployed_here(&captures, "orders"), "nothing is running it yet");
 
@@ -719,7 +727,7 @@ mod tests {
             "the cold session outlived the source it was reading"
         );
         assert!(
-            captures.finished("w1").is_empty(),
+            captures.reports("w1").is_empty(),
             "the cold session would still have answered for this worker"
         );
         assert!(
@@ -732,14 +740,14 @@ mod tests {
     /// and the leader's session can expire before one could try.
     #[test]
     fn a_finished_cold_capture_survives_the_deployment_taking_its_source() {
-        let captures = Arc::new(Captures::default());
+        let captures = Arc::new(with_room());
         let s1 = captures.admit(&[invitation("s1", 1, 1_000_000, 60)]).remove(0);
         captures.fail(&s1, "the source would not open");
         assert!(!captures.open(&s1), "the session is finished");
 
         captures.set_deployed(&deployed(&["orders"]));
         assert_eq!(
-            captures.finished("w1").len(),
+            captures.reports("w1").len(),
             1,
             "a finished capture was dropped instead of handed back"
         );
@@ -749,7 +757,7 @@ mod tests {
     /// worker's to serve.
     #[test]
     fn a_cold_capture_on_another_source_survives_a_deployment() {
-        let captures = Arc::new(Captures::default());
+        let captures = Arc::new(with_room());
         let s1 = captures.admit(&[invitation("s1", 10, 1_000_000, 60)]).remove(0);
 
         captures.set_deployed(&deployed(&["payments"]));
@@ -773,7 +781,7 @@ mod tests {
             filter: Some("customer == \"c1\"".to_string()),
             ..invitation("s1", 10, 1_000_000, 60)
         };
-        let captures = Arc::new(Captures::default());
+        let captures = Arc::new(with_room());
         let s1 = captures.admit(&[run]).remove(0);
         assert!(
             captures.open(&s1),
@@ -792,7 +800,7 @@ mod tests {
     /// where it is deployed: the deployment neither retires it nor fills it.
     #[test]
     fn a_capture_with_a_start_reads_its_source_where_it_is_deployed() {
-        let captures = Arc::new(Captures::default());
+        let captures = Arc::new(with_room());
         let from_earliest = CaptureInvitation {
             start: Some(crate::config_file::StartPositionDto::Earliest),
             ..invitation("s1", 10, 1_000_000, 60)
@@ -810,7 +818,7 @@ mod tests {
     /// A cold driver sees its session let go at its next poll, and ends.
     #[test]
     fn a_cold_capture_ends_when_the_leader_stops_listing_it() {
-        let captures = Arc::new(Captures::default());
+        let captures = Arc::new(with_room());
         let mut inv = invitation("s1", 1_000_000, 1_000_000, 30);
         inv.source = Some(SourceDto {
             id: "self".into(),
@@ -840,7 +848,7 @@ mod tests {
     /// it does -- a record, a failure -- reaches the new one.
     #[test]
     fn a_driver_of_a_session_let_go_never_drives_a_later_admission_of_it() {
-        let captures = Arc::new(Captures::default());
+        let captures = Arc::new(with_room());
         let first = captures.admit(&[invitation("s1", 10, 1_000_000, 60)]).remove(0);
         captures.drop_unlisted(&HashSet::new());
         let second = captures.admit(&[invitation("s1", 10, 1_000_000, 60)]).remove(0);
@@ -857,7 +865,7 @@ mod tests {
             "the old driver's failure ended the later admission"
         );
         assert!(
-            captures.progress("w1").iter().all(|r| rows(&r.batches) == 0),
+            captures.reports("w1").iter().all(|r| rows(&r.batches) == 0),
             "the old driver's records reached the later admission"
         );
     }
@@ -867,7 +875,7 @@ mod tests {
     fn a_cold_logs_capture_closes_its_queue_when_the_leader_stops_listing_it() {
         let _taps = crate::logs::TAPS_LOCK.lock();
 
-        let captures = Arc::new(Captures::default());
+        let captures = Arc::new(with_room());
         let mut inv = invitation("s1", 10, 1_000_000, 30);
         inv.source = Some(SourceDto {
             id: "own-logs".into(),

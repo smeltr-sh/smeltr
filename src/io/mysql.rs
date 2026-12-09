@@ -16,19 +16,17 @@ use mysql_async::prelude::Queryable as _;
 use mysql_async::{ClientIdentity, Column, Conn, Opts, OptsBuilder, Params, SslOpts, Value as MyValue};
 
 use super::IoError;
-use super::sql::{Dialect, Statement, quote};
+use super::sql::{Dialect, Statement};
 use super::sql_source::{
-    CALL_TIMEOUT, CONNECT_TIMEOUT, Connection, Described, Driver, Encrypted, Failure, Rows, STATEMENT_MARGIN, Shell,
-    Verdict, hold_row, text_at,
+    AsText, CALL_TIMEOUT, CONNECT_TIMEOUT, Connection, Described, Driver, DriverGrant, Encrypted, Failure, Rows,
+    STATEMENT_MARGIN, Shell, Verdict, cast_unreadable, text_at,
 };
 use super::values::Value;
 use crate::core::column::DataType;
 use crate::core::variant::{self, Encoded};
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{SecretRef, Tls};
-use crate::memory_bank::{MemoryAccount, MemoryGrant};
 use crate::ops::civil::{MICROS_PER_DAY, civil_from_days, days_from_civil};
-use std::sync::Arc;
 
 const MICROS_PER_SECOND: i64 = 1_000_000;
 
@@ -190,21 +188,20 @@ impl Driver for MySqlDriver {
         Dialect::MySql
     }
 
-    fn run(
-        &mut self,
-        statement: &Statement,
-        values: &[Value],
-        account: &Arc<MemoryAccount>,
-    ) -> Result<(Rows, MemoryGrant), String> {
+    fn run(&mut self, statement: &Statement, values: &[Value], held: &DriverGrant) -> Result<Rows, String> {
         let sql = statement.sql.clone();
         let values = values.to_vec();
         self.shell.call(move |conn| {
-            let (sql, values, account) = (sql.clone(), values.clone(), account.clone());
+            let (sql, values, held) = (sql.clone(), values.clone(), held.share());
             Box::pin(read_only(conn, async move |conn: &mut Conn| {
                 // A prepared statement is exactly one statement: a second one smuggled into the query is refused
                 // here, before anything runs.
                 let mut prepared = conn.prep(&sql).await.map_err(failed)?;
-                let cast = cast_unreadable(&sql, &prepared.columns());
+                let cast = cast_unreadable(
+                    &sql,
+                    Dialect::MySql,
+                    prepared.columns().iter().map(|c| (c.name_str(), as_text(c))),
+                );
                 if let Some((cast_sql, _)) = &cast {
                     prepared = conn.prep(cast_sql).await.map_err(failed)?;
                 }
@@ -212,10 +209,10 @@ impl Driver for MySqlDriver {
                 let mut found = conn.exec_iter(&prepared, params(&values)?).await.map_err(failed)?;
                 let columns = found.columns().unwrap_or_else(|| prepared.columns());
                 let mut rows = Vec::new();
-                let mut held = account.grant();
+                let mut held = held.attempt();
                 while let Some(row) = found.next().await.map_err(failed)? {
                     let row = read_row(&columns, row.unwrap())?;
-                    if let Err(text) = hold_row(&mut held, &row).await {
+                    if let Err(text) = held.hold(&row).await {
                         // The rest of the result is still coming; a new connection is quicker than reading it.
                         return Err(Failure {
                             text,
@@ -230,7 +227,8 @@ impl Driver for MySqlDriver {
                     rows,
                     as_text: cast.into_iter().flatten().collect(),
                 };
-                Ok((rows, held))
+                held.answered();
+                Ok(rows)
             }))
         })
     }
@@ -575,35 +573,14 @@ fn type_name(column: &Column) -> String {
     }
 }
 
-/// `sql` reading each column of a type smeltr cannot read as its text, or None when it reads every column. A
-/// query's own types are the user's to choose, and `SELECT *` takes whatever the table holds; text keeps the value.
-fn cast_unreadable(sql: &str, columns: &[Column]) -> Option<(String, Vec<String>)> {
-    let mut names = std::collections::HashSet::new();
-    // Two columns of one name cannot be named apart; the poll refuses them, saying so, without the cast.
-    if columns.iter().all(readable) || !columns.iter().all(|c| names.insert(c.name_str())) {
-        return None;
+/// How `column` is read as its text, when smeltr cannot read its type.
+fn as_text(column: &Column) -> Option<AsText> {
+    match column.column_type() {
+        _ if readable(column) => None,
+        // Its bytes are the server's own storage; its text is the WKT anyone reads.
+        ColumnType::MYSQL_TYPE_GEOMETRY => Some(|q| format!("ST_AsText({q})")),
+        _ => Some(|q| format!("CAST({q} AS CHAR)")),
     }
-    let rest = sql.strip_prefix("SELECT *")?;
-    let list: Vec<String> = columns
-        .iter()
-        .map(|c| {
-            let name = quote(Dialect::MySql, &c.name_str());
-            if readable(c) {
-                format!("q.{name}")
-            } else if c.column_type() == ColumnType::MYSQL_TYPE_GEOMETRY {
-                // Its bytes are the server's own storage; its text is the WKT anyone reads.
-                format!("ST_AsText(q.{name}) AS {name}")
-            } else {
-                format!("CAST(q.{name} AS CHAR) AS {name}")
-            }
-        })
-        .collect();
-    let cast = columns
-        .iter()
-        .filter(|c| !readable(c))
-        .map(|c| c.name_str().into_owned())
-        .collect();
-    Some((format!("SELECT {}{rest}", list.join(", ")), cast))
 }
 
 /// A number in a plan. MySQL writes some as text.
@@ -916,13 +893,21 @@ mod tests {
             column(MYSQL_TYPE_GEOMETRY).with_name(b"spot"),
             column(MYSQL_TYPE_UNKNOWN).with_name(b"odd"),
         ];
-        let (cast, names) = cast_unreadable(sql, &columns).unwrap();
+        let (cast, names) =
+            cast_unreadable(sql, Dialect::MySql, columns.iter().map(|c| (c.name_str(), as_text(c)))).unwrap();
         assert_eq!(
             cast,
             "SELECT q.`id`, ST_AsText(q.`spot`) AS `spot`, CAST(q.`odd` AS CHAR) AS `odd` FROM (\nSELECT * FROM t\n) AS q\nLIMIT 10"
         );
         assert_eq!(names, ["spot", "odd"]);
-        assert_eq!(cast_unreadable(sql, &columns[..1]), None);
+        assert_eq!(
+            cast_unreadable(
+                sql,
+                Dialect::MySql,
+                columns[..1].iter().map(|c| (c.name_str(), as_text(c)))
+            ),
+            None
+        );
     }
 
     /// Read from what `sql::statement` writes, so a change to its shape fails here rather than in a describe.

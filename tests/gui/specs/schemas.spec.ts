@@ -136,6 +136,12 @@ test('a search finds a schema by a field it holds', async ({ admin, leader, api 
   await expect(admin.getByRole('button', { name: 'audit fields' })).toBeHidden();
   await admin.getByRole('searchbox', { name: 'Search schemas' }).fill('no-field-is-called-this');
   await expect(admin.getByText(/No schema or field matches/)).toBeVisible();
+  await admin.getByRole('button', { name: 'Clear the search' }).click();
+  await expect(admin.getByRole('searchbox', { name: 'Search schemas' })).toHaveValue('');
+  await expect(admin.getByRole('button', { name: 'audit fields' })).toBeVisible();
+  await admin.getByRole('searchbox', { name: 'Search schemas' }).fill('src_endpoint.port');
+  await admin.getByRole('searchbox', { name: 'Search schemas' }).press('Escape');
+  await expect(admin.getByRole('searchbox', { name: 'Search schemas' })).toHaveValue('');
 });
 
 test('the Elasticsearch view chooses the type a field maps to, saved with the schema', async ({
@@ -249,7 +255,7 @@ test('an integer indexed as a date counts milliseconds or seconds, as its choice
   const name = admin.getByRole('combobox', { name: 'Elasticsearch type of user.name' });
   await expect(name.locator('option:checked')).toHaveText('date (yyyy-MM-dd HH:mm:ss)');
   await expect(admin.getByText('more setting')).toBeHidden();
-  await name.selectOption({ label: 'date', exact: true });
+  await name.selectOption({ label: 'date' });
   const user = async () => {
     await admin.getByRole('button', { name: 'Save', exact: true }).click();
     await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
@@ -301,6 +307,12 @@ test("a field's requirement is chosen on the Schemas page, and shared/'s schemas
 
   await admin.getByRole('button', { name: 'Shared configuration', exact: true }).click();
   await admin.getByRole('button', { name: /^default/ }).click();
+  await expect(admin.getByTitle('from shared/')).toHaveCount(2);
+  // The band over shared/'s schemas is uppercase, like the table's column heads.
+  await expect(admin.getByRole('cell', { name: /^from shared\/ —/ })).toHaveCSS(
+    'text-transform',
+    'uppercase',
+  );
   await admin.getByRole('button', { name: '▸ login' }).click();
   await expect(admin.getByRole('combobox', { name: /^Requirement of / })).toHaveCount(0);
   await expect(admin.getByRole('link', { name: 'Edit in shared/', exact: true })).toBeVisible();
@@ -1443,6 +1455,48 @@ test("the Fields menu lists the produced schema's fields the rows lack, and assi
 
   await admin.getByRole('button', { name: 'assign src_endpoint.ip' }).click();
   await expect(admin.getByPlaceholder('target field').last()).toHaveValue('src_endpoint.ip');
+});
+
+test('the Fields menu lists the first fifty fields, and a button under them lists the rest', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  const wide = Object.fromEntries(Array.from({ length: 60 }, (_, i) => [`f${i}`, i]));
+  await api.put(`${SHARED}/pipelines/wide${ON}`, {
+    id: 'wide',
+    name: 'wide',
+    steps: [{ type: 'parser', id: 'parse', input: '_raw', kind: { type: 'json' } }],
+  });
+  await api.put(`${SHARED}/samples/wide-sample${ON}`, {
+    id: 'wide-sample',
+    name: 'wide',
+    ...pasted([{ _raw: JSON.stringify(wide) }]),
+  });
+  await goto(admin, leader, '#/build/pipelines/wide/for/wide-sample');
+  await admin.getByRole('button', { name: 'Choose fields' }).click();
+  const menu = admin.locator('.menu');
+  await expect(menu.locator('.path')).toHaveCount(50, { timeout: 15_000 });
+  const more = menu.getByRole('button', { name: /^\d+ more$/ });
+  const rest = Number((await more.textContent())?.split(' ')[0]);
+  await more.click();
+  await expect(menu.locator('.path')).toHaveCount(50 + rest);
+  await expect(more).toHaveCount(0);
+});
+
+test('a disabled link button, such as a count of no records, draws no box', async ({
+  admin,
+  leader,
+}) => {
+  await goto(admin, leader, '#/build/schemas');
+  const border = await admin.evaluate(() => {
+    const button = document.createElement('button');
+    button.className = 'link';
+    button.disabled = true;
+    document.body.append(button);
+    return getComputedStyle(button).borderTopStyle;
+  });
+  expect(border).toBe('none');
 });
 
 test("a field's documentation shows beside a name box's list and under a Fields menu row", async ({

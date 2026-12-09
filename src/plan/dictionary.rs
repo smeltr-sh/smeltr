@@ -11,14 +11,11 @@ use crate::plan::tree::{self, Node, Object, Place};
 /// The record `plan` writes: every field the serializer writes, so the engine's own `__` fields are left out and
 /// `tag_field` is in, since any row may carry it. An object is open where it holds unclaimed fields.
 pub fn record_type(plan: &Plan, tag_field: &str) -> DataType {
-    let mut root = plan.tree.clone();
-    root.fields.retain(|key, _| !tree::is_internal(key));
+    let root = plan.tree.without_internal();
     let layout = plan.delivery_layout();
     // A row with an exception not ignored holds the tag there, and any other row what the pipeline left, so the field
     // takes either.
-    let tag = tag_field.rsplit('.').fold(crate::plan::output::tag_type(), |ty, key| {
-        DataType::Struct(vec![(key.to_string(), ty)], false)
-    });
+    let tag = tree::nested(tree::segments(tag_field), crate::plan::output::tag_type(), false);
     meet(object_type(&root, &layout), &tag)
 }
 

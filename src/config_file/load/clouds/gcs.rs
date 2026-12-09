@@ -1,6 +1,8 @@
 //! Cloud Storage: how it is reached and signed, how its buckets are named, and its Pub/Sub subscription.
 
-use super::super::{ACK_DEADLINE_MAX, ItemErrors, check_endpoint, check_subscription, check_visibility, to_gcs_access};
+use super::super::{
+    ACK_DEADLINE_MAX, ItemErrors, check_not_blank, check_subscription, check_visibility, to_gcs_access,
+};
 use super::{AccessDto, AnnouncedDto, BucketDto, DefaultEncryptionDto, NameRule, QueueDto, plain_name};
 use crate::config_file::dto::{GCS_ENDPOINT, GcsAccessDto, PUBSUB_ENDPOINT, SecretRefDto, VisibilitySecs};
 use crate::io::settings::{Cloud, GcsStore, ListPlace, ObjectQueue};
@@ -38,7 +40,7 @@ impl AccessDto for GcsAccessDto {
     }
 
     fn check(&self, what: &str, errors: &mut ItemErrors<'_>) {
-        check_endpoint(self.endpoint.as_deref(), "endpoint", what, errors);
+        check_not_blank(self.endpoint.as_deref(), "endpoint", "endpoint", what, errors);
     }
 
     fn urls(&self) -> Vec<(&'static str, &str)> {
@@ -78,7 +80,13 @@ impl QueueDto<AnnouncedDto, GcsAccessDto> for PubSubDto {
 
     fn check(&self, _: &AnnouncedDto, what: &str, errors: &mut ItemErrors<'_>) {
         check_subscription(&self.subscription, what, errors);
-        check_endpoint(self.pubsub_endpoint.as_deref(), "pubsubEndpoint", what, errors);
+        check_not_blank(
+            self.pubsub_endpoint.as_deref(),
+            "pubsubEndpoint",
+            "Pub/Sub endpoint",
+            what,
+            errors,
+        );
         check_visibility(self.visibility_secs, ACK_DEADLINE_MAX, what, errors);
     }
 

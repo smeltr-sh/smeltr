@@ -1,8 +1,8 @@
 <!--
   A map edited as rows: each row a key and the columns `cells` draws for its value. The rows are the editing state
   and the caller rebuilds its map from them on `onchange`: a key mid-edit is briefly blank or a duplicate, and must
-  not lose its row. A row whose key an earlier row already names is not written; `refusal` says why a row cannot be
-  saved, under the row.
+  not lose its row. A row whose key an earlier row already names is not written, and says so under the row, where
+  `refusal` says why else a row cannot be saved.
 -->
 <script module lang="ts">
   /** Whether `rows[i]` names a key an earlier row already names, and so is not written. */
@@ -15,11 +15,13 @@
 <script lang="ts" generics="R extends { key: string }">
   import Field from './Field.svelte';
   import CrossButton from './CrossButton.svelte';
+  import Ticked from './Ticked.svelte';
   import type { Snippet } from 'svelte';
   import { editable } from './access';
 
   let {
     rows,
+    noun,
     field,
     label,
     keyLabel,
@@ -34,6 +36,8 @@
   }: {
     /** The rows, a `$state` array this adds to and removes from. */
     rows: R[];
+    /** What one row is called in its duplicate's refusal. */
+    noun: string;
     field: string;
     label: string;
     /** The key input's accessible name. */
@@ -46,8 +50,8 @@
     help: Snippet;
     /** The value's columns for `row`, after its key. */
     cells: Snippet<[R]>;
-    /** Why `rows[i]` cannot be saved, or nothing. */
-    refusal: (i: number) => string | undefined;
+    /** Why row `i` cannot be saved other than for a repeated key, or nothing. */
+    refusal?: (i: number) => string | undefined;
     /** What else to say under `row`, when it is not refused. */
     below?: Snippet<[R]>;
     /** Called after any row changes. */
@@ -82,9 +86,11 @@
             }}
           />{/if}
       </div>
-      {@const refused = refusal(i)}
+      {@const refused = shadowed(rows, i)
+        ? `Another ${noun} above has this name, so this one is not saved.`
+        : refusal?.(i)}
       {#if refused}
-        <div class="refused">{refused}</div>
+        <div class="refused"><Ticked text={refused} /></div>
       {:else if below}
         {@render below(row)}
       {/if}

@@ -24,6 +24,7 @@ use rustls::pki_types::{CertificateDer, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{CertificateError, DigitallySignedStruct, DistinguishedName, Error, RootCertStore, SignatureScheme};
 
+use crate::format::bytes_text::BytesForm;
 use crate::io::settings::Senders;
 
 /// A hash a fingerprint is taken with, by the label RFC 4572 gives it.
@@ -76,14 +77,8 @@ impl Fingerprint {
             _ => return Err(format!("{label:?} is not sha-1 or sha-256")),
         };
         let hex: String = hex.chars().filter(|&c| c != ':').collect();
-        let digest = (0..hex.len())
-            .step_by(2)
-            .map(|i| {
-                hex.get(i..i + 2)
-                    .filter(|byte| byte.bytes().all(|b| b.is_ascii_hexdigit()))
-            })
-            .map(|byte| byte.and_then(|byte| u8::from_str_radix(byte, 16).ok()))
-            .collect::<Option<Vec<u8>>>()
+        let digest = BytesForm::Hex
+            .bytes(hex.as_bytes())
             .ok_or("its hash is not hexadecimal bytes")?;
         let length = hash.algorithm().output_len();
         if digest.len() != length {

@@ -121,6 +121,13 @@ test('a revoked worker is shown revoked, and once removed it leaves the list', a
   // The enrollment code still says whom it brought in; the worker itself is in no list.
   await openWorkersTab(admin, 'Enrollment codes');
   await expect(admin.getByRole('cell', { name: /1 of 1.*w-revoke/ })).toBeVisible();
+
+  // On a phone a row wraps onto lines of its own, and each cell names its column.
+  await admin.setViewportSize({ width: 400, height: 800 });
+  const used = admin.getByRole('cell', { name: /1 of 1.*w-revoke/ });
+  await expect
+    .poll(() => used.evaluate((td) => getComputedStyle(td, '::before').content))
+    .toContain('Used');
 });
 
 test("the Cluster page shows each worker's deployed commit and what it does offline", async ({
@@ -638,6 +645,16 @@ test('a webhook added under System → Alerts takes a test, the issues ticked fo
     await dialog.getByRole('button', { name: 'Add' }).click();
     await expect(dialog).toBeHidden();
 
+    // Only the column heads are uppercase; the issue names down the side are row heads and stay in body text.
+    const ticks = admin.getByRole('form', { name: 'What each channel gets' });
+    await expect(ticks.getByRole('columnheader', { name: 'Issue' })).toHaveCSS(
+      'text-transform',
+      'uppercase',
+    );
+    await expect(ticks.getByRole('rowheader', { name: 'Worker silent' })).toHaveCSS(
+      'text-transform',
+      'none',
+    );
     await admin.getByRole('checkbox', { name: 'Paging: Worker silent' }).check();
     await expect(admin.getByRole('checkbox', { name: 'Paging: Workers' })).toHaveJSProperty(
       'indeterminate',
@@ -870,6 +887,88 @@ test('a summary the model writes part way through a turn is shown, and the agent
     expect(JSON.stringify(said)).not.toContain('What runs in shared?');
     expect(JSON.stringify(answered)).toContain('tool_use');
     expect(JSON.stringify(result)).toContain('tool_result');
+  } finally {
+    await model.stop();
+  }
+});
+
+test('while the agent answers, the page reads only the turns it does not hold yet', async ({
+  admin,
+  api,
+}) => {
+  const model = await FakeModel.start();
+  try {
+    await agentsOn(api, model);
+    model.answer([request('GET', '/api/areas/shared/pipelines')], [say('Done looking.')]);
+    // The first round's turns are kept while the second waits on the model.
+    const release = model.hold(2);
+    const since: number[] = [];
+    admin.on('request', (r) => {
+      const url = new URL(r.url());
+      if (/^\/api\/agent\/conversations\/[^/]+$/.test(url.pathname))
+        since.push(Number(url.searchParams.get('since')));
+    });
+    await admin.reload();
+    await openAgent(admin);
+
+    await admin.getByRole('textbox', { name: 'Message' }).fill('What pipelines do I have?');
+    await admin.getByRole('button', { name: 'Send', exact: true }).click();
+    const call = admin.getByRole('button', { name: /GET \/api\/areas\/shared\/pipelines/ });
+    await expect(call).toContainText('200');
+    // A read is made only once the one before it is answered, so the first slice read has landed.
+    await expect.poll(() => since.filter((n) => n > 0).length).toBeGreaterThan(1);
+    // The slice holds no answer, so the context the first round filled stays.
+    await expect(admin.getByLabel(/^Context \d+% full$/)).toBeVisible();
+
+    release();
+    await expect(admin.getByText('Done looking.')).toBeVisible();
+    // Each turn is shown once, however many reads it took.
+    await expect(call).toHaveCount(1);
+    await expect(admin.getByText('Done looking.')).toHaveCount(1);
+  } finally {
+    await model.stop();
+  }
+});
+
+test('a read that a newer one overtook does not hide the turn the person just started', async ({
+  admin,
+  api,
+}) => {
+  const model = await FakeModel.start();
+  try {
+    await agentsOn(api, model);
+    model.answer([say('First.')], [say('Second.')]);
+    // The whole read made once the first turn ended waits until the second turn is shown running.
+    let stale: (() => void) | undefined;
+    let sliced = false;
+    await admin.route('**/api/agent/conversations/*?since=*', async (route) => {
+      const since = Number(new URL(route.request().url()).searchParams.get('since'));
+      const answer = await route.fetch();
+      if (since > 0) sliced = true;
+      else if (sliced && !stale && !(await answer.json()).conversation.running) {
+        await new Promise<void>((r) => (stale = r));
+      }
+      await route.fulfill({ response: answer });
+    });
+    await admin.reload();
+    await openAgent(admin);
+
+    const box = admin.getByRole('textbox', { name: 'Message' });
+    const first = model.hold(1);
+    await box.fill('One?');
+    await admin.getByRole('button', { name: 'Send', exact: true }).click();
+    await expect.poll(() => sliced).toBe(true);
+    first();
+    await expect(admin.getByText('First.', { exact: true })).toBeVisible();
+    await expect.poll(() => !!stale).toBe(true);
+
+    const release = model.hold(1);
+    await box.fill('Two?');
+    await admin.getByRole('button', { name: 'Send', exact: true }).click();
+    await expect(admin.getByRole('button', { name: 'Stop', exact: true })).toBeVisible();
+    stale!();
+    release();
+    await expect(admin.getByText('Second.', { exact: true })).toBeVisible();
   } finally {
     await model.stop();
   }

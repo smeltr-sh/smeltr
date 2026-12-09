@@ -13,7 +13,6 @@
   import { chartRange, lastChartRange } from './map';
   import Button, { BUSY, INCOMPLETE, SAVE_FIRST } from './Button.svelte';
   import StateMark from './StateMark.svelte';
-  import ExportDialog from './ExportDialog.svelte';
   import InlineError from './InlineError.svelte';
   import { tick, untrack } from 'svelte';
   import PipelineFindings from './PipelineFindings.svelte';
@@ -137,7 +136,7 @@
     type OpenTest,
   } from './nav';
   import { ago } from './time';
-  import { NOT_IN_DEMO, editable, mayCapture } from './access';
+  import { editable, mayCapture } from './access';
 
   let {
     id,
@@ -306,6 +305,7 @@
   let sharedPipelineIds = $derived(new Set(sharedPipelines.map((p) => p.id)));
   let pipelineNames = $derived(Object.fromEntries(otherPipelines.map((p) => [p.id, p.name])));
   let lookupTables = $derived([...sharedLookupTables, ...ownLookupTables]);
+  let sharedLookupTableIds = $derived(new Set(sharedLookupTables.map((t) => t.id)));
   let grokPatterns = $derived([...sharedGrokPatterns, ...ownGrokPatterns]);
   let configLoaded = $state(false);
   /** The bundle's read has answered, loaded or not: the preview waits for it. */
@@ -456,7 +456,6 @@
    * pipeline that was not removes it. */
   let existedAtBase = $state(true);
   let undoBusy = $state(false);
-  let exporting = $state(false);
   let undoError = $state('');
   let compares = 0;
 
@@ -749,15 +748,12 @@
     );
   });
   /** The paths each schema recommends and the run's rows lack, by the schema's title: no warning, told. */
-  let recommendedBySchema = $derived.by(() => {
-    const out = new Map<string, string[]>();
-    if (!result?.ok) return out;
-    for (const m of result.missing ?? []) {
-      if (m.requirement === 'recommended')
-        out.set(m.schema, [...(out.get(m.schema) ?? []), m.path]);
-    }
-    return out;
-  });
+  let recommendedBySchema = $derived(
+    Map.groupBy(
+      (result?.ok ? (result.missing ?? []) : []).filter((m) => m.requirement === 'recommended'),
+      (m) => m.schema,
+    ),
+  );
   let running = $state(false);
   let autoRun = $state(true);
   let requestError = $state('');
@@ -1628,20 +1624,7 @@
       >
         Raw JSON
       </button>
-      {#if id !== 'new'}
-        <Button
-          type="button"
-          disabled={isDirty ? SAVE_FIRST : ''}
-          onclick={() => (exporting = true)}>Export</Button
-        >
-      {/if}
     </header>
-    <ExportDialog
-      open={exporting}
-      pipeline={id}
-      name={savedPipelineName}
-      oncancel={() => (exporting = false)}
-    />
     <InlineError message={undoError} />
 
     {#if id !== 'new'}<Connections kind="pipeline" {id} />{/if}
@@ -1693,6 +1676,7 @@
             {pipelineIds}
             {pipelineNames}
             {sharedPipelineIds}
+            {sharedLookupTableIds}
             {lookupTables}
             {grokPatterns}
             parsedFields={lastGoodResult?.parsed_fields}
@@ -1717,7 +1701,10 @@
 
         <PipelineFindings
           warnings={unplacedWarnings.map((w) => w.message)}
-          recommended={[...recommendedBySchema].map(([schema, fields]) => ({ schema, fields }))}
+          recommended={[...recommendedBySchema].map(([schema, missing]) => ({
+            schema,
+            fields: missing.map((m) => m.path),
+          }))}
         />
 
         {#if !readOnly}

@@ -545,8 +545,8 @@ pub struct HeartbeatRequest {
     /// be given its hold. Empty from a worker running none, and from one older than this field.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub single_worker: Vec<SourceKey>,
-    /// What each source this worker holds has delivered since the leader last acknowledged any, oldest first. The
-    /// ledger entries across every source are capped at [`LEDGER_PER_HEARTBEAT`]; the rest ride the next beat.
+    /// What each source this worker holds has delivered since the leader last acknowledged any, oldest first, up to
+    /// `worker::report::PROGRESS_BYTES_PER_HEARTBEAT` bytes of JSON; the rest ride the next beat.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub progress: Vec<SourceProgress>,
     /// What this worker saw of its data since the leader last acknowledged any ([`StreamReport`]). Absent from a
@@ -561,10 +561,6 @@ pub struct HeartbeatRequest {
     pub streams_window: Option<u64>,
     pub threads: Vec<ThreadHeartbeat>,
 }
-
-/// How many ledger entries, added and removed, one heartbeat carries. At [`MAX_LEDGER_ITEM`] and
-/// [`MAX_LEDGER_ENTRY`] apiece that is about 11 MB, inside [`HEARTBEAT_BODY_LIMIT`] beside a full batch of logs.
-pub(crate) const LEDGER_PER_HEARTBEAT: usize = 8192;
 
 /// The longest name a ledger keeps for one item: S3's and Azure's longest key.
 pub(crate) const MAX_LEDGER_ITEM: usize = 1024;
@@ -1181,16 +1177,24 @@ impl<'de> Deserialize<'de> for Invited {
 
 /// What one worker captured. Posted to the leader, which merges every worker's answer into one sample.
 ///
-/// Posted more than once: a worker still filling posts its growth so far, with `finished: None`, on the same
-/// schedule it checks in on everything else. `finished: Some(reason)` is the last one -- why it stopped, for the
-/// leader to show beside the count -- and the leader stops waiting on this worker once it sees one.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Posted more than once. A worker numbers its reports of a session, and each carries the rows no earlier one
+/// carried. A worker still filling posts one on the same schedule it checks in
+/// on everything else, with `finished: None`. `finished: Some(reason)` is the last one -- why it stopped, for the
+/// leader to show beside the count -- and the leader stops waiting on this worker once it sees one. A report the leader
+/// has not answered is posted again under its number, and the leader takes each number once, in whatever order it
+/// arrives.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CaptureReport {
     pub session: String,
     pub worker_id: String,
-    /// What the worker holds for the session, as batches: one at a source, one per route at a destination.
+    /// The rows no earlier report of its session carried, as batches: one at a source, one per route at a
+    /// destination.
     pub batches: Vec<CaptureBatch>,
+    /// The report's number among its worker's reports of its session, from 1. `None` until the worker's supervisor numbers it, and from a worker
+    /// older than this field, whose rows the leader does not take.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished: Option<CaptureEnd>,
     /// What Run found out about an SQL source's query, beyond its rows. `None` from any other source.
@@ -1328,12 +1332,14 @@ impl CaptureBatch {
         }
     }
 
-    /// The bytes the batch's names and types cost, once. What capture limits count with each row's `size`.
+    /// The bytes the batch's columns hold in memory, once. What capture limits count with each row's `size`.
     pub(crate) fn header_size(&self) -> usize {
-        self.columns.iter().map(|c| c.name.len() + c.ty.len()).sum()
+        (self.columns.iter())
+            .map(|c| std::mem::size_of::<CaptureColumn>() + c.name.len() + c.ty.len())
+            .sum()
     }
 
-    /// The bytes this batch adds to a capture: its names and types once, and every row.
+    /// The bytes this batch holds in memory: its columns once, and every row.
     pub(crate) fn size(&self) -> usize {
         self.header_size() + self.rows.iter().map(CapturedRow::size).sum::<usize>()
     }
@@ -1449,17 +1455,27 @@ pub fn pasted_from(records: &[(&crate::io::RecordObject, &crate::io::SourceField
 }
 
 impl CapturedRow {
-    /// The bytes this row adds to a capture: each value as it travels, a text value its text.
+    /// The bytes this row holds in memory: the row, each value and what it holds on the heap, its failed marks and
+    /// the worker that sent it. Both a worker and the leader count a capture by it, so a capture's byte limit bounds
+    /// the memory it takes.
     pub(crate) fn size(&self) -> usize {
-        self.values.iter().map(CapturedRow::value_size).sum()
+        std::mem::size_of::<CapturedRow>()
+            + self.values.iter().map(CapturedRow::value_size).sum::<usize>()
+            + std::mem::size_of_val(self.failed.as_slice())
+            + self.worker.as_ref().map_or(0, String::len)
     }
 
-    /// The bytes one value adds: a text value its text, any other its JSON.
+    /// The bytes one value holds: the value, and its text, items or fields.
     fn value_size(value: &serde_json::Value) -> usize {
-        match value {
+        let held = match value {
             serde_json::Value::String(text) => text.len(),
-            other => other.to_string().len(),
-        }
+            serde_json::Value::Array(items) => items.iter().map(CapturedRow::value_size).sum(),
+            serde_json::Value::Object(fields) => (fields.iter())
+                .map(|(name, value)| std::mem::size_of::<String>() + name.len() + CapturedRow::value_size(value))
+                .sum(),
+            serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => 0,
+        };
+        std::mem::size_of::<serde_json::Value>() + held
     }
 }
 
@@ -1524,10 +1540,6 @@ impl From<CaptureBatch> for WireBatch {
     }
 }
 
-/// What one value costs once it is copied onto a row, beyond its text: a constant that is empty still takes a value's
-/// room on every row.
-const EXPANDED_VALUE_COST: usize = 16;
-
 impl TryFrom<WireBatch> for CaptureBatch {
     type Error = String;
 
@@ -1555,7 +1567,7 @@ impl WireBatch {
             .columns
             .iter()
             .filter_map(|c| c.value.as_ref())
-            .map(|v| CapturedRow::value_size(v) + EXPANDED_VALUE_COST)
+            .map(CapturedRow::value_size)
             .sum();
         if constants.saturating_mul(w.rows.len()) > ceiling {
             let limit = match ceiling >> 30 {
@@ -2660,6 +2672,17 @@ mod tests {
             serde_json::from_value::<CaptureBatch>(empties).is_err(),
             "empty constants still cost a value each"
         );
+
+        // Constants that fill the ceiling on every row, as a worker counts them, are what it may send.
+        let fits = "x".repeat(64 * 1024 * 1024 / 1000 - std::mem::size_of::<serde_json::Value>());
+        let wire = serde_json::json!({
+            "columns": [{"name": "_raw", "type": "str", "value": fits}],
+            "rows": vec![serde_json::json!({"values": []}); 1000],
+        });
+        assert!(
+            serde_json::from_value::<CaptureBatch>(wire).is_ok(),
+            "a batch a worker may send is read"
+        );
     }
 
     /// One row has nothing to share, so every value travels with it.
@@ -2673,16 +2696,40 @@ mod tests {
         );
     }
 
-    /// A batch costs its names and types once, and each row its values.
+    /// A batch costs its columns once, and each row what it holds: a value per column and the text of each string.
     #[test]
-    fn a_batch_counts_its_names_once_and_its_values_per_row() {
+    fn a_batch_counts_its_columns_once_and_what_each_row_holds() {
+        use std::mem::size_of;
         let mut batch = CaptureBatch::new(vec![column("_raw", "str"), column("n", "i64")]);
         batch.rows = vec![row(serde_json::json!(["ab", 10])), row(serde_json::json!(["c", 7]))];
         assert_eq!(
             batch.header_size(),
-            "_raw".len() + "str".len() + "n".len() + "i64".len()
+            2 * size_of::<CaptureColumn>() + "_raw".len() + "str".len() + "n".len() + "i64".len()
         );
-        assert_eq!(batch.size(), batch.header_size() + (2 + 2) + (1 + 1));
+        let value = size_of::<serde_json::Value>();
+        let rows = 2 * (size_of::<CapturedRow>() + 2 * value) + "ab".len() + "c".len();
+        assert_eq!(batch.size(), batch.header_size() + rows);
+    }
+
+    /// A null, a number or a short text holds a whole value however little it spells: a row of them is counted by
+    /// what it holds, not by its text.
+    #[test]
+    fn a_row_is_counted_by_what_it_holds_not_by_its_text() {
+        use std::mem::size_of;
+        let value = size_of::<serde_json::Value>();
+        let empty = size_of::<CapturedRow>();
+        assert_eq!(row(serde_json::json!([null, true, 7])).size(), empty + 3 * value);
+        assert_eq!(
+            row(serde_json::json!([["a", 1], {"k": "v"}])).size(),
+            empty + 2 * value + (2 * value + "a".len()) + (size_of::<String>() + "k".len() + value + "v".len())
+        );
+        let mut marked = row(serde_json::json!(["x"]));
+        marked.failed = vec![0];
+        marked.worker = Some("w1".to_string());
+        assert_eq!(
+            marked.size(),
+            empty + value + "x".len() + size_of::<usize>() + "w1".len()
+        );
     }
 
     /// A capture at a destination names it and carries no source.

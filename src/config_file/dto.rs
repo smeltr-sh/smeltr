@@ -674,7 +674,8 @@ pub struct S3AccessDto {
     /// An S3-compatible service's address. Absent is AWS.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) endpoint: Option<String>,
-    /// Where credentials are obtained: STS, for assuming a role. Absent is the region's own.
+    /// Where a role is assumed: STS, or IAM Roles Anywhere. Absent means the region's STS, or Roles Anywhere in the
+    /// trust anchor's region.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) auth_endpoint: Option<String>,
     /// Both or neither. Neither takes the host's credentials.
@@ -685,8 +686,17 @@ pub struct S3AccessDto {
     /// A role to assume, for a bucket in another account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) role_arn: Option<String>,
+    /// What the role's trust policy asks the caller to quote. Only STS reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) external_id: Option<String>,
+    /// All three or none: the certificate, from Admin -> Certificates, that signs in to assume `roleArn` through IAM
+    /// Roles Anywhere in place of an access key, and the trust anchor and the profile that admit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) roles_anywhere_certificate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) trust_anchor_arn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) profile_arn: Option<String>,
 }
 
 impl S3AccessDto {
@@ -700,10 +710,22 @@ impl S3AccessDto {
             secret_access_key,
             role_arn,
             external_id,
+            roles_anywhere_certificate,
+            trust_anchor_arn,
+            profile_arn,
         } = self;
-        [region, endpoint, auth_endpoint, role_arn, external_id]
-            .iter()
-            .all(|v| v.is_none())
+        [
+            region,
+            endpoint,
+            auth_endpoint,
+            role_arn,
+            external_id,
+            roles_anywhere_certificate,
+            trust_anchor_arn,
+            profile_arn,
+        ]
+        .iter()
+        .all(|v| v.is_none())
             && access_key_id.is_none()
             && secret_access_key.is_none()
     }
@@ -869,10 +891,13 @@ pub struct ListingDto {
     pub(crate) start: ListStartDto,
     #[serde(default, skip_serializing_if = "AfterCommitDto::is_default")]
     pub(crate) after_commit: AfterCommitDto,
-    /// Where `"move"` puts an object, in place of `prefix`. Named with `"move"` and only then.
-    /// Ends in `/` when `prefix` does or is empty, and only then, so a moved key keeps one `/` between them.
+    /// Where `"move"` puts an object, in place of `prefix`. Allowed only with `"move"`. Its leading `/` is dropped, and
+    /// it ends in `/` exactly when `prefix` does (`load::shared::move_target`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) move_prefix: Option<String>,
+    /// Absent is `immediately` on S3 and GCS, which list only whole objects, and `unchanged` on Azure and SFTP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) read_when: Option<ReadWhenDto>,
 }
 
 /// How a stream's bytes are framed into payloads: an object source's objects, what a socket receiver's senders send
@@ -1326,7 +1351,7 @@ impl SqlFieldDto {
 pub struct SqlBatch(pub u32);
 
 impl SqlBatch {
-    const DEFAULT: u32 = 5_000;
+    pub(crate) const DEFAULT: u32 = 5_000;
     pub(crate) const MAX: u32 = 100_000;
 
     fn is_default(&self) -> bool {
@@ -1347,8 +1372,7 @@ pub(crate) enum ListStartDto {
     /// Every object its first listing finds.
     #[default]
     Everything,
-    /// Only objects that arrive after its first listing. Needs `afterCommit` `"keep"`: the ledger is what records
-    /// the first listing as read.
+    /// Only objects modified after the source first lists.
     New,
 }
 
@@ -1356,6 +1380,18 @@ impl ListStartDto {
     pub(crate) fn is_default(&self) -> bool {
         *self == ListStartDto::Everything
     }
+}
+
+/// When a listing source reads an object it lists.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ReadWhenDto {
+    /// As soon as a listing shows it, for a store or writer that shows only whole objects.
+    Immediately,
+    /// Once two listings in a row find it unchanged.
+    Unchanged,
+    /// Once the poll interval has passed since its modified time.
+    Settled,
 }
 
 /// What a listing source does with an object once every record of it is committed.
@@ -1602,7 +1638,8 @@ pub(crate) enum NewlinesDto {
     Refuse,
 }
 
-/// How a Parquet object holds a variant: `json`, a string of its JSON text, or `native`, Parquet's variant type.
+/// How a Parquet object holds a variant: `json`, a string: a string variant as itself, any other value as its JSON;
+/// or `native`, Parquet's variant type.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum VariantDto {
@@ -1621,13 +1658,42 @@ pub(crate) enum OtherKeysDto {
     Each,
 }
 
+/// What a table destination may change of its table: `autoCreate`, create it when missing, and `evolveSchema`, add a
+/// column for each field of the record that the table lacks. Each is on unless the config sets it to `false`, and the
+/// config names it only then.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TableChangesDto {
+    #[serde(default = "on", skip_serializing_if = "is_on")]
+    auto_create: bool,
+    #[serde(default = "on", skip_serializing_if = "is_on")]
+    evolve_schema: bool,
+}
+
+fn on() -> bool {
+    true
+}
+
+fn is_on(b: &bool) -> bool {
+    *b
+}
+
+impl TableChangesDto {
+    pub(crate) fn to_plan(self) -> crate::io::settings::TableChanges {
+        crate::io::settings::TableChanges {
+            auto_create: self.auto_create,
+            evolve_schema: self.evolve_schema,
+        }
+    }
+}
+
 /// The largest file an object destination puts in its bucket, compressed.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(transparent)]
 pub(crate) struct ObjectBytes(#[serde(with = "super::bytes")] pub(crate) usize);
 
 impl ObjectBytes {
-    pub(crate) const DEFAULT: usize = 64 * 1024 * 1024;
+    pub(crate) const DEFAULT: usize = 512 * 1024 * 1024;
     pub(crate) const MIN: usize = 64 * 1024;
     /// Under S3's largest multipart upload, 10,000 parts of `io::files`' 8 MiB.
     pub(crate) const MAX: usize = 64 * 1024 * 1024 * 1024;
@@ -2006,8 +2072,9 @@ pub struct DeliverRuleDto {
 
 // -- pipelines ------------------------------------------------------------
 
+/// A pipeline, at the current version: one written before is brought to it as it is read (`upgrade`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, remote = "Self")]
 pub struct PipelineDto {
     pub id: String,
     pub name: String,
@@ -2016,6 +2083,20 @@ pub struct PipelineDto {
     /// The schemas it produces, by id: each row keeps one of them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub produces: Vec<String>,
+}
+
+impl Serialize for PipelineDto {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        PipelineDto::serialize(self, s)
+    }
+}
+
+impl<'de> Deserialize<'de> for PipelineDto {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let mut pipeline = serde_json::Value::deserialize(d)?;
+        super::upgrade::pipeline(&mut pipeline);
+        PipelineDto::deserialize(pipeline).map_err(serde::de::Error::custom)
+    }
 }
 
 /// `plan::config::OnException`, over the answers of the layer below: the built-in ones, then the group's. Each key
@@ -2121,7 +2202,11 @@ pub enum StepDto {
         /// Unused for an MMDB table, which has no key column.
         #[serde(default)]
         key_column: String,
-        outputs: Vec<LookupOutputDto>,
+        /// The object the outputs go under. Absent is `$`, the record.
+        #[serde(default = "root")]
+        into: String,
+        /// Each column, or MMDB path, the step writes, at its own path under `into`.
+        outputs: Vec<String>,
     },
     // The enum's `rename_all` renames variants, not fields.
     #[serde(rename_all = "camelCase")]
@@ -2299,6 +2384,9 @@ pub struct LookupTableDto {
     pub id: String,
     #[serde(flatten)]
     pub source: LookupSourceDto,
+    /// Each column's or MMDB path's type. A column or path not named here is a `variant`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<FieldDto>,
 }
 
 /// `plan::config::LookupSource`'s DTO.
@@ -2306,20 +2394,86 @@ pub struct LookupTableDto {
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 pub enum LookupSourceDto {
     Csv {
-        path: String,
+        #[serde(with = "no_file_yet")]
+        path: Option<LookupPath>,
         /// One ASCII character, as a 1-character string.
         delimiter: String,
-        /// The file's column names, a GUI hint. The compiler reads the file.
-        #[serde(default)]
-        headers: Vec<String>,
     },
     Inline {
         headers: Vec<String>,
         rows: Vec<Vec<String>>,
     },
     Mmdb {
-        path: String,
+        #[serde(with = "no_file_yet")]
+        path: Option<LookupPath>,
     },
+}
+
+impl LookupSourceDto {
+    /// The file the table reads. An inline table reads none, and neither does one whose file is not uploaded yet.
+    pub fn file(&self) -> Option<&LookupPath> {
+        match self {
+            LookupSourceDto::Csv { path, .. } | LookupSourceDto::Mmdb { path } => path.as_ref(),
+            LookupSourceDto::Inline { .. } => None,
+        }
+    }
+}
+
+/// A lookup file's path, relative to the bundle that names it: `lookups/<name>`, where an upload puts it. A table's
+/// contents can be read through its output fields, so a path outside `lookups/` is refused where it is parsed, and a
+/// link on disk is refused where the file is resolved.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct LookupPath(String);
+
+impl TryFrom<String> for LookupPath {
+    type Error = String;
+    fn try_from(path: String) -> Result<Self, String> {
+        // Split on `/` alone: a `\` is refused, not read as a separator, so a file has one spelling on every platform.
+        let mut parts = path.split('/');
+        let in_lookups = parts.next() == Some(super::LOOKUPS_DIR)
+            && parts.clone().next().is_some()
+            && parts.all(|p| !matches!(p, "" | "." | "..") && !p.contains('\\'));
+        match in_lookups {
+            true => Ok(LookupPath(path)),
+            false => Err(format!(
+                "lookup file `{path}` is not in `{dir}/`, where a bundle keeps its lookup files -- name it `{dir}/<name>`",
+                dir = super::LOOKUPS_DIR
+            )),
+        }
+    }
+}
+
+impl std::ops::Deref for LookupPath {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A table whose file is not uploaded yet has the path `""`.
+pub(crate) mod no_file_yet {
+    use super::LookupPath;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(path: &Option<LookupPath>, to: S) -> Result<S::Ok, S::Error> {
+        to.serialize_str(path.as_deref().unwrap_or(""))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Option<LookupPath>, D::Error> {
+        parse(&String::deserialize(from)?).map_err(serde::de::Error::custom)
+    }
+
+    pub(crate) fn parse(path: &str) -> Result<Option<LookupPath>, String> {
+        (!path.is_empty())
+            .then(|| LookupPath::try_from(path.to_string()))
+            .transpose()
+    }
+}
+
+impl std::fmt::Display for LookupPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -2337,19 +2491,6 @@ pub enum MultiplicityDto {
     Best,
     First,
     All,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LookupOutputDto {
-    pub source: String,
-    pub field: String,
-    /// The miss default. An empty string loads as absent.
-    #[serde(default)]
-    pub default: Option<String>,
-    /// The field's type, in a declared field's spelling: a scalar name or the `datetime` object. Absent is `str`.
-    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
-    pub ty: Option<DataTypeDto>,
 }
 
 // -- shared: declared fields / DataType --------------------------------------
@@ -2405,6 +2546,21 @@ pub(super) fn is_logs(signal: &Signal) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A table destination's switches are on unless the file turns one off, and a file names one only when off.
+    #[test]
+    fn a_table_change_is_on_unless_turned_off_and_written_only_when_off() {
+        let read = |json: &str| serde_json::from_str::<TableChangesDto>(json).unwrap();
+        let on = read("{}");
+        assert_eq!(on.to_plan(), crate::io::settings::TableChanges::ALL);
+        assert_eq!(
+            serde_json::to_string(&read(r#"{"autoCreate":true,"evolveSchema":true}"#)).unwrap(),
+            "{}"
+        );
+        let off = read(r#"{"evolveSchema":false}"#);
+        assert!(off.to_plan().auto_create && !off.to_plan().evolve_schema);
+        assert_eq!(serde_json::to_string(&off).unwrap(), r#"{"evolveSchema":false}"#);
+    }
 
     /// A postgres source as an earlier build stored it: every field it has, in the order it writes them.
     const STORED_POSTGRES: &str = r#"{"id":"pg","type":"postgres","host":"db.internal",PORT"database":"auth","user":"reader","password":{"secret":"pg","version":2},"tls":"disable","query":"SELECT id FROM events","mode":{"type":"everyPoll"},"fields":[{"name":"id","type":"i64"}],"pollIntervalSecs":120,"batch":100}"#;

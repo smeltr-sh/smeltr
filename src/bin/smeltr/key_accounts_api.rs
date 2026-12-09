@@ -11,9 +11,9 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
+use smeltr::core::time::now_millis;
 use smeltr::leader::envelope::Envelope;
 use smeltr::leader::store::{Actor, ApiKeyRecord, NewApiKey, NewKeyAccount};
-use smeltr::leader::warnings::now_millis;
 use smeltr::leader::{accounts, auth as tokens};
 
 use crate::accounts_api::{account_error, current_account, display_name, known_roles, store_call, unprintable};
@@ -143,7 +143,7 @@ pub async fn create_key(
     match outcome {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
-            accounts::record(auth.store.as_ref(), &actor, "key-create", &id, "refused");
+            accounts::record_async(auth.store.clone(), &actor, "key-create", &id, "refused").await;
             return account_error(e);
         }
         Err(response) => return *response,
@@ -173,7 +173,7 @@ pub async fn revoke_key(
     match store_call(move || store.revoke_api_key(&target, &revoked, now_millis(), &event)).await {
         Ok(true) => Envelope::done().into_response(),
         Ok(false) => {
-            accounts::record(auth.store.as_ref(), &actor, "key-revoke", &key_id, "refused");
+            accounts::record_async(auth.store.clone(), &actor, "key-revoke", &key_id, "refused").await;
             refuse(StatusCode::NOT_FOUND, "that account holds no such key")
         }
         Err(response) => *response,

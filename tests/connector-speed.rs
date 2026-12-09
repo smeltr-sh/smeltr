@@ -26,9 +26,13 @@
 
 mod certs;
 mod engines;
+#[allow(dead_code)]
 mod harness;
+#[allow(dead_code)]
 mod live;
+#[allow(dead_code)]
 mod panos;
+#[allow(dead_code)]
 mod reference;
 
 use std::io::Read;
@@ -1350,6 +1354,8 @@ struct Sink {
     port: u16,
     rows: Arc<AtomicU64>,
     bytes: Arc<AtomicU64>,
+    /// The bytes of the gzipped requests, as they were sent and once decompressed.
+    gzipped: Arc<[AtomicU64; 2]>,
     /// Every document that arrived, when started `keeping`.
     kept: Option<Arc<std::sync::Mutex<Vec<Value>>>>,
     /// Stops the server, and its threads with it, when the sink is dropped.
@@ -1376,7 +1382,8 @@ impl Sink {
         let listener = std::net::TcpListener::bind((harness_address().as_str(), 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let (rows, bytes) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
-        let (r, b, k) = (rows.clone(), bytes.clone(), kept.clone());
+        let gzipped: Arc<[AtomicU64; 2]> = Arc::default();
+        let (r, b, k, g) = (rows.clone(), bytes.clone(), kept.clone(), gzipped.clone());
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         std::thread::spawn(move || {
             // As many as the harness's cores: a sink short of threads would set the speed of the row.
@@ -1391,13 +1398,14 @@ impl Sink {
                 let listener = tokio::net::TcpListener::from_std(listener).unwrap();
                 let app = axum::Router::new().fallback(
                     move |uri: axum::http::Uri, headers: axum::http::HeaderMap, body: axum::body::Bytes| {
-                        let (r, b, k) = (r.clone(), b.clone(), k.clone());
+                        let (r, b, k, g) = (r.clone(), b.clone(), k.clone(), g.clone());
                         async move {
-                            // Log Analytics requests are gzipped.
                             let gzipped = headers.get("content-encoding").is_some_and(|e| e == "gzip");
                             let body = if gzipped {
                                 let mut plain = Vec::new();
                                 flate2::read::GzDecoder::new(&body[..]).read_to_end(&mut plain).unwrap();
+                                g[0].fetch_add(body.len() as u64, Ordering::Relaxed);
+                                g[1].fetch_add(plain.len() as u64, Ordering::Relaxed);
                                 axum::body::Bytes::from(plain)
                             } else {
                                 body
@@ -1426,6 +1434,7 @@ impl Sink {
             port,
             rows,
             bytes,
+            gzipped,
             kept,
             _stop: stop,
         }
@@ -1462,9 +1471,25 @@ impl Sink {
         if path == "/services/collector/event" {
             let envelopes = serde_json::Deserializer::from_slice(body).into_iter::<Value>();
             let docs = envelopes
-                .map(|e| Doc::Value(e.map_or(Value::Null, |mut e| e["event"].take())))
+                // The check reads an event sent as text as the JSON it holds, so a line and its parsed object compare as the
+                // same record.
+                .map(|e| match e.map_or(Value::Null, |mut e| e["event"].take()) {
+                    Value::String(text) => Doc::Value(serde_json::from_str(&text).unwrap_or(Value::String(text))),
+                    event => Doc::Value(event),
+                })
                 .collect();
-            return (docs, r#"{"text":"Success","code":0}"#.into());
+            // Indexer acknowledgement, which every engine's HEC destination asks for by default: each request gets an
+            // id, and the acknowledgement endpoint then says when its records are indexed.
+            static ACK_ID: AtomicU64 = AtomicU64::new(0);
+            let id = ACK_ID.fetch_add(1, Ordering::Relaxed);
+            return (docs, format!(r#"{{"text":"Success","code":0,"ackId":{id}}}"#));
+        }
+        if path == "/services/collector/ack" {
+            let asked: Value = serde_json::from_slice(body).unwrap_or_default();
+            let acks: serde_json::Map<String, Value> = (asked["acks"].as_array().into_iter().flatten())
+                .map(|id| (id.to_string(), Value::Bool(true)))
+                .collect();
+            return (Vec::new(), json!({"acks": acks}).to_string());
         }
         // A JSON array of documents, or a body of lines, the last with or without its newline.
         let docs = if body.first() == Some(&b'[') {
@@ -1479,6 +1504,13 @@ impl Sink {
 
     fn bytes(&self) -> u64 {
         self.bytes.load(Ordering::Relaxed)
+    }
+
+    /// How many times smaller gzip made the requests that came gzipped, or `None` when none came gzipped.
+    fn compression(&self) -> Option<f64> {
+        let [sent, plain] = &*self.gzipped;
+        let sent = sent.load(Ordering::Relaxed);
+        (sent > 0).then(|| plain.load(Ordering::Relaxed) as f64 / sent as f64)
     }
 }
 
@@ -1954,7 +1986,12 @@ mod s3 {
     }
 
     pub fn seaweedfs_list_source(run: &str, rows: u64) -> Option<Value> {
-        Some(listed(&live::seaweedfs(&named(run))?, run, rows))
+        let at = live::service(
+            &named(run),
+            "SEAWEEDFS_TEST_ENDPOINT",
+            "SeaweedFS's S3 (`just live-up`)",
+        )?;
+        Some(listed(&at, run, rows))
     }
 
     /// An `s3List` source reading the bucket at `at`, which holds the corpus.

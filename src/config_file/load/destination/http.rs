@@ -81,7 +81,7 @@ impl DestinationSpec for HttpDestinationDto {
         );
         if newlines.is_some() && (*format != FormatDto::Text || *body != RequestBodyDto::Lines) {
             errors.at("newlines").push(format!(
-                "destination {:?} names newlines, which only the \"text\" format under the body \"lines\" reads",
+                "destination {:?} names `newlines`, which only the \"text\" format under the body \"lines\" reads",
                 d.id
             ));
         }
@@ -146,9 +146,5 @@ impl DestinationSpec for HttpDestinationDto {
 
     fn stall_after(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.stall_after_secs.0)
-    }
-
-    fn buffer_bytes(&self) -> usize {
-        effective_buffer_bytes(self.max_request_bytes.0)
     }
 }

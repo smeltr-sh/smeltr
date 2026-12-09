@@ -7,8 +7,44 @@
         "title": "Before you upgrade",
         "items": [
           {
-            "text": "`bufferBytes` on a destination, or `fetchBytes` on a Kafka or Event Hubs source: smeltr now sizes each to its share of the worker's memory, and a value you set is dropped when the configuration loads. To give them more memory, give the worker more, or set `worker.runtime.memory`. A worker that can read neither its container's memory limit nor its host's memory uses fixed sizes until `worker.runtime.memory` is set. Each Object, Delta or Iceberg destination gets 256 MiB. Each other destination gets 64 MiB, or one request when that is larger. Each fetch gets 64 MiB.",
+            "text": "Parquet, Avro and CSV destinations, and Iceberg and Delta tables, that write a variant as text: a variant that is a string is now written as the string itself, `us` rather than `\"us\"`. A table partitioned by such a column puts new rows under `region=us`, while rows written before the upgrade keep `region=%22us%22`. Any other value is still written as its JSON, so the string `\"5\"` and the number `5` both read `5`. Update queries and partition filters that match the quoted value.",
+            "prs": [1325]
+          },
+          {
+            "text": "Avro decimals of precision over 1,000: 1.4.0 refuses a schema that has one. A Kafka source's record framed with that schema gets an `Unparsable` exception, and an object source does not read a file whose header holds it. Give the decimal a precision of 1,000 or less.",
+            "prs": [1278]
+          },
+          {
+            "text": "Lookup tables whose path was written by hand: if the path names a file outside the configuration's `lookups/` folder, or contains `./`, `//`, a trailing `/` or a `\\`, the table loses its file when the configuration loads, and each pipeline that uses the table reports that no file is uploaded for it. Before you upgrade, upload the table's file again.",
+            "prs": [1272]
+          },
+          {
+            "text": "Log filters on the `source_unreachable` or `source_reachable` type: a source's error is now logged as `source_error`, and its end as `source_error_cleared`. Update filters and searches that match the old types. Lines logged before the upgrade keep the old types, so a filter that spans the upgrade needs both.",
+            "prs": [1352]
+          },
+          {
+            "text": "Pipelines that read or write `__live`: writing it no longer drops rows, and reading it before writing it no longer compiles. It is now a field like any other. Like every field whose name starts with `__`, it is left out of the records smeltr sends. To drop rows, use a Drop step.",
+            "prs": [1279]
+          },
+          {
+            "text": "HTTP, Log Analytics, OTLP, Prometheus, Splunk HEC and Elasticsearch destinations: a refused credential or sign-in, or another 4xx answer only a change of setup fixes, such as a 404, now refuses the records of the request instead of stalling the destination. The destination's answer to refused records decides what happens to them; under the default, block, they are kept and sent again. A Kafka or Event Hubs destination refuses a record the broker does not let it write.",
+            "prs": [1271]
+          },
+          {
+            "text": "Elasticsearch destinations: a document the cluster failed with a 5xx is now sent again, instead of refused.",
+            "prs": [1271]
+          },
+          {
+            "text": "Object, SFTP, Delta and Iceberg destinations that do not set `maxObjectBytes`: they now write files of up to 512 MiB. Before, the default was 64 MiB. To keep the old limit, set `maxObjectBytes` to 64 MiB. A Delta or Iceberg table that sets its own target file size keeps it.",
+            "prs": [1259]
+          },
+          {
+            "text": "`bufferBytes` on a destination, or `fetchBytes` on a Kafka or Event Hubs source: smeltr now sizes each to its share of the worker's memory, and a value you set is dropped when the configuration loads. To give them more memory, give the worker more, or set `worker.runtime.memory`.",
             "prs": [1221]
+          },
+          {
+            "text": "If a worker refuses to start because it cannot read its container's memory limit or its host's memory, set `worker.runtime.memory` on it.",
+            "prs": [1240]
           },
           {
             "text": "Floats in JSON, in document ids and in conversion errors: smeltr writes some differently. A positive exponent carries its sign, as in `1e+16`. A float from 0.00001 to below 0.0001 is written in full, as in `0.00001`. A few floats end in a different last digit. Each still reads back as the same number. A document id made from such a float changes, so a record sent again after the upgrade can be stored twice. To keep ids stable, make them from a field that is not a float.",
@@ -81,6 +117,34 @@
           {
             "text": "Scripts that cut over, abandon or move the cutover of an authority rotation through the leader's API: a request without `incoming` is refused, with 415 when it has no body and 422 when its body lacks `incoming`. Send `incoming`, the open rotation's incoming fingerprint, as `/api/settings/tls` shows it. A request that names a rotation that is no longer open is refused with 409.",
             "prs": [1216]
+          },
+          {
+            "text": "A Code step with an `if` followed by more than 125 `else if`s, or a `switch` with more than 125 cases that end in `break`, is refused when saved. Before, it was saved. Each `else if`, and each case that ends in `break`, is one level of nesting. A Code step nests at most 128 levels, so each block around the `if` or `switch` lowers its limit by one. To map that many values, use a lookup table.",
+            "prs": [1234, 1235]
+          },
+          {
+            "text": "An Unroll step with `keepParentFields` off: a later step that reads one of the parent's fields no longer compiles, because the field has left the record. Before, it read null. Turn `keepParentFields` on, or remove the read.",
+            "prs": [1192]
+          },
+          {
+            "text": "Lookup steps: a step saved before this release becomes a Code step that does what it did. Its outputs are text unless it gave them a type. In a Code step, a `lookup` output whose column the table gives no type is now a `variant`. Before, it was text. Convert it where your code needs text.",
+            "prs": [1333]
+          },
+          {
+            "text": "Code steps with a `switch` case whose statements run on into the next case: 1.4.0 refuses the step. After the upgrade the leader starts, but the configuration raises the \"Deployed config does not load\" warning and the pipeline editor marks the step. Running workers keep what they run, and a restarted worker stops processing. End each case with `break`. Where a case relied on running on, copy the next case's statements into it.",
+            "prs": [1369]
+          },
+          {
+            "text": "Elasticsearch receivers: a bulk request that names an index longer than 255 bytes, in its path or in an action, is now refused whole with a 400. Before, its documents were received. Shorten the index names the sender writes to.",
+            "prs": [1417]
+          },
+          {
+            "text": "Iceberg and Delta destinations whose table already exists, with a `partitionBy` their records do not fit: 1.4.0 refuses the configuration. After the upgrade the leader starts, but the configuration raises the \"Deployed config does not load\" warning. Running workers keep what they run, and a restarted worker stops processing. A table that exists keeps its own partitioning. Before you upgrade, make `partitionBy` name fields the records hold, or clear it.",
+            "prs": [1388]
+          },
+          {
+            "text": "Parquet and Avro destinations: a key that a pipeline removes from an incoming object by setting it to `null` is now left out of the files and the Avro schema. Before, it was written as a column that is always null. Update queries and readers that expect it.",
+            "prs": [1390]
           }
         ]
       },
@@ -118,6 +182,22 @@
           {
             "text": "`decode(b, encoding)` now marks the row `InvalidUtf8` when it replaces a byte that does not decode, and `GuessedEncoding` when `\"auto\"` guesses the text encoding, as a source's `encoding` does.",
             "prs": [1028]
+          },
+          {
+            "text": "A lookup step on an MMDB table lets you pick each output's path from a list of the paths the file holds. Before, you typed it.",
+            "prs": [1182]
+          },
+          {
+            "text": "Lookup steps: tick the values to write in a tree of the table's fields, and choose the object they are written into. Each lookup table gives its columns their types, in a type row on Rows, or on an MMDB table's Fields. To rename an output, or give it a value on a miss, follow the step with a Rename or Eval step.",
+            "prs": [1333]
+          },
+          {
+            "text": "Uploading a lookup table's file gives each of its columns, or each field an MMDB file holds, the type of the values in it, unless the table already gives it one. A column with an empty cell gets `str`. You can change any of these types. Before, each was a `variant` until you chose a type.",
+            "prs": [1387]
+          },
+          {
+            "text": "Export a pipeline from ⋯ on its row on the Pipelines page. The pipeline editor no longer has an Export button. In the pipeline editor's Fields menu, Export mapping is now Export Elasticsearch mapping, as on the Schemas page.",
+            "prs": [1441]
           }
         ]
       },
@@ -145,6 +225,10 @@
             "prs": [1096]
           },
           {
+            "text": "Sources reading Avro, and PostgreSQL and MySQL sources, convert a value into its declared field's type the way a parser does: `5.0` or `\"5\"` declared `i64` is `5`, `5.5` is `6`, and `\"true\"` declared `bool` is `true`. Any value declared `str` becomes text: a time in ISO 8601, bytes in base64, a duration as its microseconds, and an array or object as JSON. Only a value that does not convert is null, with an `UnparsableField` exception. Before, any value of another type was.",
+            "prs": [1327]
+          },
+          {
             "text": "The HTTP receiver and HTTP API source take `framing`, like the other sources that read bytes, such as `lines` for one record per line. Without it, a request's body or an answer is one record, which a pipeline reads with `json` and splits with `unroll`.",
             "prs": [1062]
           },
@@ -161,6 +245,10 @@
             "prs": [1120]
           },
           {
+            "text": "Each source can borrow at most an equal share of the shared memory for sources, split among the sources borrowing at that moment. When the shared memory runs short, a source that needs more than the room it keeps waits in line, and holds none of the shared memory while it waits. An object or SFTP source that waited reads the object again and sends only the records it had not sent. If the store gives the object no version or ETag and the object changed in the meantime, records can be lost or sent twice. A syslog, socket or S2S receiver closes a connection that needs more than the room the receiver keeps, and logs `connection_no_room`. Before, one source could borrow all of the shared memory while the others waited.",
+            "prs": [1434]
+          },
+          {
             "text": "Object and SFTP destinations writing Parquet, Avro or CSV, Kafka and Event Hubs destinations writing Avro, and Iceberg and Delta destinations take `otherKeys`, for the keys an object holds that no field declares. With `otherKeys` set to `column`, the default, they are written as JSON text in a column named `rest`, or the name `otherKeysColumn` gives. With it set to `each`, every such key gets a column of its own, named for the key and added the first time the key arrives. With it set to `drop`, they are left out.",
             "prs": [1132]
           },
@@ -169,14 +257,90 @@
             "prs": [1146]
           },
           {
+            "text": "Object, SFTP, Delta and Iceberg destinations write larger files, up to `maxObjectBytes`, on a worker with more memory. Each commits when its records and open files come within 40 MiB of its part of the shared memory for destinations, or when `fileIntervalSecs` has passed. Before, each committed once its records held its `bufferBytes` less 20 MiB, 236 MiB by default.",
+            "prs": [1260]
+          },
+          {
             "text": "Receivers accept requests of up to 64 MiB by default. Before, the default was 10 MiB. `maxRequestBytes` now has no upper limit. Before, it was at most 64 MiB. A request over 64 MiB borrows from the shared memory for sources, and one the shared memory can never hold is refused with 413. At the default, a receiver now keeps room for a 64 MiB request, up from 10 MiB. A syslog or S2S receiver keeps twice that, 128 MiB, up from 20 MiB. The increase comes off the memory the worker shares among everything else.",
             "prs": [1213]
+          },
+          {
+            "text": "S3, SQS/S3 and Iceberg sources and destinations can sign in to AWS as an IAM role. Each worker assumes the role with its own AWS credentials. An access key can also name a role to assume.",
+            "prs": [1296]
+          },
+          {
+            "text": "S3, SQS/S3, Iceberg and Delta sources and destinations can sign in to AWS through IAM Roles Anywhere, with a certificate from Admin → Certificates. A worker with no AWS credentials of its own, such as one on premises, needs no access key.",
+            "prs": [1314]
+          },
+          {
+            "text": "A source's or destination's client certificate and trusted authorities are now under Advanced TLS. The framing of an S3 listing, GCS listing, Azure Blob listing, SFTP, S3 via SQS, GCS via Pub/Sub or Azure Blob via Storage queue source is now under Advanced.",
+            "prs": [1296]
+          },
+          {
+            "text": "A slow delete no longer holds up an object source's reading. The source deletes the queue messages it finished, and deletes or moves the objects it read when `afterCommit` is `delete` or `move`, while it goes on reading.",
+            "prs": [1297]
+          },
+          {
+            "text": "An object source with `afterCommit` set to `delete` or `move` deletes or moves up to 16 objects at once. Before, it did one at a time.",
+            "prs": [1300]
+          },
+          {
+            "text": "An object source whose deletes, moves or queue acknowledgements keep failing now waits before it tries again. It waits 1 second, then twice as long after each failure, up to 5 minutes. Before, it tried again without a pause.",
+            "prs": [1382]
+          },
+          {
+            "text": "An Amazon S3, Google Cloud Storage, Azure Blob Storage or SFTP source that reads by listing starts reading as soon as its listing finds something new. It holds at most one page of its listing in memory, and on SFTP one directory. Before, it listed everything first and held every new object it found.",
+            "prs": [1312]
+          },
+          {
+            "text": "Amazon S3, Google Cloud Storage, Azure Blob Storage and SFTP sources that read by listing can set `start` to `new` whatever `afterCommit` is. `new` reads only what arrives or changes after the source first starts. A source that already started from `new` keeps reading from where it is.",
+            "prs": [1326]
+          },
+          {
+            "text": "Amazon S3, Google Cloud Storage, Azure Blob Storage and SFTP sources that read by listing take `readWhen`, which sets when they read what they list. `immediately` reads it at once. `unchanged` waits until two listings in a row find it the same. `settled` waits until a poll interval has passed since its last-modified time. Azure Blob Storage and SFTP sources default to `unchanged`, and remember the names of at most 10,000 new blobs or files while they wait.",
+            "prs": [1350]
+          },
+          {
+            "text": "An Elasticsearch receiver answers a bulk request with only the fields the request's `filter_path` asks for. Before, it answered every field of every item.",
+            "prs": [1417]
+          },
+          {
+            "text": "Amazon S3, Google Cloud Storage, Azure Blob Storage and SFTP sources that read by listing with `afterCommit` set to `keep`, and SQL sources with mode “By comparing values”, keep their ledger of what they have read in a file on the worker's disk. The ledger uses 10 MiB of the worker's memory, however large it grows. Before, they kept it in memory, outside the worker's memory limit.",
+            "prs": [1304, 1372, 1424]
+          },
+          {
+            "text": "A Prometheus destination now takes a number written as text, such as `\"1.5\"` or `\"NaN\"`, as an OTLP destination does. It also takes `aggregationTemporality` by name, such as `AGGREGATION_TEMPORALITY_CUMULATIVE`. Before, it refused both. Where an OTLP destination expects a number, it now takes a `duration` and reads its microseconds, as a Prometheus destination does. Before, it refused the row.",
+            "prs": [1392]
+          },
+          {
+            "text": "A configuration whose routes write records of different types to one Iceberg or Delta table is now refused when it is saved. The error names the destination. Before, it was saved and deployed, and each worker refused it and kept running the configuration it ran before.",
+            "prs": [1385]
+          },
+          {
+            "text": "An Iceberg or Delta destination's `partitionBy` is now checked when the configuration is saved. A save is refused when it names a field the records lack, or a field that is an array or holds nested fields. For Iceberg, a save is also refused when a transform does not fit the field's type. For Delta, it is also refused when the field is `bytes`. The error shows on the destination's `partitionBy`. Before, this was refused only when the destination created its table.",
+            "prs": [1388]
+          },
+          {
+            "text": "Iceberg and Delta destinations have two new switches under Table: auto-create, which creates a missing table, and evolve schema, which adds a column for each field the table lacks. Both are on, as before. With auto-create off, a destination refuses to start until its table exists. With evolve schema off, it never changes the table's columns, and refuses to start while the record has a field the table lacks, naming each missing column. Partition by and other keys have moved under Table too.",
+            "prs": [1425]
+          },
+          {
+            "text": "When another writer changes a Delta destination's table so that the files smeltr wrote no longer fit it, such as a column's default or the table's partitioning, the destination reads the table again and writes the same records to fit it. As on a restart, the destination adds back any column of its records that the other writer dropped. If another table is now at its location, it writes to that table. Before, it retried the same files until it stalled.",
+            "prs": [1367]
           }
         ]
       },
       {
         "title": "Run a fleet",
         "items": [
+          {
+            "text": "Messages from the leader and workers now show the names they quote, such as a setting's, as code instead of between backticks. This covers the Issues and Status pages, the error bar, errors shown beside a control, and the map's side panel.",
+            "prs": [1351]
+          },
+          {
+            "text": "Errors and warnings name a setting by its label on the form, shown as code, such as `move prefix` rather than `movePrefix`.",
+            "prs": [1355]
+          },
           {
             "text": "The release extras include the Windows binary's SBOM and CVE report.",
             "prs": [983]
@@ -225,6 +389,14 @@
           {
             "text": "A Kafka destination keeps more of its batches in flight. On our Suricata pipeline from Kafka to Kafka, with smeltr given 16 hardware threads, it delivers 34% more records a second than before.",
             "prs": [1157]
+          },
+          {
+            "text": "A running capture's workers now send the leader only the records the leader does not hold yet, and the capture window downloads only new records. Capturing 1,000 records averaging 338 bytes over 30 seconds, with a report every 500 ms, a worker sends 338,198 bytes. Before, it resent the whole capture in each report: 10,315,039 bytes.",
+            "prs": [1252]
+          },
+          {
+            "text": "A Code step with 4,000 `if`s compiles in 0.06 s. Before, it took 8 s.",
+            "prs": [1238, 1349]
           }
         ]
       }
@@ -233,6 +405,18 @@
       {
         "title": "Run a fleet",
         "items": [
+          {
+            "text": "When an Anthropic model's endpoint streams an answer that the agent cannot read, the agent's turn ends with an error that says what was wrong. Before, the conversation could show its turn as running for good and refuse every new message.",
+            "prs": [1319]
+          },
+          {
+            "text": "A \"Source blocked\" or \"Source error\" warning clears within three heartbeats, 4.5 seconds by default, after no worker runs that source, such as after a deploy removes it or its worker moves to another group. Before, the warning stayed until the worker stopped or the leader forgot the worker.",
+            "prs": [1318]
+          },
+          {
+            "text": "One client signing in under many invented usernames no longer stops everyone else from signing in, `admin` included. Before, once 4,096 different usernames had been tried within a minute, every username not among them was refused. A username that has used its 5 attempts now gets one back every 12 seconds. Before, it waited for its oldest attempt to be a minute old. Sign-in attempts from IPv6 addresses are now limited to 30 a minute per /64 network. Before, the limit was per address, so a client could get a new allowance by switching addresses within its network. Clients that share a /64 network now share its 30 attempts.",
+            "prs": [1223]
+          },
           {
             "text": "When the leader cannot read or write its accounts while signing someone in, it logs the failure under the class `accounts`, with its other sign-in lines. Before, it logged it under `enrollment`.",
             "prs": [1118]
@@ -254,14 +438,42 @@
             "prs": [1109]
           },
           {
-            "text": "In Admin › System › Leader certificate, Cut over now, Abandon rotation, Abandon switch and a new Cut over by time act only on the rotation the page shows. Before, they acted on whichever rotation was open. Pressing Cut over now on a page that still showed a replaced rotation could put in force an authority no worker held yet. Every worker then had to be enrolled again.",
+            "text": "In Admin → System → Leader certificate, Cut over now, Abandon rotation, Abandon switch and a new Cut over by time act only on the rotation the page shows. Before, they acted on whichever rotation was open. Pressing Cut over now on a page that still showed a replaced rotation could put in force an authority no worker held yet. Every worker then had to be enrolled again.",
             "prs": [1216]
+          },
+          {
+            "text": "On the Secrets page, New value now points every reference at the new value. Before, it stored the value and pointed nothing at it when a group held a syslog receiver saved by 1.2 or earlier, or an HTTP receiver or HTTP API source saved by 1.3 or earlier with `records` or `recordsAt` set. It showed “Stored, but nothing was pointed at it” and that the file does not load.",
+            "prs": [1324]
+          },
+          {
+            "text": "A source's error on the Issues page and in alerts is now named “Source error” and quotes the source's own reason. Before, every source error was named “Source unreachable” and told you to check a broker's address, even for an SQL source whose query failed.",
+            "prs": [1352]
+          },
+          {
+            "text": "In Admin › System › Alerts, saving the Mail server or What each channel gets panel keeps the other panel's unsaved changes. Before, either save discarded them.",
+            "prs": [1332]
           }
         ]
       },
       {
         "title": "Sources and destinations",
         "items": [
+          {
+            "text": "A Kafka source or object source reading Avro holds each decimal field to its schema's precision. A decimal with more digits gets an `UnparsableField` exception, and Routes → Exceptions → `UnparsableField` decides what happens to it. Before, it was read, and a decimal of 100 KB took 80 s.",
+            "prs": [1278]
+          },
+          {
+            "text": "A Kafka source or object source reading Avro no longer crashes its worker on a value nested deeper than its decoder's 1 MiB of stack holds. A Kafka source's record gets an `Unparsable` exception, and an object source does not read the file. A schema with a record that holds itself, with no union, array or map between, is refused, since no value of it ends. Decoding a record now counts its memory against the worker's limit as it reads. Before, Avro decoding was not counted.",
+            "prs": [1323]
+          },
+          {
+            "text": "The source and destination forms mark a value that saving would refuse, beside the field that holds it. Before, only the save refused it, often naming a field that was no longer on screen. The forms also drop a setting that another choice leaves unused.",
+            "prs": [1275]
+          },
+          {
+            "text": "An S3, GCS, Azure Blob or SFTP source drops a leading `/` from `prefix` and `movePrefix`, and makes `movePrefix` end in `/` exactly when `prefix` does. Before, saving refused a leading `/` or endings that did not match.",
+            "prs": [1275]
+          },
           {
             "text": "An SFTP destination whose write fails partway, such as on a full disk, removes the partial file it was writing. Before, each failed attempt left a hidden file on the server that smeltr never removed. Its name was the file's name with a leading dot and `.tmp` at the end.",
             "prs": [1202]
@@ -357,12 +569,48 @@
           {
             "text": "A worker decoding records holds less memory between batches. Decoding a 4,000-log OTLP JSON export, it held 33.7% less between batches and 15.1% less at its peak.",
             "prs": [1219]
+          },
+          {
+            "text": "OTLP and Prometheus remote_write destinations send a NaN or an infinite value as it is, so a Prometheus staleness marker or a summary's NaN quantile arrives as it was received. Before, the OTLP destination sent a NaN quantile or summary sum as 0, and a NaN gauge or sum point with no value. The Prometheus remote_write destination refused the record.",
+            "prs": [1186]
+          },
+          {
+            "text": "A Prometheus remote_write destination refuses a delta sum, as it already refuses a delta histogram. Routes → Exceptions → `Refused` decides what happens to it. Before, it sent each interval's change as the series' value.",
+            "prs": [1186]
+          },
+          {
+            "text": "A Prometheus remote_write destination refuses a histogram with no time. Routes → Exceptions → `Refused` decides what happens to it. Before, it sent only the histogram's metadata and dropped its counts.",
+            "prs": [1186]
+          },
+          {
+            "text": "An Amazon S3, Google Cloud Storage, Azure Blob Storage or SFTP source whose `afterCommit` is changed from `keep` to `delete` or `move` reads the objects it had already read again, sending their records a second time. Then it deletes or moves them. Before, it skipped them and left them in place.",
+            "prs": [1424]
+          },
+          {
+            "text": "Iceberg and Delta tables: when a pipeline removes a key from an incoming object by setting it to `null`, the table's column of that name takes the column's default. A column without a default gets null, and a required column without one is refused when the destination starts. Before, the destination wrote null in that column, even when the column was required and had a default. An Iceberg `int`, `float`, `date`, `timestamp`, `variant` or geometry column, or a Delta `byte`, `short`, `integer`, `float`, `date` or `timestamp_ntz` column made the worker log a `panicked` error.",
+            "prs": [1390]
+          },
+          {
+            "text": "An Iceberg destination now fills a struct column its records do not write with the fields' write defaults, also when the struct has an `unknown` field before them. Before, the worker logged a `panicked` error.",
+            "prs": [1437]
           }
         ]
       },
       {
         "title": "Build pipelines",
         "items": [
+          {
+            "text": "In a Code step, `$ = …` now replaces a field that has the same name as a `let` in the same block, as it replaces every other field. Before, that field came back when the block ended.",
+            "prs": [1301]
+          },
+          {
+            "text": "When several workers fill a capture, it keeps the records that arrive first. Before, it filled its last places with records from the worker whose id sorted first.",
+            "prs": [1252]
+          },
+          {
+            "text": "The memory a capture's records take now counts toward its worker's memory. Before, a capture counted only their text, so a record of 20 text fields of 6 bytes each took 7.5 times what was counted. A capture of records with short fields can now stop with fewer records than before. A worker that sizes itself to its memory sets aside 64 MiB for captures, and that comes off the memory it shares among everything else.",
+            "prs": [1220]
+          },
           {
             "text": "When a change and main both edited the same pipeline or schema, Bring current asks which version to keep. Before, it could merge the two edits and put main's edit into the change's copy of the step, without asking.",
             "prs": [1187]
@@ -376,14 +624,62 @@
             "prs": [954]
           },
           {
+            "text": "Inside `try`, a parse function that fails on a record leaves the record as it was. Before, it could overwrite a field it declares with what it had parsed, or add some of the keys it had parsed.",
+            "prs": [1191]
+          },
+          {
             "text": "On the Map, Escape in an open dialog closes only the dialog.",
             "prs": [1060]
+          },
+          {
+            "text": "A lookup output of type `i64` now reads a table value such as 2.5 by rounding it to the nearest whole number, with halves away from zero, so 2.5 reads as 3. Saving the pipeline already accepted such values. Before, the output was null and the record got an `UnparsableField` exception.",
+            "prs": [1231]
+          },
+          {
+            "text": "A CSV lookup table's cell can hold a line break inside quotes. Before, the file was refused as malformed.",
+            "prs": [1239]
+          },
+          {
+            "text": "A Code step that nests more than 128 levels through `switch` cases, `else if`s, dotted field names in a type, or functions that call each other is refused when saved. Before, it could crash the leader or a worker.",
+            "prs": [1234, 1235, 1236, 1237]
+          },
+          {
+            "text": "After an Unroll step with `keepParentFields` off, a later step can use a parent field's name again, at any type.",
+            "prs": [1192]
+          },
+          {
+            "text": "Reading a schema from a JSON Schema file or an OCSF class is refused when its fields would take more than 1 GiB of the leader's memory. The 10,000-field limit on OCSF classes is gone. Before, a small JSON Schema file whose definitions each named another twice could take all of the leader's memory.",
+            "prs": [1222]
+          },
+          {
+            "text": "A JSON Schema file that gives one field path twice, such as a property `a.b` beside an object `a` that holds `b`, is refused when read. Before, it was accepted.",
+            "prs": [1222]
+          },
+          {
+            "text": "Opening a CSV lookup table on the Lookup tables page sends it from its file, without copying it into the leader's memory. Before, the leader held two copies of the whole file while it was sent, 4 GiB for a 2 GiB table.",
+            "prs": [1263]
+          },
+          {
+            "text": "When an import keeps “Both, rename imported” for a destination, the imported tests expect the destination's new id. Before, they still expected the old id and failed on their first run.",
+            "prs": [1321]
+          },
+          {
+            "text": "When an import keeps “Both, rename imported” for a grok pattern and its new id is not a pattern name, Import refuses it. A pattern name uses only letters, digits and underscores. Before, the leader answered with an internal error.",
+            "prs": [1321]
           }
         ]
       },
       {
         "title": "Security",
         "items": [
+          {
+            "text": "Turning off single sign-on, or changing its issuer or client ID, signs out everyone who signed in through it. Each is signed out at the next check of their session, every 5 minutes by default. Before, they stayed signed in until their session's idle or maximum age, up to 30 days, with the roles their groups gave them at the last check.",
+            "prs": [1308]
+          },
+          {
+            "text": "An import refuses a lookup table whose file is outside the export's `lookups/` folder, even when no pipeline uses the table. Before, an editor's import could copy any file the leader can read into the area.",
+            "prs": [1272]
+          },
           {
             "text": "A display name, a key's label or a role's name is refused when it holds a character that shows nothing on screen, such as a right-to-left override. Such a character could make the roster show a name other than the one saved. Names saved before stay as they are.",
             "prs": [1116]
@@ -432,7 +728,7 @@
             "text": "Choosing a source's warning preset, or marking a span Normal or Outage, asks first and says what changes."
           },
           {
-            "text": "Admin › System › General has Check now, which looks for a newer release at once."
+            "text": "Admin → System → General has Check now, which looks for a newer release at once."
           }
         ]
       },
@@ -499,7 +795,7 @@
       },
       {
         "title": "Every test on one tab",
-        "text": "Build › Resources › Tests lists every test in the area, failing first, each failing one with why. Open shows a test where it is locked, with the fields and rows it checks.",
+        "text": "Build → Resources → Tests lists every test in the area, failing first, each failing one with why. Open shows a test where it is locked, with the fields and rows it checks.",
         "href": "/docs/steps#verify"
       },
       {
@@ -724,7 +1020,7 @@
       },
       {
         "title": "Chart any metric",
-        "text": "Status › Metrics charts any stored metric, narrowed by its labels and split by one of them, over any span. The agent can draw the same charts in its answers.",
+        "text": "Status → Metrics charts any stored metric, narrowed by its labels and split by one of them, over any span. The agent can draw the same charts in its answers.",
         "href": "/docs/logs-metrics#metrics"
       },
       {
@@ -965,7 +1261,7 @@
             "text": "A deployment that stops or is replaced first delivers what it holds, waiting up to 30 seconds. Each destination writes its open files at once instead of at its interval. Each receiver stops taking new data and passes on the records it already took. The receivers that take requests (HTTP, HEC, OTLP, Prometheus, Elasticsearch) answer 503, so their senders try again; S2S and Syslog over TCP stop reading; Syslog over UDP drops what arrives and counts it."
           },
           {
-            "text": "Set log levels for the whole fleet in Admin › System › Logging: a default level, and overrides for a class, a class and one type, or a service. Each worker takes a change at its next heartbeat, with no restart. `SMELTR_LOG_LEVEL` is now the level a process starts at, until the leader's levels reach it."
+            "text": "Set log levels for the whole fleet in Admin → System → Logging: a default level, and overrides for a class, a class and one type, or a service. Each worker takes a change at its next heartbeat, with no restart. `SMELTR_LOG_LEVEL` is now the level a process starts at, until the leader's levels reach it."
           },
           {
             "text": "Each log line has a class, a type and a service, and Status → Logs filters by each."

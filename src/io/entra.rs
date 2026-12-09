@@ -19,8 +19,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use super::IoError;
-use super::api::{Answer, Authorize};
-use super::client_credentials::{ClientCredentials, LastSent, Token, granted, read_answer, why_refused};
+use super::client_credentials::{ClientCredentials, HoldsToken, Token, granted, read_answer, why_refused};
 use super::http::percent_encode;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::EntraSignIn;
@@ -36,7 +35,6 @@ pub(crate) struct Entra {
     how: How,
     resource: String,
     held: Option<Held>,
-    last: LastSent,
 }
 
 enum How {
@@ -78,7 +76,7 @@ impl Entra {
                     authority.as_deref().unwrap_or(super::entra_authority(resource))
                 ),
                 client_id: client_id.clone(),
-                secret: super::held(secrets, secret, what, "clientSecret")?,
+                secret: super::held(secrets, secret, what, "client secret")?,
             },
             EntraSignIn::ManagedIdentity { client_id: None } if in_workload() => {
                 How::Workload(Workload::from_env(&|name| std::env::var(name).ok(), resource)?)
@@ -92,11 +90,19 @@ impl Entra {
             how,
             resource: resource.trim_end_matches('/').to_string(),
             held: None,
-            last: LastSent::default(),
         })
     }
 
-    /// The token held, signing in first when none is or the one held is about to expire.
+    #[cfg(test)]
+    fn at_imds(mut self, url: &str) -> Entra {
+        if let How::Managed { imds, .. } = &mut self.how {
+            *imds = url.to_string();
+        }
+        self
+    }
+}
+
+impl HoldsToken for Entra {
     fn bearer(&mut self, agent: &ureq::Agent, timeout: Duration) -> Result<String, IoError> {
         let scope = format!("{}/.default", self.resource);
         let held = self.held.get_or_insert_with(|| match &self.how {
@@ -129,40 +135,9 @@ impl Entra {
         }
     }
 
-    #[cfg(test)]
-    fn at_imds(mut self, url: &str) -> Entra {
-        if let How::Managed { imds, .. } = &mut self.how {
-            *imds = url.to_string();
-        }
-        self
-    }
-}
-
-impl Authorize for Entra {
-    fn authorize(
-        &mut self,
-        agent: &ureq::Agent,
-        timeout: Duration,
-        _url: &str,
-    ) -> Result<Vec<(String, String)>, IoError> {
-        let bearer = self.bearer(agent, timeout)?;
-        self.last.sent(&bearer);
-        Ok(vec![("Authorization".to_string(), bearer)])
-    }
-
-    /// Either way the token is dropped, so the next request signs in again rather than sending a token already
-    /// refused.
-    fn refused(&mut self, _answer: &Answer) -> bool {
-        match &mut self.held {
-            Some(Held::Credentials(credentials)) => credentials.forget(),
-            Some(Held::Imds(token)) => *token = None,
-            None => return false,
-        }
-        self.last.worth_replacing()
-    }
-
-    fn used(&mut self, _answer: &Answer) {
-        self.last.used();
+    /// Drops the whole sign-in; the next [`HoldsToken::bearer`] makes a new one, with no token.
+    fn forget(&mut self) {
+        self.held = None;
     }
 }
 
@@ -201,10 +176,15 @@ fn imds_token(
         })?;
     let (status, body, answer) = read_answer(imds, &mut response)?;
     if !(200..300).contains(&status) {
-        return Err(IoError::transient(format!(
-            "the host's metadata service refused a managed identity's token ({status}): {}",
-            why_refused(&body, &answer)
-        )));
+        let why = why_refused(&body, &answer);
+        let why = format!("the host's metadata service refused a managed identity's token ({status}): {why}");
+        // The metadata service answers 404 or 410 while it updates, and Azure says to retry those, so they are waited
+        // for, not refused like another 4xx.
+        return Err(if matches!(status, 404 | 410) {
+            IoError::transient(why)
+        } else {
+            IoError::of_status(status, why)
+        });
     }
     granted(imds, &answer)
 }
@@ -305,6 +285,8 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::io::api::{Answer, Authorize};
+    use crate::io::client_credentials::Bearer;
     use crate::io::client_credentials::tests::{serve, serve_keeping};
     use crate::io::settings::SecretRef;
 
@@ -356,7 +338,9 @@ mod tests {
             json!({"access_token": "one", "expires_in": 3600}).to_string(),
         )]);
         let authority = url.trim_end_matches("/token");
-        let mut entra = Entra::new(&principal(authority), "https://monitor.azure.com", &secrets(), "test").unwrap();
+        let mut entra = Bearer::sent_by(
+            Entra::new(&principal(authority), "https://monitor.azure.com", &secrets(), "test").unwrap(),
+        );
         let timeout = Duration::from_secs(5);
         let headers = entra.authorize(&agent(), timeout, "https://x").unwrap();
         assert_eq!(headers, vec![("Authorization".to_string(), "Bearer one".to_string())]);
@@ -383,7 +367,7 @@ mod tests {
         .unwrap();
         assert!(
             err.to_string()
-                .contains("Log Analytics destination takes its clientSecret"),
+                .contains("Log Analytics destination takes its `client secret`"),
             "{err}"
         );
     }
@@ -398,9 +382,11 @@ mod tests {
         let sign_in = EntraSignIn::ManagedIdentity {
             client_id: Some("1111-2222".into()),
         };
-        let mut entra = Entra::new(&sign_in, "https://monitor.azure.com", &secrets(), "test")
-            .unwrap()
-            .at_imds(&url);
+        let mut entra = Bearer::sent_by(
+            Entra::new(&sign_in, "https://monitor.azure.com", &secrets(), "test")
+                .unwrap()
+                .at_imds(&url),
+        );
         let timeout = Duration::from_secs(5);
         let headers = entra.authorize(&agent(), timeout, "https://x").unwrap();
         assert_eq!(headers[0].1, "Bearer m1");
@@ -427,9 +413,11 @@ mod tests {
         let sign_in = EntraSignIn::ManagedIdentity {
             client_id: Some("1111".into()),
         };
-        let mut entra = Entra::new(&sign_in, "https://monitor.azure.com", &secrets(), "test")
-            .unwrap()
-            .at_imds(&url);
+        let mut entra = Bearer::sent_by(
+            Entra::new(&sign_in, "https://monitor.azure.com", &secrets(), "test")
+                .unwrap()
+                .at_imds(&url),
+        );
         let err = entra
             .authorize(&agent(), Duration::from_secs(5), "https://x")
             .unwrap_err();
@@ -437,6 +425,26 @@ mod tests {
             err.to_string().contains("(400): invalid_request: Identity not found"),
             "{err}"
         );
+        assert!(err.is_rejection(), "an identity the host lacks stays lacking: {err}");
+    }
+
+    /// A metadata service that is updating answers 404 or 410, and Azure says to wait it out
+    /// (https://learn.microsoft.com/en-us/entra/identity/managed-identities-azure-resources/how-to-use-vm-token#retry-guidance).
+    #[test]
+    fn a_metadata_service_that_is_updating_is_waited_for() {
+        for status in [404, 410] {
+            let (url, _) = imds(vec![(status, json!({"error": "updating"}).to_string())]);
+            let sign_in = EntraSignIn::ManagedIdentity { client_id: None };
+            let mut entra = Bearer::sent_by(
+                Entra::new(&sign_in, "https://monitor.azure.com", &secrets(), "test")
+                    .unwrap()
+                    .at_imds(&url),
+            );
+            let err = entra
+                .authorize(&agent(), Duration::from_secs(5), "https://x")
+                .unwrap_err();
+            assert!(!err.is_rejection(), "{status}: {err}");
+        }
     }
 
     #[test]
@@ -446,7 +454,9 @@ mod tests {
             (200, json!({"access_token": "two", "expires_in": 3600}).to_string()),
         ]);
         let authority = url.trim_end_matches("/token");
-        let mut entra = Entra::new(&principal(authority), "https://monitor.azure.com", &secrets(), "test").unwrap();
+        let mut entra = Bearer::sent_by(
+            Entra::new(&principal(authority), "https://monitor.azure.com", &secrets(), "test").unwrap(),
+        );
         let timeout = Duration::from_secs(5);
         entra.authorize(&agent(), timeout, "https://x").unwrap();
         entra.used(&answer(204));

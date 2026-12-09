@@ -76,7 +76,7 @@ impl DestinationSpec for SplunkHecDestinationDto {
         // An event is a JSON string, so its text is UTF-8; only the raw endpoint takes bytes that may not be.
         if *format == FormatDto::Bytes && *endpoint == EndpointDto::Event {
             errors.at("format").push(format!(
-                "destination {:?} writes format \"bytes\", which only the raw endpoint takes",
+                "destination {:?} writes `format` \"bytes\", which only the raw endpoint takes",
                 d.id
             ));
         }
@@ -109,18 +109,14 @@ impl DestinationSpec for SplunkHecDestinationDto {
             }
         }
         // Unset is the way to say "none"; an empty one is a field left half-filled.
-        for (what, value) in [
+        let what = format!("destination {:?}", d.id);
+        for (field, value) in [
             ("index", index),
             ("sourcetype", sourcetype),
             ("source", source),
             ("host", host),
         ] {
-            if value.as_deref().is_some_and(blank) {
-                errors.at(what).push(format!(
-                    "destination {:?} has an empty {what}; name one, or leave it out",
-                    d.id
-                ));
-            }
+            check_not_blank(value.as_deref(), field, field, &what, errors);
         }
     }
 
@@ -183,9 +179,5 @@ impl DestinationSpec for SplunkHecDestinationDto {
 
     fn stall_after(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.stall_after_secs.0)
-    }
-
-    fn buffer_bytes(&self) -> usize {
-        effective_buffer_bytes(self.max_request_bytes.0)
     }
 }

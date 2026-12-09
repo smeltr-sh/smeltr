@@ -72,8 +72,8 @@ impl DestinationSpec for OtlpDestinationDto {
                 .find(|path| url.trim().trim_end_matches('/').ends_with(*path))
             {
                 let named = match field {
-                    "url" => "a url".to_string(),
-                    _ => format!("{field} {url:?}"),
+                    "url" => "a `url`".to_string(),
+                    _ => format!("the `zone URL` {url:?}"),
                 };
                 errors.at(field).push(format!(
                     "destination {:?} has {named} ending in {path}; remove {path}, which the destination adds \
@@ -134,9 +134,5 @@ impl DestinationSpec for OtlpDestinationDto {
 
     fn stall_after(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.stall_after_secs.0)
-    }
-
-    fn buffer_bytes(&self) -> usize {
-        effective_buffer_bytes(self.max_request_bytes.0)
     }
 }

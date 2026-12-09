@@ -31,12 +31,9 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 use super::framing::{Framed, Framer, Framing, Malformed, Truncations};
-use super::receiver::{Closed, Connection, Cutter, Held, STREAM_STEP};
+use super::receiver::{Closed, Connection, Cutter, Held, READ_STEP};
 use crate::io::settings::SocketReceiverConfig;
 use crate::memory_bank::MemoryGrant;
-
-/// How much one read of the socket takes.
-const READ_STEP: usize = 64 * 1024;
 
 /// How long a sender may go quiet before what a line breaker holds is taken as its last messages. Nothing waits behind
 /// it on the connection, and a sender writes a message whole, so only a sender stalled this long mid-message has it cut
@@ -146,7 +143,7 @@ impl Handler {
                     subject = %peer,
                     limit = self.max_message_bytes,
                     truncated,
-                    "a datagram larger than the receiver's maxRequestBytes keeps its first bytes, up to it"
+                    "a datagram larger than the receiver's `message size` keeps only the first bytes that fit"
                 );
             }
         }
@@ -169,9 +166,7 @@ impl Handler {
         let mut framer = Framer::new(self.framing.clone(), self.max_message_bytes);
         let mut buf = vec![0; READ_STEP];
         loop {
-            // Reserves room for the read buffer, the framer's buffer twice over, since it may double as it grows, and the
-            // next read.
-            if let Err(closed) = held.hold(buf.len() + 2 * framer.capacity() + STREAM_STEP).await {
+            if let Err(closed) = held.waits(buf.len() + framer.capacity()).await {
                 return closed.into();
             }
             let reading = reader.read(&mut buf);
@@ -179,6 +174,15 @@ impl Handler {
                 true => tokio::time::timeout(self.quiet, reading).await.ok(),
                 false => Some(reading.await),
             };
+            // Before framing what the read brought, take room for the framer's buffer as it grows, twice over: the
+            // frames it cuts copy it.
+            let n = match read {
+                Some(Ok(n)) => n,
+                _ => 0,
+            };
+            if let Err(closed) = held.hold(buf.len() + 2 * (framer.capacity() + framer.growth(n))).await {
+                return closed.into();
+            }
             let mut framed = Framed::default();
             let mut broke = false;
             let cut = match read {
@@ -199,7 +203,7 @@ impl Handler {
             };
             // The messages before one the framer refused are whole, so they are admitted before the connection ends.
             if !framed.is_empty() {
-                let bytes = held.part(framed.size());
+                let bytes = held.part(framed.payload_bytes());
                 if let Err(closed) = admit(framed, bytes).await {
                     return closed.into();
                 }
@@ -220,7 +224,7 @@ impl Handler {
         };
         self.log_truncated(&mut framer, remote, true);
         if !framed.is_empty() {
-            let bytes = held.part(framed.size());
+            let bytes = held.part(framed.payload_bytes());
             if let Err(closed) = admit(framed, bytes).await {
                 return closed.into();
             }
@@ -236,7 +240,7 @@ impl Handler {
                 subject = %remote,
                 limit = self.max_message_bytes,
                 truncated,
-                "a sender sent messages larger than the receiver's maxRequestBytes; each keeps its first bytes, up to it"
+                "a sender sent messages larger than the receiver's `message size`; each keeps only the first bytes that fit"
             );
         }
     }
@@ -380,6 +384,34 @@ mod tests {
 
         let (_, ended) = read_all(b"10 <13>").await;
         assert_eq!(ended, End::Gone { partial: 7 });
+    }
+
+    /// A connection waiting on its sender holds its read buffer and what its framer holds room for, and no room for a
+    /// read that has not come.
+    #[tokio::test]
+    async fn an_idle_connection_holds_only_what_it_has() {
+        let (mut sender, receiver) = tokio::io::duplex(1024);
+        sender.write_all(b"<13>a\n<13>half").await.unwrap();
+        let (handler, mut held) = (handler(), Held::alone());
+        let admit = |_, _| async { Ok(()) };
+        let reading = handler.read(receiver, "127.0.0.1", admit, &mut held);
+        assert!(tokio::time::timeout(Duration::from_millis(100), reading).await.is_err());
+        let framer = Framer::new(handler.framing.clone(), handler.max_message_bytes);
+        let mut half = framer;
+        half.push(b"<13>a\n<13>half");
+        assert_eq!(held.part(usize::MAX).bytes(), READ_STEP + half.capacity());
+        drop(sender);
+    }
+
+    /// A sender that connects and sends nothing still has its connection's read buffer held.
+    #[tokio::test]
+    async fn a_silent_connection_holds_its_read_buffer() {
+        let (sender, receiver) = tokio::io::duplex(1024);
+        let (handler, mut held) = (handler(), Held::alone());
+        let reading = handler.read(receiver, "127.0.0.1", |_, _| async { Ok(()) }, &mut held);
+        assert!(tokio::time::timeout(Duration::from_millis(100), reading).await.is_err());
+        assert_eq!(held.part(usize::MAX).bytes(), READ_STEP);
+        drop(sender);
     }
 
     #[tokio::test]
