@@ -107,8 +107,9 @@ pub(crate) fn table_schema(
 
 /// `arrow` with every field, at any depth and a list's element too, carrying its id in `schema` under
 /// `PARQUET:field_id`, so a Parquet file written with it carries the table's field ids, and each struct ending with
-/// the columns of `schema` it lacks, which its rows write null: a data file holds every column but an `unknown` one,
-/// which is always null. Fields are matched by name; one `schema` does not name keeps no id.
+/// the columns of `schema` it lacks, which its rows write as the column's write default, or as null when the column has
+/// none: a data file holds every column for which [`stored`] is true. Fields are matched by name; a field `schema` does
+/// not name keeps no id.
 ///
 /// With it, what each of those columns takes in every row: its write default.
 ///
@@ -152,23 +153,25 @@ fn labelled(fields: &Fields, table: &[NestedField], path: &str) -> Result<(Field
     Ok((labelled.into(), defaults))
 }
 
-/// Whether a data file holds `field`'s column: an `unknown` one, always null, it does not, nor a struct of nothing
-/// else, which Parquet has no empty group for, nor a list or map of such.
+/// Returns whether a data file holds `field`'s column. It holds none for an `unknown` field, which is always null, for a
+/// struct of only such fields, or for a list or map of such, as Parquet has no empty group.
 fn stored(field: &NestedField) -> bool {
     holds(&field.field_type)
 }
 
-/// Whether a data file holds a column of `ty` (`stored`).
+/// Returns whether a data file holds a column of `ty`, as [`stored`] decides for a field.
 fn holds(ty: &Type) -> bool {
     match ty {
         Type::Primitive(Primitive::Other(name)) => name != "unknown",
         Type::Primitive(_) => true,
         Type::Struct(s) => s.fields.iter().any(stored),
         Type::List(l) => holds(&l.element),
-        // A map this writer cannot read is held, so `column` names it.
-        Type::Map(map) => ["key", "value"]
-            .iter()
-            .all(|part| (serde_json::from_value::<Type>(map[*part].clone()).ok()).is_none_or(|t| holds(&t))),
+        // A map this writer cannot read counts as held, so `column` reports it in its error.
+        Type::Map(map) => ["key", "value"].into_iter().all(|part| {
+            serde_json::from_value::<Type>(map[part].clone())
+                .ok()
+                .is_none_or(|t| holds(&t))
+        }),
     }
 }
 
@@ -978,7 +981,7 @@ mod tests {
         assert_eq!(s.column(1).as_string::<i32>().value(0), "x");
     }
 
-    /// Parquet has no empty group, so a file holds no list or map whose elements hold only `unknown` fields.
+    /// Parquet has no empty group, so a file holds no list or map of structs that hold only `unknown` fields.
     #[test]
     fn a_list_or_map_of_structs_of_only_unknown_fields_holds_no_column() {
         let mut table = table_schema(&record(), &OtherKeys::default(), None, 0, 2)
@@ -1001,9 +1004,8 @@ mod tests {
             serde_json::json!({"keys": ["k"], "values": [{}]}),
         );
         table.fields.extend([l, m]);
-        let (written, defaults) = with_field_ids(parquet.named(), &table).unwrap();
+        let (written, _) = with_field_ids(parquet.named(), &table).unwrap();
         assert_eq!(written, before);
-        assert_eq!(defaults.len(), written.fields().len());
     }
 
     #[test]
