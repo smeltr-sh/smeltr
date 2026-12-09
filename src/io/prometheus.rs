@@ -1167,11 +1167,48 @@ fn histogram_size(h: &Histogram) -> Result<usize, String> {
         .ok_or_else(|| "a remote_write histogram holds more buckets than memory".to_string())
 }
 
-/// What `h`'s vectors hold decoded.
-fn histogram_held(h: &Histogram) -> usize {
-    (h.negative_spans.capacity() + h.positive_spans.capacity()) * size_of::<BucketSpan>()
-        + (h.negative_deltas.capacity() + h.positive_deltas.capacity()) * size_of::<i64>()
-        + (h.negative_counts.capacity() + h.positive_counts.capacity() + h.custom_values.capacity()) * size_of::<f64>()
+/// The bytes `histogram`, a `Histogram`'s wire bytes, holds once decoded, besides its struct, and what its row's
+/// buckets hold. It is counted from the wire first, since a packed delta of one byte decodes to eight; past `limit` it
+/// is not decoded, and the count from the wire is what it holds.
+fn histogram_held(histogram: &[u8], limit: usize) -> Result<usize, String> {
+    let not = |e: String| format!("not a remote_write request: {e}");
+    let held = super::otlp::held(histogram, Shape::Histogram).map_err(not)?;
+    if held > limit {
+        return Ok(held);
+    }
+    let h = Histogram::decode(histogram).map_err(|e| not(e.to_string()))?;
+    Ok(histogram_size(&h)?.saturating_add(held))
+}
+
+/// A histogram's messages, as `otlp::walk` reads them.
+#[derive(Clone, Copy)]
+enum Shape {
+    Histogram,
+    BucketSpan,
+}
+
+impl super::otlp::Shape for Shape {
+    const ALL: &'static [Shape] = &[Shape::Histogram, Shape::BucketSpan];
+
+    fn size(self) -> usize {
+        match self {
+            Shape::Histogram => size_of::<Histogram>(),
+            Shape::BucketSpan => size_of::<BucketSpan>(),
+        }
+    }
+
+    fn field(self, tag: u32) -> Option<(super::otlp::Kind<Shape>, bool)> {
+        let spans = matches!((self, tag), (Shape::Histogram, 8 | 11));
+        spans.then_some((super::otlp::Kind::Signal(Shape::BucketSpan), true))
+    }
+
+    fn numbers(self, tag: u32) -> Option<super::otlp::Number> {
+        match (self, tag) {
+            (Shape::Histogram, 9 | 12) => Some(super::otlp::Number::Varint),
+            (Shape::Histogram, 10 | 13 | 16) => Some(super::otlp::Number::Fixed64),
+            _ => None,
+        }
+    }
 }
 
 /// Why `labels` is not a series' labels as remote_write 1.0 has them, or `Ok`: each name and value non-empty, and no
@@ -1207,7 +1244,7 @@ fn exemplar_kept(labels: &[Label]) -> bool {
 /// histograms: each label, sample, exemplar and histogram, at the room their vectors grow to as they are pushed, the
 /// attributes its labels are written into as it is read, the variant its exemplars are written into, and what each
 /// histogram holds and its row's buckets hold. Refuses a histogram that is not one.
-fn decoded_size(series: &[u8]) -> Result<usize, String> {
+fn decoded_size(series: &[u8], limit: usize) -> Result<usize, String> {
     let (mut labels, mut label_bytes, mut samples, mut histograms, mut histogram_bytes) = (0usize, 0, 0, 0, 0usize);
     let (mut exemplars, mut exemplar_bytes) = (0usize, 0usize);
     let mut at = 0;
@@ -1221,8 +1258,7 @@ fn decoded_size(series: &[u8]) -> Result<usize, String> {
                 exemplar_bytes = exemplar_bytes.saturating_add(exemplar_size(field.value).map_err(not)?);
             }
             (4, WireType::LengthDelimited) => {
-                let h = Histogram::decode(field.value).map_err(|e| not(e.to_string()))?;
-                let size = histogram_size(&h)?.saturating_add(histogram_held(&h));
+                let size = histogram_held(field.value, limit)?;
                 (histograms, histogram_bytes) = (histograms + 1, histogram_bytes.saturating_add(size));
             }
             _ => {}
@@ -1269,7 +1305,7 @@ fn metadata_size(metadata: &[u8]) -> usize {
 /// [`decoded_size`] reads 1.0's: its references, its labels and exemplars at the strings they name, its samples and
 /// histograms, and its metadata's strings. A reference past the table counts as nothing here; checking the series
 /// refuses it.
-fn decoded_size_v2(series: &[u8], symbols: &[Range<usize>]) -> Result<usize, String> {
+fn decoded_size_v2(series: &[u8], symbols: &[Range<usize>], limit: usize) -> Result<usize, String> {
     let not = |e: String| format!("not a remote_write request: {e}");
     let named = |refs: &[u8]| -> Result<(usize, usize), String> {
         let (mut n, mut bytes, mut rest) = (0usize, 0usize, refs);
@@ -1297,8 +1333,7 @@ fn decoded_size_v2(series: &[u8], symbols: &[Range<usize>]) -> Result<usize, Str
             }
             (2, WireType::LengthDelimited) => samples += 1,
             (3, WireType::LengthDelimited) => {
-                let h = Histogram::decode(field.value).map_err(|e| not(e.to_string()))?;
-                let size = histogram_size(&h)?.saturating_add(histogram_held(&h));
+                let size = histogram_held(field.value, limit)?;
                 (histograms, histogram_bytes) = (histograms + 1, histogram_bytes.saturating_add(size));
             }
             (4, WireType::LengthDelimited) => {
@@ -1399,11 +1434,11 @@ impl Scan {
         let (mut at, mut widest, mut series_count, mut decoded) = (0, 0, 0, 0usize);
         while let Some((entry, next)) = next_entry(body, at, version).map_err(not)? {
             let size = match entry {
-                Entry::Series(series) => decoded_size(series).map_err(Unread::Malformed)?,
+                Entry::Series(series) => decoded_size(series, limit).map_err(Unread::Malformed)?,
                 Entry::Metadata(metadata) => metadata_size(metadata),
                 Entry::SeriesV2(series) => {
                     series_count += 1;
-                    let size = decoded_size_v2(series, &symbols).map_err(Unread::Malformed)?;
+                    let size = decoded_size_v2(series, &symbols, limit).map_err(Unread::Malformed)?;
                     // Many series naming one long string decode to far more than the request holds, one at a time.
                     decoded = decoded.saturating_add(size);
                     if decoded > limit {
@@ -1821,6 +1856,31 @@ mod tests {
         assert!(why.starts_with("not a remote_write request"), "{why}");
     }
 
+    /// A histogram's packed deltas are counted from the wire, eight bytes decoded for each one sent, so a request whose
+    /// deltas decode past the limit is refused before the histogram is decoded. Its spans name one bucket, which
+    /// decoding would refuse, so the test shows the count came first.
+    #[test]
+    fn a_histogram_of_many_packed_deltas_is_counted_before_it_is_decoded() {
+        let mut h = histogram();
+        h.positive_spans = vec![span(0, 1)];
+        h.positive_deltas = vec![0; 100_000];
+        let mut series = series(&[("__name__", "latency")], &[]);
+        series.histograms = vec![h];
+        let why = decoded_size(&series.encode_to_vec(), usize::MAX).err().unwrap();
+        assert!(why.contains("bucket"), "decoded, it is no histogram: {why}");
+        let counted = decoded_size(&series.encode_to_vec(), 1_000_000).unwrap();
+        assert!(counted >= 100_000 * size_of::<i64>(), "{counted}");
+
+        let request = WriteRequest {
+            timeseries: vec![series],
+            metadata: Vec::new(),
+        }
+        .encode_to_vec();
+        assert!(request.len() < 110_000, "a byte a delta: {}", request.len());
+        let why = too_large(&request, Version::V1, 1_000_000).expect("it is counted, not decoded");
+        assert!(why.contains("bytes decoded"), "{why}");
+    }
+
     #[test]
     fn an_empty_or_repeated_label_refuses_the_request() {
         for labels in [
@@ -1858,9 +1918,9 @@ mod tests {
             metadata: Vec::new(),
         };
         let samples = Samples::snappy(&snappy(&request), Version::V1, usize::MAX).unwrap();
-        let widest = decoded_size(&wide.encode_to_vec()).unwrap();
+        let widest = decoded_size(&wide.encode_to_vec(), usize::MAX).unwrap();
         assert_eq!(samples.size(), request.encoded_len() + widest);
-        assert!(widest > decoded_size(&narrow.encode_to_vec()).unwrap());
+        assert!(widest > decoded_size(&narrow.encode_to_vec(), usize::MAX).unwrap());
     }
 
     #[test]
@@ -1882,7 +1942,10 @@ mod tests {
         let samples = Samples::snappy(&snappy(&request), Version::V1, usize::MAX).unwrap();
         assert!(samples.size() >= request.encoded_len() + 1000 * size_of::<Label>());
         let decoded = TimeSeries::decode(series.encode_to_vec().as_slice()).unwrap();
-        assert!(decoded_size(&series.encode_to_vec()).unwrap() >= decoded.labels.capacity() * size_of::<Label>());
+        assert!(
+            decoded_size(&series.encode_to_vec(), usize::MAX).unwrap()
+                >= decoded.labels.capacity() * size_of::<Label>()
+        );
         assert!(
             samples
                 .check()
@@ -2403,6 +2466,23 @@ mod tests {
         assert!(samples.size() > (1 << 31) * VARIANT_NUMBER, "{}", samples.size());
     }
 
+    /// A vector of one number takes room for four once decoded, and the count from the wire says so.
+    #[test]
+    fn a_bucket_of_its_own_is_held_at_the_room_its_vector_takes() {
+        let h = Histogram {
+            positive_spans: vec![span(0, 1)],
+            positive_deltas: vec![1],
+            negative_spans: vec![span(0, 1)],
+            negative_deltas: vec![1],
+            ..histogram()
+        };
+        let wire = prost::Message::encode_to_vec(&h);
+        let d = Histogram::decode(&*wire).unwrap();
+        let numbers = 8 * (d.positive_deltas.capacity() + d.negative_deltas.capacity());
+        let spans = size_of::<BucketSpan>() * (d.positive_spans.capacity() + d.negative_spans.capacity());
+        assert_eq!(histogram_held(&wire, 0).unwrap(), numbers + spans);
+    }
+
     fn exemplar(labels: &[(&str, &str)], value: f64, timestamp: i64) -> Exemplar {
         Exemplar {
             labels: labels.iter().map(|(n, v)| label(n, v)).collect(),
@@ -2564,7 +2644,8 @@ mod tests {
         let bare = series(&[("__name__", "x")], &[(1.0, 1)]);
         let mut with = bare.clone();
         with.exemplars = vec![exemplar(&[("trace_id", "abc"), ("path", "/x")], 1.0, 1); 3];
-        let more = decoded_size(&with.encode_to_vec()).unwrap() - decoded_size(&bare.encode_to_vec()).unwrap();
+        let more = decoded_size(&with.encode_to_vec(), usize::MAX).unwrap()
+            - decoded_size(&bare.encode_to_vec(), usize::MAX).unwrap();
         let written = exemplars(&with.exemplars).unwrap().len();
         let decoded = TimeSeries::decode(with.encode_to_vec().as_slice()).unwrap();
         let held = decoded.exemplars.capacity() * size_of::<Exemplar>()

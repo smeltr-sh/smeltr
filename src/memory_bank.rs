@@ -493,7 +493,7 @@ impl MemoryGrant {
     }
 
     /// Lets go of the reserve's turn, when it holds it.
-    fn done_growing(&mut self) {
+    pub(crate) fn done_growing(&mut self) {
         let bank = &self.account.bank;
         let mut state = bank.state.lock();
         let Some(account) = state.accounts.get_mut(&self.account.id) else {

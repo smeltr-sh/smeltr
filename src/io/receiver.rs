@@ -100,17 +100,17 @@ fn holds(config: &ReceiverConfig, request: usize) -> usize {
     let held = match config.receiver {
         // A HEC receiver also takes a forwarder's `httpout` requests, which it inflates and decodes whole.
         Receiver::Otlp(_) | Receiver::Prometheus | Receiver::Elastic | Receiver::Hec(_) => request.max(INBOX_BYTES),
-        // A stream holds its unframed rest twice while it frames it, and again for the read that follows.
-        Receiver::S2s(_) | Receiver::Socket(_) => request.saturating_mul(2).saturating_add(STREAM_STEP),
+        // While a stream frames, it holds its unframed rest twice, as the rest and as its copy in the framer's buffer,
+        // and the read it frames.
+        Receiver::S2s(_) | Receiver::Socket(_) => request.saturating_mul(2).saturating_add(READ_STEP),
         // Its records' column, whose allocation is the next power of two of their bytes.
         Receiver::Http(_) => request.checked_next_power_of_two().unwrap_or(usize::MAX),
     };
     held.saturating_add(crate::io::gzip::INFLATE_STATE_BYTES)
 }
 
-/// What a connection of a receiver that streams takes room for before it reads on, above what it holds: its read and
-/// what that read may add to its buffers.
-pub(super) const STREAM_STEP: usize = 256 * 1024;
+/// How many bytes one read takes on a connection of a streaming receiver.
+pub(super) const READ_STEP: usize = 64 * 1024;
 
 /// Opens a receiver: takes its socket, from this process's supervisor when it handed one over, and serves it. It holds
 /// one request of its own and borrows above that from `bank`, which the deployment's sources share.
@@ -392,7 +392,7 @@ pub fn open_raw(config: &ReceiverConfig, tls: Option<&Tls>, secrets: &HeldSecret
 /// Reads `connection` to its end and keeps none of it: each read is offered to the receiver's tap as it is read.
 async fn read_to_end(mut connection: Connection) {
     use tokio::io::AsyncReadExt;
-    let mut scratch = vec![0; STREAM_STEP];
+    let mut scratch = vec![0; READ_STEP];
     while connection.stream.read(&mut scratch).await.is_ok_and(|read| read > 0) {}
 }
 
@@ -1026,7 +1026,9 @@ fn cut(records: Cutter, remote: &str) -> Option<(ChunkRows, usize)> {
         Cutter::Documents(mut documents) => Framed::of(|out| {
             while let Some((record, under)) = documents.next_record() {
                 out.push(record);
-                filed.push(Arc::new(under));
+                // Documents filed alike, as under the index a path names, share what they are filed under.
+                let shared = filed.last().filter(|last| ***last == under).cloned();
+                filed.push(shared.unwrap_or_else(|| Arc::new(under)));
             }
         }),
         Cutter::Each(cuts) => Framed::of(|out| {
@@ -1631,11 +1633,14 @@ async fn receive(
         unreachable!("only an HTTP receiver routes here")
     };
     // A body is held whole before it is framed, so a frame is never longer than `max_request_bytes`.
-    let cut = |body, _: &mut Holding<'_>| match frame_whole(framing.clone(), server.max_request_bytes, body) {
-        Ok(framed) => Ok(Cutter::Framed(framed)),
-        Err(why) => Err(Box::new(
-            (StatusCode::BAD_REQUEST, format!("the body is unreadable: {why}\n")).into_response(),
-        )),
+    let cut = |body: Vec<u8>, holding: &mut Holding<'_>| {
+        hold_framing(holding, &server, &body)?;
+        match frame_whole(framing.clone(), server.max_request_bytes, body) {
+            Ok(framed) => Ok(Cutter::Framed(framed)),
+            Err(why) => Err(Box::new(
+                (StatusCode::BAD_REQUEST, format!("the body is unreadable: {why}\n")).into_response(),
+            )),
+        }
     };
     take_in(&server, peer, &headers, Ok(None), Incoming::Http(body), cut, |o| {
         server.answer(o)
@@ -1658,6 +1663,22 @@ fn elastic_named(mut answer: Response) -> Response {
 
 fn elastic_error(status: StatusCode, kind: &str, reason: &str) -> Response {
     elastic_json(status, elastic_receiver::error(status.as_u16(), kind, reason))
+}
+
+/// An answer's bytes and what they hold, until the answer is sent.
+struct Answering(Vec<u8>, MemoryGrant);
+
+impl AsRef<[u8]> for Answering {
+    fn as_ref(&self) -> &[u8] {
+        debug_assert!(self.1.bytes() >= self.0.capacity(), "an answer holds its room");
+        &self.0
+    }
+}
+
+impl From<elastic_receiver::Invalid> for Box<Response> {
+    fn from(invalid: elastic_receiver::Invalid) -> Self {
+        Box::new(elastic_error(StatusCode::BAD_REQUEST, invalid.kind, &invalid.reason))
+    }
 }
 
 /// A sender refused for its credentials, told each scheme it may present them in.
@@ -1732,44 +1753,28 @@ async fn elastic_take(
     body: axum::body::Body,
 ) -> Response {
     let started = Instant::now();
-    // What `cut` reads of each action, for the answer once its documents are delivered.
-    let items = OnceLock::new();
+    // The answer `cut` writes as it reads each action, and what it holds, until it is sent once its documents are
+    // delivered.
+    let answered = Mutex::new(None);
     let defaults = elastic_receiver::Defaults {
-        index,
-        pipeline: query.get("pipeline").map(String::as_str),
+        index: index.map(str::to_string),
+        pipeline: query.get("pipeline").cloned(),
     };
-    // A request of many small actions holds far more answering them than its body: each is held for what answering
-    // it holds at most before it is read, and the inbox counts it so.
+    let filter = elastic_receiver::Filter::of(query.get("filter_path").map(String::as_str));
     let cut = |body: Vec<u8>, holding: &mut Holding<'_>| {
-        let holds = elastic_receiver::holds(&body);
-        if holds > server.decodes() {
-            let why = format!(
-                "a request's actions and their answers hold up to {holds} bytes, and this receiver holds at most \
-                 {}; send fewer actions to a request",
-                server.decodes()
-            );
-            let too_large = elastic_error(StatusCode::PAYLOAD_TOO_LARGE, "content_too_long", &why);
-            return Err(Box::new(too_large));
-        }
-        holding
-            .hold(holds)
-            .map_err(|outcome| Box::new(server.answer(outcome)))?;
-        holding.counts(holds);
-        match elastic_receiver::read(body, defaults) {
-            Ok((documents, answers)) => {
-                let _ = items.set(answers);
-                Ok(Cutter::Documents(documents))
-            }
-            Err(invalid) => Err(Box::new(elastic_error(
-                StatusCode::BAD_REQUEST,
-                invalid.kind,
-                &invalid.reason,
-            ))),
-        }
+        let read = body.len();
+        let hold = |room: usize| match read + room {
+            all if all > server.decodes() => Err(Box::new(server.answer(Outcome::TooLarge))),
+            all => holding.hold(all).map_err(|outcome| Box::new(server.answer(outcome))),
+        };
+        let (documents, answer) = elastic_receiver::read(body, defaults, &filter, hold)?;
+        *answered.lock() = Some((holding.split(answer.items.capacity()), answer));
+        Ok(Cutter::Documents(documents))
     };
-    let answer = |outcome| match (outcome, items.get()) {
-        (Outcome::Delivered, Some(items)) => {
-            let mut answer = (StatusCode::OK, items.answer(started.elapsed())).into_response();
+    let answer = |outcome| match (outcome, answered.lock().take()) {
+        (Outcome::Delivered, Some((held, answer))) => {
+            let json = Answering(answer.json(started.elapsed()), held);
+            let mut answer = Response::new(axum::body::Body::from(Bytes::from_owner(json)));
             answer
                 .headers_mut()
                 .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -1806,7 +1811,7 @@ async fn hec_raw(
     headers: HeaderMap,
     body: axum::body::Body,
 ) -> Response {
-    let cut = |body: Vec<u8>, _: &mut Holding<'_>| {
+    let cut = |body: Vec<u8>, holding: &mut Holding<'_>| {
         if body.trim_ascii().is_empty() {
             return Err(Box::new(hec_refused(hec::Invalid::NO_DATA)));
         }
@@ -1816,6 +1821,7 @@ async fn hec_raw(
         };
         // An event per line where the sourcetype names no line breaker, as an indexer breaks one.
         let line_breaker = line_breaker.unwrap_or(LineBreaker::per_line()).clone();
+        hold_framing(holding, &server, &body)?;
         // A body is at most `max_request_bytes`, so no event is longer than a frame may be and framing cannot fail.
         let framed = frame_whole(Framing::LineBreaker(line_breaker), server.max_request_bytes, body)
             .expect("a body within max_request_bytes");
@@ -2347,9 +2353,9 @@ async fn answer_request(
         Err(outcome) => return answer(outcome),
     };
     let mut holding = Holding {
+        taken: reading.bytes(),
         reading,
         shared: &server.shared,
-        taken: body.len(),
         bytes: body.len(),
     };
     let records = match cut(body, &mut holding) {
@@ -2390,6 +2396,13 @@ enum Incoming {
     Httpout(axum::body::Body),
 }
 
+/// Holds, while a body is framed whole, its own room and the room for the records' copy of its bytes.
+fn hold_framing(holding: &mut Holding<'_>, server: &Server, body: &Vec<u8>) -> Result<(), Box<Response>> {
+    holding
+        .hold(body.capacity() + body.len())
+        .map_err(|o| Box::new(server.answer(o)))
+}
+
 /// What a request holds while it is cut: the read budget it has taken, and what the inbox counts it as once
 /// admitted. Both are its body, or more where its protocol decodes it into more.
 struct Holding<'a> {
@@ -2410,6 +2423,12 @@ impl Holding<'_> {
         Ok(())
     }
 
+    /// Splits off `bytes` of what it has taken, held apart from what passes to the inbox.
+    fn split(&mut self, bytes: usize) -> MemoryGrant {
+        self.taken -= bytes;
+        self.reading.split(bytes)
+    }
+
     /// Has the inbox count it as `bytes`.
     fn counts(&mut self, bytes: usize) {
         self.bytes = bytes;
@@ -2425,7 +2444,11 @@ async fn read_body(
 ) -> Result<(Vec<u8>, MemoryGrant), Outcome> {
     let gzip = gzip_named(encoding, "a request body")?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(BODY_READ_SECS);
-    read_into(body.into_data_stream(), Bytes::new(), gzip, None, deadline, server).await
+    let declared = http_body::Body::size_hint(&body)
+        .exact()
+        .and_then(|n| usize::try_from(n).ok());
+    let chunks = body.into_data_stream();
+    read_into(chunks, Bytes::new(), gzip, None, declared, deadline, server).await
 }
 
 /// Returns whether `encoding` names gzip. No encoding, an empty value and `identity` name the bytes as they are; `gzip`
@@ -2480,7 +2503,7 @@ async fn read_grpc(
     if length > server.max_request_bytes {
         return Err(Outcome::TooLarge);
     }
-    read_into(chunks, rest, gzip, Some(length), deadline, server).await
+    read_into(chunks, rest, gzip, Some(length), Some(length), deadline, server).await
 }
 
 /// The next chunk of a body, `None` at its end, read by `deadline`.
@@ -2496,13 +2519,15 @@ async fn next_chunk(
     }
 }
 
-/// `first`, then the rest of `chunks`, held as [`Taken`] holds them and inflated where `gzip`. With `exactly`, they
-/// are one gRPC message of that many bytes.
+/// `first`, then the rest of `chunks`, held as [`Taken`] holds them and inflated where `gzip`. With `exactly`, the
+/// bytes read are one gRPC message of that many bytes. A body the sender `declared` the length of, and that is not
+/// inflated, is given room for that many bytes from the start.
 async fn read_into(
     mut chunks: axum::body::BodyDataStream,
     first: Bytes,
     gzip: bool,
     exactly: Option<usize>,
+    declared: Option<usize>,
     deadline: tokio::time::Instant,
     server: &Server,
 ) -> Result<(Vec<u8>, MemoryGrant), Outcome> {
@@ -2516,6 +2541,9 @@ async fn read_into(
         budget(&mut taken.reading, &server.shared, crate::io::gzip::INFLATE_STATE_BYTES)?;
     }
     let mut inflater = gzip.then(|| crate::io::gzip::Inflater::new(crate::io::gzip::Wrap::Gzip));
+    if let Some(declared) = declared.filter(|_| !gzip) {
+        taken.grow_to(declared.min(server.max_request_bytes))?;
+    }
     let mut sent = 0usize;
     let mut chunk = Some(first);
     while let Some(read) = chunk {
@@ -2545,13 +2573,13 @@ async fn read_into(
             ));
         }
         drop(inflater);
-        let _ = resize(&mut taken.reading, taken.body.len());
+        let _ = resize(&mut taken.reading, taken.body.capacity());
     }
     Ok((taken.body, taken.reading))
 }
 
-/// Where a body's bytes go as they are read: grown only as budgeted bytes arrive, never to what a sender declares, and
-/// refused past `max_request_bytes`. A gzip body's are what it inflates to, so its compressed bytes are never held
+/// Where a body's bytes go as they are read: its room is reserved before it grows, and a body past
+/// `max_request_bytes` is refused. A gzip body's are what it inflates to, so its compressed bytes are never held
 /// whole and a small body that inflates without bound holds no more than a large one.
 struct Taken<'a> {
     body: Vec<u8>,
@@ -2564,8 +2592,19 @@ impl Taken<'_> {
         if self.body.len() + bytes.len() > self.server.max_request_bytes {
             return Err(Outcome::TooLarge);
         }
-        budget(&mut self.reading, &self.server.shared, bytes.len())?;
+        let needed = self.body.len() + bytes.len();
+        if needed > self.body.capacity() {
+            // Grows as a Vec does, by doubling, so a body taken in pieces is copied a few times, not once a piece.
+            self.grow_to(needed.max(2 * self.body.capacity()).min(self.server.max_request_bytes))?;
+        }
         self.body.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    /// Reserves room for `capacity` bytes, then allocates it.
+    fn grow_to(&mut self, capacity: usize) -> Result<(), Outcome> {
+        budget(&mut self.reading, &self.server.shared, capacity - self.body.capacity())?;
+        self.body.reserve_exact(capacity - self.body.len());
         Ok(())
     }
 
@@ -2774,6 +2813,14 @@ impl Held {
                 () = room => {}
             }
         }
+    }
+
+    /// Holds only `bytes`, what the connection has allocated while it waits to read, and lets go of the reserve's turn
+    /// and the bank's turn it holds, so an idle connection does not keep another connection from growing.
+    pub(super) async fn waits(&mut self, bytes: usize) -> Result<(), Closed> {
+        self.hold(bytes).await?;
+        self.grant.done_growing();
+        Ok(())
     }
 
     /// `bytes` of what it holds, which pass to the records it admits.
@@ -3787,6 +3834,29 @@ mod tests {
         assert!(matches!(closed, Ok(Err(Closed))), "it is closed at once");
     }
 
+    /// A connection that goes back to waiting on its sender holds only what it has allocated, and lets go of the
+    /// reserve's turn, so the next connection grows into the reserve instead of borrowing.
+    #[tokio::test]
+    async fn an_idle_connection_lets_the_reserve_go() {
+        let bank = MemoryBank::new(150);
+        let shared = Arc::new(Shared::new(bank.open(50)));
+        let inlet = Inlet {
+            remote: remote(),
+            shared: shared.clone(),
+        };
+        let mut idle = inlet.held();
+        idle.hold(30).await.unwrap();
+        idle.waits(10).await.unwrap();
+        assert_eq!(shared.account.held(), 10);
+        let mut next = inlet.held();
+        next.hold(30).await.unwrap();
+        assert_eq!(
+            bank.borrowed(),
+            0,
+            "the reserve's turn was let go, and 40 of it is left"
+        );
+    }
+
     /// A connection whose next step is more than its receiver could ever hold ends, rather than wait.
     #[tokio::test]
     async fn a_connection_past_what_its_receiver_could_hold_ends() {
@@ -3905,7 +3975,11 @@ mod tests {
         let body = |n: usize| axum::body::Body::from(vec![b'x'; n]);
 
         let (first, held) = read_body(body(8), None, &server).await.ok().unwrap();
-        assert_eq!(first.len(), 8);
+        assert_eq!(
+            (first.len(), first.capacity()),
+            (8, 8),
+            "a declared length is the room it takes"
+        );
         assert_eq!(server.shared.account.held(), 8);
         let busy = read_body(body(8), None, &server).await.err().unwrap();
         assert!(matches!(busy, Outcome::Busy));
@@ -3919,6 +3993,69 @@ mod tests {
             0,
             "a refused body gives back what it took"
         );
+    }
+
+    /// A body of no declared length, taken in pieces, is charged for the room it grows to, which is more than its
+    /// bytes, and is refused when that room does not fit.
+    #[tokio::test]
+    async fn a_body_holds_the_room_it_grows_to() {
+        let server = server(Speaks::Http(Framing::Object), &[], 14);
+        let chunked = |sizes: &[usize]| {
+            let pieces: Vec<Result<Vec<u8>, std::io::Error>> = sizes.iter().map(|&n| Ok(vec![b'x'; n])).collect();
+            axum::body::Body::from_stream(futures_util::stream::iter(pieces))
+        };
+
+        let (body, held) = read_body(chunked(&[3, 3, 3]), None, &server).await.ok().unwrap();
+        assert_eq!(
+            (body.len(), body.capacity()),
+            (9, 12),
+            "it doubles as its chunks arrive"
+        );
+        assert_eq!(server.shared.account.held(), 12);
+        let busy = read_body(chunked(&[3]), None, &server).await.err().unwrap();
+        assert!(matches!(busy, Outcome::Busy), "2 bytes are left, and it needs 3");
+        drop(held);
+        assert_eq!(server.shared.account.held(), 0);
+    }
+
+    /// A body framed whole is held twice while it is framed, as its own bytes and as its records' copy of them, so a
+    /// body that fits the receiver once but not twice is too large.
+    #[tokio::test]
+    async fn a_body_framed_whole_holds_its_copy_too() {
+        let posted = |ceiling: usize| async move {
+            let server = Arc::new(Server {
+                answer_after_delivery: false,
+                ..server(Speaks::Http(Framing::Object), &["t"], ceiling)
+            });
+            let peer = SocketAddr::from(([127, 0, 0, 1], 1));
+            let body = axum::body::Body::from(vec![b'x'; 1000]);
+            receive(State(server), ConnectInfo(peer), with("Bearer t"), body)
+                .await
+                .status()
+        };
+        assert_eq!(
+            posted(1999).await,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "1000 bytes and their copy need 2000"
+        );
+        assert_eq!(posted(2000).await, StatusCode::OK);
+    }
+
+    /// Documents filed under the index a path names hold it once, as one value for the whole request.
+    #[test]
+    fn documents_under_a_path_index_hold_it_once() {
+        let defaults = elastic_receiver::Defaults {
+            index: Some("logs".to_string()),
+            pipeline: None,
+        };
+        let body = b"{\"index\":{}}\n{}\n".repeat(3);
+        let filter = elastic_receiver::Filter::of(None);
+        let (documents, _) = elastic_receiver::read(body, defaults, &filter, |_| Ok::<_, Box<Response>>(())).unwrap();
+        let (mut rows, _) = cut(Cutter::Documents(documents), "peer").unwrap();
+        let record = rows.take();
+        let index = &record.chunk.source_column("__source.index").unwrap().column;
+        assert_eq!(index.len(), 3);
+        assert!(index.constant_value().is_some(), "{index:?}");
     }
 
     /// A gzip body is inflated whole, and what it inflates to is held to the request's limit and takes its budget.
@@ -3959,6 +4096,7 @@ mod tests {
         let chunked = axum::body::Body::from_stream(futures_util::stream::iter(pieces));
         let (inflated, held) = read_body(chunked, Some("gzip"), &server).await.ok().unwrap();
         assert_eq!(inflated, b"one\ntwo\nthree\n", "it inflates as its chunks arrive");
+        assert_eq!(held.bytes(), inflated.capacity(), "it holds the room the body takes");
         drop(held);
         let cut = axum::body::Body::from(whole[..whole.len() / 2].to_vec());
         assert!(matches!(
