@@ -1396,8 +1396,8 @@ impl Waiting {
     }
 
     /// Gives back `bytes` it holds, what it took ahead first, so the room ahead is free for the next fetch soonest.
-    /// While it holds a claim, what it read goes back to the claim, so a read again reaches the record it had no room
-    /// for with all the room it was granted.
+    /// While the reader holds a claim, the bytes it gives back return to the claim, so a read again reaches the record
+    /// that had no room with all the room the claim was granted.
     fn give(&mut self, bytes: u64) {
         let bytes = usize::try_from(bytes).expect("it gives back no more than it holds");
         let ahead = bytes.min(self.ahead.bytes());
@@ -2015,8 +2015,8 @@ mod tests {
         assert_eq!(bank.borrowed(), 0);
     }
 
-    /// What a read again takes and gives back while it skips the records it sent goes back to its claim, so the read
-    /// gets past the record it had no room for even while another source borrows.
+    /// While a read again skips the records it already sent, the bytes it takes and gives back return to its claim, so
+    /// the read gets past the record that had no room, even while another source borrows.
     #[test]
     fn a_read_again_keeps_its_claims_room_while_it_skips() {
         const RESERVE: usize = 10;
