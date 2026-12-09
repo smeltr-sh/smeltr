@@ -1108,7 +1108,9 @@ fn fetch(
             });
         shared.release();
         match cut {
-            // Read again from its start, once it has room, sending none of the records it already sent.
+            // The object is read again from its start once there is room, and the records already sent are skipped by
+            // count. The read is pinned to the object's version or ETag. A store that gives neither cannot pin the read,
+            // so an object that changed between the reads loses or repeats records.
             Err(Stop::NoRoom { need }) => match shared.wait_for_room(need, &runtime) {
                 Ok(()) => sent.restart(),
                 Err(stop) => break Err(stop),
