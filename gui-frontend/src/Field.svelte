@@ -110,8 +110,8 @@
     >{#if Icon}<Icon />{/if}<span id={nameId}>{label}</span>{#if overriddenBy}<OverrideIcon
       />{/if}{#if help || overriddenBy}<Help {label}
         >{#if required}<strong>Required.</strong>{' '}{:else if optional}<strong>Optional.</strong
-          >{' '}{/if}{#if overriddenBy}A row whose pipeline sets <code>{overriddenBy}</code> uses
-          that instead.{' '}{/if}{#if typeof help === 'string'}{help}{:else if help}{@render help()}{/if}</Help
+          >{' '}{/if}{#if overriddenBy}A pipeline that sets <code>{overriddenBy}</code> on a row
+          overrides this setting for that row.{' '}{/if}{#if typeof help === 'string'}{help}{:else if help}{@render help()}{/if}</Help
       >{/if}</span
   >
 {/snippet}

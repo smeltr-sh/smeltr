@@ -27,10 +27,12 @@ use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 
 use crate::heartbeat::LedgerEntry;
 use crate::io::http_api::parse_time;
+use crate::io::ledger::{Generation, Ledger, Seen};
 use crate::io::object_source::{Message, ObjectRef, Queue, within};
 use crate::io::settings::{AfterCommit, ListStart, ReadWhen};
 use crate::io::{IoError, Progress};
 use crate::logs::stamp;
+use crate::memory_bank::MemoryBank;
 
 /// How long one page of a listing may take before the listing fails.
 const PAGE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -60,22 +62,35 @@ pub struct Listing {
     prefix: String,
     /// What a listing asks the store for: `prefix` up to its last `/`. The store matches whole segments only.
     listed_under: Option<Path>,
-    poll_interval: Duration,
-    start: ListStart,
-    after_commit: AfterCommit,
+    settings: Settings,
     runtime: Arc<tokio::runtime::Runtime>,
     /// [`PAGE_TIMEOUT`] but in tests.
     page_timeout: Duration,
-    read_when: ReadWhen,
     state: Mutex<State>,
+    /// What has been read, by key. Kept only after commit, or resumed from a build that kept what its start skipped.
+    /// Taken only by a receive and [`Queue::resume`], and never held while they wait for `state`.
+    ledger: Mutex<Ledger>,
     /// Wakes a receive waiting for the next listing when the source closes.
     stopped: Condvar,
 }
 
+/// How a [`Listing`] lists, and what it does once a record is committed.
+pub struct Settings {
+    /// How long after one listing starts the next starts.
+    pub poll_interval: Duration,
+    pub start: ListStart,
+    pub after_commit: AfterCommit,
+    pub read_when: ReadWhen,
+}
+
 #[derive(Default)]
 struct State {
-    /// What has been read, by key. Kept only after commit, and empty but for a start from new.
-    ledger: HashMap<String, Read>,
+    /// The keys committed and not yet in the ledger, with their entries. A receive puts them into the ledger, so a
+    /// commit never writes the ledger's file, and what a receive could not write the next tries again.
+    to_keep: HashMap<String, String>,
+    /// The generation of the last listing that completed, while the ledger may still hold keys that listing found
+    /// gone. Each receive takes another batch of them.
+    draining: Option<Generation>,
     /// What the last listing found new or changed and no receive has taken yet.
     found: VecDeque<Found>,
     /// Empty objects the last listing found, with the ETag listed, to delete or move unread: they hold no record.
@@ -90,11 +105,11 @@ struct State {
     stopping: bool,
     /// For [`ReadWhen::Unchanged`], each waiting key's entry at the last listing that found it new or changed, with
     /// that listing's number; at most [`UNCHANGED_WAITING`] keys.
-    waiting: HashMap<String, (String, u64)>,
+    waiting: HashMap<String, (String, Generation)>,
     /// The pages of the listing under way, or `None` when none is.
     pages: Option<BoxStream<'static, object_store::Result<ObjectMeta>>>,
-    /// The number of the last listing started.
-    generation: u64,
+    /// The last listing started.
+    generation: Generation,
     last_listing: Option<Instant>,
     /// The source has started listing, on this worker or one before it, so its start is fixed.
     started: bool,
@@ -107,19 +122,19 @@ struct State {
 }
 
 impl State {
-    /// Records `key` as read at `entry`, in the ledger and in the change the leader is handed next.
-    fn keep(&mut self, key: String, entry: String, generation: u64) {
+    /// Records `key` as read at `entry`, queued for the ledger and put into the change the leader is handed next.
+    fn keep(&mut self, key: String, entry: String) {
         self.added.insert(key.clone(), entry.clone());
-        self.ledger.insert(key, Read { entry, generation });
+        self.to_keep.insert(key, entry);
     }
 }
 
-/// One key's entry in the ledger.
+/// An object that could not be read, not read again until it changes.
 struct Read {
     /// Its version read, as [`Version`] writes it.
     entry: String,
     /// The last listing that saw it.
-    generation: u64,
+    generation: Generation,
 }
 
 /// An object a listing found to read.
@@ -138,15 +153,16 @@ struct InFlight {
     /// What a delete or move after commit checks the object still holds.
     e_tag: Option<String>,
     /// The last listing that saw it.
-    generation: u64,
+    generation: Generation,
     /// How many times this entry was handed out before and lapsed.
     lapses: u32,
 }
 
 /// A key deleted or moved after commit.
 struct Committed {
-    /// The listing under way when it was. [`u64::MAX`] is one whose delete failed, until it is tried again.
-    generation: u64,
+    /// The listing under way when the object was deleted or moved; `None` for one whose delete or move failed, until
+    /// it is tried again.
+    generation: Option<Generation>,
     /// The version read, which a retried delete or move checks.
     e_tag: Option<String>,
 }
@@ -189,16 +205,16 @@ fn stored_version(stored: String) -> String {
 }
 
 impl Listing {
-    /// Lists `bucket` in `store` for keys under `prefix`, once `poll_interval` after the last listing started, on
-    /// `runtime`. A prefix the store cannot list is an error here.
+    /// Lists `bucket` in `store` for keys under `prefix` by `settings`, on `runtime`, its ledger kept in `ledgers` and
+    /// its reserve held of `sources`. A prefix the store cannot list is an error here.
     pub fn new(
         store: Arc<dyn ObjectStore>,
         bucket: &str,
         prefix: &str,
-        poll_interval: Duration,
-        start: ListStart,
-        after_commit: AfterCommit,
+        settings: Settings,
         runtime: Arc<tokio::runtime::Runtime>,
+        sources: &Arc<MemoryBank>,
+        ledgers: &std::path::Path,
     ) -> Result<Listing, IoError> {
         let segments = prefix.rfind('/').map_or("", |at| &prefix[..at]);
         let listed_under = if segments.is_empty() {
@@ -214,22 +230,13 @@ impl Listing {
             bucket: bucket.to_string(),
             prefix: prefix.to_string(),
             listed_under,
-            poll_interval,
-            start,
-            after_commit,
+            settings,
             runtime,
             page_timeout: PAGE_TIMEOUT,
-            read_when: ReadWhen::Immediately,
             state: Mutex::default(),
+            ledger: Mutex::new(Ledger::new(ledgers, sources)),
             stopped: Condvar::new(),
         })
-    }
-
-    /// Reads an object once it is ready by `read_when`. Without this, a listing reads an object as soon as it shows
-    /// it.
-    pub fn read_when(mut self, read_when: ReadWhen) -> Listing {
-        self.read_when = read_when;
-        self
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -238,16 +245,31 @@ impl Listing {
     }
 
     /// Up to `max` of what the last listing found, each in flight for `visibility` from now.
-    fn offer(&self, max: usize, visibility: Duration) -> Vec<Message> {
+    fn offer(&self, max: usize, visibility: Duration) -> Result<Vec<Message>, IoError> {
         let now = Instant::now();
         let mut state = self.state();
+        let ledger = self.ledger.lock();
         let mut out = Vec::new();
         while out.len() < max
             && let Some(found) = state.found.pop_front()
         {
             let taken = state.in_flight.get(&found.key).is_some_and(|f| f.until > now)
                 || state.committed.contains_key(&found.key)
-                || state.ledger.get(&found.key).is_some_and(|r| r.entry == found.entry)
+                || state.to_keep.get(&found.key) == Some(&found.entry);
+            let taken = taken
+                || match ledger.holds(&found.key, &found.entry) {
+                    Ok(held) => held,
+                    Err(why) => {
+                        // What is already in flight is handed out, so no object is lost unread. The object being
+                        // checked waits for the next receive.
+                        state.found.push_front(found);
+                        return if out.is_empty() {
+                            Err(self.failed(&why))
+                        } else {
+                            Ok(out)
+                        };
+                    }
+                }
                 || state.unreadable.get(&found.key).is_some_and(|r| r.entry == found.entry);
             if taken {
                 continue;
@@ -282,14 +304,19 @@ impl Listing {
                 }]),
             });
         }
-        out
+        Ok(out)
+    }
+
+    /// The source's error for `why`, a failure of its ledger.
+    fn failed(&self, why: &str) -> IoError {
+        IoError::transient(format!("bucket {}: {why}", self.bucket))
     }
 
     /// No longer offers `found`, which lapsed [`MAX_LAPSES`] times: kept, it is recorded as read; deleted or moved, it
     /// is left in the bucket.
     fn give_up(&self, state: &mut State, found: Found) {
         state.in_flight.remove(&found.key);
-        let keep = self.after_commit == AfterCommit::Keep;
+        let keep = self.settings.after_commit == AfterCommit::Keep;
         tracing::warn!(
             name: "listing_unreadable", target: "sources",
             bucket = %self.bucket,
@@ -298,13 +325,12 @@ impl Listing {
             "an object was handed out {MAX_LAPSES} times and never committed; it is no longer read until it changes{}",
             if keep { ", and is recorded as read" } else { ", and is skipped" }
         );
-        let generation = state.generation;
         if keep {
-            state.keep(found.key, found.entry, generation);
+            state.keep(found.key, found.entry);
         } else {
             let read = Read {
                 entry: found.entry,
-                generation,
+                generation: state.generation,
             };
             state.unreadable.insert(found.key, read);
         }
@@ -315,10 +341,18 @@ impl Listing {
     /// listing that starts from [`ListStart::New`] walks to the end. Answers whether the listing goes on; only one that
     /// completes says what is gone. One the source's closing stops fails.
     fn pull(&self, max: usize) -> Result<bool, IoError> {
+        self.keep_read()?;
+        {
+            let mut state = self.state();
+            if let Some(generation) = state.draining {
+                self.take_gone(&mut state, generation)
+                    .map_err(|why| self.failed(&why))?;
+            }
+        }
         let (mut pages, generation) = {
             let mut state = self.state();
             let pages = state.pages.take().unwrap_or_else(|| {
-                if !std::mem::replace(&mut state.started, true) && self.start == ListStart::New {
+                if !std::mem::replace(&mut state.started, true) && self.settings.start == ListStart::New {
                     let now = SystemTime::now();
                     // Rounded down to the millisecond, so a worker that resumes from it starts no later than this one did.
                     // The start is fixed only once the leader has kept it, which a heartbeat carries: a worker that stops
@@ -326,7 +360,7 @@ impl Listing {
                     state.cursor = Some(stamp(now));
                     state.since = Some(now);
                 }
-                state.generation += 1;
+                state.generation = state.generation.next();
                 state.last_listing = Some(Instant::now());
                 state.found.clear();
                 state.empty.clear();
@@ -346,7 +380,7 @@ impl Listing {
                     Err(_) => return Err(format!("no answer within {:?}", self.page_timeout)),
                     Ok(None) => return Ok(false),
                     Ok(Some(Err(e))) => return Err(listing_failed(&e)),
-                    Ok(Some(Ok(meta))) => self.saw(generation, &meta),
+                    Ok(Some(Ok(meta))) => self.saw(generation, &meta)?,
                 }
             }
         });
@@ -359,7 +393,7 @@ impl Listing {
         if more {
             self.state().pages = Some(pages);
         } else {
-            self.completed(generation);
+            self.completed(generation).map_err(|why| self.failed(&why))?;
         }
         let empty = std::mem::take(&mut self.state().empty);
         let changed = self.change(&empty);
@@ -374,11 +408,12 @@ impl Listing {
         Ok(more)
     }
 
-    fn saw(&self, generation: u64, meta: &ObjectMeta) {
+    /// Err says why the ledger could not be read.
+    fn saw(&self, generation: Generation, meta: &ObjectMeta) -> Result<(), String> {
         let key = meta.location.as_ref();
         let since = self.state().since;
         if !key.starts_with(&self.prefix) || since.is_some_and(|since| before(meta.last_modified.into(), since)) {
-            return;
+            return Ok(());
         }
         let entry = serde_json::to_string(&Version {
             e_tag: meta.e_tag.as_deref(),
@@ -390,40 +425,43 @@ impl Listing {
         // it is ready to read: a file just created is empty until it is written.
         if meta.size == 0 {
             let mut state = self.state();
-            if self.after_commit != AfterCommit::Keep && self.ready_to_read(&mut state, generation, meta, &entry) {
+            if self.settings.after_commit != AfterCommit::Keep
+                && self.ready_to_read(&mut state, generation, meta, &entry)
+            {
                 state.empty.push((key.to_string(), meta.e_tag.clone()));
             }
-            return;
+            return Ok(());
+        }
+        if let Seen::Same | Seen::Again = self.ledger.lock().stamp(key, &entry, generation)? {
+            return Ok(());
         }
         let now = Instant::now();
         let mut state = self.state();
-        if let Some(read) = state.ledger.get_mut(key) {
-            read.generation = generation;
-            if read.entry == entry {
-                return;
-            }
+        // Already read: its entry waits for the next receive to put it into the ledger.
+        if state.to_keep.get(key) == Some(&entry) {
+            return Ok(());
         }
         if let Some(f) = state.in_flight.get_mut(key) {
             f.generation = generation;
             if f.until > now {
                 // A listing that finds the object still in flight keeps it waiting with its current entry, so a read
                 // that lapses is offered again on the next listing.
-                if self.read_when == ReadWhen::Unchanged
+                if self.settings.read_when == ReadWhen::Unchanged
                     && (state.waiting.len() < UNCHANGED_WAITING || state.waiting.contains_key(key))
                 {
                     state.waiting.insert(key.to_string(), (entry, generation));
                 }
-                return;
+                return Ok(());
             }
         }
         if let Some(skipped) = state.unreadable.get_mut(key) {
             skipped.generation = generation;
             if skipped.entry == entry {
-                return;
+                return Ok(());
             }
         }
         if state.committed.contains_key(key) || !self.ready_to_read(&mut state, generation, meta, &entry) {
-            return;
+            return Ok(());
         }
         state.found.push_back(Found {
             key: key.to_string(),
@@ -431,14 +469,17 @@ impl Listing {
             e_tag: meta.e_tag.clone(),
             version: meta.version.clone(),
         });
+        Ok(())
     }
 
     /// Whether `meta`, listed as `entry`, is ready to read by this listing's [`ReadWhen`].
-    fn ready_to_read(&self, state: &mut State, generation: u64, meta: &ObjectMeta, entry: &str) -> bool {
+    fn ready_to_read(&self, state: &mut State, generation: Generation, meta: &ObjectMeta, entry: &str) -> bool {
         let key = meta.location.as_ref();
-        match self.read_when {
+        match self.settings.read_when {
             ReadWhen::Immediately => true,
-            ReadWhen::Settled => SystemTime::from(meta.last_modified) + self.poll_interval <= SystemTime::now(),
+            ReadWhen::Settled => {
+                SystemTime::from(meta.last_modified) + self.settings.poll_interval <= SystemTime::now()
+            }
             ReadWhen::Unchanged => match state.waiting.get_mut(key) {
                 Some((seen, _)) if seen == entry => {
                     state.waiting.remove(key);
@@ -459,32 +500,60 @@ impl Listing {
         }
     }
 
-    fn completed(&self, generation: u64) {
+    /// Err says why the ledger could not be read, and changes nothing.
+    fn completed(&self, generation: Generation) -> Result<(), String> {
         let now = Instant::now();
         let mut state = self.state();
-        let state = &mut *state;
-        if self.after_commit == AfterCommit::Keep {
-            let in_flight = &state.in_flight;
-            let gone: Vec<String> = state
-                .ledger
-                .iter()
-                .filter(|(key, read)| read.generation != generation && !in_flight.contains_key(*key))
-                .map(|(key, _)| key.clone())
-                .collect();
-            for key in gone {
-                state.ledger.remove(&key);
-                state.added.remove(&key);
-                state.removed.push(key);
-            }
+        if self.settings.after_commit == AfterCommit::Keep {
+            self.take_gone(&mut state, generation)?;
         }
         // A listing that started after a delete no longer sees what it deleted.
-        state.committed.retain(|_, c| c.generation >= generation);
+        state
+            .committed
+            .retain(|_, c| c.generation.is_none_or(|g| g >= generation));
         state.waiting.retain(|_, (_, seen)| *seen == generation);
         state.unreadable.retain(|_, r| r.generation == generation);
         // One lapsed and gone is never offered again.
         state
             .in_flight
             .retain(|_, f| f.until > now || f.generation == generation);
+        Ok(())
+    }
+
+    /// Takes a batch of the keys the listing of `generation` found gone, out of the ledger, and hands them to the leader
+    /// as removed. Err says why the ledger could not be read, and changes nothing.
+    fn take_gone(&self, state: &mut State, generation: Generation) -> Result<(), String> {
+        let gone = self.ledger.lock().gone(generation)?;
+        state.draining = (gone.len() == crate::io::ledger::GONE_AT_ONCE).then_some(generation);
+        for key in gone {
+            // A key committed but not yet put into the ledger is handed on as read; the next listing that does not
+            // find it removes it.
+            if state.to_keep.contains_key(&key) {
+                continue;
+            }
+            state.added.remove(&key);
+            state.removed.push(key);
+        }
+        Ok(())
+    }
+
+    /// Puts into the ledger what was committed since the last receive. Err, and nothing kept, when the
+    /// ledger could not be written; a later receive tries again.
+    fn keep_read(&self) -> Result<(), IoError> {
+        let (to_keep, generation) = {
+            let mut state = self.state();
+            (std::mem::take(&mut state.to_keep), state.generation)
+        };
+        let entries = to_keep.iter().map(|(key, entry)| (key.as_str(), entry.as_str()));
+        let Err(why) = self.ledger.lock().keep(entries, generation) else {
+            return Ok(());
+        };
+        let mut state = self.state();
+        // A key committed again since then holds its newer entry.
+        for (key, entry) in to_keep {
+            state.to_keep.entry(key).or_insert(entry);
+        }
+        Err(self.failed(&why))
     }
 
     /// Deletes `key`, or moves it under the move prefix in place of the source's own, if it still holds `e_tag`, the
@@ -492,7 +561,7 @@ impl Listing {
     /// destination.
     async fn after_commit(&self, key: &str, e_tag: Option<&str>) -> Result<Change, String> {
         let path = Path::parse(key).map_err(|e| e.to_string())?;
-        let to = match &self.after_commit {
+        let to = match &self.settings.after_commit {
             AfterCommit::Move { prefix } => {
                 let to = format!("{prefix}{}", key.strip_prefix(&self.prefix).unwrap_or(key));
                 Some(Path::parse(&to).map_err(|e| format!("cannot move to {to:?}: {e}"))?)
@@ -574,12 +643,12 @@ impl Queue for Listing {
     /// a new listing finds. Otherwise waits until one is due, up to `wait` or until the source closes, and answers
     /// nothing.
     fn receive(&self, max: usize, wait: Duration, visibility: Duration) -> Result<Vec<Message>, IoError> {
-        let offered = self.offer(max, visibility);
+        let offered = self.offer(max, visibility)?;
         if !offered.is_empty() {
             return Ok(offered);
         }
         let state = self.state();
-        let due = state.last_listing.map(|at| at + self.poll_interval);
+        let due = state.last_listing.map(|at| at + self.settings.poll_interval);
         let now = Instant::now();
         if state.pages.is_none()
             && let Some(due) = due.filter(|due| *due > now)
@@ -592,7 +661,7 @@ impl Queue for Listing {
         drop(state);
         loop {
             let more = self.pull(max)?;
-            let offered = self.offer(max, visibility);
+            let offered = self.offer(max, visibility)?;
             if !offered.is_empty() || !more {
                 return Ok(offered);
             }
@@ -620,14 +689,13 @@ impl Queue for Listing {
     /// Under `Keep`, puts the object into the ledger and answers false, as nothing is left to delete; otherwise answers
     /// true.
     fn record(&self, handle: &str) -> bool {
-        if self.after_commit != AfterCommit::Keep {
+        if self.settings.after_commit != AfterCommit::Keep {
             return true;
         }
         let mut state = self.state();
         // One no longer in flight lapsed and went from the bucket: nothing is left to keep.
         if let Some(f) = state.in_flight.remove(handle) {
-            let generation = state.generation;
-            state.keep(handle.to_string(), f.entry, generation);
+            state.keep(handle.to_string(), f.entry);
         }
         false
     }
@@ -649,13 +717,13 @@ impl Queue for Listing {
         for ((handle, e_tag), done) in objects.into_iter().zip(changed) {
             state.in_flight.remove(&handle);
             let generation = match &done {
-                Ok(Change::Done) => state.generation,
+                Ok(Change::Done) => Some(state.generation),
                 Ok(Change::Replaced) => {
                     // The next listing finds the version that replaced it.
                     state.committed.remove(&handle);
                     continue;
                 }
-                Err(_) => u64::MAX,
+                Err(_) => None,
             };
             state.committed.insert(handle.clone(), Committed { generation, e_tag });
             if let Err(why) = done {
@@ -681,18 +749,26 @@ impl Queue for Listing {
     }
 
     fn resume(&self, from: Progress) -> Result<(), IoError> {
+        let added: HashMap<String, String> = (from.added.into_iter())
+            .map(|LedgerEntry { item, entry }| (item, stored_version(entry)))
+            .collect();
+        // A source switched to a mode that keeps no ledger ignores the ledger it resumed with. It reads again what the
+        // ledger held.
+        if self.settings.after_commit.keeps_ledger() {
+            let mut ledger = self.ledger.lock();
+            for item in &from.removed {
+                ledger.remove(item).map_err(|why| self.failed(&why))?;
+            }
+            let added = added.iter().map(|(key, entry)| (key.as_str(), entry.as_str()));
+            ledger
+                .keep(added, Generation::default())
+                .map_err(|why| self.failed(&why))?;
+        }
         let mut state = self.state();
-        for item in from.removed {
-            state.ledger.remove(&item);
+        for item in &from.removed {
+            state.to_keep.remove(item);
         }
-        for LedgerEntry { item, entry } in from.added {
-            let read = Read {
-                entry: stored_version(entry),
-                generation: 0,
-            };
-            state.ledger.insert(item, read);
-        }
-        if let Some(cursor) = from.cursor.filter(|_| self.start == ListStart::New) {
+        if let Some(cursor) = from.cursor.filter(|_| self.settings.start == ListStart::New) {
             state.started = true;
             // A cursor that names no time, `listed`, is a source whose ledger holds what its start skipped.
             state.since = parse_time(&cursor);
@@ -718,6 +794,33 @@ mod tests {
     use crate::io::framing::Framing;
     use crate::io::object_source::ObjectSource;
     use crate::memory_bank::MemoryBank;
+
+    impl Listing {
+        fn read_when(mut self, read_when: ReadWhen) -> Listing {
+            self.settings.read_when = read_when;
+            self
+        }
+    }
+
+    /// Settings that list every `poll_interval` and read each object as soon as it shows.
+    fn settings(poll_interval: Duration, start: ListStart, after_commit: AfterCommit) -> Settings {
+        Settings {
+            poll_interval,
+            start,
+            after_commit,
+            read_when: ReadWhen::Immediately,
+        }
+    }
+
+    /// A bank no test listing fills.
+    fn sources() -> Arc<MemoryBank> {
+        MemoryBank::new(1 << 30)
+    }
+
+    /// A folder of its own for a listing's ledger.
+    fn ledgers() -> std::path::PathBuf {
+        crate::io::ledger::tests::folder("listing")
+    }
 
     const HOUR: Duration = Duration::from_secs(3600);
 
@@ -765,10 +868,10 @@ mod tests {
                 self.store.clone(),
                 "logs",
                 prefix,
-                Duration::ZERO,
-                start,
-                after_commit,
+                settings(Duration::ZERO, start, after_commit),
                 self.runtime.clone(),
+                &sources(),
+                &ledgers(),
             )
             .unwrap()
         }
@@ -880,10 +983,10 @@ mod tests {
                 Arc::new(slow),
                 "logs",
                 "",
-                Duration::ZERO,
-                ListStart::Everything,
-                AfterCommit::Keep,
+                settings(Duration::ZERO, ListStart::Everything, AfterCommit::Keep),
                 s.runtime.clone(),
+                &sources(),
+                &ledgers(),
             )
             .unwrap()
         };
@@ -931,7 +1034,7 @@ mod tests {
             assert!(parse_time(cursor.cursor.as_deref().unwrap()).is_some());
             s.put("new", "2");
             assert_eq!(receive(&listing), ["new"]);
-            assert!(listing.state().ledger.is_empty());
+            assert!(!listing.ledger.lock().opened(), "nothing kept");
 
             let later = s.listing("", ListStart::New, after_commit);
             later.resume(cursor).unwrap();
@@ -976,6 +1079,211 @@ mod tests {
         let next = s.listing("", ListStart::Everything, AfterCommit::Keep);
         next.resume(progress).unwrap();
         assert_eq!(receive(&next), ["b"]);
+    }
+
+    /// More objects than a bank of [`SMALL`] could hold the keys of.
+    const MANY: usize = 2000;
+
+    /// A bank too small for the keys of [`MANY`] objects.
+    const SMALL: usize = 16 * 1024;
+
+    /// A listing that keeps after commit, its ledger in `ledgers`.
+    fn kept_in(s: &Setup, ledgers: &std::path::Path) -> Listing {
+        let settings = settings(Duration::ZERO, ListStart::Everything, AfterCommit::Keep);
+        Listing::new(
+            s.store.clone(),
+            "logs",
+            "",
+            settings,
+            s.runtime.clone(),
+            &sources(),
+            ledgers,
+        )
+        .unwrap()
+    }
+
+    /// A folder no ledger can be made in until [`writable`] is called on it: a file stands in its place.
+    fn unwritable() -> std::path::PathBuf {
+        let folder = ledgers();
+        std::fs::write(&folder, "").unwrap();
+        folder
+    }
+
+    fn writable(folder: &std::path::Path) {
+        std::fs::remove_file(folder).unwrap();
+    }
+
+    /// A ledger holds its reserve of the sources' bank and borrows nothing, so it keeps however many objects are read.
+    #[test]
+    fn a_ledger_keeps_more_than_the_sources_bank_could_hold() {
+        let s = Setup::new();
+        let keys: Vec<String> = (0..MANY).map(|i| format!("k{i:04}")).collect();
+        for key in &keys {
+            s.put(key, "1");
+        }
+        let sources = MemoryBank::new(SMALL);
+        let settings = settings(Duration::ZERO, ListStart::Everything, AfterCommit::Keep);
+        let listing = Listing::new(
+            s.store.clone(),
+            "logs",
+            "",
+            settings,
+            s.runtime.clone(),
+            &sources,
+            &ledgers(),
+        )
+        .unwrap();
+        assert_eq!(listing.receive(usize::MAX, Duration::ZERO, HOUR).unwrap().len(), MANY);
+        assert!(commit(&listing, &keys).is_empty());
+        assert!(receive(&listing).is_empty(), "kept as read");
+        assert_eq!(sources.borrowed(), 0);
+        assert!(listing.state().to_keep.is_empty());
+        for key in &keys {
+            s.remove(key);
+        }
+        assert!(receive(&listing).is_empty());
+        assert_eq!(listing.take_progress().unwrap().removed.len(), MANY);
+    }
+
+    fn resumed(n: usize) -> Progress {
+        let added = (0..n)
+            .map(|i| LedgerEntry {
+                item: format!("k{i:04}"),
+                entry: "{}".to_string(),
+            })
+            .collect();
+        Progress {
+            cursor: None,
+            added,
+            removed: Vec::new(),
+        }
+    }
+
+    /// A listing that finds more keys gone than one batch hands the leader one batch, and the next receive the rest.
+    #[test]
+    fn keys_gone_past_one_batch_are_handed_on_by_later_receives() {
+        let s = Setup::new();
+        let listing = kept_in(&s, &ledgers());
+        listing.resume(resumed(crate::io::ledger::GONE_AT_ONCE + 5)).unwrap();
+        assert!(receive(&listing).is_empty());
+        let first = listing.take_progress().unwrap().removed.len();
+        assert_eq!(first, crate::io::ledger::GONE_AT_ONCE);
+        assert!(receive(&listing).is_empty());
+        assert_eq!(listing.take_progress().unwrap().removed.len(), 5, "the rest");
+        assert!(listing.state().draining.is_none());
+    }
+
+    #[test]
+    fn a_resumed_ledger_is_kept_however_large() {
+        let s = Setup::new();
+        let listing = kept_in(&s, &ledgers());
+        listing.resume(resumed(MANY)).unwrap();
+        assert!(listing.state().to_keep.is_empty());
+        assert!(listing.ledger.lock().holds("k0000", "{}").unwrap());
+    }
+
+    /// A source switched from `keep` to deleting reads again what its old ledger held, and keeps no ledger.
+    #[test]
+    fn a_source_switched_to_delete_leaves_its_old_ledger_behind() {
+        let s = Setup::new();
+        s.put("k0000", "1");
+        let listing = s.listing("", ListStart::Everything, AfterCommit::Delete);
+        listing.resume(resumed(1)).unwrap();
+        assert!(!listing.ledger.lock().opened());
+        assert_eq!(receive(&listing), ["k0000"]);
+    }
+
+    /// An offer whose ledger cannot be read hands out every object it marked in flight, and the object it was checking
+    /// waits for the next receive.
+    #[test]
+    fn a_ledger_that_cannot_be_read_strands_no_object() {
+        let s = Setup::new();
+        let listing = s.listing("", ListStart::Everything, AfterCommit::Keep);
+        listing.resume(resumed(1)).unwrap();
+        let found = |key: &str| Found {
+            key: key.to_string(),
+            entry: "{}".to_string(),
+            e_tag: None,
+            version: None,
+        };
+        listing.state().found.extend([found("a"), found("b")]);
+        crate::io::ledger::tests::break_reads(&listing.ledger.lock());
+        assert!(listing.offer(100, HOUR).is_err());
+        let state = listing.state();
+        assert!(state.in_flight.is_empty());
+        assert_eq!(state.found.len(), 2, "both wait");
+        drop(state);
+        crate::io::ledger::tests::mend(&listing.ledger.lock());
+        assert_eq!(listing.offer(100, HOUR).unwrap().len(), 2);
+    }
+
+    /// A resume whose ledger cannot be written fails, to be tried again.
+    #[test]
+    fn a_resumed_ledger_that_cannot_be_written_fails_the_resume() {
+        let s = Setup::new();
+        let folder = unwritable();
+        let failed = kept_in(&s, &folder).resume(resumed(1)).unwrap_err();
+        assert!(!failed.is_rejection(), "tried again");
+        assert!(failed.message.contains("ledger"), "{}", failed.message);
+        writable(&folder);
+    }
+
+    /// A key waiting for the ledger to be written is not read again while it waits.
+    #[test]
+    fn a_key_waiting_for_the_ledger_is_not_found_again() {
+        let s = Setup::new();
+        s.put("a", "1");
+        let folder = unwritable();
+        let listing = kept_in(&s, &folder).read_when(ReadWhen::Unchanged);
+        assert!(receive(&listing).is_empty(), "seen once");
+        assert_eq!(receive(&listing), ["a"]);
+        assert!(commit(&listing, &handles(&["a"])).is_empty());
+        assert!(listing.receive(100, Duration::ZERO, HOUR).is_err());
+        let state = listing.state();
+        assert_eq!(state.to_keep.len(), 1, "not written yet");
+        assert!(state.found.is_empty() && state.waiting.is_empty());
+        drop(state);
+        writable(&folder);
+    }
+
+    /// What a receive could not write to the ledger, a later receive writes, and the object is read once.
+    #[test]
+    fn a_ledger_that_cannot_be_written_keeps_what_was_read_on_a_later_receive() {
+        let s = Setup::new();
+        s.put("a", "1");
+        let folder = unwritable();
+        let listing = kept_in(&s, &folder);
+        assert_eq!(receive(&listing), ["a"]);
+        assert!(commit(&listing, &handles(&["a"])).is_empty());
+        assert!(listing.receive(100, Duration::ZERO, HOUR).is_err());
+        assert_eq!(listing.state().to_keep.len(), 1, "not written yet");
+        writable(&folder);
+        assert!(receive(&listing).is_empty(), "committed, so not read again");
+        assert!(listing.state().to_keep.is_empty());
+        assert!(listing.ledger.lock().opened(), "kept once it can be written");
+    }
+
+    /// An object committed while a listing walks, and not yet in the ledger when that listing ends without finding it,
+    /// is handed on as read; the next listing that misses it removes it.
+    #[test]
+    fn a_key_waiting_for_the_ledger_is_handed_on_though_gone() {
+        let s = Setup::new();
+        s.put("a", "1");
+        let listing = kept_in(&s, &ledgers());
+        assert_eq!(receive(&listing), ["a"]);
+        assert!(commit(&listing, &handles(&["a"])).is_empty());
+        assert!(receive(&listing).is_empty());
+        listing.take_progress();
+        s.put("a", "2");
+        assert_eq!(receive(&listing), ["a"]);
+        s.remove("a");
+        let ending = listing.state().generation.next();
+        assert!(commit(&listing, &handles(&["a"])).is_empty());
+        listing.completed(ending).unwrap();
+        let progress = listing.take_progress().unwrap();
+        assert_eq!((items(&progress), progress.removed.len()), (vec!["a"], 0));
+        assert!(receive(&listing).is_empty());
+        assert_eq!(listing.take_progress().unwrap().removed, handles(&["a"]));
     }
 
     #[test]
@@ -1074,7 +1382,7 @@ mod tests {
         assert!(listing.receive(3, Duration::ZERO, HOUR).is_err());
         listing.state().stopping = false;
         assert!(
-            listing.state().ledger.contains_key("gone"),
+            listing.ledger.lock().holds("gone", "{}").unwrap(),
             "a failed walk removes nothing"
         );
         assert_eq!(
@@ -1083,7 +1391,7 @@ mod tests {
             "the next listing starts over, skipping what is in flight"
         );
         assert!(
-            !listing.state().ledger.contains_key("gone"),
+            !listing.ledger.lock().holds("gone", "{}").unwrap(),
             "a walk that ends removes what it did not see"
         );
     }
@@ -1109,10 +1417,10 @@ mod tests {
             Arc::new(slow),
             "logs",
             "",
-            Duration::ZERO,
-            ListStart::Everything,
-            AfterCommit::Delete,
+            settings(Duration::ZERO, ListStart::Everything, AfterCommit::Delete),
             s.runtime.clone(),
+            &sources(),
+            &ledgers(),
         )
         .unwrap();
         assert_eq!(receive(&listing), keys);
@@ -1198,10 +1506,10 @@ mod tests {
             Arc::new(slow),
             "logs",
             "",
-            poll_interval,
-            start,
-            AfterCommit::Keep,
+            settings(poll_interval, start, AfterCommit::Keep),
             s.runtime.clone(),
+            &sources(),
+            &ledgers(),
         )
         .unwrap()
     }
@@ -1237,10 +1545,10 @@ mod tests {
             s.store.clone(),
             "logs",
             "",
-            SETTLE,
-            ListStart::Everything,
-            after_commit,
+            settings(SETTLE, ListStart::Everything, after_commit),
             s.runtime.clone(),
+            &sources(),
+            &ledgers(),
         )
         .unwrap()
         .read_when(ReadWhen::Settled)

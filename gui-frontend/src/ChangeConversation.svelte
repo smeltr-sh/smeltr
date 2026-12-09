@@ -177,7 +177,7 @@
     <ConversationEvent>
       <button
         type="button"
-        class="fold"
+        class="link dim fold"
         aria-expanded="false"
         onclick={() => (unfolded = { ...unfolded, [t.id]: true })}
         >Resolved thread by {resolver}</button
@@ -195,7 +195,7 @@
         {#if t.resolved}
           <button
             type="button"
-            class="fold end"
+            class="link dim fold end"
             aria-expanded="true"
             onclick={() => (unfolded = { ...unfolded, [t.id]: false })}
             >Resolved by {resolver}</button
@@ -350,16 +350,7 @@
     color: var(--dim);
   }
   .fold {
-    border: 0;
-    background: none;
-    padding: 0;
-    color: var(--dim);
     font-size: var(--text-note);
-    cursor: pointer;
-  }
-  .fold:hover,
-  .fold:focus-visible {
-    color: var(--ink);
   }
   .fold.end {
     margin-left: auto;

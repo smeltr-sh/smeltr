@@ -18,6 +18,7 @@
 //! a count of its commits, so a commit whose answer was lost is found in the log and not made twice. Only tables in
 //! S3, or a store that speaks its API, are written.
 
+use crate::core::time::now_millis;
 use crate::sync::Mutex;
 use std::sync::Arc;
 
@@ -28,9 +29,7 @@ use serde_json::{Map, Value, json};
 
 use super::checkpoint;
 use super::identity::{self, Identity, Sequences};
-use super::log::{
-    Action, DomainMetadata, Format, Log, Metadata, Protocol, Snapshot, Txn, commit_name, line, now_ms, uuid,
-};
+use super::log::{Action, DomainMetadata, Format, Log, Metadata, Protocol, Snapshot, Txn, commit_name, line, uuid};
 use super::schema::{self, Defaulted, Mapping, StructField, StructType, Type, Variants};
 use super::unity::UnityCatalog;
 use crate::core::column::DataType;
@@ -39,9 +38,10 @@ use crate::io::files::{
     Partition, Partitioner,
 };
 use crate::io::secrets::HeldSecrets;
-use crate::io::settings::{DeltaDestinationConfig, DestinationConfig, Records, UnityCatalogTable};
+use crate::io::settings::{DeltaDestinationConfig, DestinationConfig, Records, TableChanges, UnityCatalogTable};
 use crate::io::table::{
-    Kind, Literal, ROW_GROUP_BYTES, column_at, column_stats, in_chunk, iso_date, one_record, read, url_encode,
+    Kind, Literal, NOT_CREATED, ROW_GROUP_BYTES, column_at, column_stats, in_chunk, iso_date, not_evolved, one_record,
+    read, url_encode,
 };
 use crate::io::vended::Vended;
 use crate::io::{IoError, OwnedRecord, objects, parquet};
@@ -128,8 +128,15 @@ pub(crate) fn destination(
         &runtime,
     )?;
     let log = Log::new(store.clone(), runtime.clone(), d.stall_after, &root.key).named(&d.name);
-    let committer =
-        DeltaCommitter::open(log, root, &config.partition_by, record, &config.other_keys).map_err(refused)?;
+    let committer = DeltaCommitter::open(
+        log,
+        root,
+        &config.partition_by,
+        record,
+        &config.other_keys,
+        config.changes,
+    )
+    .map_err(refused)?;
     let partitioner = committer.partitioner().map_err(refused)?;
     // The protocol names no codec and no row group's size; a table names its files' size.
     let file_bytes = (committer.snapshot.metadata.property("delta.targetFileSize"))
@@ -269,6 +276,8 @@ struct DeltaCommitter {
     widened: DataType,
     other_keys: OtherKeys,
     arrow: Arc<ArrowSchema>,
+    /// What the committer may change of the table.
+    changes: TableChanges,
     /// `arrow` as the data files carry it, under the table's physical names, then `defaulted`.
     written: Arc<ArrowSchema>,
     /// The table's columns the record does not write that take a default.
@@ -308,7 +317,7 @@ impl Committer for DeltaCommitter {
             return Err(CommitError::Transient(why.clone()));
         }
         self.txn_version += 1;
-        let now = now_ms();
+        let now = now_millis();
         let version = self.snapshot.version + 1;
         let mut high_water_mark = high_water_mark(&self.snapshot).map_err(CommitError::Transient)?;
         let mut commit_info = self.snapshot.commit_info(now, "WRITE");
@@ -456,15 +465,16 @@ impl DeltaCommitter {
             .collect()
     }
 
-    /// The committer of the table whose log is `log`, created from `record` and partitioned by `partition_by` when
-    /// missing, the record's new columns added, its other keys as `other_keys` says. Err when the table cannot be
-    /// written.
+    /// Opens the committer of the table whose log is `log`. A missing table is created from `record` and partitioned by
+    /// `partition_by`, the record's new columns are added, and the record's other keys are handled as `other_keys`
+    /// says, each as far as `changes` allows. Err when the table cannot be written.
     fn open(
         log: Log,
         root: Root,
         partition_by: &[String],
         record: &DataType,
         other_keys: &OtherKeys,
+        changes: TableChanges,
     ) -> Result<DeltaCommitter, String> {
         // Before anything is written for it: a record Parquet cannot hold must leave the log as it was.
         let arrow = written(record, record, other_keys)?.named().clone();
@@ -475,6 +485,9 @@ impl DeltaCommitter {
             snapshot = Snapshot::load(&log, &app_id)?;
             if snapshot.is_some() {
                 break;
+            }
+            if !changes.auto_create {
+                return Err(NOT_CREATED.into());
             }
             // Taken or lost, the table is read again: whoever made it, it is there.
             match log.create(&commit_name(0), create(record, other_keys, partition_by)?.into_bytes()) {
@@ -491,7 +504,7 @@ impl DeltaCommitter {
             schema,
             identities,
             generated,
-        } = evolved(&log, &mut snapshot, record, other_keys, &arrow, failed)?;
+        } = evolved(&log, &mut snapshot, record, other_keys, &arrow, changes, failed)?;
         let partitions = partition_columns(&snapshot.metadata, &schema)?;
         let defaulted = schema::defaulted(&arrow, &schema);
         let written = files(&arrow, &schema, &defaulted);
@@ -507,6 +520,7 @@ impl DeltaCommitter {
             widened: record.clone(),
             other_keys: other_keys.clone(),
             arrow,
+            changes,
             written,
             defaulted,
             schema,
@@ -549,7 +563,7 @@ impl DeltaCommitter {
             None,
             variants(&self.snapshot),
         )?;
-        if evolution.changed {
+        if !evolution.changed.is_empty() {
             return Err("another writer dropped a column the record writes".to_string());
         }
         if schema::defaulted(&self.arrow, &schema) != self.defaulted {
@@ -578,7 +592,15 @@ impl DeltaCommitter {
         if let Some(why) = &self.unfit {
             return Err(why.clone());
         }
-        let evolved = evolved(&self.log, &mut self.snapshot, widened, &self.other_keys, &arrow, None)?;
+        let evolved = evolved(
+            &self.log,
+            &mut self.snapshot,
+            widened,
+            &self.other_keys,
+            &arrow,
+            self.changes,
+            None,
+        )?;
         if evolved.identities != self.identities {
             return Err("another writer changed the table's identity columns".to_string());
         }
@@ -658,6 +680,7 @@ fn evolved(
     record: &DataType,
     other_keys: &OtherKeys,
     arrow: &ArrowSchema,
+    changes: TableChanges,
     mut failed: Option<String>,
 ) -> Result<Evolved, String> {
     let mut tries = 0;
@@ -673,7 +696,9 @@ fn evolved(
             other_keys,
             Some(&current),
             mapping,
-            widens(snapshot),
+            // With evolve schema off, a column the table holds narrower is written as the table holds it, as in a table
+            // that widens none.
+            widens(snapshot).filter(|_| changes.evolve_schema),
             variants(snapshot),
         )?;
         if evolution.mapping != mapping && snapshot.metadata.property("delta.columnMapping.maxColumnId").is_none() {
@@ -687,8 +712,11 @@ fn evolved(
         if let Some(why) = schema::refused_column(&evolution.schema) {
             return Err(why);
         }
-        if !evolution.changed {
+        if evolution.changed.is_empty() {
             break (current, identities, generated);
+        }
+        if !changes.evolve_schema {
+            return Err(not_evolved(&evolution.changed));
         }
         if tries > MAX_CONFLICT_RETRIES {
             return Err(format!(
@@ -709,7 +737,7 @@ fn evolved(
         } else {
             "ADD COLUMNS"
         };
-        let info = line("commitInfo", &snapshot.commit_info(now_ms(), operation));
+        let info = line("commitInfo", &snapshot.commit_info(now_millis(), operation));
         let committed = Action::parse(&info)?;
         let body = [info, line("metaData", &metadata)].join("\n");
         // Whether another writer took this version or the answer was lost, the log is read again, and the columns are
@@ -810,7 +838,7 @@ fn create(record: &DataType, other_keys: &OtherKeys, partition_by: &[String]) ->
         reader_features: None,
         writer_features: None,
     };
-    let now = now_ms();
+    let now = now_millis();
     let metadata = Metadata {
         id: uuid(),
         name: None,
@@ -943,6 +971,14 @@ fn partition_columns(metadata: &Metadata, schema: &StructType) -> Result<Vec<Par
             })
         })
         .collect()
+}
+
+/// Why a table created for `record` could not be partitioned by `partitionBy`; `None` when it could. Compile asks for
+/// it, so a save is refused whenever a creation would be. `None` too when the record makes no table at all, which
+/// compile reports on its own.
+pub(crate) fn partition_refusal(config: &DeltaDestinationConfig, record: &DataType) -> Option<String> {
+    let evolution = schema::table_schema(record, &config.other_keys, None, Mapping::None, None, Variants::Json).ok()?;
+    (config.partition_by.iter()).find_map(|name| written_partition_column(&evolution.schema, name).err())
 }
 
 /// `name`'s physical name and kind, where it is a partition column this writer writes values of.
@@ -1455,12 +1491,23 @@ mod tests {
             partition_by: &[&str],
             other_keys: &OtherKeys,
         ) -> Result<DeltaCommitter, String> {
+            self.open_changing(record, partition_by, other_keys, TableChanges::ALL)
+        }
+
+        /// The table opened for `record`, its other keys as `other_keys` says, changed only as `changes` lets it.
+        pub(super) fn open_changing(
+            &self,
+            record: &DataType,
+            partition_by: &[&str],
+            other_keys: &OtherKeys,
+            changes: TableChanges,
+        ) -> Result<DeltaCommitter, String> {
             let root = Root {
                 bucket: "b".into(),
                 key: "tbl".into(),
             };
             let partition_by: Vec<String> = partition_by.iter().map(|p| p.to_string()).collect();
-            DeltaCommitter::open(self.log(), root, &partition_by, record, other_keys)
+            DeltaCommitter::open(self.log(), root, &partition_by, record, other_keys, changes)
         }
 
         fn refused(&self, record: &DataType, partition_by: &[&str]) -> String {
@@ -1644,6 +1691,49 @@ mod tests {
             table.open_with(&record, &[], &other_keys).unwrap();
             assert!(table.commit(0).is_some(), "{other_keys:?}");
         }
+    }
+
+    #[test]
+    fn a_table_it_may_not_change_is_refused_before_anything_is_committed() {
+        let fixed = |auto_create, evolve_schema| TableChanges {
+            auto_create,
+            evolve_schema,
+        };
+        let table = Table::new();
+        let record = st(&[("a", DataType::Str)]);
+        let Err(why) = table.open_changing(&record, &[], &OtherKeys::default(), fixed(false, true)) else {
+            panic!("a missing table must be refused with auto-create off");
+        };
+        assert!(why.contains("`auto-create` is off"), "{why}");
+        assert!(table.commit(0).is_none(), "no table is created");
+
+        table.open(&record, &[]).unwrap();
+        let wider = st(&[("a", DataType::Str), ("b", DataType::I64), ("c", DataType::Bool)]);
+        let Err(why) = table.open_changing(&wider, &[], &OtherKeys::default(), fixed(true, false)) else {
+            panic!("a record the table lacks columns of must be refused with evolve schema off");
+        };
+        assert!(why.contains("has no columns for: b, c."), "{why}");
+        assert!(table.commit(1).is_none(), "no column is added");
+        // A record the table holds every column of is written as before.
+        table
+            .open_changing(&record, &[], &OtherKeys::default(), fixed(false, false))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_new_key_is_refused_where_the_schema_may_not_change() {
+        let table = Table::new();
+        let route = DataType::Struct(vec![("a".into(), DataType::Str)], true);
+        let changes = TableChanges {
+            auto_create: true,
+            evolve_schema: false,
+        };
+        let mut committer = table.open_changing(&route, &[], &OtherKeys::Each, changes).unwrap();
+
+        let widened = DataType::Struct(vec![("a".into(), DataType::Str), ("k".into(), DataType::Variant)], true);
+        let why = committer.widen(&widened).unwrap_err();
+        assert!(why.contains("has no columns for: k."), "{why}");
+        assert!(table.commit(1).is_none());
     }
 
     #[test]
@@ -2253,6 +2343,54 @@ mod tests {
     }
 
     #[test]
+    fn a_field_that_never_holds_a_value_takes_its_columns_default_in_the_file_and_partition() {
+        use arrow_array::Array;
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::{Int16Type, Int64Type};
+        let null = || DataType::Null;
+        let record = st(&[("host", DataType::Str), ("n", null()), ("w", null()), ("p", null())]);
+        let table = defaults_table(
+            &record,
+            &["p"],
+            &[
+                defaulted("n", "short", false, "7S"),
+                defaulted("w", "long", false, "8"),
+                defaulted("p", "string", true, "'x'"),
+            ],
+        );
+        let committer = table.open(&record, &[]).unwrap();
+        let schema = committer.file_schema().unwrap();
+        // The record is cut as the route cuts it, for every destination the route feeds.
+        let rows = host_rows(&parquet::Schema::route(&record).unwrap(), 3);
+
+        assert!(schema.matches(&rows[0]), "the destination takes the route's rows");
+        let partitioner = committer.partitioner().unwrap();
+        let owned = OwnedRecord {
+            columns: Some(rows[0].clone()),
+            ..Default::default()
+        };
+        let partition = partitioner.partition(&owned).unwrap();
+        assert_eq!(partition.path, ["p=x"]);
+        let options = parquet::WriteOptions::from(crate::io::settings::Compression::None);
+        let mut writer = parquet::FileWriter::of_partition(&schema, &options, &partition.values);
+        writer.write(&rows);
+        let (bytes, _) = writer.finish();
+        let read = ::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(Bytes::from(bytes))
+            .unwrap()
+            .build()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let n = read.column_by_name("n").unwrap().as_primitive::<Int16Type>();
+        assert_eq!((n.values().as_ref(), n.null_count()), (&[7, 7, 7][..], 0));
+        let w = read.column_by_name("w").unwrap().as_primitive::<Int64Type>();
+        assert_eq!((w.values().as_ref(), w.null_count()), (&[8, 8, 8][..], 0));
+        let p = read.column_by_name("p").unwrap().as_string::<i32>();
+        assert_eq!(p.iter().collect::<Vec<_>>(), [Some("x"); 3]);
+    }
+
+    #[test]
     fn a_default_this_writer_cannot_read_refuses_the_table() {
         let record = st(&[("host", DataType::Str)]);
         let refused = |column: Value| defaults_table(&record, &[], &[column]).refused(&record, &[]);
@@ -2680,7 +2818,7 @@ mod tests {
             None
         );
         // Another writer enables the feature at a time ahead of this writer's clock.
-        let ahead = now_ms() + 1_000_000_000;
+        let ahead = now_millis() + 1_000_000_000;
         let mut meta = first.snapshot.metadata.clone();
         (meta.configuration).insert("delta.enableInCommitTimestamps".into(), "true".into());
         (meta.configuration).insert("delta.checkpointInterval".into(), "3".into());

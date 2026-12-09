@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 
 use super::metadata::{PartitionSpec, Schema, Snapshot, SnapshotRef, TableMetadata};
 use crate::io::IoError;
-use crate::io::client_credentials::ClientCredentials;
+use crate::io::client_credentials::{ClientCredentials, HoldsToken};
 use crate::io::http::percent_encode;
 
 /// The most a catalog's answer may hold. A table's answer carries its whole metadata: every unexpired snapshot, every
@@ -645,14 +645,9 @@ fn refused(what: &str, reply: &Reply) -> IoError {
     let why = match (error["type"].as_str(), error["message"].as_str()) {
         (Some(kind), Some(message)) => format!("{kind}: {message}"),
         (None, Some(message)) => message.to_string(),
-        _ => start(&reply.body),
+        _ => crate::io::http::said(&reply.body),
     };
     IoError::transient(format!("the catalog refused {what} ({}): {why}", reply.status))
-}
-
-/// The start of an answer, for an error an operator reads.
-fn start(body: &[u8]) -> String {
-    String::from_utf8_lossy(&body[..body.len().min(200)]).trim().to_string()
 }
 
 /// The base `from` moves to when the catalog overrides its `uri` with `to`. Held to what a redirect is held to: a

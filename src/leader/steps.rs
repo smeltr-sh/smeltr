@@ -13,6 +13,7 @@ use rusqlite::{Connection, OptionalExtension};
 pub(crate) enum Store {
     Leader,
     Registry,
+    Ledgers,
 }
 
 /// Say at trace each statement `conn` runs, with how long it took. The text is the statement as written, with its
@@ -24,6 +25,9 @@ pub(crate) fn say_statements(conn: &mut Connection, store: Store) -> rusqlite::R
     }
     fn registry(event: rusqlite::trace::TraceEvent<'_>) {
         said("registry.db", event);
+    }
+    fn ledgers(event: rusqlite::trace::TraceEvent<'_>) {
+        said("ledgers.db", event);
     }
     fn said(store: &str, event: rusqlite::trace::TraceEvent<'_>) {
         // SQLite calls this for every statement at every level, so the text is built only when it will be said.
@@ -44,6 +48,7 @@ pub(crate) fn say_statements(conn: &mut Connection, store: Store) -> rusqlite::R
     let said: fn(rusqlite::trace::TraceEvent<'_>) = match store {
         Store::Leader => leader,
         Store::Registry => registry,
+        Store::Ledgers => ledgers,
     };
     conn.trace_v2(rusqlite::trace::TraceEventCodes::SQLITE_TRACE_PROFILE, Some(said))
 }

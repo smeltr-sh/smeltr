@@ -25,6 +25,7 @@
 </script>
 
 <script lang="ts" generics="T">
+  import SearchBox from './SearchBox.svelte';
   import type { Snippet } from 'svelte';
   import { tick, untrack } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
@@ -187,15 +188,11 @@
 <OnlyNotice {narrowing} ids={all.map(idOf)} />
 <div class="toolbar">
   {#if !readOnly}{@render toolbar()}{/if}
-  <label class="search">
-    <span aria-hidden="true">⌕</span>
-    <input
-      type="search"
-      bind:value={query}
-      placeholder="Search {all.length} {noun}{all.length === 1 ? '' : 's'}"
-      aria-label="Search {noun}s"
-    />
-  </label>
+  <SearchBox
+    bind:query
+    placeholder="Search {all.length} {noun}{all.length === 1 ? '' : 's'}"
+    label="Search {noun}s"
+  />
   {#if showType}
     <Chips
       items={types.map(([type, n]) => ({ key: type, label: label(type), count: n }))}
@@ -290,24 +287,6 @@
     flex: 1;
   }
 
-  .search {
-    position: relative;
-  }
-
-  .search span {
-    position: absolute;
-    left: 0.5rem;
-    top: 50%;
-    transform: translateY(-50%);
-    color: var(--dim);
-    pointer-events: none;
-  }
-
-  .search input {
-    width: 16rem;
-    padding-left: 1.5rem;
-  }
-
   .list {
     border: 1px solid var(--border);
     border-radius: var(--radius-card);
@@ -367,15 +346,6 @@
 
   .cell.type {
     font-family: inherit;
-  }
-
-  .shared-dot {
-    display: inline-block;
-    width: 0.45rem;
-    height: 0.45rem;
-    margin-right: 0.35rem;
-    border-radius: 50%;
-    background: oklch(var(--scope-l) var(--scope-c) var(--shared-h, 260));
   }
 
   .none,

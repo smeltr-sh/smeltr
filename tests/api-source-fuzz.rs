@@ -325,6 +325,7 @@ fn open(
         &subjects,
         secrets,
         &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
     )
     .map_err(|e| e.message)?;
     if let Some(progress) = progress {

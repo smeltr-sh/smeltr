@@ -264,11 +264,8 @@
 
   /** `classes` by category, each by caption; a class in no category comes last, under Other. */
   function byCategory(classes: OcsfClass[]): [string, OcsfClass[]][] {
-    const groups = new Map<string, OcsfClass[]>();
-    for (const c of [...classes].sort((a, b) => a.caption.localeCompare(b.caption))) {
-      const key = c.category || 'Other';
-      groups.set(key, [...(groups.get(key) ?? []), c]);
-    }
+    const sorted = [...classes].sort((a, b) => a.caption.localeCompare(b.caption));
+    const groups = Map.groupBy(sorted, (c) => c.category || 'Other');
     return [...groups].sort(([a], [b]) =>
       a === 'Other' ? 1 : b === 'Other' ? -1 : a.localeCompare(b),
     );

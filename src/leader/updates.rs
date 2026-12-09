@@ -13,6 +13,7 @@ use axum::extract::State;
 use super::envelope::{Envelope, Refusal};
 use super::store::Actor;
 use super::{AppState, run_store};
+use crate::core::time::now_millis;
 
 /// Where releases are published: GitHub's list as smeltr.sh serves it, not its "latest". That marker follows the order
 /// releases were published in, so a patch to an older line published after a newer major would take it.
@@ -159,7 +160,7 @@ pub async fn poll(state: AppState) {
             continue;
         }
         let pass = tracing::trace_span!(target: "updates", "a background pass", task = "check for a newer release");
-        let now = super::warnings::now_millis();
+        let now = now_millis();
         match tracing::Instrument::instrument(fetch(own), pass).await {
             Ok(newest) => state.updates.found(newest, now),
             Err(why) => state.updates.failed(why, now),

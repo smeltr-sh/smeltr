@@ -293,7 +293,7 @@
         : 'Nothing has been delivered yet. A worker sends what it has said on its next heartbeat.'}
     </p>
   {:else}
-    <table>
+    <table class="readings">
       <thead>
         <tr>
           <th>when</th>
@@ -315,7 +315,7 @@
               {#if row.class}
                 <button
                   type="button"
-                  class="link-button"
+                  class="link"
                   onclick={() => go({ ...resetCursor(filters), class: row.class ?? undefined })}
                 >
                   {row.class}
@@ -325,7 +325,7 @@
             <td class="mono type">
               <button
                 type="button"
-                class="link-button"
+                class="link"
                 onclick={() =>
                   go({
                     ...resetCursor(filters),
@@ -341,7 +341,7 @@
               {#if row.service}
                 <button
                   type="button"
-                  class="link-button"
+                  class="link"
                   onclick={() => go({ ...resetCursor(filters), service: row.service ?? undefined })}
                 >
                   {row.service}
@@ -376,7 +376,7 @@
             <td class="mono who">
               <button
                 type="button"
-                class="link-button"
+                class="link"
                 onclick={() => go({ ...resetCursor(filters), worker: row.workerId })}
               >
                 {row.workerId}
@@ -466,20 +466,9 @@
     color: var(--ink);
     font-weight: 600;
   }
-  table {
-    width: 100%;
-    border-collapse: collapse;
-  }
   th,
   td {
-    text-align: left;
-    padding: 0.35rem 0.5rem;
-    border-bottom: 1px solid var(--border);
     vertical-align: top;
-  }
-  th {
-    font-weight: 600;
-    font-size: 0.85em;
   }
   .when,
   .who {

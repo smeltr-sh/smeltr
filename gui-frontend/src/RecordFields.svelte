@@ -229,11 +229,13 @@
           0,
           shown - 1,
         )} not shown{:else}{span(shown, total - 1)} not shown{/if} ·&nbsp;</span
-    ><button type="button" class="more" onclick={onmore}
+    ><button type="button" class="link accent more" onclick={onmore}
       >{line.side === 'before' ? 'show earlier' : 'show more'}</button
     >
     {#if next}<span class="dim">·</span>
-      <button type="button" class="more" onclick={next}>next difference: {nextLabel}</button>{/if}
+      <button type="button" class="link accent more" onclick={next}
+        >next difference: {nextLabel}</button
+      >{/if}
   </div>
 {/snippet}
 
@@ -412,7 +414,7 @@
               >
             {/if}
             {#each differs.slice(0, JUMPS) as index (index)}
-              <button type="button" class="more" onclick={() => jump(line.path, index)}
+              <button type="button" class="link accent more" onclick={() => jump(line.path, index)}
                 >[{index}]</button
               >
             {/each}
@@ -636,17 +638,6 @@
 
   .more {
     flex-shrink: 0;
-    border: none;
-    background: none;
-    padding: 0;
-    font: inherit;
-    color: var(--accent);
-    cursor: pointer;
-  }
-
-  .more:hover {
-    text-decoration: underline;
-    text-underline-offset: 2px;
   }
 
   .gone {

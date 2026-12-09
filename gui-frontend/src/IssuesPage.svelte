@@ -110,10 +110,7 @@
    * the larger group. A condition with only warnings never buries one that
    * has even a single failure. */
   let groups = $derived.by((): Group[] => {
-    const byCondition = new Map<WarningCondition, WarningDto[]>();
-    for (const w of filtered) {
-      byCondition.set(w.condition, [...(byCondition.get(w.condition) ?? []), w]);
-    }
+    const byCondition = Map.groupBy(filtered, (w) => w.condition);
     const groups = [...byCondition.entries()].map(([condition, rows]) => ({
       condition,
       failed: rows.filter((r) => r.severity === 'failed').length,

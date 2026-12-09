@@ -11,10 +11,11 @@ use crate::live;
 
 use std::time::Duration;
 
+use smeltr::core::time::now_millis;
 use smeltr::io::parquet::Columns;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
-    AccessKey, AwsSignIn, Compression, DeltaDestinationConfig, DestinationKind, S3Access, SecretRef,
+    AccessKey, AwsSignIn, Compression, DeltaDestinationConfig, DestinationKind, S3Access, SecretRef, TableChanges,
 };
 use smeltr::io::{Destination, OwnedRecord};
 
@@ -103,6 +104,7 @@ fn live_rows_are_committed_to_a_delta_log_it_creates() {
     let record = harness::record(&plan);
     let config = DeltaDestinationConfig {
         other_keys: Default::default(),
+        changes: TableChanges::ALL,
         location: format!("s3://{BUCKET}/{root}"),
         unity_catalog: None,
         partition_by: vec!["host".to_string()],
@@ -244,11 +246,7 @@ fn workspace(location: String) -> String {
                 }
             }
             reader.read_exact(&mut vec![0; length]).unwrap();
-            let in_an_hour = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_millis()
-                + 3_600_000;
+            let in_an_hour = now_millis() + 3_600_000;
             let body = if line.starts_with("POST /oidc/v1/token") {
                 serde_json::json!({"access_token": "t", "expires_in": 3600})
             } else if line.starts_with("GET /api/2.1/unity-catalog/tables/catalog.web.access") {
@@ -261,7 +259,7 @@ fn workspace(location: String) -> String {
             } else {
                 serde_json::json!({
                     "aws_temp_credentials": {"access_key_id": "test", "secret_access_key": "test", "session_token": "x"},
-                    "expiration_time": in_an_hour as u64,
+                    "expiration_time": in_an_hour,
                 })
             }
             .to_string();
@@ -293,6 +291,7 @@ fn live_a_unity_catalog_table_is_written_with_the_credentials_it_vends() {
     let record = harness::record(&plan);
     let config = DeltaDestinationConfig {
         other_keys: Default::default(),
+        changes: TableChanges::ALL,
         location: String::new(),
         unity_catalog: Some(smeltr::io::settings::UnityCatalogTable {
             workspace: workspace(format!("s3://{BUCKET}/{root}")),
