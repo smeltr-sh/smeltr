@@ -214,6 +214,9 @@ fn single_value(value: Option<&serde_json::Value>, ty: &Type, arrow: &Arrow, pat
             if value.as_object().is_none_or(|o| !o.is_empty()) {
                 return Err(bad());
             }
+            if let Some(child) = s.fields.iter().find(|t| t.required && !stored(t)) {
+                return Err(left_out(&at(path, &child.name)));
+            }
             let children = (s.fields.iter().filter(|t| stored(t)).zip(fields))
                 .map(|(child, arrow)| {
                     let path = at(path, &child.name);
@@ -255,6 +258,11 @@ fn single_value(value: Option<&serde_json::Value>, ty: &Type, arrow: &Arrow, pat
         _ => return Err(bad()),
     };
     Ok(array)
+}
+
+/// Why a table whose required column at `path` no data file holds (`stored`) is refused.
+fn left_out(path: &str) -> String {
+    format!("the table's column {path} is required, and holds only `unknown` fields, which no data file holds")
 }
 
 /// `items`, a list's or a map's single values, each a `ty`, as one array of `arrow`.
@@ -569,6 +577,7 @@ impl Ids {
                     field_type: self.evolve_type(&field.field_type, t, &path)?,
                     ..field.clone()
                 }),
+                None if field.required && !stored(field) => return Err(left_out(&path)),
                 // Every row takes the column's write default (`write_default`).
                 None if field.required && field.other.get("write-default").is_none_or(|d| d.is_null()) => {
                     return Err(format!(
@@ -1075,6 +1084,45 @@ mod tests {
         assert_eq!(
             table_schema(&without, &OtherKeys::default(), Some(&table), 11, 2).unwrap_err(),
             "the table's column http.status is required, and the record does not write it"
+        );
+    }
+
+    #[test]
+    fn a_required_column_no_data_file_holds_is_refused() {
+        let unknown = || strukt(vec![field(21, "u", prim(Primitive::Other("unknown".into())))]);
+        let mut table = table_schema(&record(), &OtherKeys::default(), None, 0, 2)
+            .unwrap()
+            .schema;
+        let mut l = field(20, "l", list(22, unknown()));
+        l.required = true;
+        l.other.insert("write-default".into(), serde_json::json!([{}]));
+        table.fields.push(l);
+        assert_eq!(
+            table_schema(&record(), &OtherKeys::default(), Some(&table), 11, 2).unwrap_err(),
+            "the table's column l is required, and holds only `unknown` fields, which no data file holds"
+        );
+
+        // Nor below a struct the record lacks, which every row writes as its default.
+        let mut table = table_schema(&record(), &OtherKeys::default(), None, 0, 2)
+            .unwrap()
+            .schema;
+        let mut s = field(
+            23,
+            "s",
+            strukt(vec![
+                field(25, "a", prim(Primitive::Int)),
+                NestedField {
+                    required: true,
+                    ..field(24, "o", unknown())
+                },
+            ]),
+        );
+        s.other.insert("write-default".into(), serde_json::json!({}));
+        table.fields.push(s);
+        let parquet = crate::io::parquet::Schema::new(&record()).unwrap();
+        assert_eq!(
+            with_field_ids(parquet.named(), &table).unwrap_err(),
+            "the table's column s.o is required, and holds only `unknown` fields, which no data file holds"
         );
     }
 
