@@ -100,17 +100,17 @@ fn holds(config: &ReceiverConfig, request: usize) -> usize {
     let held = match config.receiver {
         // A HEC receiver also takes a forwarder's `httpout` requests, which it inflates and decodes whole.
         Receiver::Otlp(_) | Receiver::Prometheus | Receiver::Elastic | Receiver::Hec(_) => request.max(INBOX_BYTES),
-        // A stream holds its unframed rest twice while it frames it, and again for the read that follows.
-        Receiver::S2s(_) | Receiver::Socket(_) => request.saturating_mul(2).saturating_add(STREAM_STEP),
+        // While a stream frames, it holds its unframed rest twice, as the rest and as its copy in the framer's buffer,
+        // and the read it frames.
+        Receiver::S2s(_) | Receiver::Socket(_) => request.saturating_mul(2).saturating_add(READ_STEP),
         // Its records' column, whose allocation is the next power of two of their bytes.
         Receiver::Http(_) => request.checked_next_power_of_two().unwrap_or(usize::MAX),
     };
     held.saturating_add(crate::io::gzip::INFLATE_STATE_BYTES)
 }
 
-/// What a connection of a receiver that streams takes room for before it reads on, above what it holds: its read and
-/// what that read may add to its buffers.
-pub(super) const STREAM_STEP: usize = 256 * 1024;
+/// How many bytes one read takes on a connection of a streaming receiver.
+pub(super) const READ_STEP: usize = 64 * 1024;
 
 /// Opens a receiver: takes its socket, from this process's supervisor when it handed one over, and serves it. It holds
 /// one request of its own and borrows above that from `bank`, which the deployment's sources share.
@@ -392,7 +392,7 @@ pub fn open_raw(config: &ReceiverConfig, tls: Option<&Tls>, secrets: &HeldSecret
 /// Reads `connection` to its end and keeps none of it: each read is offered to the receiver's tap as it is read.
 async fn read_to_end(mut connection: Connection) {
     use tokio::io::AsyncReadExt;
-    let mut scratch = vec![0; STREAM_STEP];
+    let mut scratch = vec![0; READ_STEP];
     while connection.stream.read(&mut scratch).await.is_ok_and(|read| read > 0) {}
 }
 
@@ -2763,6 +2763,14 @@ impl Held {
         }
     }
 
+    /// Holds only `bytes`, what the connection has allocated while it waits to read, and lets go of the reserve's turn
+    /// and the bank's turn it holds, so an idle connection does not keep another connection from growing.
+    pub(super) async fn waits(&mut self, bytes: usize) -> Result<(), Closed> {
+        self.hold(bytes).await?;
+        self.grant.done_growing();
+        Ok(())
+    }
+
     /// `bytes` of what it holds, which pass to the records it admits.
     pub(super) fn part(&mut self, bytes: usize) -> MemoryGrant {
         self.grant.split(bytes.min(self.grant.bytes()))
@@ -3751,6 +3759,29 @@ mod tests {
         drop(second);
         drop(third);
         assert_eq!(shared.account.held(), 0);
+    }
+
+    /// A connection that goes back to waiting on its sender holds only what it has allocated, and lets go of the
+    /// reserve's turn, so the next connection grows into the reserve instead of borrowing.
+    #[tokio::test]
+    async fn an_idle_connection_lets_the_reserve_go() {
+        let bank = MemoryBank::new(150);
+        let shared = Arc::new(Shared::new(bank.open(50)));
+        let inlet = Inlet {
+            remote: remote(),
+            shared: shared.clone(),
+        };
+        let mut idle = inlet.held();
+        idle.hold(30).await.unwrap();
+        idle.waits(10).await.unwrap();
+        assert_eq!(shared.account.held(), 10);
+        let mut next = inlet.held();
+        next.hold(30).await.unwrap();
+        assert_eq!(
+            bank.borrowed(),
+            0,
+            "the reserve's turn was let go, and 40 of it is left"
+        );
     }
 
     /// A connection whose next step is more than its receiver could ever hold ends, rather than wait.
