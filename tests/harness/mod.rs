@@ -450,7 +450,7 @@ pub fn headers(record: &smeltr::io::SourceRecord) -> Option<Vec<(String, Vec<u8>
     };
     let text = |v| match read(v) {
         Value::Str(s) => s.as_bytes().to_vec(),
-        _ => Vec::new(),
+        other => panic!("a header's value is text: {other:?}"),
     };
     let mut headers: Vec<_> = entries.map(|(k, v)| (k.to_string(), text(v))).collect();
     headers.sort();
