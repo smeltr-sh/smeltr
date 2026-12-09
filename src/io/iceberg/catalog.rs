@@ -27,6 +27,7 @@ use super::metadata::{PartitionSpec, Schema, Snapshot, SnapshotRef, TableMetadat
 use crate::io::IoError;
 use crate::io::client_credentials::{ClientCredentials, HoldsToken};
 use crate::io::http::percent_encode;
+use crate::sync::Mutex;
 
 /// The most a catalog's answer may hold. A table's answer carries its whole metadata: every unexpired snapshot, every
 /// schema and spec it ever had. A table committed every minute with hourly expiry holds a few MB; this is room for one
@@ -214,8 +215,8 @@ pub(crate) struct Catalog {
     auth: Auth,
     agent: ureq::Agent,
     timeout: Duration,
-    /// The sign-in `auth` names when it is client credentials.
-    client_credentials: Option<ClientCredentials>,
+    /// The sign-in `auth` names when it is client credentials, shared with every client made from this one (`another`).
+    client_credentials: Option<Arc<Mutex<ClientCredentials>>>,
     /// The catalog's answer to `/v1/config`, once asked.
     config: Option<Config>,
     /// The token the last load or create of the table answered in its `config`: sent on every call in place of the
@@ -223,6 +224,7 @@ pub(crate) struct Catalog {
     table_token: Option<String>,
 }
 
+#[derive(Clone)]
 struct Config {
     /// The catalog's defaults, then the overrides over them.
     properties: BTreeMap<String, String>,
@@ -277,7 +279,7 @@ impl Catalog {
         timeout: Duration,
     ) -> Catalog {
         let uri = uri.trim_end_matches('/').to_string();
-        let client_credentials = client_credentials(&uri, &auth, &agent, timeout);
+        let client_credentials = client_credentials(&uri, &auth, &agent, timeout).map(|c| Arc::new(Mutex::new(c)));
         Catalog {
             uri,
             warehouse,
@@ -286,6 +288,21 @@ impl Catalog {
             timeout,
             client_credentials,
             config: None,
+            table_token: None,
+        }
+    }
+
+    /// Another client of the catalog, signed in as this one: its sign-in and the catalog's config are shared, and a
+    /// table's own token is not.
+    pub(crate) fn another(&self) -> Catalog {
+        Catalog {
+            uri: self.uri.clone(),
+            warehouse: self.warehouse.clone(),
+            auth: self.auth.clone(),
+            agent: self.agent.clone(),
+            timeout: self.timeout,
+            client_credentials: self.client_credentials.clone(),
+            config: self.config.clone(),
             table_token: None,
         }
     }
@@ -327,9 +344,9 @@ impl Catalog {
             self.uri = moved_base(&self.uri, uri)?;
             // A default token endpoint is the catalog's own, so it moves with the base.
             if let (Auth::ClientCredentials { token_url: None, .. }, Some(credentials)) =
-                (&self.auth, &mut self.client_credentials)
+                (&self.auth, &self.client_credentials)
             {
-                credentials.sign_in_at(format!("{}/v1/oauth/tokens", self.uri));
+                credentials.lock().sign_in_at(format!("{}/v1/oauth/tokens", self.uri));
             }
         }
         let mut properties = answer.defaults;
@@ -514,10 +531,10 @@ impl Catalog {
                 if self.table_token.take().is_some() {
                     continue;
                 }
-                if let Some(credentials) = &mut self.client_credentials
+                if let Some(credentials) = &self.client_credentials
                     && !renewed
                 {
-                    credentials.forget();
+                    credentials.lock().forget();
                     renewed = true;
                     continue;
                 }
@@ -533,8 +550,8 @@ impl Catalog {
             Auth::Bearer(token) => Ok(Some(format!("Bearer {token}"))),
             Auth::ClientCredentials { .. } => self
                 .client_credentials
-                .as_mut()
-                .map(ClientCredentials::bearer)
+                .as_ref()
+                .map(|credentials| credentials.lock().bearer())
                 .transpose(),
         }
     }
@@ -647,7 +664,10 @@ fn refused(what: &str, reply: &Reply) -> IoError {
         (None, Some(message)) => message.to_string(),
         _ => crate::io::http::said(&reply.body),
     };
-    IoError::transient(format!("the catalog refused {what} ({}): {why}", reply.status))
+    IoError::of_status(
+        reply.status,
+        format!("the catalog refused {what} ({}): {why}", reply.status),
+    )
 }
 
 /// The base `from` moves to when the catalog overrides its `uri` with `to`. Held to what a redirect is held to: a
@@ -877,6 +897,17 @@ mod tests {
         );
     }
 
+    /// A refusal the catalog repeats until someone changes the table or its grants is a rejection; a busy catalog's is
+    /// not.
+    #[test]
+    fn a_refused_load_is_a_rejection_and_an_unavailable_catalog_is_not() {
+        for (status, rejected) in [(403, true), (400, true), (429, false), (503, false)] {
+            let (url, _) = serve(vec![config(""), (status, "{}".into())]);
+            let error = catalog(&url, None, Auth::None).load_table(&ns(), "logs").unwrap_err();
+            assert_eq!(error.is_rejection(), rejected, "{status}: {error}");
+        }
+    }
+
     #[test]
     fn a_table_token_is_sent_until_refused() {
         let with_token = |token: &str| {
@@ -940,6 +971,29 @@ mod tests {
         assert_eq!(seen[1].header("authorization"), Some("Bearer one"));
         assert_eq!(seen[2].header("authorization"), Some("Bearer one"));
         assert_eq!(seen[4].header("authorization"), Some("Bearer two"));
+    }
+
+    /// Clients made from one share its sign-in and the catalog's config, but not a table's own token: each table a
+    /// destination opens signs in once between them.
+    #[test]
+    fn another_client_shares_the_sign_in_and_not_the_tables_token() {
+        let (auth, one, _) = client_credentials(3600);
+        let tokened = ok(&format!(r#"{{"metadata": {METADATA}, "config": {{"token": "t1"}}}}"#));
+        let (url, seen) = serve(vec![one, config(""), tokened, table()]);
+        let mut first = catalog(&url, None, auth);
+        assert!(first.load_table(&ns(), "logs").unwrap().is_some());
+        let mut second = first.another();
+        assert!(second.load_table(&ns(), "web").unwrap().is_some());
+        assert_eq!(
+            lines(&seen),
+            [
+                "POST /v1/oauth/tokens HTTP/1.1",
+                "GET /v1/config HTTP/1.1",
+                "GET /v1/namespaces/a%1Fb%20c/tables/logs HTTP/1.1",
+                "GET /v1/namespaces/a%1Fb%20c/tables/web HTTP/1.1",
+            ]
+        );
+        assert_eq!(seen.lock()[3].header("authorization"), Some("Bearer one"), "not the first table's token");
     }
 
     #[test]

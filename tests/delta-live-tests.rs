@@ -223,8 +223,9 @@ fn live_rows_are_committed_to_a_delta_log_it_creates() {
     assert_eq!(named, files);
 }
 
-/// A Databricks workspace on 127.0.0.1 whose Unity Catalog places `catalog.web.access` at `location` and vends
-/// LocalStack's keys for it, to every caller, until the test ends.
+/// A Databricks workspace on 127.0.0.1 whose Unity Catalog places `catalog.web.access` at `location`, any other
+/// `catalog.web.<name>` but `gone`, which it does not hold, at `location_<name>`, and vends LocalStack's keys for them,
+/// to every caller, until the test ends.
 fn workspace(location: String) -> String {
     use std::io::{BufRead, BufReader, Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -249,12 +250,22 @@ fn workspace(location: String) -> String {
             let in_an_hour = now_millis() + 3_600_000;
             let body = if line.starts_with("POST /oidc/v1/token") {
                 serde_json::json!({"access_token": "t", "expires_in": 3600})
-            } else if line.starts_with("GET /api/2.1/unity-catalog/tables/catalog.web.access") {
+            } else if let Some(name) = line.strip_prefix("GET /api/2.1/unity-catalog/tables/catalog.web.") {
+                let name = name.split(' ').next().unwrap();
+                if name == "gone" {
+                    let body = r#"{"error_code":"TABLE_DOES_NOT_EXIST","message":"no table catalog.web.gone"}"#;
+                    let mut conn = reader.into_inner();
+                    write!(conn, "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                    continue;
+                }
                 serde_json::json!({
-                    "table_id": "6f1c",
+                    "table_id": format!("6f1c-{name}"),
                     "table_type": "EXTERNAL",
                     "data_source_format": "DELTA",
-                    "storage_location": location,
+                    "storage_location": match name {
+                        "access" => location.clone(),
+                        _ => format!("{location}_{name}"),
+                    },
                 })
             } else {
                 serde_json::json!({
@@ -338,4 +349,110 @@ fn live_a_unity_catalog_table_is_written_with_the_credentials_it_vends() {
         .collect();
     assert_eq!(added.len(), 1, "{added:?}");
     assert!(keys(&s3, &root).contains(&added[0]), "{added:?}");
+}
+
+/// Rows name Unity Catalog tables (`__destination.table`): each table a row names is opened as its first row comes and
+/// holds exactly its rows, a row naming the default table goes to it, and a table Unity Catalog does not hold refuses
+/// its rows.
+#[test]
+fn live_rows_naming_unity_catalog_tables_are_each_written_to_their_own() {
+    let Some(s3) = live::s3("live_rows_naming_unity_catalog_tables_are_each_written_to_their_own") else {
+        return;
+    };
+    ureq::put(format!("{s3}/{BUCKET}")).send_empty().expect("bucket made");
+    let root = unique("tables");
+    let plan = harness::compile_ok(vec![harness::code(0, "n: i64; Object.assign($, json(_raw));")]);
+    let record = harness::record(&plan);
+    let config = DeltaDestinationConfig {
+        other_keys: Default::default(),
+        changes: TableChanges::ALL,
+        location: String::new(),
+        unity_catalog: Some(smeltr::io::settings::UnityCatalogTable {
+            workspace: workspace(format!("s3://{BUCKET}/{root}")),
+            table: "catalog.web.access".to_string(),
+            client_id: "app".to_string(),
+            client_secret: stored("client-secret"),
+        }),
+        partition_by: Vec::new(),
+        storage: S3Access {
+            region: Some("us-east-1".to_string()),
+            endpoint: Some(s3.clone()),
+            auth_endpoint: None,
+            sign_in: AwsSignIn::Host,
+        },
+        compression: Compression::Zstd(3),
+        in_flight: 2,
+        max_object_bytes: 1024 * 1024,
+        file_interval: Duration::from_secs(60),
+    };
+    let mut secrets = HeldSecrets::default();
+    secrets.set_stored([("client-secret".to_string(), 1, "s3cr3t".to_string())]);
+    let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
+    let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), record)]);
+    let d = smeltr::io::build_destination(
+        &crate::harness::destination(DestinationKind::Delta(config)),
+        &crate::harness::queue_account(),
+        metrics,
+        &secrets,
+        Some(&records),
+    )
+    .expect("built");
+    let named = [
+        None,
+        Some("catalog.web.other"),
+        Some("catalog.web.access"),
+        Some("catalog.web.gone"),
+        Some("catalog.web.other"),
+    ];
+    let texts: Vec<String> = (0..named.len()).map(|n| format!(r#"{{"n":{n}}}"#)).collect();
+    let chunk = harness::cut(&plan, &texts.iter().map(String::as_str).collect::<Vec<_>>());
+    let rows: Vec<OwnedRecord> = (named.iter().zip(0u32..))
+        .map(|(table, row)| OwnedRecord {
+            payload: smeltr::plan::config::Payload::Record,
+            columns: Some(Columns {
+                chunk: chunk.clone(),
+                row,
+            }),
+            placement: table.map(str::to_string),
+            ..OwnedRecord::default()
+        })
+        .collect();
+    assert!(
+        matches!(d.send(1, &rows), Err(smeltr::io::Unsent::Waits)),
+        "the named tables are opened first"
+    );
+    d.prepare(&rows).expect("opened");
+    let refused = d.send(1, &rows).expect("delivered");
+    let refused: Vec<(usize, &str)> = refused.iter().map(|r| (r.doc, r.reason.as_str())).collect();
+    assert!(
+        refused.len() == 1 && refused[0].0 == 3 && refused[0].1.contains("TABLE_DOES_NOT_EXIST"),
+        "{refused:?}"
+    );
+    d.finish();
+    harness::wait_for("its completion", Duration::from_secs(90), || {
+        (d.poll_completions().expect("landed").into_iter()).find(|c| c.batch == 1)
+    })
+    .unwrap();
+
+    // Each table's adds, read from its log: the default one's in version 1, after the commit that created it, and so
+    // the other's.
+    let rows_in = |root: &str| -> i64 {
+        (commit(&s3, root, 1).iter())
+            .filter_map(|a| a.get("add"))
+            .map(|add| {
+                let stats: serde_json::Value = serde_json::from_str(add["stats"].as_str().unwrap()).unwrap();
+                stats["numRecords"].as_i64().unwrap()
+            })
+            .sum()
+    };
+    assert_eq!(
+        rows_in(&root),
+        2,
+        "the row naming no table and the one naming the default"
+    );
+    assert_eq!(rows_in(&format!("{root}_other")), 2);
+    assert!(
+        keys(&s3, &format!("{root}_gone")).is_empty(),
+        "nothing of a table Unity Catalog does not hold"
+    );
 }

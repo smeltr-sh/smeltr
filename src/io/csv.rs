@@ -548,6 +548,7 @@ mod tests {
                 ..OwnedRecord::default()
             };
             let mut partition = Partition {
+                table: None,
                 part: 0,
                 path: Vec::new(),
                 values: Vec::new(),
@@ -573,6 +574,7 @@ mod tests {
             other_keys: OtherKeys::default(),
         };
         let partition = |part| Partition {
+            table: None,
             part,
             path: Vec::new(),
             values: Vec::new(),

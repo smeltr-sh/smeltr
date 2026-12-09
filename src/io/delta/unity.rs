@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use crate::io::IoError;
 use crate::io::client_credentials::{ClientCredentials, HoldsToken, TokenAuth};
 use crate::io::http::percent_encode;
+use crate::sync::Mutex;
 
 /// The most one answer may hold.
 const MAX_ANSWER: u64 = 1024 * 1024;
@@ -50,9 +51,11 @@ pub(crate) struct Grant {
 }
 
 /// A blocking client of one workspace's Unity Catalog, signed in to as a service principal.
+#[derive(Clone)]
 pub(crate) struct UnityCatalog {
     workspace: String,
-    sign_in: ClientCredentials,
+    /// Shared with every clone, so each signs in as the others.
+    sign_in: Arc<Mutex<ClientCredentials>>,
     agent: ureq::Agent,
     timeout: Duration,
 }
@@ -79,7 +82,7 @@ impl UnityCatalog {
         .sending_secret(TokenAuth::Basic);
         UnityCatalog {
             workspace,
-            sign_in,
+            sign_in: Arc::new(Mutex::new(sign_in)),
             agent,
             timeout,
         }
@@ -106,7 +109,7 @@ impl UnityCatalog {
         }
         let answer: Answer = serde_json::from_slice(&body)
             .map_err(|e| IoError::transient(format!("Unity Catalog answered the table {name} unreadably: {e}")))?;
-        let refuse = |why: String| Err(IoError::transient(format!("the table {why}")));
+        let refuse = |why: String| Err(IoError::rejected(format!("the table {why}")));
         match answer.data_source_format.as_deref() {
             Some("DELTA") => {}
             other => return refuse(format!("is {}, not Delta", other.unwrap_or("of no format"))),
@@ -171,7 +174,7 @@ impl UnityCatalog {
     fn call(&mut self, url: &str, body: Option<&Value>) -> Result<(u16, Vec<u8>), IoError> {
         let mut renewed = false;
         loop {
-            let authorization = self.sign_in.bearer()?;
+            let authorization = self.sign_in.lock().bearer()?;
             let sent = match body {
                 None => self
                     .agent
@@ -206,7 +209,7 @@ impl UnityCatalog {
                 .read_to_vec()
                 .map_err(|e| IoError::transient(format!("could not read {url}'s answer: {e}")))?;
             if status == 401 && !renewed {
-                self.sign_in.forget();
+                self.sign_in.lock().forget();
                 renewed = true;
                 continue;
             }
@@ -223,7 +226,7 @@ fn refused(what: &str, status: u16, body: &[u8]) -> IoError {
         (None, Some(message)) => message.to_string(),
         _ => crate::io::http::said(body),
     };
-    IoError::transient(format!("Unity Catalog refused {what} ({status}): {why}"))
+    IoError::of_status(status, format!("Unity Catalog refused {what} ({status}): {why}"))
 }
 
 #[cfg(test)]
@@ -340,8 +343,8 @@ mod tests {
             ("EXTERNAL", "ICEBERG", "is ICEBERG, not Delta"),
         ] {
             let (url, _) = serve(vec![token("t"), table(kind, format)]);
-            let error = unity(&url).table("main.web.access").unwrap_err().to_string();
-            assert!(error.contains(why), "{error}");
+            let error = unity(&url).table("main.web.access").unwrap_err();
+            assert!(error.is_rejection() && error.to_string().contains(why), "{error}");
         }
     }
 
@@ -349,7 +352,9 @@ mod tests {
     fn a_refusal_names_unity_catalogs_error() {
         let refusal = json!({"error_code": "PERMISSION_DENIED", "message": "no EXTERNAL USE SCHEMA"});
         let (url, _) = serve(vec![token("t"), (403, refusal.to_string())]);
-        let error = unity(&url).table("main.web.access").unwrap_err().to_string();
+        let error = unity(&url).table("main.web.access").unwrap_err();
+        assert!(error.is_rejection(), "a refusal Unity Catalog repeats: {error}");
+        let error = error.to_string();
         assert!(
             error.contains("refused the table main.web.access (403): PERMISSION_DENIED: no EXTERNAL USE SCHEMA"),
             "{error}"
@@ -419,6 +424,18 @@ mod tests {
         unity(&url).table("main.web.access").unwrap();
         let seen = seen.lock();
         assert_eq!(seen[3].authorization.as_deref(), Some("Bearer new"));
+    }
+
+    /// A clone signs in as the client it was cloned from: each table a destination opens shares one sign-in.
+    #[test]
+    fn a_clone_shares_the_sign_in() {
+        let (url, seen) = serve(vec![token("t"), table("EXTERNAL", "DELTA"), table("EXTERNAL", "DELTA")]);
+        let mut first = unity(&url);
+        first.table("main.web.access").unwrap();
+        first.clone().table("main.web.other").unwrap();
+        let seen = seen.lock();
+        assert_eq!(seen.len(), 3, "one sign-in for both");
+        assert_eq!(seen[2].authorization.as_deref(), Some("Bearer t"));
     }
 
     /// Random answers from a fake workspace over a seed range. Each answer is generated as the client asks for it,

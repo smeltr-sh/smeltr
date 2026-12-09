@@ -45,7 +45,7 @@ use super::avro::container::AvroFormat;
 use super::csv::CsvFormat;
 use super::files::{
     CommitError, Committer, DataFile, FileConfig, FileDestination, FileFormat, Layout, ParquetFormat, Partition,
-    Partitioner,
+    Partitioner, TAKE_BYTES, Target,
 };
 use super::http::percent_encode;
 use super::lines::LineFormat;
@@ -252,18 +252,20 @@ pub fn destination(
     runtime: Arc<tokio::runtime::Runtime>,
 ) -> Result<FileDestination, String> {
     let (format, part_of) = format(config, records)?;
+    let layout = Layout {
+        format,
+        partitioner: Arc::new(ObjectsPartitioner {
+            prefix: config.prefix.clone(),
+            part_of,
+        }),
+    };
+    let committer = Box::new(ObjectsCommitter {
+        extension: extension(&config.format, config.compression),
+    });
+    let bucket = Target::new(layout, None, store, committer, config.max_object_bytes, TAKE_BYTES);
     let files = FileConfig {
-        layout: Layout {
-            format,
-            partitioner: Arc::new(ObjectsPartitioner {
-                prefix: config.prefix.clone(),
-                part_of,
-            }),
-        },
-        reopen: None,
+        tables: None,
         commit_interval: config.file_interval,
-        max_file_bytes: config.max_object_bytes,
-        take_bytes: crate::io::files::TAKE_BYTES,
         stall_after: d.stall_after,
         attributes: attributes(
             content_type(&config.format, config.compression),
@@ -276,11 +278,8 @@ pub fn destination(
         cloud_name(&config.cloud),
         &d.name,
         files,
-        store,
+        bucket,
         runtime,
-        Box::new(ObjectsCommitter {
-            extension: extension(&config.format, config.compression),
-        }),
         account.clone(),
     ))
 }
@@ -355,6 +354,7 @@ impl Partitioner for ObjectsPartitioner {
                 .ok_or("this row's record type is not one this destination writes, so it has no columns here")?,
         };
         Ok(Partition {
+            table: None,
             part,
             path: vec![prefix],
             values: Vec::new(),

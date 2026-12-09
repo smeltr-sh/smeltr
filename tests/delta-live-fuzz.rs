@@ -693,6 +693,9 @@ fn run(s3: &str, seed: u64, case: &Case) -> Seen {
                                 chunk: chunk.clone(),
                                 row,
                             }),
+                            // Through Unity Catalog, every other row names the default table, which takes it as the
+                            // rows naming none.
+                            placement: (case.unity && row % 2 == 0).then(|| "catalog.web.access".to_string()),
                             ..OwnedRecord::default()
                         })
                         .collect();

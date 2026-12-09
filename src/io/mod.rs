@@ -279,7 +279,7 @@ impl IoError {
     }
 
     /// The destination refused this record and always will.
-    fn rejected(message: impl Into<String>) -> IoError {
+    pub fn rejected(message: impl Into<String>) -> IoError {
         IoError {
             message: message.into(),
             kind: IoErrorKind::Rejected,
@@ -299,6 +299,14 @@ impl IoError {
 
     pub fn is_rejection(&self) -> bool {
         self.kind == IoErrorKind::Rejected
+    }
+
+    /// The same error, its message led by `what`.
+    pub(crate) fn prefixed(self, what: &str) -> IoError {
+        IoError {
+            message: format!("{what}: {}", self.message),
+            ..self
+        }
     }
 
     /// The answer could not be held whole.
