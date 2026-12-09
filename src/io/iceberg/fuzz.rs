@@ -141,6 +141,9 @@ const COVERED: &[&str] = &[
     "lacked nested",
     "lacked default",
     "lacked required default",
+    "lacked default on a valueless field",
+    "partition on a valueless field",
+    "default partition on a valueless field",
     "sign-in none",
     "sign-in bearer",
     "sign-in client credentials",
@@ -908,6 +911,15 @@ fn field_at<'a>(fields: &'a [NestedField], path: &[&str]) -> Option<&'a NestedFi
     }
 }
 
+/// Returns a string column's write default as a row holds it; null for any other column and for a string column with
+/// no write default.
+fn write_default(field: &NestedField) -> Val {
+    match (&field.field_type, field.other.get("write-default")) {
+        (Type::Primitive(Primitive::String), Some(serde_json::Value::String(d))) => Val::Str(d.clone()),
+        _ => Val::Null,
+    }
+}
+
 /// The value at `path` of `row` in a Parquet file's batch.
 fn read_cell(columns: &StructArray, path: &str, kind: &str, row: usize) -> Result<Val, String> {
     let mut array: &dyn Array = columns;
@@ -1162,7 +1174,19 @@ fn check_table(
             for (i, field) in spec.fields().iter().enumerate() {
                 let path = (theirs.name_by_field_id(field.source_id))
                     .ok_or(format!("partition field {} has no source", field.name))?;
-                let source = sent.get(path).cloned().unwrap_or(Val::Null);
+                let source = match sent.get(path) {
+                    Some(v) => v.clone(),
+                    // Every leaf the record writes is sent, so a source missing from the row is a column the record
+                    // does not write, and the expected value is its write default.
+                    None => {
+                        let path: Vec<&str> = path.split('.').collect();
+                        let default = field_at(&schema.fields, &path).map_or(Val::Null, write_default);
+                        if default != Val::Null {
+                            reached.push("default partition on a valueless field".into());
+                        }
+                        default
+                    }
+                };
                 let kind = leaves.iter().find(|(leaf, _)| leaf == path).map_or("", |(_, k)| *k);
                 let (want, gap) = read_back::partition_value(&read.metadata, i, literal_as(&source, kind))?;
                 if let Some(gap) = gap {
@@ -1211,6 +1235,9 @@ fn check_table(
 /// One seed's run: what it reached, or what went wrong.
 fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     let mut rng = Rng::seeded(seed);
+    // A random stream of its own for a move added after the seeds were chosen, so the seeds still reach what they
+    // reached before the move existed.
+    let mut apart = Rng::seeded(seed.rotate_left(23));
     let mut columns: Vec<(&str, &str)> = Vec::new();
     let mut pool: Vec<(&str, &str)> = COLUMNS.to_vec();
     for _ in 0..1 + rng.below(5) {
@@ -1554,6 +1581,51 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
                 reached.push("lacked nested".into());
             }
             table.last_column_id = last;
+        }
+        // A field that never holds a value writes no column, so a column of its name takes the write default. The draw
+        // uses the stream of its own, so the seeds reach what they reached before the move existed.
+        if columns.iter().any(|(_, k)| *k == "null") && apart.chance(2) {
+            let mut fake = fake.lock();
+            let table = fake.table.as_mut().ok_or("the earlier table was not made")?;
+            let current = table.current_schema_id;
+            table.last_column_id += 1;
+            let id = table.last_column_id;
+            let schema = (table.schemas.iter_mut())
+                .find(|s| s.schema_id == current)
+                .ok_or("the earlier table has no current schema")?;
+            let defaulted = version_3 && !apart.chance(4);
+            let other = match defaulted {
+                true => [("write-default".to_string(), serde_json::json!("d"))].into(),
+                false => Default::default(),
+            };
+            schema.fields.push(NestedField {
+                id,
+                name: "nothing".into(),
+                required: defaulted && apart.chance(2),
+                field_type: Type::Primitive(Primitive::String),
+                doc: None,
+                other,
+            });
+            lacked.push((id, if defaulted { Held::Default } else { Held::Null }));
+            if defaulted {
+                reached.push("lacked default on a valueless field".into());
+            }
+            // Partitions the table by that column when the table is not already partitioned.
+            if table.default_spec_id == 0 && !apart.chance(4) {
+                table.partition_specs.push(PartitionSpec {
+                    spec_id: 1,
+                    fields: vec![PartitionField {
+                        source_ids: None,
+                        name: "nothing".into(),
+                        transform: Transform::Identity,
+                        source_id: id,
+                        field_id: 1000,
+                    }],
+                });
+                table.default_spec_id = 1;
+                table.last_partition_id = 1000;
+                reached.push("partition on a valueless field".into());
+            }
         }
         // As another engine set it: how the table's files are written.
         if rng.chance(2) {
