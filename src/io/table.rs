@@ -93,6 +93,20 @@ pub enum Literal {
     Binary(Vec<u8>),
 }
 
+/// Why a missing table is not written: its destination may not create it (`TableChanges::auto_create`).
+pub(crate) const NOT_CREATED: &str =
+    "the table does not exist, and `auto-create` is off. Create the table, or turn on `auto-create`";
+
+/// Why a table lacking the record's `columns` is not written: its destination may not change its schema
+/// (`TableChanges::evolve_schema`).
+pub(crate) fn not_evolved(columns: &[String]) -> String {
+    format!(
+        "the record has fields the table has no columns for: {}. `evolve schema` is off, so remove those fields from \
+         the pipeline, add the columns to the table, or turn on `evolve schema`",
+        columns.join(", ")
+    )
+}
+
 /// Why compile refuses a table destination whose routes write different records.
 pub(crate) const MIXED_RECORDS: &str = "the routes writing here write different records, and a table has one schema";
 

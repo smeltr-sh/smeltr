@@ -16,7 +16,8 @@ use serde_json::{Value, json};
 
 use super::dto::{ObjectBytes, StallAfter};
 use super::fuzz_loader::{
-    self, Fuzzed, Pool, ROLES_ANYWHERE, Verdict, garbage_value, parse, random_text, random_value, table_bundle,
+    self, Fuzzed, Pool, ROLES_ANYWHERE, TABLE_CHANGES, Verdict, garbage_value, parse, random_text, random_value,
+    table_bundle,
 };
 use crate::fuzz::Rng;
 use crate::io::settings::{CatalogSignIn, DestinationKind, MAX_SENDERS};
@@ -472,7 +473,10 @@ fn known(rng: &mut Rng) -> Case {
         ("maxObjectBytes", OBJECT_BYTES),
         ("stallAfterSecs", STALL_AFTERS),
         ("fileIntervalSecs", FILE_INTERVALS),
-    ] {
+    ]
+    .into_iter()
+    .chain(TABLE_CHANGES)
+    {
         if rng.chance(2) {
             let (v, bad) = take(rng, pool);
             fields.insert(key.into(), v);
@@ -579,7 +583,8 @@ fn garbage(rng: &mut Rng) -> Case {
         ("maxObjectBytes", OBJECT_BYTES),
         ("stallAfterSecs", STALL_AFTERS),
         ("fileIntervalSecs", FILE_INTERVALS),
-    ]);
+    ])
+    .chain(TABLE_CHANGES);
     for (key, pool) in rows {
         // The fields every table names are there most of the time, so the rules past their absence are reached.
         let required = matches!(key, "catalog" | "namespace" | "table");
@@ -719,7 +724,7 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
 }
 
 /// Every option of an Iceberg destination, by its name in the file.
-const OPTIONS: [&str; 27] = [
+const OPTIONS: [&str; 29] = [
     "catalog",
     "warehouse",
     "namespace",
@@ -747,6 +752,8 @@ const OPTIONS: [&str; 27] = [
     "maxObjectBytes",
     "stallAfterSecs",
     "fileIntervalSecs",
+    "autoCreate",
+    "evolveSchema",
 ];
 
 /// How the accepted or refused destination signs in to its catalog, by the fields it names.
@@ -788,9 +795,9 @@ fn run(seeds: std::ops::Range<u64>, generate: fn(&mut Rng) -> Case, expected: Ve
 
 #[test]
 fn known_iceberg_configs_get_the_verdict_their_check_gives() {
-    // Every field the rules refuse at, which is every option but compression, whose every value is one.
+    // Every field the rules refuse at, which is every option but those every value of the right type is one of.
     let refusals = (OPTIONS.iter())
-        .filter(|o| **o != "compression")
+        .filter(|o| !matches!(**o, "compression" | "autoCreate" | "evolveSchema"))
         .map(|o| format!("refused at {o}"));
     let verdicts = ["none", "bearer", "client credentials", "aws"]
         .into_iter()

@@ -4073,18 +4073,30 @@ test('A10: a Delta destination is added from its form and saved as the leader ac
   await expect(dialog.getByText("Give the table's root in S3, as s3://bucket/path.")).toBeVisible();
   await location.fill('s3://lake/tables/web');
   await expect(dialog.getByText("Give the table's root in S3, as s3://bucket/path.")).toBeHidden();
+  await dialog.getByRole('button', { name: /^Table\b/ }).click();
   const partitions = dialog.getByRole('group', { name: /^partition by/ }).getByRole('textbox');
   await partitions.fill('host');
   await partitions.press('Enter');
+  await expect(dialog.getByRole('switch', { name: 'auto-create' })).toBeChecked();
+  const evolve = dialog.getByRole('switch', { name: 'evolve schema' });
+  await expect(evolve).toBeChecked();
+  await evolve.click();
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
   await admin.getByRole('button', { name: 'Save', exact: true }).click();
   // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
   await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
 
+  // A switch left on stays out of the file; one turned off is named.
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.destinations).toEqual([
-    { id: 'lake-web', type: 'delta', location: 's3://lake/tables/web', partitionBy: ['host'] },
+    {
+      id: 'lake-web',
+      type: 'delta',
+      location: 's3://lake/tables/web',
+      partitionBy: ['host'],
+      evolveSchema: false,
+    },
   ]);
 
   await admin.reload();
@@ -4136,6 +4148,9 @@ test('A10: a Unity Catalog Delta destination is added from its form and saved as
   await expect(dialog.getByText('as catalog.schema.table')).toBeHidden();
   await dialog.getByRole('textbox', { name: /^region/ }).fill('us-west-2');
   await expect(dialog.getByText("Name the bucket's region")).toBeHidden();
+  // A Unity Catalog table's log at its location may be missing, which auto-create makes.
+  await dialog.getByRole('button', { name: /^Table\b/ }).click();
+  await expect(dialog.getByRole('switch', { name: 'auto-create' })).toBeChecked();
   await dialog.getByRole('textbox', { name: /^client id/ }).fill('smeltr-writer');
   await dialog
     .getByRole('combobox', { name: 'client secret source' })
