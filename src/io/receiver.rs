@@ -2803,7 +2803,21 @@ impl Held {
                 waited = true;
             }
             tokio::select! {
-                grown = self.grant.grow(more) => return grown.map_err(|_| Closed),
+                grown = self.grant.grow(more) => match grown {
+                    Ok(()) => return Ok(()),
+                    // Past the reserve it never waits holding borrowed bytes (`memory_bank`, rule 5).
+                    Err(crate::memory_bank::Refused::NoRoom { need }) => {
+                        tracing::warn!(
+                            name: "connection_no_room",
+                            target: "sources",
+                            subject = %self.remote,
+                            "a connection is closed: what it holds and its next read need {need} bytes, more than the \
+                             receiver keeps for itself, and the worker has no room for the rest now"
+                        );
+                        return Err(Closed);
+                    }
+                    Err(crate::memory_bank::Refused::TooLarge(_)) => {}
+                },
                 () = room => {}
             }
         }

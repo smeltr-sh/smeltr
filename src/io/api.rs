@@ -24,7 +24,7 @@ use super::{BatchId, IoError, PAYLOAD_RESERVE, Progress, ReadAt, Source, SourceR
 use crate::io::http::said;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::ApiSourceConfig;
-use crate::memory_bank::{MemoryAccount, MemoryBank, MemoryGrant};
+use crate::memory_bank::{Claim, MemoryAccount, MemoryBank, MemoryGrant};
 
 /// How long one request may take, connecting and reading the answer included. Long enough to read an answer of
 /// [`PAYLOAD_RESERVE`] at about 1 MiB/s.
@@ -114,8 +114,22 @@ pub(crate) struct Page {
 /// Sends one request: a GET of an address, or a POST of the source's body to it.
 trait Fetch: Send {
     /// Its answer to `url`, its body taken into `held` as it is read, twice over: once read and once handed over to the
-    /// reader.
-    fn ask(&mut self, url: &str, held: &mut MemoryGrant) -> Result<Answer, IoError>;
+    /// reader. What `claim` was granted is taken first.
+    fn ask(&mut self, url: &str, held: &mut MemoryGrant, claim: &mut Option<Claim>) -> Result<Answer, Unanswered>;
+}
+
+/// Why a request got no answer to read.
+#[derive(Debug)]
+enum Unanswered {
+    Failed(IoError),
+    /// Past the source's reserve there was no room for the body: it needs `need` bytes in all, once there is room.
+    NoRoom { need: usize },
+}
+
+impl From<IoError> for Unanswered {
+    fn from(e: IoError) -> Unanswered {
+        Unanswered::Failed(e)
+    }
 }
 
 /// What an answer's body holds per byte: once whole while it is framed into records, and once more for a record as
@@ -180,7 +194,13 @@ impl UreqFetch {
         self
     }
 
-    fn send(&self, url: &str, auth: &[(String, String)], held: &mut MemoryGrant) -> Result<Answer, IoError> {
+    fn send(
+        &self,
+        url: &str,
+        auth: &[(String, String)],
+        held: &mut MemoryGrant,
+        claim: &mut Option<Claim>,
+    ) -> Result<Answer, Unanswered> {
         let sent = match (self.post, &self.body) {
             (false, _) => self.prepared(self.agent.get(url), auth).call(),
             (true, None) => self.prepared(self.agent.post(url), auth).send_empty(),
@@ -210,9 +230,17 @@ impl UreqFetch {
             if read == 0 {
                 break;
             }
-            // Taken before the body grows by it, waiting while the sources' bank has no room.
-            held.grow_blocking(HELD_PER_BYTE * read)
-                .map_err(|e| IoError::transient(format!("the answer is too large: {e}")))?;
+            // Taken before the body grows by it. The source holds one grant, so its reserve is always free to it, and
+            // only room past the reserve can be refused.
+            let more = HELD_PER_BYTE * read;
+            if !held
+                .try_grow_from(claim.as_mut(), more)
+                .map_err(|e| IoError::transient(format!("the answer is too large: {e}")))?
+            {
+                return Err(Unanswered::NoRoom {
+                    need: held.bytes() + more,
+                });
+            }
             body.extend_from_slice(&piece[..read]);
         }
         Ok(Answer { status, headers, body })
@@ -235,11 +263,11 @@ impl UreqFetch {
 }
 
 impl Fetch for UreqFetch {
-    fn ask(&mut self, url: &str, held: &mut MemoryGrant) -> Result<Answer, IoError> {
+    fn ask(&mut self, url: &str, held: &mut MemoryGrant, claim: &mut Option<Claim>) -> Result<Answer, Unanswered> {
         let Some(mut sign_in) = self.sign_in.take() else {
-            return self.send(url, &[], held);
+            return self.send(url, &[], held, claim);
         };
-        let answer = self.signed(&mut sign_in, url, held);
+        let answer = self.signed(&mut sign_in, url, held, claim);
         self.sign_in = Some(sign_in);
         answer
     }
@@ -248,11 +276,17 @@ impl Fetch for UreqFetch {
 impl UreqFetch {
     /// A request with `sign_in`'s token. A 401 naming a nonce, and one refusing a token used before, are each asked
     /// again: the API's nonces and tokens change while it runs.
-    fn signed(&self, sign_in: &mut Box<dyn Authorize>, url: &str, held: &mut MemoryGrant) -> Result<Answer, IoError> {
+    fn signed(
+        &self,
+        sign_in: &mut Box<dyn Authorize>,
+        url: &str,
+        held: &mut MemoryGrant,
+        claim: &mut Option<Claim>,
+    ) -> Result<Answer, Unanswered> {
         let mut refusals = 0;
         loop {
             let auth = sign_in.authorize(&self.agent, REQUEST_TIMEOUT, url)?;
-            let answer = self.send(url, &auth, held)?;
+            let answer = self.send(url, &auth, held, claim)?;
             if answer.status != 401 {
                 sign_in.used(&answer);
                 return Ok(answer);
@@ -371,6 +405,8 @@ struct Poller<A, F> {
     fetch: F,
     /// What its answers hold: its reserve, and what it borrows of the sources' bank.
     account: Arc<MemoryAccount>,
+    /// Its place in line for room past its reserve, from an answer that got none until the request is answered again.
+    claim: Option<Claim>,
     interval: Duration,
     /// When the next poll may start.
     next_poll: Instant,
@@ -398,6 +434,7 @@ impl<A: Api, F: Fetch> Poller<A, F> {
             api,
             fetch,
             account,
+            claim: None,
             interval,
             next_poll: Instant::now(),
             request: None,
@@ -445,9 +482,24 @@ impl<A: Api, F: Fetch> Poller<A, F> {
         }
         let url = self.request.clone().expect("a request");
         let mut held = self.account.grant();
-        let answer = match self.fetch.ask(&url, &mut held) {
+        let answer = self.fetch.ask(&url, &mut held, &mut self.claim);
+        // Its body is held, or it is asked again: what the claim was granted past it goes back.
+        if !matches!(answer, Err(Unanswered::NoRoom { .. })) {
+            self.claim = None;
+        }
+        let answer = match answer {
             Ok(answer) => answer,
-            Err(e) => return self.pacer.failed(e.message, None),
+            Err(Unanswered::Failed(e)) => return self.pacer.failed(e.message, None),
+            Err(Unanswered::NoRoom { need }) => {
+                drop(held);
+                // Waits in line holding nothing else of the sources' bank, so the next ask has room for the body.
+                let claim = self.claim.get_or_insert_with(|| self.account.claim());
+                if let Err(e) = claim.wait_blocking(need) {
+                    self.claim = None;
+                    return self.pacer.failed(format!("the answer is too large: {e}"), None);
+                }
+                return;
+            }
         };
         match answer.status {
             200..=299 => {}
@@ -733,11 +785,16 @@ mod tests {
     }
 
     impl Fetch for Scripted {
-        fn ask(&mut self, url: &str, held: &mut MemoryGrant) -> Result<Answer, IoError> {
+        fn ask(&mut self, url: &str, held: &mut MemoryGrant, claim: &mut Option<Claim>) -> Result<Answer, Unanswered> {
             self.asked.lock().push(url.to_string());
             let answer = self.answers.pop_front().unwrap_or_else(|| Ok(ok("")))?;
-            held.try_grow(HELD_PER_BYTE * answer.body.len())
-                .map_err(|e| IoError::transient(format!("the answer is too large: {e}")))?;
+            let more = HELD_PER_BYTE * answer.body.len();
+            if !held
+                .try_grow_from(claim.as_mut(), more)
+                .map_err(|e| IoError::transient(format!("the answer is too large: {e}")))?
+            {
+                return Err(Unanswered::NoRoom { need: more });
+            }
             Ok(answer)
         }
     }
