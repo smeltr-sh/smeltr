@@ -260,9 +260,9 @@ fn single_value(value: Option<&serde_json::Value>, ty: &Type, arrow: &Arrow, pat
     Ok(array)
 }
 
-/// Why a table whose required column at `path` no data file holds (`stored`) is refused.
+/// Returns why the table is refused: its required column at `path` is one no data file holds (`stored`).
 fn left_out(path: &str) -> String {
-    format!("the table's column {path} is required, and holds only `unknown` fields, which no data file holds")
+    format!("the table's column {path} is required, and no data file holds a column of only `unknown` fields")
 }
 
 /// `items`, a list's or a map's single values, each a `ty`, as one array of `arrow`.
@@ -1099,10 +1099,10 @@ mod tests {
         table.fields.push(l);
         assert_eq!(
             table_schema(&record(), &OtherKeys::default(), Some(&table), 11, 2).unwrap_err(),
-            "the table's column l is required, and holds only `unknown` fields, which no data file holds"
+            "the table's column l is required, and no data file holds a column of only `unknown` fields"
         );
 
-        // Nor below a struct the record lacks, which every row writes as its default.
+        // The same holds below a struct the record lacks, though every row writes that struct as its default.
         let mut table = table_schema(&record(), &OtherKeys::default(), None, 0, 2)
             .unwrap()
             .schema;
@@ -1122,7 +1122,7 @@ mod tests {
         let parquet = crate::io::parquet::Schema::new(&record()).unwrap();
         assert_eq!(
             with_field_ids(parquet.named(), &table).unwrap_err(),
-            "the table's column s.o is required, and holds only `unknown` fields, which no data file holds"
+            "the table's column s.o is required, and no data file holds a column of only `unknown` fields"
         );
     }
 

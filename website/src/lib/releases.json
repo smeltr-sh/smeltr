@@ -597,6 +597,10 @@
           {
             "text": "An Iceberg destination now writes to a table with a list or map column whose items hold only `unknown` fields, and leaves that column out of its files. Before, the worker logged a `panicked` error.",
             "prs": [1443]
+          },
+          {
+            "text": "Iceberg tables: a required column that holds only `unknown` fields is refused when the destination starts, since no data file can hold such a column. Before, the destination wrote files without that column.",
+            "prs": []
           }
         ]
       },
