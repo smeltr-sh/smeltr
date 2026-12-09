@@ -984,7 +984,7 @@ impl AvroWriter {
         let row = Encoded::check(value);
         let keys = other_keys::keys_of(record, row);
         let keys = keys.iter().map(|(p, k)| (p.as_str(), k.as_str()));
-        let (version, schema) = widening.take(keys, schema_of_widened)?;
+        let (version, schema) = widening.take(keys, |w| Ok(schema_of_widened(w)?))?;
         let written = schema.write(RowValue::Variant(row), DateTime::now().as_micros())?;
         let at = *places
             .entry(version)
