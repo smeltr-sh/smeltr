@@ -138,6 +138,9 @@ const COVERED: &[&str] = &[
     "lacked geography",
     "lacked variant",
     "lacked unknown",
+    "lacked unknown_struct",
+    "lacked unknown_list",
+    "lacked unknown_map",
     "lacked nested",
     "lacked default",
     "lacked required default",
@@ -180,6 +183,9 @@ const LACKED: &[&str] = &["str", "decimal", "uuid", "fixed", "time", "list", "ma
 /// The kinds of column only a table of format version 3 has.
 const LACKED_3: &[&str] = &["timestamp_ns", "geometry", "geography", "variant", "unknown"];
 
+/// The kinds of column no data file holds: an `unknown` one, and a struct, list or map of only such fields.
+const UNKNOWN: &[&str] = &["unknown", "unknown_struct", "unknown_list", "unknown_map"];
+
 /// What a data file holds in a column the record lacks.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Held {
@@ -205,6 +211,32 @@ fn lacked_type(kind: &str, next: &mut impl FnMut() -> i32) -> Type {
         "geography" => other("geography(OGC:CRS84, vincenty)"),
         "variant" => other("variant"),
         "unknown" => other("unknown"),
+        // Of only `unknown` fields, which no file holds.
+        "unknown_struct" => Type::Struct(StructType {
+            fields: vec![NestedField {
+                id: next(),
+                name: "u".into(),
+                required: false,
+                field_type: other("unknown"),
+                doc: None,
+                other: Default::default(),
+            }],
+        }),
+        "unknown_list" => Type::List(ListType {
+            element_id: next(),
+            element_required: false,
+            element: Box::new(lacked_type("unknown_struct", next)),
+        }),
+        "unknown_map" => {
+            let (key, value) = (next(), next());
+            let Type::Struct(element) = lacked_type("unknown_struct", next) else {
+                unreachable!("an unknown_struct is a struct")
+            };
+            Type::Map(
+                serde_json::json!({"type": "map", "key-id": key, "key": "string", "value-id": value,
+                "value": {"type": "struct", "fields": element.fields}, "value-required": false}),
+            )
+        }
         "list" => Type::List(ListType {
             element_id: next(),
             element_required: false,
@@ -240,6 +272,9 @@ fn lacked_default(kind: &str) -> Option<serde_json::Value> {
         "map" => json!({"keys": ["k"], "values": [3]}),
         "struct" => json!({}),
         "timestamp_ns" => json!("1970-01-01T00:00:00.000000001"),
+        "unknown_struct" => json!({}),
+        "unknown_list" => json!([{}]),
+        "unknown_map" => json!({"keys": ["k"], "values": [{}]}),
         "geometry" | "geography" | "variant" | "unknown" => return None,
         other => unreachable!("{other} is no lacked type"),
     })
@@ -1235,6 +1270,8 @@ fn check_table(
 /// One seed's run: what it reached, or what went wrong.
 fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     let mut rng = Rng::seeded(seed);
+    // Draws the kinds of column no data file holds.
+    let mut unknowns = Rng::seeded(seed.rotate_left(23));
     // A random stream of its own for a move added after the seeds were chosen, so the seeds still reach what they
     // reached before the move existed.
     let mut apart = Rng::seeded(seed.rotate_left(23));
@@ -1531,6 +1568,11 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
                 false => *rng.pick(LACKED),
             };
             let kind = if each && rng.chance(2) { "str" } else { kind };
+            // Drawn from a stream of its own, so the seeds' other draws stay as they were.
+            let kind = match version_3 && unknowns.chance(2) {
+                true => *unknowns.pick(UNKNOWN),
+                false => kind,
+            };
             let id = next();
             let mut field_type = lacked_type(kind, &mut next);
             // A version 3 table's column may have a write default, which a struct's fields have too.
@@ -1539,11 +1581,13 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
             let mut other = serde_json::Map::new();
             if let Some(default) = default {
                 other.insert("write-default".into(), default);
-                if let Type::Struct(s) = &mut field_type {
+                if let (Type::Struct(s), "struct") = (&mut field_type, kind) {
                     s.fields[0].other.insert("write-default".into(), serde_json::json!(0.5));
                 }
                 reached.push("lacked default".into());
             }
+            let unknown = kind.starts_with("unknown");
+
             let required = defaulted && rng.chance(2);
             if required {
                 reached.push("lacked required default".into());
@@ -1557,7 +1601,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
                 other: other.into_iter().collect(),
             });
             let held = match (kind, defaulted) {
-                ("unknown", _) => Held::Nothing,
+                _ if unknown => Held::Nothing,
                 (_, true) => Held::Default,
                 (_, false) => Held::Null,
             };
