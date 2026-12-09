@@ -44,7 +44,7 @@ use crate::io::files::{
     CommitError, Committer, DataFile, FileConfig, FileDestination, Layout, Lost, MAX_CONFLICT_RETRIES, ParquetFormat,
     Partition, wait,
 };
-use crate::io::objects::{self, RENEW_BEFORE, Signing};
+use crate::io::objects::{self, Objects, RENEW_BEFORE, Signing};
 use crate::io::parquet;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{
@@ -52,6 +52,7 @@ use crate::io::settings::{
 };
 use crate::io::table::{NOT_CREATED, ROW_GROUP_BYTES, not_evolved, one_record};
 use crate::io::vended::Vended;
+use crate::memory_bank::MemoryGrant;
 use crate::plan::config::OtherKeys;
 
 /// The schemes of an S3 location.
@@ -110,8 +111,12 @@ pub(crate) fn destination(
         config,
         loaded.metadata,
         schema,
-        store.clone(),
-        runtime.clone(),
+        Objects {
+            store: store.clone(),
+            runtime: runtime.clone(),
+            stall_after: d.stall_after,
+            memory: account.clone(),
+        },
     )
     .map_err(refused)?;
     assemble(config, d, account, record, committer, store, runtime)
@@ -730,10 +735,7 @@ struct IcebergCommitter {
     table: String,
     /// The table the destination started on. One replaced since is another table, whose ids the files do not carry.
     uuid: String,
-    store: Arc<dyn ObjectStore>,
-    runtime: Arc<tokio::runtime::Runtime>,
-    /// Bounds each store call.
-    stall_after: Duration,
+    objects: Objects,
     /// The table's location.
     location: Location,
     /// Where data files go.
@@ -850,8 +852,7 @@ impl IcebergCommitter {
         config: &IcebergDestinationConfig,
         metadata: TableMetadata,
         schema: Schema,
-        store: Arc<dyn ObjectStore>,
-        runtime: Arc<tokio::runtime::Runtime>,
+        objects: Objects,
     ) -> Result<IcebergCommitter, String> {
         let spec = metadata
             .spec()
@@ -880,9 +881,7 @@ impl IcebergCommitter {
             namespace: config.namespace.clone(),
             table: config.table.clone(),
             uuid: metadata.table_uuid.clone(),
-            store,
-            runtime,
-            stall_after: d.stall_after,
+            objects,
             location,
             data,
             meta,
@@ -1039,14 +1038,17 @@ impl IcebergCommitter {
     /// group into one, and the rest as they are. A group that cannot be merged now stays as it was: merging is upkeep,
     /// and no reason to hold rows back.
     fn carried(&self, parent: &Snapshot, snapshot_id: i64) -> Result<Vec<ManifestFile>, String> {
-        let mut list = manifest::read_manifest_list(&self.get(&parent.manifest_list)?)?;
+        let mut held = self.objects.memory.grant();
+        let mut list = manifest::read_manifest_list(&self.get(&parent.manifest_list, &mut held)?)?;
+        held.add(size_of_val(list.as_slice()))?;
         // A list written before format version 2 may lack counts a version 2 list must carry: they are counted from
         // the manifest itself.
         for m in &mut list {
             let files = [m.added_files_count, m.existing_files_count, m.deleted_files_count];
             let rows = [m.added_rows_count, m.existing_rows_count, m.deleted_rows_count];
             if files.contains(&None) || rows.contains(&None) {
-                let entries = manifest::read_manifest(&self.get(&m.manifest_path)?, m)?;
+                let mut manifest = self.objects.memory.grant();
+                let entries = manifest::read_manifest(&self.get(&m.manifest_path, &mut manifest)?, m)?;
                 manifest::fill_counts(m, &entries);
             }
         }
@@ -1088,9 +1090,13 @@ impl IcebergCommitter {
             .iter()
             .find(|s| s.spec_id == spec_id)
             .ok_or_else(|| format!("the table has no partition spec {spec_id}"))?;
-        let mut entries = Vec::new();
+        let (mut entries, mut held) = (Vec::new(), self.objects.memory.grant());
         for &i in group {
-            entries.extend(manifest::read_manifest(&self.get(&list[i].manifest_path)?, &list[i])?);
+            let read = manifest::read_manifest(&self.get(&list[i].manifest_path, &mut held)?, &list[i])?;
+            // The entries' own size. The manifest's bytes, still counted after they are let go, stand in for the
+            // strings the entries copied from them.
+            held.add(size_of_val(read.as_slice()))?;
+            entries.extend(read);
         }
         self.put_manifest(spec, snapshot_id, &manifest::merge(entries, snapshot_id))
     }
@@ -1098,27 +1104,36 @@ impl IcebergCommitter {
     fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), String> {
         let path = Path::parse(key).map_err(|e| format!("{key:?} is no path: {e}"))?;
         wait(
-            &self.runtime,
-            self.stall_after,
-            self.store.put(&path, PutPayload::from(bytes)),
+            &self.objects.runtime,
+            self.objects.stall_after,
+            self.objects.store.put(&path, PutPayload::from(bytes)),
         )
         .map(|_| ())
         .map_err(|e| format!("writing {key}: {e}"))
     }
 
-    fn get(&self, uri: &str) -> Result<Vec<u8>, String> {
+    /// The object at `uri`, whole; its bytes are added to what `held` counts.
+    fn get(&self, uri: &str, held: &mut MemoryGrant) -> Result<Vec<u8>, String> {
         let path = self.location.key_of(uri)?;
-        let store = self.store.clone();
-        let got = wait(&self.runtime, self.stall_after, async move {
+        let store = self.objects.store.clone();
+        let got = wait(&self.objects.runtime, self.objects.stall_after, async {
             let got = store.get(&path).await?;
             if got.meta.size > MAX_METADATA_BYTES {
-                return Ok::<_, object_store::Error>(Err(got.meta.size));
+                let too_large = format!(
+                    "holds {} bytes, more than the {MAX_METADATA_BYTES} a manifest may",
+                    got.meta.size
+                );
+                return Ok::<_, object_store::Error>(Err(too_large));
+            }
+            // `size as usize` is exact: it is at most MAX_METADATA_BYTES.
+            if let Err(why) = held.add(got.meta.size as usize) {
+                return Ok(Err(why));
             }
             got.bytes().await.map(Ok)
         })
         .map_err(|e| format!("reading {uri}: {e}"))?;
         got.map(|bytes| bytes.to_vec())
-            .map_err(|size| format!("{uri} holds {size} bytes, more than the {MAX_METADATA_BYTES} a manifest may"))
+            .map_err(|why| format!("reading {uri}: {why}"))
     }
 }
 
@@ -1525,8 +1540,12 @@ mod tests {
             config,
             loaded.metadata,
             schema,
-            store.clone(),
-            objects::runtime().unwrap(),
+            Objects {
+                store: store.clone(),
+                runtime: objects::runtime().unwrap(),
+                stall_after: Duration::from_secs(10),
+                memory: crate::memory_bank::ample(),
+            },
         )
         .unwrap()
     }
@@ -1549,9 +1568,22 @@ mod tests {
     /// The data files the table's current snapshot holds, by path, with their status in the manifest naming them.
     fn live_files(committer: &IcebergCommitter) -> Vec<DataFileEntry> {
         let snapshot = committer.metadata.current_snapshot().unwrap();
-        let list = manifest::read_manifest_list(&committer.get(&snapshot.manifest_list).unwrap()).unwrap();
+        let list = manifest::read_manifest_list(
+            &committer
+                .get(&snapshot.manifest_list, &mut committer.objects.memory.grant())
+                .unwrap(),
+        )
+        .unwrap();
         list.iter()
-            .flat_map(|m| manifest::read_manifest(&committer.get(&m.manifest_path).unwrap(), m).unwrap())
+            .flat_map(|m| {
+                manifest::read_manifest(
+                    &committer
+                        .get(&m.manifest_path, &mut committer.objects.memory.grant())
+                        .unwrap(),
+                    m,
+                )
+                .unwrap()
+            })
             .filter(|e| e.status != Status::Deleted)
             .collect()
     }
@@ -1583,8 +1615,12 @@ mod tests {
                 &config,
                 metadata,
                 schema.clone(),
-                store,
-                objects::runtime().unwrap(),
+                Objects {
+                    store,
+                    runtime: objects::runtime().unwrap(),
+                    stall_after: Duration::from_secs(10),
+                    memory: crate::memory_bank::ample(),
+                },
             )
         };
         for property in ["write.data.path", "write.metadata.path"] {
@@ -1879,7 +1915,12 @@ mod tests {
         // its own 6, and to the manifest it merges the second's two into, whose files keep the ones they have.
         assert_eq!(rows, [(None, None), (Some(100), Some(12)), (Some(112), Some(18))]);
         assert_eq!(table.next_row_id, Some(130));
-        let list = manifest::read_manifest_list(&committer.get(&table.snapshots[2].manifest_list).unwrap()).unwrap();
+        let list = manifest::read_manifest_list(
+            &committer
+                .get(&table.snapshots[2].manifest_list, &mut committer.objects.memory.grant())
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(list.len(), 2, "the second snapshot's manifests are merged");
 
         // Every live file's rows hold their own row ids, none shared.
@@ -2067,13 +2108,37 @@ mod tests {
                 .insert("commit.manifest.min-count-to-merge".into(), "3".into());
         }
         let snapshot = committer.metadata.current_snapshot().unwrap().clone();
-        let list = manifest::read_manifest_list(&committer.get(&snapshot.manifest_list).unwrap()).unwrap();
+        let list = manifest::read_manifest_list(
+            &committer
+                .get(&snapshot.manifest_list, &mut committer.objects.memory.grant())
+                .unwrap(),
+        )
+        .unwrap();
         // The fourth commit's own manifest, and the three before it merged into one.
         assert_eq!(list.len(), 2);
         assert_eq!(list[1].existing_files_count, Some(3));
         let mut rows: Vec<_> = live_files(&committer).iter().map(|e| e.record_count).collect();
         rows.sort();
         assert_eq!(rows, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn a_commit_the_destination_has_no_memory_for_is_tried_again() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let store = Arc::new(InMemory::new());
+        let config = config(&url, &[]);
+        let mut committer = committer(&url, &config, &st(&[("a", DataType::Str)]), &store);
+        committer.commit(&[file(&committer, &[], 1)]).unwrap();
+        committer.objects.memory = crate::memory_bank::MemoryBank::new(0).open(0);
+
+        let Err(CommitError::Transient(why)) = committer.commit(&[file(&committer, &[], 2)]) else {
+            panic!("a commit with no memory for its parent's manifests is transient");
+        };
+
+        assert!(why.contains("this worker"), "{why}");
+        committer.objects.memory = crate::memory_bank::ample();
+        assert_eq!(live_files(&committer).len(), 1);
     }
 
     #[test]

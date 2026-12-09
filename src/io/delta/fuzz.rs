@@ -2391,7 +2391,7 @@ impl Run {
         })?;
         for entry in &entries {
             if let Name::Commit(version) = Name::of(&entry.name) {
-                let Some(bytes) = self.log.get(&entry.name)? else {
+                let Some((bytes, _held)) = self.log.get(&entry.name)? else {
                     continue;
                 };
                 match self.history.get(&version) {
@@ -2444,7 +2444,7 @@ impl Run {
         for action in checkpoint::top_level(&self.log, name, size)? {
             replay.apply(action);
         }
-        let bytes = self.log.get(name)?.ok_or_else(|| format!("{name} is gone"))?;
+        let (bytes, _held) = self.log.get(name)?.ok_or_else(|| format!("{name} is gone"))?;
         let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)
             .and_then(|b| b.build())
             .map_err(|e| format!("{name}: {e}"))?;

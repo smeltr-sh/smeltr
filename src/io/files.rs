@@ -1600,7 +1600,7 @@ impl Upload {
     }
 
     /// Bytes written and not yet in the store.
-    fn pending(&self) -> usize {
+    pub(crate) fn pending(&self) -> usize {
         self.pending.load(Ordering::Relaxed)
     }
 

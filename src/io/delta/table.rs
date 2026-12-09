@@ -127,7 +127,13 @@ pub(crate) fn destination(
         secrets,
         &runtime,
     )?;
-    let log = Log::new(store.clone(), runtime.clone(), d.stall_after, &root.key).named(&d.name);
+    let objects = objects::Objects {
+        store: store.clone(),
+        runtime: runtime.clone(),
+        stall_after: d.stall_after,
+        memory: account.clone(),
+    };
+    let log = Log::new(objects, &root.key).named(&d.name);
     let committer = DeltaCommitter::open(
         log,
         root,
@@ -1512,7 +1518,21 @@ mod tests {
         }
 
         pub(super) fn log(&self) -> Log {
-            Log::new(self.store.clone(), self.runtime.clone(), Duration::from_secs(10), "tbl")
+            self.log_on(crate::memory_bank::ample())
+        }
+
+        /// The log, counting what it holds on `memory`.
+        pub(super) fn log_on(&self, memory: Arc<crate::memory_bank::MemoryAccount>) -> Log {
+            let (store, runtime) = (self.store.clone(), self.runtime.clone());
+            Log::new(
+                objects::Objects {
+                    store,
+                    runtime,
+                    stall_after: Duration::from_secs(10),
+                    memory,
+                },
+                "tbl",
+            )
         }
 
         pub(super) fn open(&self, record: &DataType, partition_by: &[&str]) -> Result<DeltaCommitter, String> {
@@ -2788,6 +2808,26 @@ mod tests {
         let actions = table.commit(2).unwrap();
         assert_eq!(adds(&actions)[0]["path"], files[0].path.trim_start_matches("tbl/"));
         assert_eq!(action(&table.commit(1).unwrap(), "txn")["appId"], "other");
+    }
+
+    #[test]
+    fn a_commit_the_destination_has_no_memory_for_is_tried_again() {
+        let table = Table::new();
+        let mut committer = table.open(&st(&[("a", DataType::Str)]), &[]).unwrap();
+        table.put(1, &other_writers_commit());
+        let files = [file(&committer, &[], &[], None)];
+        let none = crate::memory_bank::MemoryBank::new(0).open(0);
+        committer.log = table.log_on(none);
+
+        let Err(CommitError::Transient(why)) = committer.commit(&files) else {
+            panic!("a commit with no memory to read the commit it lost to is transient");
+        };
+
+        assert!(why.contains("this worker"), "{why}");
+        committer.log = table.log();
+        assert_eq!(committer.commit(&files), Err(CommitError::Conflict));
+        committer.commit(&files).unwrap();
+        assert_eq!(adds(&table.commit(2).unwrap()).len(), 1);
     }
 
     #[test]
