@@ -56,7 +56,7 @@ struct BankState {
     accounts: HashMap<u64, AccountState>,
     /// The claims waiting, by id, so the oldest is first: the account each is of, and the bytes it needs.
     claims: BTreeMap<u64, (u64, usize)>,
-    /// The accounts that want to borrow now: those that hold borrowed bytes or have a claim waiting (rule 4).
+    /// How many accounts want to borrow now: those that hold borrowed bytes or have a claim waiting (rule 4).
     wanting: usize,
 }
 
@@ -69,7 +69,7 @@ struct AccountState {
     borrowed: usize,
     /// The grant that holds its turn on the reserve.
     turn: Option<u64>,
-    /// Its claims waiting.
+    /// How many of the account's claims wait.
     claims: usize,
 }
 
@@ -110,14 +110,14 @@ impl BankState {
         }
     }
 
-    /// Puts claim `id` of `account` in line for `need` bytes, or updates what it needs.
+    /// Puts claim `id` of `account` in line for `need` bytes, or changes the bytes it needs.
     fn wait_in_line(&mut self, id: u64, account: u64, need: usize) {
         if self.claims.insert(id, (account, need)).is_none() {
             self.change(account, |a| a.claims += 1);
         }
     }
 
-    /// Takes claim `id` out of the line. Whether it was in it.
+    /// Takes claim `id` out of the line, and returns whether it was in it.
     fn leave_line(&mut self, id: u64) -> bool {
         let Some((account, _)) = self.claims.remove(&id) else {
             return false;
