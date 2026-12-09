@@ -237,6 +237,10 @@
             "prs": [1120]
           },
           {
+            "text": "Each source can borrow at most an equal share of the shared memory for sources, split among the sources borrowing at that moment. When the shared memory runs short, a source that needs more than the room it keeps waits in line, and holds none of the shared memory while it waits. An object or SFTP source that waited reads the object again and sends only the records it had not sent. If the store gives the object no version or ETag and the object changed in the meantime, records can be lost or sent twice. A syslog, socket or S2S receiver closes a connection that needs more than the room the receiver keeps, and logs `connection_no_room`. Before, one source could borrow all of the shared memory while the others waited.",
+            "prs": [1434]
+          },
+          {
             "text": "Object and SFTP destinations writing Parquet, Avro or CSV, Kafka and Event Hubs destinations writing Avro, and Iceberg and Delta destinations take `otherKeys`, for the keys an object holds that no field declares. With `otherKeys` set to `column`, the default, they are written as JSON text in a column named `rest`, or the name `otherKeysColumn` gives. With it set to `each`, every such key gets a column of its own, named for the key and added the first time the key arrives. With it set to `drop`, they are left out.",
             "prs": [1132]
           },
