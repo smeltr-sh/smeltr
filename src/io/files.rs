@@ -575,10 +575,12 @@ pub struct Layout {
 pub struct Tables {
     /// The default table's name: a row that names it goes to the default table.
     pub default: String,
-    /// Opens the table of a name. A rejection refuses the table's rows until the next commit; any other error holds
-    /// their batch, which egress hands over again.
-    pub open: Box<dyn Fn(&str) -> Result<Target, IoError> + Send + Sync>,
+    pub open: Opener,
 }
+
+/// Opens the table of a name. A rejection refuses the table's rows until the next commit; any other error holds
+/// their batch, which egress hands over again.
+pub type Opener = Box<dyn Fn(&str) -> Result<Target, IoError> + Send + Sync>;
 
 /// One table the destination writes: how its rows become files, where the files go, and how they are committed.
 pub struct Target {

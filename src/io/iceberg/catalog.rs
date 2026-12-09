@@ -993,7 +993,11 @@ mod tests {
                 "GET /v1/namespaces/a%1Fb%20c/tables/web HTTP/1.1",
             ]
         );
-        assert_eq!(seen.lock()[3].header("authorization"), Some("Bearer one"), "not the first table's token");
+        assert_eq!(
+            seen.lock()[3].header("authorization"),
+            Some("Bearer one"),
+            "not the first table's token"
+        );
     }
 
     #[test]
