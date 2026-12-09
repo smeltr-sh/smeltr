@@ -1125,6 +1125,8 @@ struct Reach {
     in_file: bool,
     /// `HTTPS_PROXY`; `None` leaves it unset.
     proxy: Option<&'static str>,
+    /// Variables set on its process, which its worker's credentials may name.
+    env: &'static [(&'static str, &'static str)],
 }
 
 impl Reach {
@@ -1135,6 +1137,7 @@ impl Reach {
         receivers: None,
         in_file: false,
         proxy: None,
+        env: &[],
     };
 }
 
@@ -1193,6 +1196,7 @@ impl Standalone {
             command.env("HTTPS_PROXY", proxy);
         }
         let mut process = command
+            .envs(reach.env.iter().copied())
             .env("SMELTR_WORKER_GROUP", "standalone")
             .env("SMELTR_LEADER_DATA_DIR", &data_dir)
             .env_remove("SMELTR_CONFIG_FILE")
@@ -1997,4 +2001,116 @@ fn a_standalone_worker_fetches_over_https_with_no_leader_role_in_its_own_process
         "the worker's own HTTPS fetch, in a process where nothing else touches rustls first, still lands the \
          commit the leader deployed"
     );
+}
+
+/// A sample program of the website's page on a system with no connector, run with `python3`: its file name under
+/// `website/static/examples/own-connector/`, then its arguments, with `env` set.
+#[cfg(unix)]
+fn own_connector_sample(name: &str, args: &[&str], env: &[(&str, &str)]) -> std::process::Child {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("website/static/examples/own-connector")
+        .join(name);
+    Command::new("python3")
+        .arg(path)
+        .args(args)
+        .envs(env.iter().copied())
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("python3 runs the sample")
+}
+
+/// The page's two samples carry a table's rows through smeltr into another, every row once, though the reader is
+/// stopped partway and started again: it sends again only what the receiver had not answered 200 for, and the writer
+/// keys each record by its id, so a row sent twice is still one row.
+#[cfg(unix)]
+#[test]
+fn the_own_connector_samples_carry_every_row_through_smeltr() {
+    const ROWS: i64 = 1_200;
+    let reach = Reach {
+        receivers: Some("127.0.0.1"),
+        env: &[("ALERTS_AUTHORIZATION", "Bearer to-alerts")],
+        ..Reach::LOOPBACK
+    };
+    let standalone = Standalone::start_reaching("own-connector", &reach);
+    let dir = temp_dir("own-connector-samples");
+    let (events, alerts) = (dir.join("app.db"), dir.join("alerts.db"));
+    let app = rusqlite::Connection::open(&events).unwrap();
+    app.execute_batch("CREATE TABLE events (id INTEGER PRIMARY KEY, kind TEXT, message TEXT)")
+        .unwrap();
+    for id in 1..=ROWS {
+        app.execute(
+            "INSERT INTO events VALUES (?1, 'login', ?2)",
+            (id, format!("event {id}")),
+        )
+        .unwrap();
+    }
+    let receiver = free_loopback();
+    let intake = free_loopback();
+    let mut writer = own_connector_sample(
+        "write_alerts.py",
+        &[&intake.port().to_string(), alerts.to_str().unwrap()],
+        &[("TOKEN", "to-alerts")],
+    );
+    let written = || -> Option<i64> {
+        let db = rusqlite::Connection::open(&alerts).ok()?;
+        db.query_row("SELECT count(DISTINCT id) FROM alerts", [], |row| row.get(0))
+            .ok()
+    };
+    let outcome = (|| {
+        standalone
+            .running_runtime(Duration::from_secs(40))
+            .ok_or("the worker never reported a running runtime")?;
+        let bundle = serde_json::json!({
+            "version": 1,
+            "sources": [{"id": "app-events", "type": "httpReceiver", "port": receiver.port(),
+                         "answerAfterDelivery": true, "framing": "lines",
+                         "tokens": {"reader": "SMELTR_WORKER_GROUP"}}],
+            "destinations": [{"id": "alerts", "type": "http", "url": format!("http://{intake}/"),
+                              "credentials": {"Authorization": "ALERTS_AUTHORIZATION"}}],
+            "pipelines": [{"id": "parse", "name": "Parse", "steps": [
+                {"id": "json", "type": "parser", "input": "_raw", "kind": {"type": "json"}}]}],
+            "routes": [{"id": "route", "source": "app-events", "pipeline": "parse", "deliver": [{"to": ["alerts"]}]}],
+        })
+        .to_string();
+        smeltr::config_file::load_str(&bundle).map_err(|e| e.to_string())?;
+        deploy_to_group(
+            &standalone.data_dir,
+            "standalone",
+            &serde_json::from_str(&bundle).unwrap(),
+        );
+
+        let reader_env = [
+            ("RECEIVER_URL", format!("http://{receiver}/")),
+            ("TOKEN", "standalone".to_string()),
+            (
+                "PLACE_FILE",
+                dir.join("read_events.place").to_str().unwrap().to_string(),
+            ),
+            // Small, so the reader is stopped with rows still to send.
+            ("ROWS_PER_REQUEST", "50".to_string()),
+        ];
+        let reader_env: Vec<(&str, &str)> = reader_env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let read = || own_connector_sample("read_events.py", &[events.to_str().unwrap(), "events"], &reader_env);
+        let mut reader = read();
+        let partway = wait_for("some rows written", Duration::from_secs(120), || {
+            written().filter(|&n| n > 0)
+        });
+        let _ = reader.kill();
+        let _ = reader.wait();
+        let partway = partway.map_err(|late| format!("{late}: {:#?}", standalone.worker()))?;
+        if partway == ROWS {
+            return Err("every row was written before the reader was stopped".into());
+        }
+        let mut reader = read();
+        let all = wait_for("every row written", Duration::from_secs(120), || {
+            written().filter(|&n| n == ROWS)
+        });
+        let _ = reader.kill();
+        let _ = reader.wait();
+        all.map(drop)
+            .map_err(|late| format!("{late}: {:?} of {ROWS} rows written", written()))
+    })();
+    let _ = writer.kill();
+    let _ = writer.wait();
+    standalone.finish(outcome);
 }
