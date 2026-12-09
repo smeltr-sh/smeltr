@@ -31,6 +31,7 @@
 
   <h2 id="kinds">Kinds</h2>
   <ConnectorIndex entries={sources} groups={sourceGroups} />
+  <p>Not listed? <a href="/docs/own-connector">Connect a system with no connector</a>.</p>
 
   <h2 id="flow">How it works</h2>
   <DataPath />
@@ -95,7 +96,7 @@
     <li><a href="/docs/routing/records">Routing records</a></li>
     <li><a href="/docs/delivery#recovery">Recover and replay</a></li>
     <li><a href="/docs/secrets">Secrets & credentials</a></li>
-    <li><a href="/docs/own-connector">A system with no connector</a></li>
+    <li><a href="/docs/own-connector">Connect a system with no connector</a></li>
   </ul>
 </GuideLayout>
 

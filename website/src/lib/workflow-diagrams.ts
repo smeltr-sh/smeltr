@@ -524,4 +524,67 @@ export const diagrams = {
       },
     ],
   }),
+  ownConnector: diagram({
+    title: 'Your programs between your systems and smeltr',
+    description:
+      "read_events.py reads the app's database and sends its rows to an HTTP receiver. Pipelines parse and route them. An HTTP destination sends the alerts to write_alerts.py, which writes them to the tickets database.",
+    caption: 'Your programs carry records between your systems and smeltr, over HTTP.',
+    nodes: {
+      appDatabase: { title: "The app's database", detail: ['Events, in SQLite'] },
+      reader: { title: 'read_events.py', detail: ['Sends new rows'] },
+      receiver: { title: 'HTTP receiver', detail: ['Answers 200 once delivered'], role: 'source' },
+      pipelines: { title: 'Pipelines', detail: ['Parse and route'], role: 'worker' },
+      httpDestination: {
+        title: 'HTTP destination',
+        detail: ['Sends until answered 200'],
+        role: 'destination',
+      },
+      writer: { title: 'write_alerts.py', detail: ['Writes each alert'] },
+      ticketsDatabase: { title: 'The tickets database', detail: ['Alerts, in SQLite'] },
+    },
+    layouts: [
+      {
+        width: 920,
+        height: 240,
+        nodes: {
+          appDatabase: { x: 20, y: 10, w: 190 },
+          reader: { x: 250, y: 10, w: 190 },
+          receiver: { x: 480, y: 10, w: 190 },
+          pipelines: { x: 710, y: 10, w: 190 },
+          httpDestination: { x: 710, y: 150, w: 190 },
+          writer: { x: 480, y: 150, w: 190 },
+          ticketsDatabase: { x: 250, y: 150, w: 190 },
+        },
+        paths: [
+          'M210 50H240',
+          'M440 50H470',
+          'M670 50H700',
+          'M805 90V140',
+          'M710 190H680',
+          'M480 190H450',
+        ],
+      },
+      {
+        width: 360,
+        height: 820,
+        nodes: {
+          appDatabase: { x: 80, y: 10, w: 200 },
+          reader: { x: 80, y: 130, w: 200 },
+          receiver: { x: 80, y: 250, w: 200 },
+          pipelines: { x: 80, y: 370, w: 200 },
+          httpDestination: { x: 80, y: 490, w: 200 },
+          writer: { x: 80, y: 610, w: 200 },
+          ticketsDatabase: { x: 80, y: 730, w: 200 },
+        },
+        paths: [
+          'M180 90V120',
+          'M180 210V240',
+          'M180 330V360',
+          'M180 450V480',
+          'M180 570V600',
+          'M180 690V720',
+        ],
+      },
+    ],
+  }),
 } satisfies Record<string, Diagram>;

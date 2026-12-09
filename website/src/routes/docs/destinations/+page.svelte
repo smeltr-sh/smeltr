@@ -34,6 +34,7 @@
 
   <h2 id="kinds">Kinds</h2>
   <ConnectorIndex entries={destinations} />
+  <p>Not listed? <a href="/docs/own-connector">Connect a system with no connector</a>.</p>
   {#if upcomingDestinations.length}
     <p>
       Planned: {#each upcomingDestinations as connection, i (connection.id)}{#if i > 0},
@@ -164,7 +165,7 @@
     <li><a href="/docs/routing/records">Routing records</a></li>
     <li><a href="/docs/delivery">Delivery</a></li>
     <li><a href="/docs/secrets">Secrets & credentials</a></li>
-    <li><a href="/docs/own-connector">A system with no connector</a></li>
+    <li><a href="/docs/own-connector">Connect a system with no connector</a></li>
   </ul>
 </GuideLayout>
 
