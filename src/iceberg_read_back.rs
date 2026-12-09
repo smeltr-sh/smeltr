@@ -394,7 +394,7 @@ mod tests {
             assert_eq!(read.gaps, [Gap::V3Type]);
             assert!(read.metadata.current_schema().field_by_name("c").is_none());
         }
-        // Below a list's element and a map's value too.
+        // The same holds below a list's element and a map's value.
         let unknown = serde_json::json!({"type": "struct", "fields": [{"id": 4, "name": "u", "required": false,
             "type": "unknown"}]});
         for column in [

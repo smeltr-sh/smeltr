@@ -193,7 +193,7 @@ enum Held {
     Null,
     /// The column's write default in every row, a value in every leaf.
     Default,
-    /// No column at all: one of `UNKNOWN`.
+    /// No column at all: a column of a kind in `UNKNOWN`.
     Nothing,
 }
 
@@ -1600,8 +1600,8 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
             };
             lacked.push((id, held));
             reached.push(format!("lacked {kind}"));
-            // A column no data file holds, beside it. The draws use a stream of their own, so the seeds' other draws
-            // stay as they were.
+            // A column no data file holds, beside the lacked column. The draws use a stream of their own, so the seeds'
+            // other draws stay as they were.
             let nothing = (version_3 && unknowns.chance(2)).then(|| *unknowns.pick(UNKNOWN));
             if let Some(nothing) = nothing.filter(|n| *n != kind) {
                 let id = next();
