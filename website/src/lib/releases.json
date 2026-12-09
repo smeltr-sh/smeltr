@@ -596,7 +596,7 @@
           },
           {
             "text": "An Iceberg destination now writes to a table with a list or map column whose items hold only `unknown` fields, and leaves that column out of its files. Before, the worker logged a `panicked` error.",
-            "prs": []
+            "prs": [1443]
           }
         ]
       },
