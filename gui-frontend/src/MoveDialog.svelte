@@ -97,7 +97,7 @@
     );
     if (mine !== asked) return;
     rows = res.rows ?? [];
-    exceptions = res.exceptions ?? res.errors.map((e) => e.message);
+    exceptions = [...(res.exceptions ?? []), ...res.errors.map((e) => e.message)];
   }
 
   const ticks = () => rows.filter((r) => r.ticked).map((r) => ({ part: r.part, id: r.id }));

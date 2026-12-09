@@ -316,7 +316,12 @@ test('a move the leader cannot preview says why in place of its rows', async ({
     previews++ === 0
       ? r.fulfill({
           status: 409,
-          json: { ok: false, errors: [{ message: 'the branch moved on since this page read it' }] },
+          json: {
+            ok: false,
+            rows: [],
+            exceptions: [],
+            errors: [{ message: 'the branch moved on since this page read it' }],
+          },
         })
       : r.abort(),
   );
@@ -325,7 +330,9 @@ test('a move the leader cannot preview says why in place of its rows', async ({
   await openRowMenu(admin, 'More actions for orders');
   await admin.getByRole('button', { name: 'Move to…' }).click();
   const dialog = admin.getByRole('dialog', { name: 'move source orders' });
-  await expect(dialog).toContainText('the branch moved on since this page read it');
+  await expect(dialog.locator('.exception')).toHaveText(
+    'the branch moved on since this page read it',
+  );
   await expect(dialog.getByText('Loading…')).toBeHidden();
   await expect(dialog.getByRole('button', { name: 'Move', exact: true })).toBeDisabled();
 
