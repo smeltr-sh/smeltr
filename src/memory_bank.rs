@@ -56,6 +56,8 @@ struct BankState {
     accounts: HashMap<u64, AccountState>,
     /// The claims waiting, by id, so the oldest is first: the account each is of, and the bytes it needs.
     claims: BTreeMap<u64, (u64, usize)>,
+    /// The accounts that want to borrow now: those that hold borrowed bytes or have a claim waiting (rule 4).
+    wanting: usize,
 }
 
 #[derive(Default)]
@@ -67,6 +69,14 @@ struct AccountState {
     borrowed: usize,
     /// The grant that holds its turn on the reserve.
     turn: Option<u64>,
+    /// Its claims waiting.
+    claims: usize,
+}
+
+impl AccountState {
+    fn wants(&self) -> bool {
+        self.borrowed > 0 || self.claims > 0
+    }
 }
 
 impl BankState {
@@ -82,10 +92,38 @@ impl BankState {
 
     /// What may be borrowed, split equally among `account` and the others that want to borrow now (rule 4).
     fn equal_part(&self, account: u64, capacity: usize) -> usize {
-        let borrowers = (self.accounts.iter())
-            .filter(|&(&a, s)| a == account || s.borrowed > 0 || self.claims.values().any(|&(c, _)| c == a))
-            .count();
-        self.borrowable(capacity) / borrowers.max(1)
+        let asking = self.accounts.get(&account).is_some_and(AccountState::wants);
+        self.borrowable(capacity) / (self.wanting + usize::from(!asking))
+    }
+
+    /// Changes `account` with `change`, keeping the count of accounts that want to borrow.
+    fn change(&mut self, account: u64, change: impl FnOnce(&mut AccountState)) {
+        let Some(state) = self.accounts.get_mut(&account) else {
+            return;
+        };
+        let wanted = state.wants();
+        change(state);
+        match (wanted, state.wants()) {
+            (false, true) => self.wanting += 1,
+            (true, false) => self.wanting -= 1,
+            _ => {}
+        }
+    }
+
+    /// Puts claim `id` of `account` in line for `need` bytes, or updates what it needs.
+    fn wait_in_line(&mut self, id: u64, account: u64, need: usize) {
+        if self.claims.insert(id, (account, need)).is_none() {
+            self.change(account, |a| a.claims += 1);
+        }
+    }
+
+    /// Takes claim `id` out of the line. Whether it was in it.
+    fn leave_line(&mut self, id: u64) -> bool {
+        let Some((account, _)) = self.claims.remove(&id) else {
+            return false;
+        };
+        self.change(account, |a| a.claims -= 1);
+        true
     }
 
     /// How much of `bytes` `grant` of `account` takes of the reserve now: all the reserve has left while the reserve's
@@ -110,15 +148,17 @@ impl BankState {
     /// when it takes any of the reserve.
     fn hold(&mut self, account: u64, grant: u64, of_reserve: usize, borrowed: usize) {
         self.borrowed += borrowed;
-        let account = self
-            .accounts
-            .get_mut(&account)
-            .expect("an account is open while it has grants");
-        account.of_reserve += of_reserve;
-        account.borrowed += borrowed;
-        if of_reserve > 0 {
-            account.turn = Some(grant);
-        }
+        assert!(
+            self.accounts.contains_key(&account),
+            "an account is open while it has grants"
+        );
+        self.change(account, |account| {
+            account.of_reserve += of_reserve;
+            account.borrowed += borrowed;
+            if of_reserve > 0 {
+                account.turn = Some(grant);
+            }
+        });
     }
 }
 
@@ -479,7 +519,7 @@ impl Claim {
         let mut state = bank.state.lock();
         let most = self.account.reserve + state.borrowable(bank.capacity);
         if need > most {
-            let left = state.claims.remove(&self.id).is_some();
+            let left = state.leave_line(self.id);
             drop(state);
             if left {
                 bank.freed.notify_waiters();
@@ -491,13 +531,14 @@ impl Claim {
         let of_reserve = state.of_reserve(account, self.room.id, more);
         let borrowed = more - of_reserve;
         if !first || !state.free(borrowed, bank.capacity) {
-            state.claims.insert(self.id, (account, need));
+            state.wait_in_line(self.id, account, need);
             drop(state);
-            // It waits holding nothing (rule 5). Given back once the lock is let go, as a grant's drop takes it.
+            // The claim waits holding nothing (rule 5). Its room is given back after the bank's lock is released,
+            // because giving back takes that lock.
             drop(std::mem::replace(&mut self.room, self.account.grant()));
             return Ok(false);
         }
-        state.claims.remove(&self.id);
+        state.leave_line(self.id);
         state.hold(account, self.room.id, of_reserve, borrowed);
         if let Some(a) = state.accounts.get_mut(&account)
             && a.turn == Some(self.room.id)
@@ -524,7 +565,7 @@ impl Claim {
 impl Drop for Claim {
     fn drop(&mut self) {
         let bank = &self.account.bank;
-        if bank.state.lock().claims.remove(&self.id).is_some() {
+        if bank.state.lock().leave_line(self.id) {
             bank.freed.notify_waiters();
         }
     }
@@ -548,10 +589,11 @@ impl Drop for MemoryGrant {
         let bank = &self.account.bank;
         let mut state = bank.state.lock();
         state.borrowed -= self.borrowed;
-        if let Some(account) = state.accounts.get_mut(&self.account.id) {
-            account.of_reserve -= self.of_reserve;
-            account.borrowed -= self.borrowed;
-        }
+        let (of_reserve, borrowed) = (self.of_reserve, self.borrowed);
+        state.change(self.account.id, |account| {
+            account.of_reserve -= of_reserve;
+            account.borrowed -= borrowed;
+        });
         drop(state);
         bank.freed.notify_waiters();
     }
@@ -757,7 +799,7 @@ mod tests {
         assert!(second.try_fill(10).unwrap(), "then b's");
     }
 
-    /// Rule 5: a claim that waits again holds nothing, so two claims granted and refused again never wait on each other.
+    /// Rule 5: a claim that waits again holds nothing, so two claims that are refused again never wait on each other.
     #[test]
     fn claims_that_wait_again_hold_nothing() {
         let bank = MemoryBank::new(100);
