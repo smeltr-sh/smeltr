@@ -831,7 +831,7 @@ impl Captures {
             let payload = decoded.payload[i] as usize;
             // A held record was polled before any capture of it, so it never kept its headers. It is shown without
             // them: it is the record that has to be found.
-            if why.is_none() && has_headers && records[payload].headers.is_none() {
+            if why.is_none() && has_headers && !records[payload].has("__source.headers") {
                 continue;
             }
             if let Some(why) = why {
@@ -1063,11 +1063,10 @@ pub(crate) mod tests {
     }
 
     /// What `raws` cost a capture with no bound but its count: its batch's names once, and each row.
-    fn captured(raws: &[&str], headers: Option<Vec<(String, Vec<u8>)>>) -> CaptureBatch {
+    fn captured(raws: &[&str]) -> CaptureBatch {
         let captures = Arc::new(with_room());
         let s0 = captures.admit(&[invitation("s0", raws.len(), 1_000_000, 60)]).remove(0);
-        let mut recs = records(0, raws);
-        recs.iter_mut().for_each(|r| r.headers = headers.clone());
+        let recs = records(0, raws);
         offer(&captures, &s0, &recs, raws);
         captures.reports("w1").remove(0).batches.remove(0)
     }
@@ -1077,7 +1076,7 @@ pub(crate) mod tests {
     #[test]
     fn a_session_stops_at_its_byte_ceiling() {
         let recs = records(0, &["12345", "67890"]);
-        let one = captured(&["12345"], Some(Vec::new()));
+        let one = captured(&["12345"]);
         let ceiling = one.size() + one.rows[0].size() - 1;
 
         let captures = Arc::new(with_room());
@@ -1105,7 +1104,7 @@ pub(crate) mod tests {
     /// limit would, and what it held is given back once it is gone.
     #[test]
     fn a_session_stops_where_the_workers_memory_has_no_room() {
-        let one = captured(&["12345"], Some(Vec::new()));
+        let one = captured(&["12345"]);
         let bank = MemoryBank::new(one.size() + one.rows[0].size() - 1);
         let captures = Arc::new(with_room());
         captures.charge_to(&bank, 0);
@@ -1124,7 +1123,7 @@ pub(crate) mod tests {
     /// A report gives back its rows' share of the session's memory; the session keeps what its column list weighs.
     #[test]
     fn a_report_gives_back_its_rows_memory() {
-        let one = captured(&["12345"], Some(Vec::new()));
+        let one = captured(&["12345"]);
         let bank = MemoryBank::new(1 << 20);
         let captures = Arc::new(with_room());
         captures.charge_to(&bank, 0);
@@ -1144,7 +1143,7 @@ pub(crate) mod tests {
     /// payload borrows past the source's own reserve.
     #[test]
     fn a_session_takes_its_reserve_while_a_source_grows_a_payload() {
-        let one = captured(&["12345"], Some(Vec::new()));
+        let one = captured(&["12345"]);
         let bank = MemoryBank::new(4 * one.size() + 100);
         let source = bank.open(0);
         let mut payload = source.grant();
@@ -1164,7 +1163,7 @@ pub(crate) mod tests {
     /// A batch's names travel with it, so they weigh against the ceiling as its values do.
     #[test]
     fn a_batch_s_names_count_against_the_byte_ceiling() {
-        let one = captured(&["12345"], Some(Vec::new()));
+        let one = captured(&["12345"]);
         let captures = Arc::new(with_room());
         let s1 = captures.admit(&[invitation("s1", 1000, one.size() - 1, 60)]).remove(0);
         offer(&captures, &s1, &records(0, &["12345"]), &["12345"]);
@@ -1177,13 +1176,13 @@ pub(crate) mod tests {
     /// A record's headers travel with it, so they weigh against the ceiling as its text does.
     #[test]
     fn a_records_headers_count_against_the_byte_ceiling() {
-        let bare = captured(&["1"], Some(Vec::new()));
+        let bare = captured(&["1"]);
         let captures = Arc::new(with_room());
         let s1 = captures
             .admit(&[invitation("s1", 1000, bare.size() + 100, 60)])
             .remove(0);
-        let mut recs = records(0, &["1"]);
-        recs[0].headers = Some(vec![("k".to_string(), vec![b'v'; 200])]);
+        let header = vec![b'v'; 200];
+        let recs = [SourceRecord::of_topic(b"1", "orders", 0, 0).with_headers(&[("k", &header)])];
         offer(&captures, &s1, &recs, &["1"]);
 
         let reports = captures.reports("w1");
@@ -1373,7 +1372,7 @@ pub(crate) mod tests {
         let captures = Arc::new(with_room());
         captures.admit(&[invitation("s1", 10, 1_000_000, 60)]);
         let mut recs = records(7, &["before", "after"]);
-        recs[0].headers = None;
+        recs[0] = SourceRecord::of_topic(b"before", "orders", 0, 7);
 
         tap(&captures, &recs, &["before", "after"]);
 

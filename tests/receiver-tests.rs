@@ -144,7 +144,11 @@ fn a_request_is_answered_once_its_records_are_committed() {
     let records = poll_until(&mut source, 2);
     let raw: Vec<&[u8]> = records.iter().map(|r| r.bytes().unwrap()).collect();
     assert_eq!(raw, [br#"{"n":1}"#.as_slice(), br#"{"n":2}"#]);
-    assert_eq!(&*records[0].topic, "127.0.0.1", "a record carries its sender's address");
+    assert_eq!(
+        &*records[0].text("__source.remote").unwrap(),
+        "127.0.0.1",
+        "a record carries its sender's address"
+    );
 
     std::thread::sleep(ANSWERED);
     assert!(!sent.is_finished(), "answered before its records were delivered");
@@ -181,7 +185,7 @@ fn a_receiver_on_every_address_takes_ipv4_and_ipv6_senders() {
         let sent = std::thread::spawn(move || send(at, "/ingest", Some("s3cret"), b"one\n"));
         let records = poll_until(&mut source, 1);
         assert_eq!(
-            &*records[0].topic,
+            &*records[0].text("__source.remote").unwrap(),
             at.ip().to_string(),
             "a record carries its sender's address"
         );

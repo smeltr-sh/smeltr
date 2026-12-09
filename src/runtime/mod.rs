@@ -766,7 +766,6 @@ struct Refused {
 mod tests {
     use super::*;
     use std::collections::HashMap;
-    use std::sync::Arc;
 
     use crate::core::column::DataType;
     use crate::core::error::Exception;
@@ -780,12 +779,9 @@ mod tests {
 
     #[test]
     fn a_batch_is_sliced_in_order_and_an_oversized_record_runs_alone() {
-        let mut chunk = crate::io::RecordChunkBuilder::new();
-        for (i, raw) in ["0123456789", "0123456789", "0123456789", "0123456789", "0123456789"]
-            .iter()
-            .enumerate()
-        {
-            chunk.push(raw.as_bytes(), i as i64, 0, Arc::from("t"), None);
+        let mut chunk = crate::io::RecordChunkBuilder::new(&[], 0);
+        for raw in ["0123456789", "0123456789", "0123456789", "0123456789", "0123456789"] {
+            chunk.push(&[raw.as_bytes()], &[]);
         }
         let records = chunk.finish();
         assert_eq!(slices(&records, 25), [(0, 3), (3, 5)]);
@@ -793,9 +789,9 @@ mod tests {
         assert_eq!(slices(&records, 5), [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5)]);
         assert_eq!(slices(&[], 5), [(0, 0)]);
 
-        let mut chunk = crate::io::RecordChunkBuilder::new();
-        for (i, raw) in ["0123456789", ""].iter().enumerate() {
-            chunk.push(raw.as_bytes(), i as i64, 0, Arc::from("t"), None);
+        let mut chunk = crate::io::RecordChunkBuilder::new(&[], 0);
+        for raw in ["0123456789", ""] {
+            chunk.push(&[raw.as_bytes()], &[]);
         }
         assert_eq!(
             slices(&chunk.finish(), 5),
