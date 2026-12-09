@@ -282,6 +282,10 @@ const SWEEP_EVERY: Duration = Duration::from_secs(1);
 /// forgotten hears `false` and sends its request again: a duplicate, never a loss.
 const MAX_DELIVERED: usize = 1_000_000;
 
+/// The most bytes a receiver's `ackId`s hold: for each delivered ID, what a B-tree takes per ID at its emptiest, with
+/// its share of the nodes above it; and for each channel, its name and state.
+pub(crate) const ACKS_HELD: usize = MAX_DELIVERED * 24 + MAX_CHANNELS * 256;
+
 /// The `ackId`s a receiver has given, by channel. Each is pending until its request is delivered, then delivered until
 /// its sender asks after it. One no channel here knows is never delivered: it was given by another worker, or by this
 /// one before it restarted, and its sender sends it again. A channel's IDs start at a random number, so an ID another
@@ -376,16 +380,15 @@ impl Acks {
             .is_some_and(|f| f.delivered.pop_first().is_some())
     }
 
-    /// Whether each of `ids` on `channel` is delivered. One that is, is forgotten once asked after.
+    /// Whether each of `ids` on `channel` is delivered. One that is, is forgotten once asked after, so `ids` names each
+    /// ID once: a second asking would turn its `true` false.
     pub(crate) fn ask(&mut self, channel: &str, ids: &[u64], now: Instant) -> Vec<(u64, bool)> {
         let mut open = self.channels.get_mut(channel);
         if let Some(open) = open.as_deref_mut() {
             open.used = now;
         }
-        // An ID asked after twice in one ask is answered once, so its second asking cannot turn its `true` false.
-        let asked: Vec<(u64, bool)> = (ids.iter().copied().collect::<BTreeSet<u64>>())
-            .into_iter()
-            .map(|id| (id, open.as_deref_mut().is_some_and(|c| c.delivered.remove(&id))))
+        let asked: Vec<(u64, bool)> = (ids.iter())
+            .map(|&id| (id, open.as_deref_mut().is_some_and(|c| c.delivered.remove(&id))))
             .collect();
         self.delivered -= asked.iter().filter(|(_, done)| *done).count();
         asked
@@ -565,16 +568,6 @@ mod tests {
             [(first, false), (first + 1, true)]
         );
         assert_eq!(acks.delivered, MAX_DELIVERED - 2);
-    }
-
-    #[test]
-    fn an_id_asked_after_twice_in_one_ask_reads_true_once() {
-        let (mut acks, now) = (Acks::default(), Instant::now());
-        let c: Arc<str> = Arc::from("c");
-        let id = acks.give(&c, now).unwrap();
-        acks.deliver("c", id);
-        assert_eq!(acks.ask("c", &[id, id], now), [(id, true)]);
-        assert_eq!(acks.delivered, 0);
     }
 
     #[test]

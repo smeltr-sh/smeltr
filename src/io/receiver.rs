@@ -84,7 +84,15 @@ pub(crate) const SOCKETS_ENV: &str = "SMELTR_RECEIVER_SOCKETS";
 /// protocol decodes it, or for a receiver that streams, what framing one request holds and the room a connection takes
 /// before it reads on; and the inflater's state, which a gzip request holds while it is read.
 pub(crate) fn reserve(config: &ReceiverConfig) -> usize {
-    holds(config, config.max_request_bytes.min(INBOX_BYTES))
+    holds(config, config.max_request_bytes.min(INBOX_BYTES)) + acks_held(config)
+}
+
+/// Returns the bytes a receiver started from `config` keeps for its `ackId`s: none unless it acknowledges with them.
+fn acks_held(config: &ReceiverConfig) -> usize {
+    match &config.receiver {
+        Receiver::Hec(hec) if !hec.acknowledging.is_empty() => hec::ACKS_HELD,
+        _ => 0,
+    }
 }
 
 /// What one request of `request` bytes holds in a receiver started from `config`.
@@ -138,7 +146,7 @@ pub(crate) fn open(
             }
         })
         .collect::<Result<Vec<_>, IoError>>()?;
-    let shared = Arc::new(Shared::new(bank.open(reserve(config))));
+    let shared = Shared::opened(config, bank);
     let server = |speaks, tokens| {
         Arc::new(Server {
             shared: shared.clone(),
@@ -898,6 +906,8 @@ struct Shared {
     refused: Mutex<Refused>,
     /// Where what arrives is copied before it is framed, once the deployment reading this receiver has attached it.
     raw: OnceLock<Arc<dyn RawTap>>,
+    /// The room the receiver's `ackId`s take, held for the receiver's life so that no request takes it.
+    acks: MemoryGrant,
 }
 
 impl Default for Shared {
@@ -1306,9 +1316,20 @@ impl Shared {
         inbox.open() && (inbox.queued.is_empty() || self.account.held() < self.account.most())
     }
 
+    /// What a receiver started from `config` shares, with the room its `ackId`s take already held.
+    fn opened(config: &ReceiverConfig, bank: &Arc<MemoryBank>) -> Arc<Shared> {
+        let acks = acks_held(config);
+        let mut shared = Shared::new(bank.open(reserve(config) - acks));
+        // An account of its own, so requests are still measured against the reserve they had.
+        let taken = bank.open(acks).try_take(acks).ok().flatten();
+        shared.acks = taken.expect("the account's own reserve holds the room");
+        Arc::new(shared)
+    }
+
     fn new(account: Arc<MemoryAccount>) -> Shared {
         Shared {
             state: Mutex::default(),
+            acks: account.grant(),
             account,
             full: std::sync::atomic::AtomicU64::default(),
             arrived: Condvar::default(),
@@ -2208,16 +2229,18 @@ async fn answer_ack(
         Ok(read) => read,
         Err(outcome) => return server.answer(outcome),
     };
-    let Some(asked) = asked(&body) else {
+    let Some(mut asked) = asked(&body) else {
         return hec_answer(StatusCode::BAD_REQUEST, Some(6), "Invalid data format");
     };
+    // Each id once and sorted, before the lock is taken: the reader and every request wait on it.
+    asked.sort_unstable();
+    asked.dedup();
     let answered = server.shared.state.lock().acks.ask(&channel, &asked, Instant::now());
-    // Each id once, in the order of its text, as HEC's answer has them.
+    // Sorted by the IDs' text, as HEC's answer lists them.
     let mut answered: Vec<(String, bool)> = (answered.into_iter())
         .map(|(id, done)| (id.to_string(), done))
         .collect();
-    answered.sort_by(|a, b| a.0.cmp(&b.0));
-    answered.dedup_by(|later, kept| later.0 == kept.0);
+    answered.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     let mut body = br#"{"acks":{"#.to_vec();
     for (n, (id, done)) in answered.iter().enumerate() {
         let comma = if n > 0 { "," } else { "" };
@@ -4388,5 +4411,31 @@ mod tests {
         assert_eq!(reserve(&small), (1 << 20) + inflate);
         let large = http_config(4 * INBOX_BYTES);
         assert_eq!(reserve(&large), INBOX_BYTES + inflate);
+    }
+
+    /// A HEC receiver whose senders ask after their `ackId`s also keeps room for the most those IDs hold.
+    #[test]
+    fn a_hec_receiver_that_acknowledges_keeps_room_for_its_ids() {
+        let hec = |acknowledging: &[&str]| ReceiverConfig {
+            receiver: Receiver::Hec(crate::io::settings::HecReceiverConfig {
+                acknowledging: acknowledging.iter().map(|t| t.to_string()).collect(),
+                sourcetypes: BTreeMap::new(),
+            }),
+            ..http_config(1 << 20)
+        };
+        assert_eq!(reserve(&hec(&["acks"])), reserve(&hec(&[])) + hec::ACKS_HELD);
+        let opened = |config: &ReceiverConfig| Shared::opened(config, &MemoryBank::new(reserve(config)));
+        let acks = opened(&hec(&["acks"]));
+        assert_eq!(
+            acks.acks.bytes(),
+            hec::ACKS_HELD,
+            "the receiver does not hold its ackIds' room from the start"
+        );
+        assert_eq!(
+            acks.account.most(),
+            reserve(&hec(&[])),
+            "requests do not keep the reserve they had"
+        );
+        assert_eq!(opened(&hec(&[])).acks.bytes(), 0);
     }
 }
