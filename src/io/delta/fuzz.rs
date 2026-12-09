@@ -213,7 +213,8 @@ const COVERED: &[&str] = &[
     "commit ok",
     "commit conflict",
     "commit unknown",
-    "commit transient",
+    "commit unfit",
+    "table read again",
     "footer",
     "other add",
     "other remove",
@@ -1541,7 +1542,7 @@ fn run(seed: u64) -> Result<(), String> {
     };
     let must_refuse = run.existing()?;
     run.harvest()?;
-    let opened = run.open()?;
+    let opened = run.open(None)?;
     if !opened {
         return run.finish();
     }
@@ -1556,7 +1557,7 @@ fn run(seed: u64) -> Result<(), String> {
             16 => run.other_checkpoint()?,
             _ => {
                 reach("restart");
-                run.open()?;
+                run.open(None)?;
             }
         }
         run.harvest()?;
@@ -1578,7 +1579,7 @@ impl Run {
         };
         let mut widened = fields.clone();
         widened.push(("zz_new_key".into(), DataType::Variant));
-        match committer.widen(&DataType::Struct(widened, true)) {
+        match committer.widen(&DataType::Struct(widened, true)).map_err(String::from) {
             Ok(_) if self.changes.evolve_schema && committer.schema.fields.iter().any(|f| f.name == "zz_new_key") => {
                 reach("new key added")
             }
@@ -1783,9 +1784,10 @@ impl Run {
         self.history.keys().next_back().copied().unwrap_or(-1)
     }
 
-    /// Opens the writer, as a destination start does, a fault armed now and then. Gives whether it opened; a refusal
-    /// must leave the log as it was.
-    fn open(&mut self) -> Result<bool, String> {
+    /// Opens the writer, as a destination start does, or reads the table again for the writer `from`, as the file
+    /// writer does after a commit is refused as unfit. It arms a fault now and then, and returns whether it opened; a
+    /// refusal must leave the log as it was.
+    fn open(&mut self, from: Option<DeltaCommitter>) -> Result<bool, String> {
         if self.rng.chance(3) {
             self.arm();
         }
@@ -1798,7 +1800,10 @@ impl Run {
         });
         let missing = self.load().is_err();
         let by: Vec<&str> = self.partition_by.iter().map(String::as_str).collect();
-        let opened = (self.table).open_changing(&self.record, &by, &self.other_keys, self.changes);
+        let opened = match from {
+            Some(mut committer) => committer.reopen(&self.partition_by).map(|()| committer),
+            None => (self.table).open_changing(&self.record, &by, &self.other_keys, self.changes),
+        };
         self.harvest()?;
         match opened {
             // A table it may not change keeps its log, and one it may not create is refused for that.
@@ -1910,14 +1915,23 @@ impl Run {
             Err(CommitError::Conflict) => "commit conflict",
             Err(CommitError::Unknown(_)) => "commit unknown",
             Err(CommitError::Transient(_)) => "commit transient",
+            Err(CommitError::Unfit(_)) => "commit unfit",
         });
-        if matches!(&committed, Err(CommitError::Transient(why)) if why.contains("changed the default")) {
+        if matches!(&committed, Err(CommitError::Unfit(why)) if why.contains("changed the default")) {
             reach("default changed refused");
         }
         match committed {
             Ok(()) => {
                 for file in &files {
                     self.acked.insert(key(file));
+                }
+            }
+            // As the file writer does, but the fuzzer has no files to delete: the table is read again, and the batches
+            // are written again.
+            Err(CommitError::Unfit(_)) => {
+                let committer = self.committer.take();
+                if self.open(committer)? {
+                    reach("table read again");
                 }
             }
             Err(_) => self.pending = Some(files),
@@ -2303,7 +2317,10 @@ impl Run {
             }
             8 if self.dropped.is_some() => {
                 reach("other restore column");
-                schema.fields.push(self.dropped.take().expect("checked above"));
+                let field = self.dropped.take().expect("checked above");
+                if !schema.fields.iter().any(|f| f.name.eq_ignore_ascii_case(&field.name)) {
+                    schema.fields.push(field);
+                }
                 metadata.schema_string = schema.to_json();
                 lines.push(json!({"metaData": metadata}));
             }

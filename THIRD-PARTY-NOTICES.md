@@ -1548,8 +1548,8 @@ requirements of the license of GCC.
 
 ## Rust crates
 
-- Apache License 2.0 (393)
-- MIT License (96)
+- Apache License 2.0 (394)
+- MIT License (94)
 - Unicode License v3 (21)
 - BSD 3-Clause "New" or "Revised" License (15)
 - ISC License (7)
@@ -2043,7 +2043,7 @@ Used by:
 - [ureq-proto 0.7.1](https://github.com/algesten/ureq-proto)
 - [utf8_iter 1.1.0](https://github.com/hsivonen/utf8_iter)
 - [utf_types 1.0.0](https://github.com/hsivonen/utf_types)
-- [zeroize 1.9.1](https://github.com/RustCrypto/utils)
+- [zeroize 1.9.2](https://github.com/RustCrypto/utils)
 - [zeroize_derive 1.5.0](https://github.com/RustCrypto/utils)
 
 ```
@@ -3785,8 +3785,8 @@ Used by:
 
 Used by:
 
-- [zerocopy-derive 0.8.63](https://github.com/google/zerocopy)
-- [zerocopy 0.8.63](https://github.com/google/zerocopy)
+- [zerocopy-derive 0.8.64](https://github.com/google/zerocopy)
+- [zerocopy 0.8.64](https://github.com/google/zerocopy)
 
 ```
                                  Apache License
@@ -4001,6 +4001,7 @@ Used by:
 - [crc-fast 1.10.0](https://github.com/awesomized/crc-fast-rust)
 - [crypto-primes 0.7.2](https://github.com/entropyxyz/crypto-primes)
 - [email-encoding 0.4.3](https://github.com/lettre/email-encoding)
+- [email_address 0.2.10](https://github.com/johnstonskj/rust-email_address.git)
 - [instant-acme 0.8.5](https://github.com/djc/instant-acme)
 - [rustls-platform-verifier 0.7.1](https://github.com/rustls/rustls-platform-verifier)
 - [ureq 3.5.2](https://github.com/algesten/ureq)
@@ -4427,10 +4428,10 @@ Used by:
 Used by:
 
 - [serde_spanned 1.1.3](https://github.com/toml-rs/toml)
-- [toml 1.2.1+spec-1.1.0](https://github.com/toml-rs/toml)
+- [toml 1.2.2+spec-1.1.0](https://github.com/toml-rs/toml)
 - [toml_datetime 1.1.3+spec-1.1.0](https://github.com/toml-rs/toml)
-- [toml_edit 0.25.19+spec-1.1.0](https://github.com/toml-rs/toml)
-- [toml_parser 1.1.5+spec-1.1.0](https://github.com/toml-rs/toml)
+- [toml_edit 0.25.20+spec-1.1.0](https://github.com/toml-rs/toml)
+- [toml_parser 1.1.6+spec-1.1.0](https://github.com/toml-rs/toml)
 - [toml_writer 1.2.0+spec-1.1.0](https://github.com/toml-rs/toml)
 
 ```
@@ -6139,7 +6140,7 @@ limitations under the License.
 
 Used by:
 
-- [ctrlc 3.5.2](https://github.com/Detegr/rust-ctrlc.git)
+- [ctrlc 3.5.3](https://github.com/Detegr/rust-ctrlc.git)
 
 ```
                               Apache License
@@ -8263,10 +8264,10 @@ Used by:
 - [base64 0.22.1](https://github.com/marshallpierce/rust-base64)
 - [base64 0.23.1](https://github.com/marshallpierce/rust-base64)
 - [bitflags 2.13.2](https://github.com/bitflags/bitflags)
-- [bstr 1.13.1](https://github.com/BurntSushi/bstr)
+- [bstr 1.14.0](https://github.com/BurntSushi/bstr)
 - [btoi 0.5.0](https://github.com/niklasf/rust-btoi)
 - [cfg-if 1.0.5](https://github.com/rust-lang/cfg-if)
-- [compression-codecs 0.4.47](https://github.com/Nullus157/async-compression)
+- [compression-codecs 0.4.48](https://github.com/Nullus157/async-compression)
 - [compression-core 0.4.34](https://github.com/Nullus157/async-compression)
 - [critical-section 1.2.0](https://github.com/rust-embedded/critical-section)
 - [crossbeam-channel 0.5.17](https://github.com/crossbeam-rs/crossbeam)
@@ -8282,7 +8283,7 @@ Used by:
 - [equivalent 1.0.3](https://github.com/indexmap-rs/equivalent)
 - [errno 0.3.15](https://github.com/lambda-fairy/rust-errno)
 - [fastrand 2.5.0](https://github.com/smol-rs/fastrand)
-- [filetime 0.2.29](https://github.com/alexcrichton/filetime)
+- [filetime 0.2.30](https://github.com/alexcrichton/filetime)
 - [flate2 1.1.11](https://github.com/rust-lang/flate2-rs)
 - [fnv 1.0.7](https://github.com/servo/rust-fnv)
 - [form_urlencoded 1.2.3](https://github.com/servo/rust-url)
@@ -8291,7 +8292,7 @@ Used by:
 - [hash32 0.3.1](https://github.com/japaric/hash32)
 - [hashbrown 0.14.5](https://github.com/rust-lang/hashbrown)
 - [hashbrown 0.16.1](https://github.com/rust-lang/hashbrown)
-- [hashbrown 0.17.1](https://github.com/rust-lang/hashbrown)
+- [hashbrown 0.17.2](https://github.com/rust-lang/hashbrown)
 - [heapless 0.8.0](https://github.com/rust-embedded/heapless)
 - [heck 0.4.1](https://github.com/withoutboats/heck)
 - [heck 0.5.0](https://github.com/withoutboats/heck)
@@ -8326,17 +8327,17 @@ Used by:
 - [prost-derive 0.14.6](https://github.com/tokio-rs/prost)
 - [prost 0.14.6](https://github.com/tokio-rs/prost)
 - [psl-types 2.0.11](https://github.com/addr-rs/psl-types)
-- [regex-automata 0.4.18](https://github.com/rust-lang/regex)
+- [regex-automata 0.4.19](https://github.com/rust-lang/regex)
 - [regex-lite 0.1.9](https://github.com/rust-lang/regex)
-- [regex-syntax 0.8.11](https://github.com/rust-lang/regex)
-- [regex 1.13.1](https://github.com/rust-lang/regex)
+- [regex-syntax 0.8.12](https://github.com/rust-lang/regex)
+- [regex 1.13.2](https://github.com/rust-lang/regex)
 - [rusticata-macros 4.1.0](https://github.com/rusticata/rusticata-macros.git)
 - [rustix 1.1.6](https://github.com/bytecodealliance/rustix)
 - [rustls-ffi 0.15.7](https://github.com/rustls/rustls-ffi)
 - [rustls-native-certs 0.8.5](https://github.com/rustls/rustls-native-certs)
 - [rustls 0.23.46](https://github.com/rustls/rustls)
 - [scopeguard 1.2.0](https://github.com/bluss/scopeguard)
-- [smallvec 1.16.5](https://github.com/servo/rust-smallvec)
+- [smallvec 1.16.6](https://github.com/smallvec/smallvec)
 - [socket2 0.6.5](https://github.com/rust-lang/socket2)
 - [stable_deref_trait 1.2.1](https://github.com/storyyeller/stable_deref_trait)
 - [tempfile 3.27.0](https://github.com/Stebalien/tempfile)
@@ -8348,7 +8349,7 @@ Used by:
 - [unicode-normalization 0.1.26](https://github.com/unicode-rs/unicode-normalization)
 - [unicode-properties 0.1.5](https://github.com/unicode-rs/unicode-properties)
 - [url 2.5.9](https://github.com/servo/rust-url)
-- [uuid 1.29.2](https://github.com/uuid-rs/uuid)
+- [uuid 1.29.3](https://github.com/uuid-rs/uuid)
 - [x509-parser 0.18.1](https://github.com/rusticata/x509-parser.git)
 - [yasna 0.6.0](https://github.com/qnighy/yasna.rs)
 
@@ -11755,7 +11756,7 @@ limitations under the License.
 Used by:
 
 - [allocator-api2 0.2.21](https://github.com/zakarumych/allocator-api2)
-- [anyhow 1.0.104](https://github.com/dtolnay/anyhow)
+- [anyhow 1.0.105](https://github.com/dtolnay/anyhow)
 - [arraydeque 0.5.1](https://github.com/andylokandy/arraydeque)
 - [asn1-rs-impl 0.2.0](https://github.com/rusticata/asn1-rs.git)
 - [async-trait 0.1.92](https://github.com/dtolnay/async-trait)
@@ -11837,13 +11838,13 @@ Used by:
 - [prettyplease 0.3.0](https://github.com/dtolnay/prettyplease)
 - [proc-macro2-diagnostics 0.10.1](https://github.com/SergioBenitez/proc-macro2-diagnostics)
 - [proc-macro2 1.0.107](https://github.com/dtolnay/proc-macro2)
-- [psl 2.1.255](https://github.com/addr-rs/psl)
+- [psl 2.1.261](https://github.com/addr-rs/psl)
 - [quote 1.0.47](https://github.com/dtolnay/quote)
 - [rand 0.10.4](https://github.com/rust-random/rand)
 - [rcgen 0.14.10](https://github.com/rustls/rcgen)
 - [russh-cryptovec 0.62.0](https://github.com/warp-tech/russh)
 - [russh-util 0.52.0](https://github.com/warp-tech/russh)
-- [russh 0.65.2](https://github.com/warp-tech/russh)
+- [russh 0.65.4](https://github.com/warp-tech/russh)
 - [rustversion 1.0.23](https://github.com/dtolnay/rustversion)
 - [ryu 1.0.23](https://github.com/dtolnay/ryu)
 - [sasl2-sys 0.1.22+2.1.28](https://github.com/MaterializeInc/rust-sasl)
@@ -11952,7 +11953,7 @@ limitations under the License.
 
 Used by:
 
-- [yaml-rust2 0.13.0](https://github.com/Ethiraric/yaml-rust2)
+- [yaml-rust2 0.13.2](https://github.com/Ethiraric/yaml-rust2)
 
 ```
 Copyright (c) 2015 Chen Yuheng
@@ -15047,7 +15048,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- [bytes 1.12.1](https://github.com/tokio-rs/bytes)
+- [bytes 1.12.2](https://github.com/tokio-rs/bytes)
 
 ```
 Copyright (c) 2018 Carl Lerche
@@ -15859,37 +15860,6 @@ SOFTWARE.
 
 Used by:
 
-- [email_address 0.2.9](https://github.com/johnstonskj/rust-email_address.git)
-
-```
-MIT License
-
-Copyright (c) 2019 Simon Johnston
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-```
-
-### MIT License
-
-Used by:
-
 - [tokio-macros 2.7.2](https://github.com/tokio-rs/tokio)
 
 ```
@@ -16232,7 +16202,7 @@ SOFTWARE.
 Used by:
 
 - [tracing-core 0.1.36](https://github.com/tokio-rs/tracing)
-- [zip 9.6.0](https://github.com/zip-rs/zip2)
+- [zip 9.8.2](https://github.com/zip-rs/zip2)
 
 ```
 The MIT License (MIT)
@@ -16301,7 +16271,7 @@ Used by:
 - [jiff-tzdb 0.1.10](https://github.com/BurntSushi/jiff)
 - [jiff 0.2.46](https://github.com/BurntSushi/jiff)
 - [memchr 2.8.3](https://github.com/BurntSushi/memchr)
-- [walkdir 2.5.0](https://github.com/BurntSushi/walkdir)
+- [walkdir 2.5.1](https://github.com/BurntSushi/walkdir)
 
 ```
 The MIT License (MIT)
@@ -16332,7 +16302,7 @@ THE SOFTWARE.
 
 Used by:
 
-- [nix 0.31.3](https://github.com/nix-rust/nix)
+- [nix 0.31.4](https://github.com/nix-rust/nix)
 
 ```
 The MIT License (MIT)
@@ -16619,7 +16589,6 @@ OTHER DEALINGS IN THE SOFTWARE.
 Used by:
 
 - [generic-array 0.14.7](https://github.com/fizyk20/generic-array.git)
-- [generic-array 1.4.5](https://github.com/fizyk20/generic-array.git)
 
 ```
 The MIT License (MIT)
