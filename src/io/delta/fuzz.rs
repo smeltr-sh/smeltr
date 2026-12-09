@@ -200,6 +200,8 @@ const COVERED: &[&str] = &[
     "default unreadable",
     "default written",
     "default partition value",
+    "default on a valueless field",
+    "default partition on a valueless field",
     "other default change",
     "default changed refused",
     "in-commit timestamps enabled",
@@ -1020,10 +1022,13 @@ impl Defaulting {
 }
 
 /// Adds a column of `metadata`'s that the record does not write, with a default: a literal of its type, or one the
-/// writer cannot read. Gives the column where the writer must write its default, and whether it must refuse the table.
+/// writer cannot read. The column is named `name`, a top-level field of the record that never holds a value, when `name`
+/// is given, and otherwise a name the record lacks. Gives the column where the writer must write its default, and
+/// whether it must refuse the table.
 fn default_column(
     rng: &mut Rng,
     metadata: &mut Value,
+    name: Option<&str>,
     record: &DataType,
     other_keys: &OtherKeys,
 ) -> (Option<Defaulting>, bool) {
@@ -1032,7 +1037,11 @@ fn default_column(
     else {
         return (None, false);
     };
-    if top_level(record, other_keys).iter().any(|(n, _)| n == NAME) {
+    let valueless = name.is_some();
+    let name = name.unwrap_or(NAME);
+    let held = |fields: &Value| (fields.as_array()).is_some_and(|f| f.iter().any(|f| f["name"] == name));
+    let writes = |(n, t): &(String, DataType)| n == name && parquet::holds_values(t);
+    if top_level(record, other_keys).iter().any(writes) || held(&schema["fields"]) {
         return (None, false);
     }
     let each = *other_keys == OtherKeys::Each;
@@ -1051,7 +1060,7 @@ fn default_column(
         "binary",
     ]);
     let delta = if each && rng.chance(2) { "string" } else { delta };
-    let mut field = json!({"name": NAME, "type": delta, "nullable": true, "metadata": {}});
+    let mut field = json!({"name": name, "type": delta, "nullable": true, "metadata": {}});
     let max = &metadata["configuration"]["delta.columnMapping.maxColumnId"];
     if let Some(max) = max.as_str().and_then(|m| m.parse::<i64>().ok()) {
         field["metadata"]["delta.columnMapping.id"] = json!(max + 1);
@@ -1067,7 +1076,7 @@ fn default_column(
     } else {
         reach(format!("default {delta}"));
         let default = Defaulting {
-            name: NAME.to_string(),
+            name: name.to_string(),
             ..Defaulting::of(rng, delta)
         };
         field["metadata"]["CURRENT_DEFAULT"] = json!(default.sql);
@@ -1084,11 +1093,12 @@ fn default_column(
         }
     }
     // A binary column partitions no table this writer writes.
-    if (rng.chance(4) || (each && rng.chance(2))) && delta != "binary" {
+    let partitioned = rng.chance(4) || (each && rng.chance(2)) || (valueless && !rng.chance(4));
+    if partitioned && delta != "binary" {
         metadata["partitionColumns"]
             .as_array_mut()
             .expect("partition columns")
-            .push(json!(NAME));
+            .push(json!(name));
     }
     schema["fields"]
         .as_array_mut()
@@ -1464,6 +1474,9 @@ struct Expected {
 /// One seed's table and what has been seen of it.
 struct Run {
     rng: Rng,
+    /// A random stream of its own for a move added after the seeds were chosen, so the seeds still reach what they
+    /// reached before the move existed.
+    apart: Rng,
     table: Table,
     log: Log,
     record: DataType,
@@ -1520,6 +1533,7 @@ fn run(seed: u64) -> Result<(), String> {
     let log = table.log();
     let mut run = Run {
         rng,
+        apart,
         log,
         table,
         record,
@@ -1676,8 +1690,22 @@ impl Run {
         }
         // Under `each`, a column with a default may be one a row's key fills, and a partition on that column reads the
         // key.
-        if self.rng.chance(4) || (self.other_keys == OtherKeys::Each && self.rng.chance(2)) {
-            let (default, refuses) = default_column(&mut self.rng, metadata, &self.record, &self.other_keys);
+        let drawn = self.rng.chance(4) || (self.other_keys == OtherKeys::Each && self.rng.chance(2));
+        // A field that never holds a value writes no column, so a column of its name takes the default. The draw uses
+        // the stream of its own, so the seeds reach what they reached before the move existed.
+        let top = top_level(&self.record, &self.other_keys);
+        let valueless: Vec<&str> = (top.iter())
+            .filter(|(_, t)| !parquet::holds_values(t))
+            .map(|(n, _)| n.as_str())
+            .collect();
+        let valueless =
+            (!drawn && !valueless.is_empty() && !self.apart.chance(3)).then(|| *self.apart.pick(&valueless));
+        if drawn || valueless.is_some() {
+            let rng = if drawn { &mut self.rng } else { &mut self.apart };
+            let (default, refuses) = default_column(rng, metadata, valueless, &self.record, &self.other_keys);
+            if valueless.is_some() && default.is_some() {
+                reach("default on a valueless field");
+            }
             if default.is_some() && features.contains(&json!("allowColumnDefaults")) {
                 reach("writer allowColumnDefaults");
             }
@@ -1968,6 +1996,7 @@ impl Run {
         let keyed = (self.default.as_ref())
             .filter(|d| d.delta == "string" && committer.partitions.iter().any(|p| p.name == d.name))
             .filter(|_| self.other_keys == OtherKeys::Each && matches!(self.record, DataType::Struct(_, true)))
+            .filter(|d| !columns.iter().any(|(n, _)| *n == d.name))
             .map(|d| d.name.clone());
         let mut keys: Vec<Option<&str>> = vec![None; rows];
         if let Some(name) = &keyed {
@@ -2074,6 +2103,9 @@ impl Run {
                         ));
                     }
                     reach("default partition value");
+                    if columns.iter().any(|(n, _)| *n == column.name) {
+                        reach("default partition on a valueless field");
+                    }
                 }
                 if !text.is_empty() && !narrow_text(&column.kind, text) {
                     return Err(format!(
