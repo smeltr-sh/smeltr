@@ -120,3 +120,35 @@ it('marks an SFTP destination’s stall under the least a sign-in takes', () => 
   flushSync();
   expect(destination).toMatchObject({ stallAfterSecs: 90 });
 });
+
+it.each<[string, DestinationDto]>([
+  [
+    'an Iceberg destination',
+    { id: 'out', type: 'iceberg', catalog: 'https://c', namespace: 'web', table: 't' },
+  ],
+  [
+    'a Delta destination through Unity Catalog',
+    {
+      id: 'out',
+      type: 'delta',
+      unityCatalog: {
+        workspace: 'https://w',
+        table: 'main.web.t',
+        clientId: 'c',
+        clientSecret: 's',
+      },
+    },
+  ],
+])('names the table of %s its default table, which __destination.table overrides', (_, d) => {
+  const destination = $state<DestinationDto>(d);
+  const target = document.body.appendChild(document.createElement('div'));
+  shown = mount(DestinationFields, {
+    target,
+    props: { destination, secrets: [], kafka: NO_KAFKA_FACTS },
+  });
+  flushSync();
+  const name = [...target.querySelectorAll('.name')].find(
+    (n) => n.querySelector('span')?.textContent === 'default table',
+  );
+  expect(name?.querySelector('.pop')?.textContent).toContain('__destination.table');
+});

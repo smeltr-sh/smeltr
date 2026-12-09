@@ -7063,7 +7063,7 @@
             "type": "string",
             "required": true,
             "examples": ["firewall", "access_log"],
-            "what": "The table it writes. A missing table is created from the route's record."
+            "what": "The table for a record with no `__destination.table`."
           },
           {
             "name": "partitionBy",
@@ -7352,7 +7352,7 @@
             "what": "The longest time records wait before they are committed to the table, in seconds. Each commit is a snapshot the table keeps until it is expired; records are acknowledged only once committed, so a source is held open up to this long. 5 to 3600."
           }
         ],
-        "reads": [],
+        "reads": ["__destination.table"],
         "form": [
           {
             "settings": [
@@ -7445,7 +7445,7 @@
                 }
               }
             ],
-            "what": "A Databricks Unity Catalog external table, in place of `location`: `workspace` is the workspace's https:// address, `table` its three-part name, `catalog.schema.table`, and `clientId` and `clientSecret` the OAuth client credentials of the service principal it signs in as. Unity Catalog gives the table's root and the credentials for its storage, so no access key or role is set beside it."
+            "what": "A Databricks Unity Catalog external table, in place of `location`: `workspace` is the workspace's https:// address, and `clientId` and `clientSecret` the OAuth client credentials of the service principal it signs in as. `table` is the three-part name, `catalog.schema.table`, of the table for a record with no `__destination.table`. Unity Catalog gives the table's root and the credentials for its storage, so no access key or role is set beside it."
           },
           {
             "name": "partitionBy",
@@ -7676,7 +7676,7 @@
             "what": "The longest time records wait before they are committed to the table, in seconds. Each commit is an entry of the table's log; records are acknowledged only once committed, so a source is held open up to this long. 5 to 3600."
           }
         ],
-        "reads": [],
+        "reads": ["__destination.table"],
         "form": [
           {
             "settings": [
