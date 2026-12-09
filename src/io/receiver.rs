@@ -3820,8 +3820,8 @@ mod tests {
         assert_eq!(shared.account.held(), 0);
     }
 
-    /// A connection that needs more than the receiver's reserve and finds no room past it is closed rather than wait
-    /// holding what it borrowed (`memory_bank`, rule 5).
+    /// A connection that needs more than the receiver's reserve and finds no room past it is closed and does not
+    /// wait holding what it borrowed (`memory_bank`, rule 5).
     #[tokio::test]
     async fn a_connection_past_its_receivers_reserve_with_no_room_closes() {
         let bank = MemoryBank::new(150);
