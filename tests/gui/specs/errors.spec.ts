@@ -2,6 +2,7 @@
 // field that holds an error, and the popup a failed deploy opens first (`docs/gui-design.md`, "Errors").
 import { test, expect, goto } from '../fleet';
 import type { Page } from '@playwright/test';
+import { openRowMenu } from '../moves/admin';
 
 /** The error bar, which shows what every call refused or failed. */
 function errorBar(page: Page) {
@@ -300,4 +301,43 @@ test('a number field marked wrong holds back Save and Add until it is fixed', as
   await expect(add).toBeDisabled();
   await port.fill('5514');
   await expect(add).toBeEnabled();
+});
+
+test('a move the leader cannot preview says why in place of its rows', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  await api.post('/api/worker-groups?branch=work', { id: 'west', name: 'west', hue: null });
+  await api.put('/api/areas/shared/sources?branch=work', [{ id: 'orders', type: 'logs' }]);
+  // The first preview is refused; the next never gets an answer.
+  let previews = 0;
+  await admin.route('**/api/areas/shared/preview/moves*', (r) =>
+    previews++ === 0
+      ? r.fulfill({
+          status: 409,
+          json: {
+            ok: false,
+            rows: [],
+            exceptions: [],
+            errors: [{ message: 'the branch moved on since this page read it' }],
+          },
+        })
+      : r.abort(),
+  );
+
+  await goto(admin, leader, '#/build/sources');
+  await openRowMenu(admin, 'More actions for orders');
+  await admin.getByRole('button', { name: 'Move to…' }).click();
+  const dialog = admin.getByRole('dialog', { name: 'move source orders' });
+  await expect(dialog.locator('.exception')).toHaveText(
+    'the branch moved on since this page read it',
+  );
+  await expect(dialog.getByText('Loading…')).toBeHidden();
+  await expect(dialog.getByRole('button', { name: 'Move', exact: true })).toBeDisabled();
+
+  await dialog.getByRole('combobox', { name: 'move to' }).selectOption('west');
+  await expect(dialog).not.toContainText('the branch moved on');
+  await expect(dialog.locator('.exception')).toHaveCount(1);
+  await expect(dialog.getByText('Loading…')).toBeHidden();
 });
