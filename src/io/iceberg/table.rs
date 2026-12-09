@@ -68,6 +68,15 @@ const EXPIRES_AT_MS: &str = "s3.session-token-expires-at-ms";
 /// shortest life is 15 minutes.
 const UNDATED_LIFE: Duration = Duration::from_secs(15 * 60);
 
+/// Why a table whose `unknown` columns at `paths` the record writes is refused with `evolve schema` off.
+fn not_typed(paths: &[String]) -> String {
+    format!(
+        "the table's columns {} are `unknown`, and the record writes them. `evolve schema` is off, so remove those \
+         fields from the pipeline, give the columns a type in the table, or turn on `evolve schema`",
+        paths.join(", ")
+    )
+}
+
 /// The destination `config` names. Its table is loaded, or created from the record when missing, and the record's
 /// new columns are added to it before any file is written. Err is transient: the catalog cannot be reached, or the
 /// table cannot take the record, which a restart asks again.
@@ -466,11 +475,14 @@ fn evolve(
             table.format_version,
         )
         .map_err(refused)?;
-        if evolution.changed.is_empty() {
+        if evolution.changed.is_empty() && evolution.typed.is_empty() {
             return Ok((loaded, evolution.schema));
         }
-        if !config.changes.evolve_schema {
+        if !config.changes.evolve_schema && !evolution.changed.is_empty() {
             return Err(refused(not_evolved(&evolution.changed)));
+        }
+        if !config.changes.evolve_schema {
+            return Err(refused(not_typed(&evolution.typed)));
         }
         // Ids of schemas the table no longer uses stay taken.
         evolution.schema.schema_id = table.schemas.iter().map(|s| s.schema_id).max().map_or(0, |id| id + 1);
@@ -1737,6 +1749,50 @@ mod tests {
         );
         // A record the table holds every column of is written as before.
         committer(&url, &fixed(false, false), &record, &store);
+    }
+
+    #[test]
+    fn an_unknown_column_the_record_writes_takes_its_type_where_the_schema_may_change() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let config = config(&url, &[]);
+        committer(&url, &config, &st(&[("a", DataType::Str)]), &Arc::new(InMemory::new()));
+        {
+            let mut fake = fake.lock();
+            let table = fake.table.as_mut().unwrap();
+            table.format_version = 3;
+            table.last_column_id = 2;
+            table.schemas[0].fields.push(NestedField {
+                id: 2,
+                name: "u".into(),
+                required: false,
+                field_type: Type::Primitive(Primitive::Other("unknown".into())),
+                doc: None,
+                other: Default::default(),
+            });
+        }
+        let record = st(&[("a", DataType::Str), ("u", DataType::I64)]);
+        let fixed = IcebergDestinationConfig {
+            changes: TableChanges {
+                auto_create: true,
+                evolve_schema: false,
+            },
+            ..config.clone()
+        };
+        let Err(e) = open(&mut client(&url), "d", &fixed, &record) else {
+            panic!("an unknown column the record writes must be refused with evolve schema off");
+        };
+        assert!(e.message.contains("the table's columns u are `unknown`"), "{e}");
+        assert_eq!(fake.lock().table.as_ref().unwrap().schemas.len(), 1);
+
+        open(&mut client(&url), "d", &config, &record).unwrap();
+        let table = fake.lock().table.clone().unwrap();
+        let u = table.schema().unwrap().fields.iter().find(|f| f.name == "u").cloned();
+        assert_eq!(
+            u.map(|f| (f.id, f.field_type)),
+            Some((2, Type::Primitive(Primitive::Long)))
+        );
+        assert_eq!(table.last_column_id, 2);
     }
 
     #[test]

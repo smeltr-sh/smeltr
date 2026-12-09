@@ -39,6 +39,9 @@ pub(crate) struct Evolution {
     pub(crate) last_column_id: i32,
     /// The columns of the table that `schema` adds, by their paths. When any, a commit sets `schema`.
     pub(crate) changed: Vec<String>,
+    /// The table's `unknown` columns that `schema` gives the record's type, by their paths. When any, a commit sets
+    /// `schema`.
+    pub(crate) typed: Vec<String>,
 }
 
 /// The schema a table of format `version` must have for `record` to be written to it, its other keys as `other_keys`
@@ -71,6 +74,7 @@ pub(crate) fn table_schema(
                 last: 0,
                 version,
                 added: Vec::new(),
+                typed: Vec::new(),
             };
             let fields = ids.fresh_fields(&columns);
             Ok(Evolution {
@@ -82,6 +86,7 @@ pub(crate) fn table_schema(
                 },
                 last_column_id: ids.last,
                 changed: Vec::new(),
+                typed: Vec::new(),
             })
         }
         Some(current) => {
@@ -89,17 +94,19 @@ pub(crate) fn table_schema(
                 last: last_column_id,
                 version,
                 added: Vec::new(),
+                typed: Vec::new(),
             };
             let fields = ids.evolve_fields(&current.fields, &columns, "")?;
             Ok(Evolution {
                 schema: Schema {
                     kind: StructTag,
-                    schema_id: current.schema_id + i32::from(!ids.added.is_empty()),
+                    schema_id: current.schema_id + i32::from(!ids.added.is_empty() || !ids.typed.is_empty()),
                     identifier_field_ids: current.identifier_field_ids.clone(),
                     fields,
                 },
                 last_column_id: ids.last,
                 changed: ids.added,
+                typed: ids.typed,
             })
         }
     }
@@ -502,6 +509,8 @@ struct Ids {
     version: u8,
     /// The paths of the columns `evolve_fields` added.
     added: Vec<String>,
+    /// The paths of the `unknown` columns `evolve_type` gave the record's type.
+    typed: Vec<String>,
 }
 
 impl Ids {
@@ -609,6 +618,11 @@ impl Ids {
                 ..l.clone()
             })),
             (Type::Primitive(Primitive::Other(name)), DataType::Variant) if name == "variant" => Ok(table.clone()),
+            // An `unknown` column may be promoted to any type (https://iceberg.apache.org/spec/#schema-evolution).
+            (Type::Primitive(Primitive::Other(name)), t) if name == "unknown" => {
+                self.typed.push(path.to_string());
+                Ok(self.fresh_type(t))
+            }
             (Type::Primitive(p), t)
                 if !matches!(t, DataType::Array(_) | DataType::Struct(..))
                     && (*p == primitive(t) || narrow(p).is_some_and(|to| narrows(t, &to))) =>
@@ -773,6 +787,45 @@ mod tests {
         assert!(again.changed.is_empty());
         assert_eq!(again.last_column_id, first.last_column_id);
         assert_eq!(again.schema, first.schema);
+    }
+
+    #[test]
+    fn an_unknown_column_takes_the_records_type_keeping_its_id() {
+        let mut table = table_schema(&record(), &OtherKeys::default(), None, 0, 3)
+            .unwrap()
+            .schema;
+        table
+            .fields
+            .push(field(20, "u", prim(Primitive::Other("unknown".into()))));
+        table
+            .fields
+            .push(field(21, "o", prim(Primitive::Other("unknown".into()))));
+        let mut fields = vec![
+            ("u".to_string(), DataType::Str),
+            ("o".to_string(), st(&[("x", DataType::I64)], false)),
+        ];
+        let DataType::Struct(own, _) = record() else {
+            unreachable!("the record is a struct")
+        };
+        fields.splice(0..0, own);
+        let e = table_schema(
+            &DataType::Struct(fields, false),
+            &OtherKeys::default(),
+            Some(&table),
+            21,
+            3,
+        )
+        .unwrap();
+        assert!(e.changed.is_empty());
+        assert_eq!(e.typed, ["u", "o"]);
+        assert_eq!(e.schema.schema_id, table.schema_id + 1);
+        let u = e.schema.fields.iter().find(|f| f.name == "u").unwrap();
+        assert_eq!((u.id, &u.field_type), (20, &prim(Primitive::String)));
+        // A struct's fields take new ids.
+        let o = e.schema.fields.iter().find(|f| f.name == "o").unwrap();
+        assert_eq!(o.id, 21);
+        assert_eq!(o.field_type, strukt(vec![field(22, "x", prim(Primitive::Long))]));
+        assert_eq!(e.last_column_id, 22);
     }
 
     #[test]
