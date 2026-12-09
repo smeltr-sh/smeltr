@@ -2343,6 +2343,54 @@ mod tests {
     }
 
     #[test]
+    fn a_field_that_never_holds_a_value_takes_its_columns_default_in_the_file_and_partition() {
+        use arrow_array::Array;
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::{Int16Type, Int64Type};
+        let null = || DataType::Null;
+        let record = st(&[("host", DataType::Str), ("n", null()), ("w", null()), ("p", null())]);
+        let table = defaults_table(
+            &record,
+            &["p"],
+            &[
+                defaulted("n", "short", false, "7S"),
+                defaulted("w", "long", false, "8"),
+                defaulted("p", "string", true, "'x'"),
+            ],
+        );
+        let committer = table.open(&record, &[]).unwrap();
+        let schema = committer.file_schema().unwrap();
+        // The record is cut as the route cuts it, for every destination the route feeds.
+        let rows = host_rows(&parquet::Schema::route(&record).unwrap(), 3);
+
+        assert!(schema.matches(&rows[0]), "the destination takes the route's rows");
+        let partitioner = committer.partitioner().unwrap();
+        let owned = OwnedRecord {
+            columns: Some(rows[0].clone()),
+            ..Default::default()
+        };
+        let partition = partitioner.partition(&owned).unwrap();
+        assert_eq!(partition.path, ["p=x"]);
+        let options = parquet::WriteOptions::from(crate::io::settings::Compression::None);
+        let mut writer = parquet::FileWriter::of_partition(&schema, &options, &partition.values);
+        writer.write(&rows);
+        let (bytes, _) = writer.finish();
+        let read = ::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(Bytes::from(bytes))
+            .unwrap()
+            .build()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let n = read.column_by_name("n").unwrap().as_primitive::<Int16Type>();
+        assert_eq!((n.values().as_ref(), n.null_count()), (&[7, 7, 7][..], 0));
+        let w = read.column_by_name("w").unwrap().as_primitive::<Int64Type>();
+        assert_eq!((w.values().as_ref(), w.null_count()), (&[8, 8, 8][..], 0));
+        let p = read.column_by_name("p").unwrap().as_string::<i32>();
+        assert_eq!(p.iter().collect::<Vec<_>>(), [Some("x"); 3]);
+    }
+
+    #[test]
     fn a_default_this_writer_cannot_read_refuses_the_table() {
         let record = st(&[("host", DataType::Str)]);
         let refused = |column: Value| defaults_table(&record, &[], &[column]).refused(&record, &[]);

@@ -235,8 +235,7 @@ pub(crate) fn parse_timestamp(s: &str) -> Option<i64> {
 
 /// Row `at` of `column` as a value of the table's `kind`; None when null.
 pub(crate) fn read(column: &ArrayRef, at: usize, kind: &Kind, names: &[String]) -> Result<Option<Literal>, String> {
-    // A field that never holds a value is a null column, which keeps no null buffer.
-    if column.data_type() == &Arrow::Null || column.is_null(at) {
+    if column.is_null(at) {
         return Ok(None);
     }
     let value = match (kind, column.data_type()) {
