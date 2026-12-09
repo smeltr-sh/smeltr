@@ -2916,7 +2916,7 @@ mod tests {
 
     #[test]
     fn a_table_column_of_a_version_3_type_is_written_as_the_spec_has_parquet_hold_it() {
-        use crate::io::iceberg::metadata::{NestedField, Primitive, StructType, Type};
+        use crate::io::iceberg::metadata::{ListType, NestedField, Primitive, StructType, Type};
         use crate::io::iceberg::schema::{parquet_annotations, table_schema, with_field_ids};
         use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
         use parquet::basic::{EdgeInterpolationAlgorithm, LogicalType, TimeUnit as Unit};
@@ -2945,6 +2945,25 @@ mod tests {
                     fields: vec![field(13, "gone", "unknown")],
                 }),
                 ..field(12, "empty", "")
+            },
+            NestedField {
+                field_type: Type::List(ListType {
+                    element_id: 15,
+                    element_required: false,
+                    element: Box::new(Type::Struct(StructType {
+                        fields: vec![field(16, "gone", "unknown")],
+                    })),
+                }),
+                other: [("write-default".into(), serde_json::json!([{}]))].into(),
+                ..field(14, "listed", "")
+            },
+            NestedField {
+                field_type: Type::List(ListType {
+                    element_id: 18,
+                    element_required: false,
+                    element: Box::new(Type::Primitive(Primitive::Other("unknown".into()))),
+                }),
+                ..field(17, "unknowns", "")
             },
             NestedField {
                 field_type: Type::Struct(StructType {
