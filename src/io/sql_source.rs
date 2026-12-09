@@ -33,7 +33,7 @@ use super::pacer::Pacer;
 use super::reads::Reads;
 use super::sql::{Bind, Dialect, Poll, Query, ReadFrom, Statement, quote};
 use super::values::{Value, column, spell, stored, unbuilt};
-use super::{BatchId, IoError, Progress, RecordChunk, Source, SourceRecord};
+use super::{BatchId, IoError, Meta, Progress, RecordChunk, Source, SourceRecord};
 use crate::core::column::DataType;
 use crate::core::variant;
 use crate::format::bytes_text::BytesForm;
@@ -437,7 +437,7 @@ pub struct SqlSourceConfig {
     pub poll_interval: Duration,
     /// The most rows one poll reads in the position modes.
     pub batch: u32,
-    /// What each record's topic names: the source's place.
+    /// The address of the database the source reads from, which each record's `__source.database` names.
     pub place: Arc<str>,
 }
 
@@ -1002,19 +1002,14 @@ impl<D: Driver + 'static> SqlSource<D> {
             self.pending = None;
         }
         let columns = self.columns.as_ref().expect("a poll matched the fields");
-        let chunk = Arc::new(chunk(&self.config.fields, columns, &rows));
+        let chunk = chunk(&self.config.fields, columns, &rows);
+        let chunk = Arc::new(chunk.with_constant("__source.database", Meta::Str(self.config.place.as_bytes())));
         let reached = Reached { cursor, added, removed };
-        let partition = self
-            .reads
-            .open_whole(batch, self.config.place.clone(), rows.len() as i64, reached);
-        (0..rows.len())
+        self.reads.open_whole(batch, self.config.place.clone(), reached);
+        (0..rows.len() as u32)
             .map(|row| SourceRecord {
                 chunk: chunk.clone(),
-                row: row as u32,
-                offset: row as i64,
-                partition,
-                topic: self.config.place.clone(),
-                headers: None,
+                row,
             })
             .collect()
     }

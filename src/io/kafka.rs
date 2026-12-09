@@ -515,14 +515,26 @@ pub struct KafkaSource {
     avro: Option<crate::io::avro::AvroReader>,
 }
 
-/// `msg`'s headers, when `keep` asks for them. A header with no value is left out.
-fn headers_of(msg: &impl Message, keep: bool) -> Option<Vec<(String, Vec<u8>)>> {
-    keep.then(|| match msg.headers() {
-        Some(headers) => headers
+/// The `__source` fields a Kafka source reads beside each record's payload, in the order it pushes them.
+pub(crate) const FIELDS: &[(&str, crate::core::column::DataType)] = &[
+    ("__source.topic", crate::core::column::DataType::Str),
+    ("__source.partition", crate::core::column::DataType::I64),
+    ("__source.offset", crate::core::column::DataType::I64),
+    ("__source.time", crate::core::column::DataType::DateTime),
+    ("__source.headers", crate::core::column::DataType::Variant),
+];
+
+/// Writes `msg`'s headers as one variant object onto `out`, when `keep` asks for them, and returns whether a value was
+/// not UTF-8. A header with no value is left out.
+fn headers_of(msg: &impl Message, keep: bool, out: &mut Vec<u8>) -> Option<bool> {
+    out.clear();
+    keep.then(|| {
+        let headers = msg.headers();
+        let pairs = headers
             .iter()
-            .filter_map(|h| Some((h.key.to_string(), h.value?.to_vec())))
-            .collect(),
-        None => Vec::new(),
+            .flat_map(|h| h.iter())
+            .filter_map(|h| Some((h.key, h.value?)));
+        crate::io::chunk::text_object(out, pairs)
     })
 }
 
@@ -536,12 +548,23 @@ pub struct Offsets {
 }
 
 impl Offsets {
-    /// `batch` holds `records`, each partition's in order.
+    /// `batch` holds `records`, each partition's in order. A record read at no offset is not committed.
     pub fn read(&mut self, batch: BatchId, records: &[SourceRecord]) {
         let mut read = Vec::new();
-        for run in records.chunk_by(|a, b| a.partition == b.partition && Arc::ptr_eq(&a.topic, &b.topic)) {
-            let last = run.iter().map(|r| r.offset).max().expect("a run holds a record");
-            read.push((TopicPartition::new(Arc::clone(&run[0].topic), run[0].partition), last));
+        fn at(r: &SourceRecord) -> (Option<std::borrow::Cow<'_, str>>, Option<i64>) {
+            (r.text("__source.topic"), r.int("__source.partition"))
+        }
+        for run in records.chunk_by(|a, b| at(a) == at(b)) {
+            let Some(last) = run.iter().filter_map(|r| r.int("__source.offset")).max() else {
+                continue;
+            };
+            let (topic, partition) = at(&run[0]);
+            // A partition is read as the `i32` Kafka numbers it with.
+            let partition = partition.and_then(|p| i32::try_from(p).ok()).unwrap_or(0);
+            read.push((
+                TopicPartition::new(Arc::from(topic.as_deref().unwrap_or_default()), partition),
+                last,
+            ));
         }
         self.hold(batch, &read);
     }
@@ -2109,14 +2132,7 @@ mod tests {
     }
 
     fn at(topic: &Arc<str>, partition: i32, offset: i64) -> SourceRecord {
-        SourceRecord {
-            chunk: crate::io::RecordChunk::of_bytes(b"x"),
-            row: 0,
-            offset,
-            partition,
-            topic: Arc::clone(topic),
-            headers: None,
-        }
+        SourceRecord::of_topic(b"x", &Arc::clone(topic), partition, offset)
     }
 
     /// A partition commits through an offset once every batch holding its records up to it is done, whatever the
@@ -2894,7 +2910,11 @@ mod tests {
             assert!(Instant::now() < deadline, "read {} of {n}", read.len());
             let id = crate::io::next_batch_id();
             let batch = source.poll_batch(id, 100, 1 << 20, Duration::from_millis(100)).unwrap();
-            assert!(batch.iter().all(|r| r.topic.as_ref() == topic));
+            assert!(
+                batch
+                    .iter()
+                    .all(|r| r.text("__source.topic").unwrap().as_ref() == topic)
+            );
             if !batch.is_empty() {
                 source.commit(&[id]).unwrap();
             }
@@ -3066,7 +3086,11 @@ mod tests {
             );
             read_b.extend(crate::fake::poll(&mut b, 10, 1 << 20, Duration::from_millis(100)).unwrap());
         }
-        assert!(read_b.iter().all(|r| r.topic.as_ref() == "shared-b"));
+        assert!(
+            read_b
+                .iter()
+                .all(|r| r.text("__source.topic").unwrap().as_ref() == "shared-b")
+        );
 
         a.release().unwrap();
         let mut read_a = Vec::new();
@@ -3113,8 +3137,11 @@ mod tests {
     /// The offsets read from one partition, in the order they were read.
     fn offsets_of(read: &[SourceRecord], topic: &str, partition: i32) -> Vec<i64> {
         read.iter()
-            .filter(|r| r.topic.as_ref() == topic && r.partition == partition)
-            .map(|r| r.offset)
+            .filter(|r| {
+                r.text("__source.topic").unwrap().as_ref() == topic
+                    && r.int("__source.partition") == Some(i64::from(partition))
+            })
+            .map(|r| r.int("__source.offset").unwrap())
             .collect()
     }
 

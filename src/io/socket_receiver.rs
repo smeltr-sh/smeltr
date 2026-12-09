@@ -199,7 +199,7 @@ impl Handler {
             };
             // The messages before one the framer refused are whole, so they are admitted before the connection ends.
             if !framed.is_empty() {
-                let bytes = held.part(framed.size());
+                let bytes = held.part(framed.payload_bytes());
                 if let Err(closed) = admit(framed, bytes).await {
                     return closed.into();
                 }
@@ -220,7 +220,7 @@ impl Handler {
         };
         self.log_truncated(&mut framer, remote, true);
         if !framed.is_empty() {
-            let bytes = held.part(framed.size());
+            let bytes = held.part(framed.payload_bytes());
             if let Err(closed) = admit(framed, bytes).await {
                 return closed.into();
             }

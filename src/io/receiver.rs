@@ -54,7 +54,7 @@ use super::prometheus;
 use super::raw::{RawRead, RawTap, Tapped, Tapping, offer_closed};
 use super::s2s_receiver;
 use super::socket_receiver;
-use super::{BatchId, ChunkRows, IoError, RecordChunk, Source, SourceRecord};
+use super::{BatchId, ChunkRows, IoError, Meta, Source, SourceRecord};
 use crate::format::json::write_json_string;
 use crate::format::json_scan::{Next, Reader};
 use crate::io::secrets::HeldSecrets;
@@ -803,7 +803,7 @@ impl Source for ReceiverSource {
         max_bytes: usize,
         timeout: Duration,
     ) -> Result<Vec<SourceRecord>, IoError> {
-        Ok(records(self.shared.take(batch, max_rows, max_bytes, timeout)))
+        Ok(self.shared.take(batch, max_rows, max_bytes, timeout))
     }
 
     fn filler(&self) -> Option<Arc<dyn super::Fill>> {
@@ -869,7 +869,7 @@ struct Filler {
 impl super::Fill for Filler {
     fn fill(&self, batch: BatchId, max_rows: usize, max_bytes: usize) -> super::Filled {
         super::Filled {
-            records: (self.shared.upgrade()).map_or_else(Vec::new, |s| records(s.take_now(batch, max_rows, max_bytes))),
+            records: (self.shared.upgrade()).map_or_else(Vec::new, |s| s.take_now(batch, max_rows, max_bytes)),
             serve: false,
         }
     }
@@ -879,19 +879,6 @@ impl super::Fill for Filler {
             let _ = shared.fillers.set(Arc::from(wake));
         }
     }
-}
-
-/// What a receiver took from its inbox, as records.
-fn records(taken: Vec<Queued>) -> Vec<SourceRecord> {
-    let records = taken.into_iter().map(|q| SourceRecord {
-        chunk: q.chunk,
-        row: q.row,
-        offset: q.offset,
-        partition: 0,
-        topic: q.remote,
-        headers: q.filed.map(Arc::unwrap_or_clone),
-    });
-    records.collect()
 }
 
 /// What the server and the reader share.
@@ -949,8 +936,6 @@ struct Inbox {
     queued_bytes: usize,
     /// When the reader hands `queued` over.
     wait: BatchWait,
-    /// The offset the next record takes, one sequence per receiver.
-    next_offset: i64,
     /// The key the next request queued takes.
     next_request: u64,
     /// Each request a sender waits on, until it is answered, carrying its answer.
@@ -986,9 +971,8 @@ impl Inbox {
 }
 
 struct Request {
-    records: Rest,
+    records: ChunkRows,
     bytes: MemoryGrant,
-    remote: Arc<str>,
     /// Its key among the answers, set when it is queued.
     key: u64,
 }
@@ -1013,82 +997,44 @@ pub(super) enum Cutter {
     Documents(elastic_receiver::Documents),
 }
 
-/// What of a request the reader has not taken: its records, cut into one chunk on its handler's thread when it
-/// arrived, so the reader only hands out rows. `filed` is what each row is filed under, where its protocol files
-/// records.
-struct Rest {
-    rows: ChunkRows,
-    filed: Vec<Arc<hec::Filed>>,
-}
-
-/// The bytes `filed` holds, as a record counts what it is filed under.
-fn filed_size(filed: &hec::Filed) -> usize {
-    filed.iter().map(|(k, v)| k.len() + v.len()).sum()
-}
-
-impl Rest {
-    /// The request as the reader takes it, with its size, which for byte records is what they hold once cut. `None`
-    /// when it holds no record.
-    fn of(records: Cutter) -> Option<(Rest, usize)> {
-        let mut filed = Vec::new();
-        let out = match records {
-            Cutter::Framed(framed) => framed,
-            Cutter::Filed(framed, under) => {
-                filed = vec![under; framed.len()];
-                framed
-            }
-            Cutter::Events(events) => {
-                let (framed, under) = events.into_parts();
-                filed.extend(under.into_iter().map(Arc::new));
-                framed
-            }
-            Cutter::Documents(mut documents) => Framed::of(|out| {
-                while let Some((record, under)) = documents.next_record() {
-                    out.push(record);
-                    filed.push(Arc::new(under));
-                }
-            }),
-            Cutter::Each(cuts) => Framed::of(|out| {
-                for i in 0..cuts.len() {
-                    out.push(cuts.record(i));
-                    filed.push(cuts.filed(i).cloned().unwrap_or_default());
-                }
-            }),
-        };
-        if out.is_empty() {
-            return None;
+/// A request's records, cut into one chunk on its handler's thread when it arrived, so the reader only hands out
+/// rows, each from `remote`, with what it is filed under as its `__source` fields. The request's size is what its chunk holds.
+/// `None` when it holds no record.
+fn cut(records: Cutter, remote: &str) -> Option<(ChunkRows, usize)> {
+    let mut filed = Vec::new();
+    let out = match records {
+        Cutter::Framed(framed) => framed,
+        Cutter::Filed(framed, under) => {
+            filed = vec![under; framed.len()];
+            framed
         }
-        // Their bytes, and what they are filed under, counted once for each run of records that shares it.
-        let shared = filed
-            .iter()
-            .enumerate()
-            .filter(|(i, under)| *i == 0 || !Arc::ptr_eq(under, &filed[i - 1]));
-        let size = out.held() + shared.map(|(_, under)| filed_size(under)).sum::<usize>();
-        let rows = ChunkRows::new(out.into_records().into_chunk());
-        Some((Rest { rows, filed }, size))
+        Cutter::Events(events) => {
+            let (framed, under) = events.into_parts();
+            filed.extend(under.into_iter().map(Arc::new));
+            framed
+        }
+        Cutter::Documents(mut documents) => Framed::of(|out| {
+            while let Some((record, under)) = documents.next_record() {
+                out.push(record);
+                filed.push(Arc::new(under));
+            }
+        }),
+        Cutter::Each(cuts) => Framed::of(|out| {
+            for i in 0..cuts.len() {
+                out.push(cuts.record(i));
+                filed.push(cuts.filed(i).cloned().unwrap_or_default());
+            }
+        }),
+    };
+    if out.is_empty() {
+        return None;
     }
-
-    /// What the next record holds once taken, with what it is filed under. A row's chunk shares that, but a reader
-    /// that needs it as rows copies it to each, so a poll is bounded by what its rows hold so copied.
-    fn next_size(&self) -> usize {
-        self.rows.next_size() + self.filed.get(self.rows.at()).map_or(0, |under| filed_size(under))
-    }
-
-    /// Takes the next record: its chunk and row, what it is filed under, and whether it was the last.
-    fn take(&mut self) -> (Arc<RecordChunk>, u32, Option<Arc<hec::Filed>>, bool) {
-        let under = self.filed.get(self.rows.at()).cloned();
-        let (chunk, row) = self.rows.take();
-        (chunk, row, under, self.rows.is_done())
-    }
-}
-
-struct Queued {
-    chunk: Arc<RecordChunk>,
-    row: u32,
-    filed: Option<Arc<hec::Filed>>,
-    offset: i64,
-    /// The sender's address, which is the record's `__source.remote`.
-    remote: Arc<str>,
+    let chunk = out
+        .into_chunk()
+        .with_constant("__source.remote", Meta::Str(remote.as_bytes()));
+    let chunk = hec::with_filed(chunk, &filed);
+    let size = chunk.held();
+    Some((ChunkRows::new(chunk), size))
 }
 
 /// What became of a request offered to the inbox.
@@ -1152,7 +1098,7 @@ impl Shared {
         waits: bool,
         mut charge: MemoryGrant,
     ) -> Admitted {
-        let records = Rest::of(records);
+        let records = cut(records, &remote);
         let mut inbox = self.state.lock();
         let Some((records, cut)) = records else {
             // Nothing to deliver: an `ackId` asked after is already true.
@@ -1191,7 +1137,6 @@ impl Shared {
             Request {
                 records,
                 bytes: self.finished(charge),
-                remote,
                 key: 0,
             },
             answer,
@@ -1213,17 +1158,12 @@ impl Shared {
         remote: Arc<str>,
     ) -> Result<oneshot::Receiver<()>, Closed> {
         let (answer, delivered) = oneshot::channel();
-        let Some((records, _)) = Rest::of(records) else {
+        let Some((records, _)) = cut(records, &remote) else {
             drop(bytes);
             let _ = answer.send(());
             return Ok(delivered);
         };
-        let request = Request {
-            records,
-            bytes,
-            remote,
-            key: 0,
-        };
+        let request = Request { records, bytes, key: 0 };
         loop {
             // Enabled before the inbox is looked at, so room made between the look and the wait still wakes it.
             let mut room = std::pin::pin!(self.room.notified());
@@ -1266,7 +1206,7 @@ impl Shared {
 
     /// As [`take_now`](Self::take_now), waiting up to `timeout` for the first record to arrive, and then as
     /// [`BatchWait`] says for a batch's worth.
-    fn take(&self, batch: BatchId, max_rows: usize, max_bytes: usize, timeout: Duration) -> Vec<Queued> {
+    fn take(&self, batch: BatchId, max_rows: usize, max_bytes: usize, timeout: Duration) -> Vec<SourceRecord> {
         let deadline = Instant::now() + timeout;
         let mut inbox = self.state.lock();
         while inbox.queued.is_empty() || inbox.blocked {
@@ -1289,7 +1229,7 @@ impl Shared {
 
     /// Up to `max_rows` records and `max_bytes` of them, the first whatever its size, once [`BatchWait`] lets what the
     /// inbox holds go. Nothing while blocked: a blocked source stops supplying.
-    fn take_now(&self, batch: BatchId, max_rows: usize, max_bytes: usize) -> Vec<Queued> {
+    fn take_now(&self, batch: BatchId, max_rows: usize, max_bytes: usize) -> Vec<SourceRecord> {
         let mut inbox = self.state.lock();
         if inbox.queued.is_empty() || inbox.blocked || !inbox.wait.left(inbox.queued_bytes).is_zero() {
             return Vec::new();
@@ -1305,18 +1245,9 @@ impl Shared {
                 break;
             }
             bytes += size;
-            let (chunk, row, filed, last) = front.records.take();
+            taken.push(front.records.take());
             inbox.answers.hold(batch, front.key);
-            let offset = inbox.next_offset;
-            inbox.next_offset += 1;
-            taken.push(Queued {
-                chunk,
-                row,
-                filed,
-                offset,
-                remote: front.remote.clone(),
-            });
-            if last {
+            if front.records.is_done() {
                 let done = inbox.queued.pop_front().expect("the front was there");
                 inbox.queued_bytes -= done.bytes.bytes();
                 inbox.answers.end(done.key);
@@ -3456,13 +3387,6 @@ mod tests {
         assert!(admits(&[], "192.168.1.1".parse().unwrap()));
     }
 
-    impl Queued {
-        /// The bytes of a record sent as bytes.
-        fn bytes(&self) -> &[u8] {
-            self.chunk.bytes(self.row as usize).expect("a byte record")
-        }
-    }
-
     /// `n` records of two bytes each, and the size of the body they are cut from.
     fn records(n: usize) -> (Cutter, usize) {
         let body: String = (0..n).map(|i| format!("r{i}\n")).collect();
@@ -3551,7 +3475,7 @@ mod tests {
             panic!()
         };
         let taken = shared.take(1, 1, 1 << 20, Duration::ZERO);
-        assert_eq!(taken.iter().map(|q| q.offset).collect::<Vec<_>>(), [0]);
+        assert_eq!(taken.iter().map(|q| q.bytes().unwrap()).collect::<Vec<_>>(), [b"r0"]);
         assert_eq!(shared.take(2, 2, 1 << 20, Duration::ZERO).len(), 2);
         assert_eq!(shared.take(3, 10, 1 << 20, Duration::ZERO).len(), 1);
 
@@ -3694,7 +3618,7 @@ mod tests {
         shared.answer_done(&[1]);
         assert!(!answered(&mut held));
         let last = shared.take(2, 10, 1 << 20, Duration::ZERO);
-        assert_eq!(last.iter().map(|q| q.offset).collect::<Vec<_>>(), [2]);
+        assert_eq!(last.iter().map(|q| q.bytes().unwrap()).collect::<Vec<_>>(), [b"r2"]);
         assert_eq!(shared.state.lock().queued_bytes, 0);
         shared.answer_done(&[2]);
         assert!(answered(&mut held));
@@ -3854,8 +3778,15 @@ mod tests {
     fn small_datagrams_fill_the_inbox_by_what_each_holds() {
         let shared = Shared::default();
         let peer = "10.0.0.1".parse().unwrap();
-        let held = INBOX_BYTES / (1 + DATAGRAM_COST);
-        for _ in 0..held + 10 {
+        // The first datagram's batch sets the room the next builder reserves, so the second datagram shows what each
+        // datagram holds.
+        shared.admit_datagram(lines(b"x".to_vec()), 1, peer);
+        let first = shared.state.lock().queued_bytes;
+        shared.admit_datagram(lines(b"x".to_vec()), 1, peer);
+        let each = shared.state.lock().queued_bytes - first;
+        assert!(each > DATAGRAM_COST, "{each}");
+        let held = 1 + (INBOX_BYTES - first) / each;
+        for _ in 2..held + 10 {
             shared.admit_datagram(lines(b"x".to_vec()), 1, peer);
         }
         assert_eq!(shared.state.lock().queued.len(), held);
@@ -3888,11 +3819,12 @@ mod tests {
     fn a_poll_stops_at_its_row_and_byte_bounds() {
         let shared = Shared::default();
         assert!(matches!(admit(&shared, records(5)), Admitted::Later(_)));
-        assert_eq!(shared.take(BATCH, 2, 1 << 20, Duration::ZERO).len(), 2);
+        let first = shared.take(BATCH, 2, 1 << 20, Duration::ZERO);
+        assert_eq!(first.len(), 2);
         assert_eq!(
-            shared.take(BATCH, 10, 4, Duration::ZERO).len(),
+            shared.take(BATCH, 10, 2 * first[0].size(), Duration::ZERO).len(),
             2,
-            "two records of two bytes each"
+            "two records' worth"
         );
         assert_eq!(shared.take(BATCH, 10, 1 << 20, Duration::ZERO).len(), 1);
         assert_eq!(shared.state.lock().queued_bytes, 0);
@@ -3901,15 +3833,7 @@ mod tests {
     #[test]
     fn a_body_splits_as_its_receiver_reads_it() {
         let split = |framing: Framing, body: &[u8]| {
-            frame_whole(framing, INBOX_BYTES, body.to_vec()).map(|framed| {
-                let mut records = framed.into_records();
-                let mut payloads = Vec::new();
-                while let Some((payload, _)) = records.pop() {
-                    payloads.push(payload);
-                }
-                payloads.reverse();
-                payloads
-            })
+            frame_whole(framing, INBOX_BYTES, body.to_vec()).map(|framed| framed.payloads())
         };
         let lines = split(Framing::Lines, b"a\r\nb\n\nc").unwrap();
         assert_eq!(lines, [b"a".to_vec(), b"b".to_vec(), b"".to_vec(), b"c".to_vec()]);
@@ -4083,7 +4007,7 @@ mod tests {
     }
 
     /// What `shared` holds once it holds `n` records, taken on a thread of its own since a take blocks.
-    async fn take_all(shared: &Arc<Shared>, n: usize) -> Vec<Queued> {
+    async fn take_all(shared: &Arc<Shared>, n: usize) -> Vec<SourceRecord> {
         let shared = shared.clone();
         tokio::task::spawn_blocking(move || {
             let mut taken = Vec::new();
@@ -4180,7 +4104,7 @@ mod tests {
         next.write_all(b"b\n").await.unwrap();
         let taken = take_all(&shared, 1).await;
         assert_eq!(
-            taken.iter().map(|q| q.bytes().to_vec()).collect::<Vec<_>>(),
+            taken.iter().map(|q| q.bytes().unwrap().to_vec()).collect::<Vec<_>>(),
             [b"b".to_vec()]
         );
     }
@@ -4242,10 +4166,10 @@ mod tests {
         sender.write_all(b"a\nb\n").await.unwrap();
         let taken = take_all(&shared, 2).await;
         assert_eq!(
-            taken.iter().map(|q| q.bytes().to_vec()).collect::<Vec<_>>(),
+            taken.iter().map(|q| q.bytes().unwrap().to_vec()).collect::<Vec<_>>(),
             [b"a".to_vec(), b"b".to_vec()]
         );
-        assert_eq!(&*taken[0].remote, "127.0.0.1");
+        assert_eq!(taken[0].text("__source.remote").as_deref(), Some("127.0.0.1"));
 
         let mut answer = [0; 2];
         let early = tokio::time::timeout(Duration::from_millis(100), sender.read_exact(&mut answer)).await;
@@ -4277,7 +4201,7 @@ mod tests {
         assert!(!waiting.is_finished(), "the source is blocked");
         source.release().unwrap();
         assert!(waiting.await.unwrap().is_ok());
-        assert_eq!(take_all(&shared, 1).await[0].bytes(), b"b");
+        assert_eq!(take_all(&shared, 1).await[0].bytes(), Some(&b"b"[..]));
         assert_eq!(shared.account.held(), 0);
     }
 
@@ -4372,7 +4296,7 @@ mod tests {
             answer
         });
         let taken = take_all(&shared, 1).await;
-        assert_eq!(taken[0].bytes(), b"over tls");
+        assert_eq!(taken[0].bytes(), Some(&b"over tls"[..]));
         shared.answer_done(&[BATCH]);
         assert_eq!(
             &tokio::task::spawn_blocking(move || sent.join().unwrap()).await.unwrap(),

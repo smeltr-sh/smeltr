@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime};
 use super::framing::Body;
 use super::pacer::Pacer;
 use super::reads::Reads;
-use super::{BatchId, IoError, PAYLOAD_RESERVE, Progress, ReadAt, Source, SourceRecord};
+use super::{BatchId, IoError, Meta, PAYLOAD_RESERVE, Progress, RecordChunkBuilder, Source, SourceRecord};
 use crate::io::http::said;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::ApiSourceConfig;
@@ -357,6 +357,8 @@ const OKTA_SCOPE: &str = "okta.logs.read";
 
 /// The page whose records are being handed out.
 struct Current {
+    /// The page's address, which is each of its records' `__source.url`.
+    url: Arc<str>,
     records: Body,
     /// What its answer holds until its last record is handed over to the reader.
     _held: MemoryGrant,
@@ -495,8 +497,10 @@ impl<A: Api, F: Fetch> Poller<A, F> {
         if page.cursor.is_some() {
             self.cursor.clone_from(&page.cursor);
         }
-        self.reads.open(Arc::from(url.as_str()), page.cursor);
+        let url = Arc::from(url.as_str());
+        self.reads.open(Arc::clone(&url), page.cursor);
         self.current = Some(Current {
+            url,
             records: page.records,
             _held: held,
             held_back: None,
@@ -504,14 +508,14 @@ impl<A: Api, F: Fetch> Poller<A, F> {
         });
     }
 
-    /// The current page's next record, handed out in `batch`, with its offset, partition and topic, or `None` once it
-    /// has no more, which ends the page.
-    fn next_record(&mut self, batch: BatchId) -> Option<(Vec<u8>, ReadAt)> {
+    /// The current page's next record, handed out in `batch`, with the page's address, or `None` once it has no more,
+    /// which ends the page.
+    fn next_record(&mut self, batch: BatchId) -> Option<(Vec<u8>, Arc<str>)> {
         let current = self.current.as_mut()?;
         match current.held_back.take().or_else(|| current.records.next_payload()) {
             Some(raw) => {
-                let (offset, partition, topic) = self.reads.hand_out(batch);
-                Some((raw, (offset, partition, topic, None)))
+                self.reads.hand_out(batch);
+                Some((raw, Arc::clone(&current.url)))
             }
             None => {
                 self.reads.end();
@@ -574,7 +578,7 @@ impl<A: Api, F: Fetch> Source for Poller<A, F> {
             return Ok(Vec::new());
         }
         let deadline = Instant::now() + timeout;
-        let mut out = crate::io::RecordChunkBuilder::new();
+        let mut out = RecordChunkBuilder::new(&[("__source.url", crate::core::column::DataType::Str)], 0);
         let mut bytes = 0;
         while out.len() < max_rows {
             if self.current.is_none() {
@@ -584,7 +588,7 @@ impl<A: Api, F: Fetch> Source for Poller<A, F> {
                 self.step(deadline);
                 continue;
             }
-            let Some((raw, (offset, partition, topic, headers))) = self.next_record(batch) else {
+            let Some((raw, url)) = self.next_record(batch) else {
                 continue;
             };
             if !out.is_empty() && bytes + raw.len() > max_bytes {
@@ -593,7 +597,7 @@ impl<A: Api, F: Fetch> Source for Poller<A, F> {
                 break;
             }
             bytes += raw.len();
-            out.push(&raw, offset, partition, topic, headers);
+            out.push(&[&raw], &[Meta::Str(url.as_bytes())]);
         }
         Ok(out.finish())
     }

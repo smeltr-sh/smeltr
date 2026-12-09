@@ -91,10 +91,6 @@ impl Source for Rows {
             .map(|row| SourceRecord {
                 chunk: chunk.clone(),
                 row,
-                offset: (*next + row as u64) as i64,
-                partition: 0,
-                topic: Arc::from("records"),
-                headers: None,
             })
             .collect();
         *next += take as u64;

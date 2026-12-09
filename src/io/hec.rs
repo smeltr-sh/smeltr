@@ -11,6 +11,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::framing::Framed;
+use super::{Meta, RecordChunk, SourceColumn, elastic_receiver, otlp};
+use crate::core::column::DataType;
 use crate::format::json_scan::{Malformed, Next, Reader};
 
 /// Where a HEC receiver answers whether it takes requests, as Splunk does.
@@ -27,6 +29,47 @@ pub(crate) const TIME: &str = "time";
 /// The key an OTLP or remote_write request's payload files its content type under, by which transform decodes it.
 pub(crate) const CONTENT_TYPE: &str = "content-type";
 pub(crate) const FIELDS: &str = "fields";
+
+/// Each key of [`Filed`], as the `__source` field it is read as. The content type is read by transform's decoding,
+/// not by a pipeline.
+const FILED_AS: [(&str, &str, DataType); 13] = [
+    ("host", "__source.host", DataType::Str),
+    ("source", "__source.source", DataType::Str),
+    ("sourcetype", "__source.sourcetype", DataType::Str),
+    ("index", "__source.index", DataType::Str),
+    (TIME, "__source.time", DataType::DateTime),
+    (FIELDS, "__source.fields", DataType::Variant),
+    (elastic_receiver::ID, "__source.id", DataType::Str),
+    (elastic_receiver::PIPELINE, "__source.pipeline", DataType::Str),
+    (otlp::RESOURCE, "__source.resource", DataType::Variant),
+    (otlp::SCOPE_NAME, "__source.scope.name", DataType::Str),
+    (otlp::SCOPE_VERSION, "__source.scope.version", DataType::Str),
+    (otlp::SCOPE_ATTRIBUTES, "__source.scope.attributes", DataType::Variant),
+    (CONTENT_TYPE, CONTENT_TYPE, DataType::Str),
+];
+
+/// `chunk` with what each of its rows is filed under, `filed`, as its `__source` fields: a field for each key any row
+/// is filed under, null in a row filed under no such key.
+pub(crate) fn with_filed(mut chunk: RecordChunk, filed: &[Arc<Filed>]) -> RecordChunk {
+    fn at<'a>(filed: &'a Filed, key: &str) -> Option<&'a [u8]> {
+        filed.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_slice())
+    }
+    for (key, name, data_type) in &FILED_AS {
+        if !filed.iter().any(|f| at(f, key).is_some()) {
+            continue;
+        }
+        let values = filed.iter().map(|under| match (at(under, key), data_type) {
+            (None, _) => Meta::Null,
+            (Some(time), DataType::DateTime) => {
+                (std::str::from_utf8(time).ok().and_then(|t| t.parse().ok())).map_or(Meta::Null, Meta::Time)
+            }
+            (Some(object), DataType::Variant) => Meta::Variant(object, false),
+            (Some(text), _) => Meta::Str(text),
+        });
+        chunk = chunk.with_source(SourceColumn::of(name, data_type.clone(), values));
+    }
+    chunk
+}
 
 /// Why HEC refuses a body: its code, its text, and the envelope it refuses, counted from 0.
 #[derive(Debug, PartialEq)]

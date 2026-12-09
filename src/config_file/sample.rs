@@ -481,7 +481,6 @@ mod tests {
             read[1].chunk.failed(),
             [(1, 0, "true".to_string()), (1, 2, "\"oops\"".to_string())]
         );
-        assert_eq!(read[1].offset, 8);
     }
 
     /// Batches of several routes save as one table: each column once, a row null where its batch had no such column,

@@ -24,6 +24,7 @@ use futures_util::StreamExt;
 use object_store::path::Path;
 use object_store::{GetOptions, GetRange, ObjectStore};
 
+use crate::core::column::DataType;
 use crate::io::avro;
 use crate::io::avro::SchemaId;
 use crate::io::avro::container::Container;
@@ -33,7 +34,7 @@ use crate::io::reads::Reads;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{AfterCommit, ListPlace, ObjectQueue, ObjectSourceConfig, Tls};
 use crate::io::{
-    BatchId, ChunkRows, IoError, PAYLOAD_RESERVE, PartitionLag, Progress, RecordChunk, RecordChunkBuilder, Source,
+    BatchId, ChunkRows, IoError, Meta, PAYLOAD_RESERVE, PartitionLag, Progress, RecordChunk, Source, SourceColumn,
     SourceRecord, TopicPartition,
 };
 use crate::logs::Relog;
@@ -697,10 +698,10 @@ impl ObjectSource {
         };
         let (tx, blocks) = std::sync::mpsc::channel();
         let shared = Arc::new(Shared::new(self.room.clone(), self.account.clone()));
-        let (runtime, version, counted) = (self.runtime.clone(), object.version.clone(), shared.clone());
+        let (runtime, object, counted) = (self.runtime.clone(), object.clone(), shared.clone());
         std::thread::Builder::new()
             .name("object-source-fetch".to_string())
-            .spawn(move || fetch(store, runtime, path, version, cutting, &tx, counted))
+            .spawn(move || fetch(store, runtime, path, &object, cutting, &tx, counted))
             .map_err(|e| format!("could not start its fetch: {e}"))?;
         Ok(Fetched { blocks, shared })
     }
@@ -915,16 +916,8 @@ impl Source for ObjectSource {
                     if !records.is_empty() && bytes + size > max_bytes {
                         break;
                     }
-                    let (offset, partition, topic) = self.reads.hand_out(batch);
-                    let (chunk, row) = rows.take();
-                    records.push(SourceRecord {
-                        chunk,
-                        row,
-                        offset,
-                        partition,
-                        topic,
-                        headers: None,
-                    });
+                    self.reads.hand_out(batch);
+                    records.push(rows.take());
                     bytes += size;
                 }
                 Ok(false) => self.end_current(),
@@ -1066,23 +1059,38 @@ impl std::fmt::Display for Stop {
 
 impl std::error::Error for Stop {}
 
-/// Reads the object at `path` to its end, decompressed, frames it as `cutting` says and sends it into `tx`, counting in
-/// `shared` the bytes sent and not yet taken, whether it waited for the reader, and what it holds besides. An error,
-/// after the records before it, says why it is unreadable. Ends early once the receiver of `tx` is dropped.
+/// Reads `object`, at `path` in its store, to its end, decompressed, frames it as `cutting` says and sends it into
+/// `tx`, each record with its bucket, key and place in the object, counting in `shared` the bytes sent and not yet
+/// taken, whether it waited for the reader, and what it holds besides. An error, after the records before it, says why
+/// it is unreadable. Ends early once the receiver of `tx` is dropped.
 fn fetch(
     store: Arc<dyn ObjectStore>,
     runtime: Arc<tokio::runtime::Runtime>,
     path: Path,
-    version: Option<String>,
+    object: &ObjectRef,
     cutting: Cutting,
     tx: &Sender<Result<Fetch, String>>,
     shared: Arc<Shared>,
 ) {
+    let sent = std::cell::Cell::new(0);
     let send = |fetch: Fetch| -> Result<(), Stop> {
-        if let Fetch::Rows(_, size) = &fetch {
-            shared.wait_for_reader()?;
-            shared.queue(*size as u64)?;
-        }
+        let fetch = match fetch {
+            Fetch::Rows(chunk, payloads) => {
+                let from = sent.get();
+                sent.set(from + chunk.len() as i64);
+                let offsets = (from..sent.get()).map(Meta::I64);
+                let chunk = (chunk.with_constant("__source.bucket", Meta::Str(object.bucket.as_bytes())))
+                    .with_constant("__source.key", Meta::Str(object.key.as_bytes()))
+                    .with_source(SourceColumn::of("__source.offset", DataType::I64, offsets));
+                // What the payloads hold is held already; what the fields beside them hold is not.
+                let size = (0..chunk.len()).map(|row| chunk.row_size(row)).sum::<usize>();
+                shared.hold(size.saturating_sub(payloads) as u64, &runtime)?;
+                shared.wait_for_reader()?;
+                shared.queue(size as u64)?;
+                Fetch::Rows(chunk, size)
+            }
+            Fetch::End => Fetch::End,
+        };
         tx.send(Ok(fetch)).map_err(|_| Stop::ReaderGone)
     };
     let hold = {
@@ -1090,7 +1098,7 @@ fn fetch(
         move |bytes: u64| shared.hold(bytes, &runtime)
     };
     let cut = hold(CHUNK)
-        .and_then(|()| open_object(store, runtime.clone(), path, version, hold.clone()))
+        .and_then(|()| open_object(store, runtime.clone(), path, object.version.clone(), hold.clone()))
         .and_then(|mut lines| match cutting {
             Cutting::Frames(framer) => frames(&mut *lines, framer, &send, &shared, &runtime),
             Cutting::Avro(id, max_record) => values(&mut *lines, id, max_record, &send, &shared, &runtime),
@@ -1130,8 +1138,8 @@ fn frames(
             0 => framer.finish(&mut records),
             _ => framer.cut(&mut records).map(|()| 0),
         };
-        shared.free(copy - records.size() as u64);
-        send_rows(records.into_records(), send)?;
+        shared.free(copy - records.payload_bytes() as u64);
+        send_rows(records, send)?;
         unreadable(cut)?;
         if n == 0 {
             return Ok(());
@@ -1156,11 +1164,11 @@ fn values(
     }
     let container = Container::open(lines)?;
     // Each chunk carries the file's schema, so the schema is held only while the file's records are.
-    let rows = |out: RecordChunkBuilder| {
+    let rows = |out: Framed| {
         if out.is_empty() {
             return Ok(());
         }
-        let size = out.size();
+        let size = out.payload_bytes();
         send(Fetch::Rows(
             out.into_chunk().written_with(id, container.schema.clone()),
             size,
@@ -1192,23 +1200,23 @@ fn values(
             }
             ahead -= size;
             records.push_parts(&[&prefix, value]);
-            match records.size() >= READ_AHEAD {
-                true => rows(std::mem::take(&mut records).into_records()),
+            match records.payload_bytes() >= READ_AHEAD {
+                true => rows(std::mem::take(&mut records)),
                 false => Ok(()),
             }
         })?;
-        rows(records.into_records())?;
+        rows(records)?;
         shared.free(ahead + block.held);
     }
     Ok(())
 }
 
 /// Sends the records pushed to `out` as one chunk, if there are any.
-fn send_rows(out: RecordChunkBuilder, send: &impl Fn(Fetch) -> Result<(), Stop>) -> Result<(), Stop> {
+fn send_rows(out: Framed, send: &impl Fn(Fetch) -> Result<(), Stop>) -> Result<(), Stop> {
     if out.is_empty() {
         return Ok(());
     }
-    let size = out.size();
+    let size = out.payload_bytes();
     send(Fetch::Rows(out.into_chunk(), size))
 }
 
@@ -2188,7 +2196,12 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let fetching = {
             let (second, runtime) = (second.clone(), runtime.clone());
-            std::thread::spawn(move || fetch(store, runtime, path, None, cutting, &tx, second))
+            let object = ObjectRef {
+                bucket: "bucket".into(),
+                key: "object".into(),
+                version: None,
+            };
+            std::thread::spawn(move || fetch(store, runtime, path, &object, cutting, &tx, second))
         };
         let deadline = Instant::now() + REACH;
         while second.waiting().held() <= before {

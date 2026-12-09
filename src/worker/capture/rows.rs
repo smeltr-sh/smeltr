@@ -402,10 +402,15 @@ pub(crate) mod tests {
     fn a_captured_record_keeps_its_source_fields() {
         let captures = Arc::new(with_room());
         captures.admit(&[invitation("s1", 10, 1_000_000, 60)]);
-        let mut stamped = crate::io::RecordChunkBuilder::new();
-        let headers = Some(vec![("trace".to_string(), b"t1".to_vec())]);
-        stamped.push_stamped(b"one", 7, 0, "orders".into(), headers, Some(1_700_000_000_250_000));
-        let recs = stamped.finish();
+        let headers: &[(&str, &[u8])] = &[("trace", b"t1")];
+        use crate::io::Meta;
+        let at = [
+            ("__source.topic", Meta::Str(b"orders")),
+            ("__source.partition", Meta::I64(0)),
+            ("__source.offset", Meta::I64(7)),
+            ("__source.time", Meta::Time(1_700_000_000_250_000)),
+        ];
+        let recs = [crate::io::SourceRecord::with_fields(b"one", &at).with_headers(headers)];
 
         tap(&captures, &recs, &["one"]);
 

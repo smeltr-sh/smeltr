@@ -4,20 +4,10 @@ use crate::core::batch::{Batch, SLOT_LIVE};
 use crate::core::column::{Column, DataType, Scalar};
 use crate::core::error::ExceptionKind;
 use crate::core::id::Id;
-use crate::core::variant::EncodedBuf;
 use crate::plan::compile::ingest_fields;
 use crate::plan::fields::{Entry, Format, SOURCE_BYTES, SourceMeta, TOPIC_FIELDS};
 
 mod stored;
-
-/// The bucket and key an SQS/S3 record's topic, `bucket/key`, names.
-fn object_of(record: &crate::io::SourceRecord) -> (&[u8], &[u8]) {
-    let topic = record.topic.as_bytes();
-    match topic.iter().position(|&b| b == b'/') {
-        Some(at) => (&topic[..at], &topic[at + 1..]),
-        None => (topic, &[]),
-    }
-}
 
 /// The part of an object's key that names its stream: its directories up to the first one with a digit in it, since
 /// a date, an hour or a sequence number is where one stream's keys stop agreeing. `logs/okta/2026/10/14/a.json.gz`
@@ -41,17 +31,17 @@ impl SourceMeta {
     /// fills with the sender's address and Kafka with the topic read. `None` where a sender named nothing.
     pub(crate) fn stream_key<'r>(&self, record: &'r crate::io::SourceRecord) -> Option<std::borrow::Cow<'r, str>> {
         match self.kind {
-            "hecReceiver" | "s2sReceiver" => filed(record, "sourcetype").map(String::from_utf8_lossy),
-            "elasticReceiver" => filed(record, "index").map(String::from_utf8_lossy),
+            "hecReceiver" | "s2sReceiver" => record.text("__source.sourcetype"),
+            "elasticReceiver" => record.text("__source.index"),
             _ if self.source.iter().any(|(f, _)| *f == "__source.key") => {
-                let (bucket, key) = object_of(record);
+                let (bucket, key) = (record.text("__source.bucket"), record.text("__source.key"));
+                let prefix = object_prefix(key.as_deref().unwrap_or_default().as_bytes()).into_owned();
                 Some(std::borrow::Cow::Owned(format!(
-                    "{}/{}",
-                    String::from_utf8_lossy(bucket),
-                    object_prefix(key)
+                    "{}/{prefix}",
+                    bucket.unwrap_or_default()
                 )))
             }
-            _ => Some(std::borrow::Cow::Borrowed(&record.topic)),
+            _ => TOPIC_FIELDS.into_iter().find_map(|f| record.text(f)),
         }
     }
 
@@ -129,10 +119,8 @@ impl SourceMeta {
     }
 
     /// Field `field` as a column over `records`, in record order, for records `source` read: its name in the
-    /// deployment, `None` where there is no deployment to name it. A property of the kind, not of a live `Source`: the
-    /// values ride on `SourceRecord`, so transform builds these columns without touching anything ingest owns. Keyed
-    /// by the field's name rather than its position, so an entry can move within a source's list without its
-    /// extractor staying behind at the old index.
+    /// deployment, `None` where there is no deployment to name it. Every field but the source's name and kind is a
+    /// column of the records' chunks (`io::SourceRecord::chunk`), gathered by its name.
     ///
     /// Each row whose value had bytes that did not decode, replaced with U+FFFD, is pushed to `repaired`.
     pub(super) fn column(
@@ -143,80 +131,19 @@ impl SourceMeta {
         pool: &mut crate::core::buffer::BufferPool,
         repaired: &mut Vec<u32>,
     ) -> Column {
-        match self.source[field].0 {
-            "__source.name" => str_column(pool, records.iter().map(|_| source.map(str::as_bytes))),
-            "__source.type" => str_column(pool, records.iter().map(|_| Some(self.kind.as_bytes()))),
-            f if TOPIC_FIELDS.contains(&f) => str_column(pool, records.iter().map(|r| Some(r.topic.as_bytes()))),
-            "__source.bucket" => str_column(pool, records.iter().map(|r| Some(object_of(r).0))),
-            "__source.key" => str_column(pool, records.iter().map(|r| Some(object_of(r).1))),
-            "__source.partition" => i64_column(pool, records.iter().map(|r| r.partition as i64)),
-            "__source.offset" => i64_column(pool, records.iter().map(|r| r.offset)),
-            "__source.headers" => headers_column(pool, records, repaired),
-            "__source.host"
-            | "__source.source"
-            | "__source.sourcetype"
-            | "__source.index"
-            | "__source.id"
-            | "__source.pipeline"
-            | "__source.scope.name"
-            | "__source.scope.version" => {
-                let key = &self.source[field].0["__source.".len()..];
-                if let Some(shared) = shared_filed(records) {
-                    let rows = records.len();
-                    let Some(value) = filed_at(shared, key) else {
-                        return Column::empty(DataType::Str, rows);
-                    };
-                    let text = String::from_utf8_lossy(value);
-                    if matches!(text, std::borrow::Cow::Owned(_)) {
-                        repaired.extend(0..rows as u32);
-                    }
-                    return Column::constant(Scalar::Str(text.into_owned()), rows);
-                }
-                let values: Vec<Option<&[u8]>> = records.iter().map(|r| filed(r, key)).collect();
-                repaired.extend(
-                    (values.iter().enumerate())
-                        .filter(|(_, v)| v.is_some_and(|v| std::str::from_utf8(v).is_err()))
-                        .map(|(row, _)| row as u32),
-                );
-                let text: Vec<Option<std::borrow::Cow<'_, str>>> =
-                    values.iter().map(|v| v.map(String::from_utf8_lossy)).collect();
-                str_column(pool, text.iter().map(|t| t.as_deref().map(str::as_bytes)))
+        let (name, data_type) = &self.source[field];
+        let named = match *name {
+            "__source.name" => source,
+            "__source.type" => Some(self.kind),
+            name => {
+                let gathered = crate::io::gather_source(pool, records.iter(), name, data_type);
+                repaired.extend(gathered.repaired);
+                return gathered.column;
             }
-            "__source.time" => {
-                let mut col = Column::alloc(pool, &DataType::DateTime, records.len());
-                let out = col.datetime_mut().expect("a datetime column");
-                for (row, r) in records.iter().enumerate() {
-                    let micros = r.chunk.time(r.row as usize).or_else(|| {
-                        filed(r, crate::io::hec::TIME).and_then(|v| std::str::from_utf8(v).ok()?.parse::<i64>().ok())
-                    });
-                    match micros {
-                        Some(micros) => out.values[row] = micros,
-                        None => out.validity.set_valid(row, false),
-                    }
-                }
-                col
-            }
-            "__source.fields" | "__source.resource" | "__source.scope.attributes" => {
-                let key = &self.source[field].0["__source.".len()..];
-                if let Some(shared) = shared_filed(records) {
-                    return match filed_at(shared, key) {
-                        Some(value) => {
-                            Column::constant(Scalar::Variant(EncodedBuf::check(value.to_vec())), records.len())
-                        }
-                        None => Column::empty(DataType::Variant, records.len()),
-                    };
-                }
-                var_column(
-                    pool,
-                    crate::core::column::VarType::Variant,
-                    records.iter().map(|r| filed(r, key)),
-                )
-            }
-            SOURCE_BYTES => {
-                let values: Vec<Option<&[u8]>> = self.read_bytes_each(records).collect();
-                var_column(pool, crate::core::column::VarType::Bytes, values.into_iter())
-            }
-            other => unreachable!("no extractor for declared field {other}"),
+        };
+        match named {
+            Some(named) => Column::constant(Scalar::Str(named.to_string()), records.len()),
+            None => Column::empty(DataType::Str, records.len()),
         }
     }
 }
@@ -414,10 +341,9 @@ impl SourceMeta {
         pool: &mut crate::core::buffer::BufferPool,
     ) -> Option<(Vec<crate::io::SourceRecord>, Vec<u32>, Vec<Noted>)> {
         payloads.first()?.bytes()?;
-        let requests = (payloads.iter()).map(|p| {
-            let content_type = filed(p, crate::io::hec::CONTENT_TYPE).and_then(|v| std::str::from_utf8(v).ok());
-            (p.bytes().unwrap_or_default(), content_type)
-        });
+        let types: Vec<Option<std::borrow::Cow<'_, str>>> =
+            payloads.iter().map(|p| p.text(crate::io::hec::CONTENT_TYPE)).collect();
+        let requests = (payloads.iter().zip(&types)).map(|(p, t)| (p.bytes().unwrap_or_default(), t.as_deref()));
         let decoded = match self.format {
             Format::Otlp(signal) => crate::io::otlp::decode(signal, &self.record, requests, pool),
             Format::RemoteWrite => crate::io::prometheus::decode(&self.record, requests, pool),
@@ -427,21 +353,17 @@ impl SourceMeta {
         for (row, why) in &decoded.unread {
             self.note_read(&mut noted, *row, Some(why), std::iter::empty());
         }
-        let chunk = std::sync::Arc::new(decoded.chunk);
-        let records = (decoded.payload.iter().enumerate())
-            .map(|(row, &at)| {
-                let from = &payloads[at as usize];
-                crate::io::SourceRecord {
-                    chunk: chunk.clone(),
-                    row: row as u32,
-                    offset: from.offset,
-                    partition: from.partition,
-                    topic: from.topic.clone(),
-                    headers: None,
-                }
-            })
-            .collect();
-        Some((records, decoded.payload, noted))
+        // Each record takes its request's `__source` fields, but those its protocol files it under itself.
+        let mut chunk = decoded.chunk;
+        for (name, data_type) in self.source {
+            if matches!(*name, "__source.name" | "__source.type" | SOURCE_BYTES) || chunk.source_column(name).is_some()
+            {
+                continue;
+            }
+            let from = decoded.payload.iter().map(|&at| &payloads[at as usize]);
+            chunk = chunk.with_source(crate::io::gather_source(pool, from, name, data_type));
+        }
+        Some((chunk.into_records(), decoded.payload, noted))
     }
 }
 
@@ -613,83 +535,11 @@ fn var_column<'a>(
     b.finish()
 }
 
-/// What `record` is filed under at `key` (`io::hec::Filed`), which its source carries as a header, or its chunk for
-/// every record of it.
-pub(super) fn filed<'a>(record: &'a crate::io::SourceRecord, key: &str) -> Option<&'a [u8]> {
-    filed_at(
-        record
-            .headers
-            .as_deref()
-            .or_else(|| record.chunk.filed(record.row as usize).map(|f| f.as_slice()))?,
-        key,
-    )
-}
-
-fn filed_at<'a>(filed: &'a [(String, Vec<u8>)], key: &str) -> Option<&'a [u8]> {
-    filed.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_slice())
-}
-
-/// What every record of `records` is filed under, where their chunks carry one value for them all. Each value of it
-/// is then one column's every row.
-fn shared_filed(records: &[crate::io::SourceRecord]) -> Option<&[(String, Vec<u8>)]> {
-    let filed = records.first()?.chunk.filed(records[0].row as usize)?;
-    let shared = (records.iter()).all(|r| {
-        r.headers.is_none()
-            && r.chunk
-                .filed(r.row as usize)
-                .is_some_and(|f| std::sync::Arc::ptr_eq(f, filed))
-    });
-    shared.then_some(filed.as_slice())
-}
-
-/// Each record's headers as one variant object. A record with none is an empty object, so a read of a header it
-/// lacks is null rather than a read of a missing object.
-fn headers_column(
-    pool: &mut crate::core::buffer::BufferPool,
-    records: &[crate::io::SourceRecord],
-    repaired: &mut Vec<u32>,
-) -> Column {
-    use crate::core::variant;
-    let mut b = crate::core::column::StrBuilder::new(pool, crate::core::column::VarType::Variant, records.len());
-    let mut out = Vec::new();
-    for (row, r) in records.iter().enumerate() {
-        out.clear();
-        let open = variant::begin_object(&mut out);
-        let mut lossy = false;
-        let headers = r.headers.as_deref().unwrap_or_default();
-        for (key, value) in headers {
-            let text = String::from_utf8_lossy(value);
-            lossy |= matches!(text, std::borrow::Cow::Owned(_));
-            variant::put_key(&mut out, key);
-            variant::put_str(&mut out, &text);
-        }
-        let count = match headers.len() {
-            0 | 1 => headers.len(),
-            _ => variant::dedupe(&mut out, open),
-        };
-        variant::end(&mut out, open, count);
-        if lossy {
-            repaired.push(row as u32);
-        }
-        b.push_grow(pool, &out);
-    }
-    b.finish()
-}
-
-fn i64_column(pool: &mut crate::core::buffer::BufferPool, values: impl ExactSizeIterator<Item = i64>) -> Column {
-    let rows = values.len();
-    let mut col = Column::alloc(pool, &DataType::I64, rows);
-    for (slot, v) in col.i64_mut().unwrap().values.iter_mut().zip(values) {
-        *slot = v;
-    }
-    col
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::error::ExceptionKind;
-    use crate::io::{RecordChunk, SourceRecord, hec, otlp};
+    use crate::io::{SourceRecord, hec, otlp};
     use crate::plan::fields::{SOURCE_BYTES, Signal, SourceMeta};
 
     use crate::core::buffer::BufferPool;
@@ -716,37 +566,32 @@ mod tests {
 
     #[test]
     fn a_stream_key_is_what_the_kind_files_a_record_under() {
-        let record = |topic: &str, filed: Option<Vec<(String, Vec<u8>)>>| crate::io::SourceRecord {
-            chunk: crate::io::RecordChunk::of_bytes(b"{}"),
-            row: 0,
-            offset: 0,
-            partition: 0,
-            topic: std::sync::Arc::from(topic),
-            headers: filed,
-        };
-        let filed = |key: &str, value: &str| Some(vec![(key.to_string(), value.as_bytes().to_vec())]);
-        let st = record("10.0.0.9", filed("sourcetype", "okta:system"));
+        use crate::io::Meta;
+        let remote = ("__source.remote", Meta::Str(b"10.0.0.9"));
+        let st = SourceRecord::with_fields(b"{}", &[remote, ("__source.sourcetype", Meta::Str(b"okta:system"))]);
         assert_eq!(SourceMeta::HEC_RECEIVER.stream_key(&st).as_deref(), Some("okta:system"));
         assert_eq!(
-            SourceMeta::HEC_RECEIVER.stream_key(&record("10.0.0.9", None)),
+            SourceMeta::HEC_RECEIVER.stream_key(&SourceRecord::with_fields(b"{}", &[remote])),
             None,
             "a sender that named no sourcetype"
         );
-        let index = record("10.0.0.9", filed("index", "logs-okta"));
+        let index = SourceRecord::with_fields(b"{}", &[remote, ("__source.index", Meta::Str(b"logs-okta"))]);
         assert_eq!(
             SourceMeta::ELASTIC_RECEIVER.stream_key(&index).as_deref(),
             Some("logs-okta")
         );
-        let object = record("landing/logs/okta/2026/10/14/a.json.gz", None);
+        let key = ("__source.key", Meta::Str(b"logs/okta/2026/10/14/a.json.gz"));
+        let object = SourceRecord::with_fields(b"{}", &[("__source.bucket", Meta::Str(b"landing")), key]);
         assert_eq!(
             SourceMeta::S3_SQS.stream_key(&object).as_deref(),
             Some("landing/logs/okta/")
         );
-        let topic = record("orders", None);
+        let topic = SourceRecord::of_topic(b"{}", "orders", 0, 0);
         assert_eq!(SourceMeta::KAFKA.stream_key(&topic).as_deref(), Some("orders"));
-        let remote = record("10.0.0.9", None);
         assert_eq!(
-            SourceMeta::HTTP_RECEIVER.stream_key(&remote).as_deref(),
+            SourceMeta::HTTP_RECEIVER
+                .stream_key(&SourceRecord::with_fields(b"{}", &[remote]))
+                .as_deref(),
             Some("10.0.0.9")
         );
     }
@@ -763,14 +608,7 @@ mod tests {
     #[test]
     fn only_a_source_that_reads_payloads_has_source_bytes() {
         let read = b"\xffline\x00".to_vec();
-        let record = crate::io::SourceRecord {
-            chunk: crate::io::RecordChunk::of_bytes(&read),
-            row: 0,
-            offset: 0,
-            partition: 0,
-            topic: std::sync::Arc::from("t"),
-            headers: None,
-        };
+        let record = crate::io::SourceRecord::of_topic(&read, "t", 0, 0);
         let mut pool = crate::core::buffer::BufferPool::new();
         let one = std::slice::from_ref(&record);
         let decoded = SourceMeta::KAFKA.decode(one, None::<&[&str]>, None, None, &mut pool);
@@ -793,14 +631,7 @@ mod tests {
     #[test]
     fn a_pipeline_reads_the_payload_as_read() {
         let read = b"caf\xe9".to_vec();
-        let records = [crate::io::SourceRecord {
-            chunk: crate::io::RecordChunk::of_bytes(&read),
-            row: 0,
-            offset: 0,
-            partition: 0,
-            topic: std::sync::Arc::from("t"),
-            headers: None,
-        }];
+        let records = [crate::io::SourceRecord::of_topic(&read, "t", 0, 0)];
         let meta = SourceMeta::KAFKA;
         let layout: Vec<DataType> = crate::plan::compile::ingest_fields(&meta)
             .into_iter()
@@ -825,7 +656,7 @@ mod tests {
         assert!(noted.is_empty(), "{noted:?}");
         let column = batch.get(meta.source_slot(at));
         assert_eq!(column.data_type(), DataType::Bytes);
-        assert_eq!(column.varlen().unwrap().get(0), &read[..]);
+        assert_eq!(column.bytes_at(0).unwrap(), &read[..]);
         assert_eq!(
             batch.get(crate::core::batch::SLOT_RAW).varlen().unwrap().get(0),
             "caf\u{fffd}".as_bytes()
@@ -838,14 +669,7 @@ mod tests {
     #[test]
     fn a_source_that_decodes_none_has_no_raw() {
         let read = b"caf\xe9".to_vec();
-        let records = [crate::io::SourceRecord {
-            chunk: crate::io::RecordChunk::of_bytes(&read),
-            row: 0,
-            offset: 0,
-            partition: 0,
-            topic: std::sync::Arc::from("t"),
-            headers: None,
-        }];
+        let records = [crate::io::SourceRecord::of_topic(&read, "t", 0, 0)];
         let meta = SourceMeta::KAFKA.with_encoding(Encoding::None);
         assert!(meta.record.is_empty());
         assert!(meta.reads_bytes() && !meta.raw_record());
@@ -871,7 +695,7 @@ mod tests {
             .unwrap();
         let (noted, _) = meta.ingest(&mut batch, &records, None, None, None, &mut pool);
         assert!(noted.is_empty(), "{noted:?}");
-        assert_eq!(batch.get(meta.source_slot(at)).varlen().unwrap().get(0), &read[..]);
+        assert_eq!(batch.get(meta.source_slot(at)).bytes_at(0).unwrap(), &read[..]);
         batch.reclaim(&mut pool);
 
         assert_eq!(meta.record_json(&records[0]), b"{}");
@@ -910,14 +734,7 @@ mod tests {
     #[test]
     fn a_stored_payload_reads_back_as_it_was_read() {
         let read = b"caf\xe9".to_vec();
-        let records = [crate::io::SourceRecord {
-            chunk: crate::io::RecordChunk::of_bytes(&read),
-            row: 0,
-            offset: 0,
-            partition: 0,
-            topic: std::sync::Arc::from("t"),
-            headers: None,
-        }];
+        let records = [crate::io::SourceRecord::of_topic(&read, "t", 0, 0)];
         for meta in [SourceMeta::KAFKA, SourceMeta::KAFKA.with_encoding(Encoding::None)] {
             let fields = meta.objects(&records, None);
             assert_eq!(fields[0]["bytes"], serde_json::json!("Y2Fm6Q=="));
@@ -968,14 +785,7 @@ mod tests {
             .decoding_avro(vec![("id".into(), DataType::I64)])
             .unwrap();
         let payload = crate::io::avro::frame(crate::io::avro::SchemaId::new(7), b"\x02");
-        let records = [crate::io::SourceRecord {
-            chunk: crate::io::RecordChunk::of_bytes(&payload),
-            row: 0,
-            offset: 0,
-            partition: 0,
-            topic: std::sync::Arc::from("t"),
-            headers: None,
-        }];
+        let records = [crate::io::SourceRecord::of_topic(&payload, "t", 0, 0)];
         let mut pool = crate::core::buffer::BufferPool::new();
         let decoded = meta.decode(&records, None::<&[&str]>, None, None, &mut pool);
         let [(0, _, ExceptionKind::Unparsable, Some(why))] = &decoded.noted[..] else {
@@ -1134,37 +944,49 @@ mod tests {
     /// A record's `__source` object, stored and read back, is the record it was made from.
     #[test]
     fn a_records_source_object_reads_back_as_the_record() {
-        let record = crate::io::SourceRecord {
-            chunk: crate::io::RecordChunk::of_bytes(Vec::new()),
-            row: 0,
-            offset: 7,
-            partition: 3,
-            topic: "t".into(),
-            headers: Some(vec![("trace".to_string(), b"t1".to_vec())]),
-        };
-        let objects = SourceMeta::KAFKA.objects(std::slice::from_ref(&record), Some("orders"));
-        assert_eq!(objects[0]["name"], "orders");
-        let back = crate::io::SourceRecord::read(crate::io::RecordChunk::of_bytes(Vec::new()), 0, &objects[0]);
-        assert_eq!(
-            (back.offset, back.partition, &*back.topic, back.headers),
-            (7, 3, "t", record.headers)
+        use crate::io::Meta;
+        let mut headers = Vec::new();
+        crate::io::chunk::text_object(&mut headers, [("trace", &b"t1"[..])].into_iter());
+        let record = SourceRecord::with_fields(
+            b"",
+            &[
+                ("__source.topic", Meta::Str(b"t")),
+                ("__source.partition", Meta::I64(3)),
+                ("__source.offset", Meta::I64(7)),
+                ("__source.headers", Meta::Variant(&headers, false)),
+            ],
         );
+        let meta = SourceMeta::KAFKA;
+        let objects = meta.objects(std::slice::from_ref(&record), Some("orders"));
+        assert_eq!(objects[0]["name"], "orders");
+        let back = meta.read_table(&pasted_from(&[(&crate::io::RecordObject::new(), &objects[0])]));
+        let back = back.unwrap().remove(0);
+        assert_eq!(
+            (
+                back.int("__source.offset"),
+                back.int("__source.partition"),
+                back.text("__source.topic").as_deref()
+            ),
+            (Some(7), Some(3), Some("t"))
+        );
+        assert_eq!(meta.objects(std::slice::from_ref(&back), Some("orders")), objects);
     }
 
     #[test]
     fn a_source_column_names_its_source_and_kind_and_notes_a_repaired_header() {
+        use crate::io::Meta;
         let mut pool = BufferPool::new();
-        let mut record = crate::io::SourceRecord {
-            chunk: crate::io::RecordChunk::of_bytes(Vec::new()),
-            row: 0,
-            offset: 0,
-            partition: 0,
-            topic: "t".into(),
-            headers: None,
+        let header = |value: &[u8]| {
+            let mut out = Vec::new();
+            let repaired = crate::io::chunk::text_object(&mut out, [("k", value)].into_iter());
+            (out, repaired)
         };
-        let plain = record.clone();
-        record.headers = Some(vec![("k".to_string(), vec![0xff])]);
-        let records = [plain, record];
+        let (plain, (bad, repaired_header)) = (header(b"v"), header(&[0xff]));
+        assert!(!plain.1 && repaired_header, "only text that is not UTF-8 is repaired");
+        let records = [
+            SourceRecord::with_fields(b"", &[("__source.headers", Meta::Variant(&plain.0, plain.1))]),
+            SourceRecord::with_fields(b"", &[("__source.headers", Meta::Variant(&bad, repaired_header))]),
+        ];
         let meta = SourceMeta::KAFKA;
         let mut repaired = Vec::new();
 
@@ -1175,11 +997,11 @@ mod tests {
             &mut pool,
             &mut repaired,
         );
-        assert_eq!(name.var().unwrap().get(1), b"orders");
+        assert_eq!(name.constant_value(), Some(&Scalar::Str("orders".into())));
         let unnamed = meta.column(field(&meta, "__source.name"), &records, None, &mut pool, &mut repaired);
-        assert!(!unnamed.var().unwrap().validity.is_valid(0), "no deployment names it");
+        assert!(!unnamed.is_valid(0), "no deployment names it");
         let kind = meta.column(field(&meta, "__source.type"), &records, None, &mut pool, &mut repaired);
-        assert_eq!(kind.var().unwrap().get(0), b"kafka");
+        assert_eq!(kind.constant_value(), Some(&Scalar::Str("kafka".into())));
         assert!(repaired.is_empty());
 
         let headers = meta.column(
@@ -1190,9 +1012,21 @@ mod tests {
             &mut repaired,
         );
         assert_eq!(repaired, vec![1], "only the row whose value did not decode");
-        let empty = headers.variant().unwrap().get(0);
-        assert!(crate::core::variant::is_object(empty) && crate::core::variant::member(empty, "k").is_none());
-        for c in [name, unnamed, kind, headers] {
+        let read = headers.variant().unwrap().get(1);
+        let value = crate::core::variant::member(read, "k").map(crate::core::variant::read);
+        assert!(
+            matches!(value, Some(crate::core::variant::Value::Str("\u{fffd}"))),
+            "{value:?}"
+        );
+        let offsets = meta.column(
+            field(&meta, "__source.offset"),
+            &records,
+            None,
+            &mut pool,
+            &mut repaired,
+        );
+        assert!(!offsets.is_valid(0), "a field its records' chunks lack is null");
+        for c in [name, unnamed, kind, headers, offsets] {
             c.reclaim(&mut pool);
         }
     }
@@ -1202,9 +1036,11 @@ mod tests {
     #[test]
     fn a_kafka_records_time_is_its_stamp_and_survives_a_sample() {
         let mut pool = BufferPool::new();
-        let mut b = crate::io::RecordChunkBuilder::new();
-        b.push_stamped(b"a", 0, 0, "t".into(), None, None);
-        b.push_stamped(b"b", 1, 0, "t".into(), None, Some(1_700_000_000_250_000));
+        use crate::io::Meta;
+        let mut b = crate::io::RecordChunkBuilder::new(crate::io::kafka::FIELDS, 0);
+        let at = |offset, time| [Meta::Str(b"t"), Meta::I64(0), Meta::I64(offset), time, Meta::Null];
+        b.push(&[b"a"], &at(0, Meta::Null));
+        b.push(&[b"b"], &at(1, Meta::Time(1_700_000_000_250_000)));
         let mut records = b.finish();
         let meta = SourceMeta::KAFKA;
         let at = field(&meta, "__source.time");
@@ -1216,21 +1052,18 @@ mod tests {
         time.reclaim(&mut pool);
 
         crate::io::own_rows(&mut records[1..]);
-        assert_eq!(
-            records[1].chunk.time(records[1].row as usize),
-            Some(1_700_000_000_250_000)
-        );
+        assert_eq!(records[1].int("__source.time"), Some(1_700_000_000_250_000));
 
         let objects = meta.objects(&records[1..], None);
         let back = meta
             .read_table(&pasted_from(&[(&crate::io::RecordObject::new(), &objects[0])]))
             .unwrap();
-        assert_eq!(back[0].chunk.time(0), Some(1_700_000_000_250_000));
+        assert_eq!(back[0].int("__source.time"), Some(1_700_000_000_250_000));
         let unstamped = meta.objects(&records[..1], None);
         let back = meta
             .read_table(&pasted_from(&[(&crate::io::RecordObject::new(), &unstamped[0])]))
             .unwrap();
-        assert_eq!(back[0].chunk.time(0), None);
+        assert_eq!(back[0].int("__source.time"), None);
 
         let typed = serde_json::json!({"time": "2023-11-14T22:13:20.25Z", "bytes": "b25l"});
         let back = meta
@@ -1239,8 +1072,8 @@ mod tests {
                 typed.as_object().unwrap(),
             )]))
             .unwrap();
-        assert_eq!(back[0].chunk.time(0), Some(1_700_000_000_250_000));
-        assert_eq!(back[0].headers, Some(Vec::new()), "a pasted time is no header");
+        assert_eq!(back[0].int("__source.time"), Some(1_700_000_000_250_000));
+        assert!(!back[0].has("__source.headers"), "a pasted time is no header");
     }
 
     /// Records whose chunk files them all under one value read it as one constant per field, which no row copies.
@@ -1253,35 +1086,29 @@ mod tests {
         variant::put_key(&mut resource, "service.name");
         variant::put_str(&mut resource, "api");
         variant::end(&mut resource, open, 1);
-        let filed = vec![
+        let filed = std::sync::Arc::new(vec![
             ("resource".to_string(), resource.clone()),
             ("scope.name".to_string(), b"lib".to_vec()),
-        ];
-        let chunk = std::sync::Arc::new(
-            crate::io::RecordChunk::new(Vec::new(), Vec::new()).filed_under(std::sync::Arc::new(filed)),
-        );
-        let record = |row| crate::io::SourceRecord {
-            chunk: chunk.clone(),
-            row,
-            offset: row as i64,
-            partition: 0,
-            topic: "t".into(),
-            headers: None,
-        };
-        let records = [record(0), record(1)];
+        ]);
+        let mut b = crate::io::RecordChunkBuilder::new(&[], 0);
+        b.push(&[b"a"], &[]);
+        b.push(&[b"b"], &[]);
+        let chunk = hec::with_filed(b.into_chunk(), &[filed.clone(), filed]);
+        let records = chunk.into_records();
         let meta = SourceMeta::OTLP_LOGS;
         let mut repaired = Vec::new();
         let mut column = |name| meta.column(field(&meta, name), &records, None, &mut pool, &mut repaired);
 
         assert_eq!(
             records[0].size(),
-            resource.len() + "resource".len() + "lib".len() + "scope.name".len()
+            1 + resource.len() + "lib".len(),
+            "a row counts the shared values it holds once gathered beside other chunks' rows"
         );
         let shared = column("__source.resource");
         assert_eq!(shared.len(), 2);
         assert_eq!(
             shared.constant_value(),
-            Some(&Scalar::Variant(EncodedBuf::check(resource)))
+            Some(&Scalar::Variant(crate::core::variant::EncodedBuf::check(resource)))
         );
         let name = column("__source.scope.name");
         assert_eq!(name.constant_value(), Some(&Scalar::Str("lib".into())));
@@ -1299,14 +1126,12 @@ mod tests {
 
     /// A payload of `body`, sent as `content_type`.
     fn payload(body: &str, content_type: &str) -> SourceRecord {
-        SourceRecord {
-            chunk: RecordChunk::of_bytes(body),
-            row: 0,
-            offset: 0,
-            partition: 0,
-            topic: "10.0.0.1".into(),
-            headers: Some(vec![(hec::CONTENT_TYPE.into(), content_type.as_bytes().to_vec())]),
-        }
+        let filed = vec![(hec::CONTENT_TYPE.into(), content_type.as_bytes().to_vec())];
+        let mut b = crate::io::RecordChunkBuilder::new(&[], body.len());
+        b.push(&[body.as_bytes()], &[]);
+        hec::with_filed(b.into_chunk(), &[std::sync::Arc::new(filed)])
+            .into_records()
+            .remove(0)
     }
 
     /// Each request decodes into its records, each filed under its own resource, and each record's payload is its
@@ -1344,11 +1169,10 @@ mod tests {
     fn an_export_of_no_type_otlp_takes_says_what_it_was_sent_as() {
         let meta = SourceMeta::OTLP_LOGS;
         let mut pool = crate::core::buffer::BufferPool::new();
-        let mut untyped = payload("{}", "text/plain");
-        let sent = [payload("{}", "text/plain"), {
-            untyped.headers = None;
-            untyped
-        }];
+        let sent = [
+            payload("{}", "text/plain"),
+            SourceRecord::of_topic("{}", "10.0.0.1", 0, 0),
+        ];
         let decoded = meta.decode(&sent, None::<&[&str]>, None, None, &mut pool);
         let why: Vec<_> = decoded
             .noted

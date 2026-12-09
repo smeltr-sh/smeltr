@@ -756,9 +756,27 @@ impl Transform {
         if let (Some(streams), Some(name), Some(field)) = (&self.streams, &lane.source_name, lane.meta.stream_field())
             && streams.counts_stream(name, field)
         {
-            out.outcomes
-                .senders
-                .count_rows(field, records.iter().map(|r| lane.meta.stream_key(r)).enumerate());
+            // A poll's records, every row of one batch in order, are counted from the batch's column rather than
+            // read as text a row at a time. An object's key (`__source.key`) is filed under its prefix, not counted
+            // whole, so it is read a row at a time.
+            let whole = records.first().map(|first| &first.chunk).filter(|chunk| {
+                chunk.len() == records.len()
+                    && records
+                        .iter()
+                        .enumerate()
+                        .all(|(i, r)| r.row as usize == i && Arc::ptr_eq(&r.chunk, chunk))
+            });
+            match whole
+                .and_then(|chunk| chunk.source_column(field))
+                .filter(|_| field != "__source.key")
+            {
+                Some(from) => {
+                    let rows: Vec<usize> = (0..records.len()).collect();
+                    out.outcomes.senders.count_column(field, &from.column, &rows, |row| row);
+                }
+                None => (out.outcomes.senders)
+                    .count_rows(field, records.iter().map(|r| lane.meta.stream_key(r)).enumerate()),
+            }
         }
         let mut diverted = 0usize;
         let mut refusal = None;

@@ -618,34 +618,50 @@ impl Reader {
         let mut through = HashMap::new();
         for r in got.iter() {
             self.check(me, plan, written, r)?;
-            through.insert((r.topic.to_string(), r.partition), r.offset);
+            through.insert(
+                (
+                    r.text("__source.topic").unwrap().to_string(),
+                    crate::harness::partition(r),
+                ),
+                crate::harness::offset(r),
+            );
         }
         self.held.extend(got.ids.first().map(|&id| (id, through)));
         Ok(got.len())
     }
 
     fn check(&mut self, me: usize, plan: &Plan, written: &[Vec<usize>], r: &SourceRecord) -> Result<(), String> {
-        let at = format!("source {me} read {}/{}@{}", r.topic, r.partition, r.offset);
-        let Some(t) = plan.topics.iter().position(|t| *t.name == *r.topic) else {
+        let at = format!(
+            "source {me} read {}/{}@{}",
+            r.text("__source.topic").unwrap(),
+            crate::harness::partition(r),
+            crate::harness::offset(r)
+        );
+        let Some(t) = plan
+            .topics
+            .iter()
+            .position(|t| *t.name == *r.text("__source.topic").unwrap())
+        else {
             return Err(format!("{at}: not a topic of this seed"));
         };
         if !plan.wants(me, t) {
             return Err(format!("{at}: a topic it neither names nor matches"));
         }
         let topic = &plan.topics[t];
-        let Some(&count) = written[t].get(r.partition as usize) else {
+        let Some(&count) = written[t].get(crate::harness::partition(r) as usize) else {
             return Err(format!("{at}: no such partition"));
         };
-        if r.offset < 0 || r.offset as usize >= count {
+        if crate::harness::offset(r) < 0 || crate::harness::offset(r) as usize >= count {
             return Err(format!("{at}: only {count} records were written there"));
         }
-        let (payload, headers) = topic.record(r.partition, r.offset as usize);
+        let (payload, headers) = topic.record(crate::harness::partition(r), crate::harness::offset(r) as usize);
         if r.bytes() != Some(payload.as_slice()) {
             return Err(format!("{at}: not the record written there"));
         }
         let kept = Some(headers.unwrap_or_default());
-        match &r.headers {
-            Some(_) if r.headers != kept => return Err(format!("{at}: headers {:?}, written {kept:?}", r.headers)),
+        let read = harness::headers(r);
+        match &read {
+            Some(_) if read != kept => return Err(format!("{at}: headers {read:?}, written {kept:?}")),
             Some(_) if !self.ever_kept => return Err(format!("{at}: headers before they were ever asked for")),
             None if self.keep => return Err(format!("{at}: no headers while they are asked for")),
             None if self.ever_kept && kept.as_ref().is_some_and(|h| !h.is_empty()) => {
@@ -655,25 +671,31 @@ impl Reader {
             _ => {}
         }
         if let Some(stop) = plan.sources[me].stop
-            && r.offset >= stop
+            && crate::harness::offset(r) >= stop
         {
             return Err(format!("{at}: at or past its stop {stop}"));
         }
-        let key = (r.topic.to_string(), r.partition);
-        let start = plan.start(me, t, r.partition);
+        let key = (
+            r.text("__source.topic").unwrap().to_string(),
+            crate::harness::partition(r),
+        );
+        let start = plan.start(me, t, crate::harness::partition(r));
         let want = self.next.get(&key).copied().unwrap_or(start);
-        if r.offset != want {
+        if crate::harness::offset(r) != want {
             // Only a revoke starts a partition over, at its start or past a commit.
             let mut allowed: Vec<i64> = vec![start];
             allowed.extend(self.committed.get(&key).into_iter().flatten().map(|c| c + 1));
-            if !allowed.contains(&r.offset) {
+            if !allowed.contains(&crate::harness::offset(r)) {
                 return Err(format!(
                     "{at}: the next record there is {want}, or after a revoke one of {allowed:?}"
                 ));
             }
         }
-        self.next.insert(key, r.offset + 1);
-        *self.read.entry(r.topic.to_string()).or_default() += 1;
+        self.next.insert(key, crate::harness::offset(r) + 1);
+        *self
+            .read
+            .entry(r.text("__source.topic").unwrap().to_string())
+            .or_default() += 1;
         self.bytes += payload.len();
         Ok(())
     }
@@ -1625,30 +1647,40 @@ impl HubReader {
 
     /// `stop` is how many records each partition holds before the stop, when there is one.
     fn check(&mut self, plan: &HubPlan, first: &[i64], stop: Option<&[usize]>, r: &SourceRecord) -> Result<(), String> {
-        let at = format!("read {}/{}@{}", r.topic, r.partition, r.offset);
-        if *r.topic != *HUB {
+        let at = format!(
+            "read {}/{}@{}",
+            r.text("__source.topic").unwrap(),
+            crate::harness::partition(r),
+            crate::harness::offset(r)
+        );
+        if *r.text("__source.topic").unwrap() != *HUB {
             return Err(format!("{at}: not the hub"));
         }
         if let Some(cut) = stop
-            && r.offset - first[r.partition as usize] >= cut[r.partition as usize] as i64
+            && crate::harness::offset(r) - first[crate::harness::partition(r) as usize]
+                >= cut[crate::harness::partition(r) as usize] as i64
         {
             return Err(format!(
                 "{at}: at or past its stop, after the {}th record sent",
-                cut[r.partition as usize]
+                cut[crate::harness::partition(r) as usize]
             ));
         }
-        if let Some(&want) = self.next.get(&r.partition)
-            && r.offset != want
+        if let Some(&want) = self.next.get(&(crate::harness::partition(r)))
+            && crate::harness::offset(r) != want
         {
             return Err(format!("{at}: the next record there is {want}"));
         }
-        self.next.insert(r.partition, r.offset + 1);
+        self.next
+            .insert(crate::harness::partition(r), crate::harness::offset(r) + 1);
         let payload = r.bytes().unwrap_or_default();
         let Some((p, k)) = plan.sent(payload) else {
             return Ok(());
         };
         let at = format!("{at}, sent as {p}/{k}");
-        if p != r.partition || k >= self.sent[p as usize] || r.offset != first[p as usize] + k as i64 {
+        if p != crate::harness::partition(r)
+            || k >= self.sent[p as usize]
+            || crate::harness::offset(r) != first[p as usize] + k as i64
+        {
             return Err(format!("{at}: not where it was sent"));
         }
         if !self.seen.insert((p, k)) {
@@ -1659,8 +1691,9 @@ impl HubReader {
             return Err(format!("{at}: not the record sent"));
         }
         let kept = Some(headers.unwrap_or_default());
-        match &r.headers {
-            Some(_) if r.headers != kept => return Err(format!("{at}: headers {:?}, sent {kept:?}", r.headers)),
+        let read = harness::headers(r);
+        match &read {
+            Some(_) if read != kept => return Err(format!("{at}: headers {read:?}, sent {kept:?}")),
             Some(_) if !self.ever_kept => return Err(format!("{at}: headers before they were ever asked for")),
             None if self.keep => return Err(format!("{at}: no headers while they are asked for")),
             None if self.ever_kept && kept.as_ref().is_some_and(|h| !h.is_empty()) => {
