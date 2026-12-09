@@ -688,10 +688,9 @@ impl Wake {
 
     /// Waits for a queue to hold something, up to `timeout`.
     pub(super) fn wait(&self, timeout: Duration) {
-        let mut ready = self.ready.lock();
-        if !*ready {
-            ready = self.arrived.wait_timeout(ready, timeout).0;
-        }
+        let (mut ready, _) = self
+            .arrived
+            .wait_timeout_while(self.ready.lock(), timeout, |ready| !*ready);
         *ready = false;
     }
 }
@@ -2897,6 +2896,24 @@ mod tests {
         let started = Instant::now();
         wake.wait(QUIET);
         assert!(started.elapsed() >= QUIET, "the wake was used up");
+    }
+
+    /// A wakeup with no wake behind it, as a condition variable may give, does not end a wait.
+    #[test]
+    fn a_wakeup_without_a_wake_does_not_end_a_wait() {
+        let wake = Wake::default();
+        let waited = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !waited.load(Ordering::Relaxed) {
+                    wake.arrived.notify_all();
+                }
+            });
+            let started = Instant::now();
+            wake.wait(QUIET);
+            waited.store(true, Ordering::Relaxed);
+            assert!(started.elapsed() >= QUIET, "the wait outlasted the wakeups");
+        });
     }
 
     /// A mock cluster holding `n` records of `bytes` each on partition 0 of each of `topics`, and a client on it whose
