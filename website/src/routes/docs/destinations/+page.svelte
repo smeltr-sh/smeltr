@@ -164,6 +164,7 @@
     <li><a href="/docs/routing/records">Routing records</a></li>
     <li><a href="/docs/delivery">Delivery</a></li>
     <li><a href="/docs/secrets">Secrets & credentials</a></li>
+    <li><a href="/docs/own-connector">A system with no connector</a></li>
   </ul>
 </GuideLayout>
 
