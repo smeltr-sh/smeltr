@@ -11,6 +11,7 @@
 //! `tests/live/compose.live.yaml` pins it.
 
 use smeltr::core::id::{DestId, SourceId};
+use smeltr::core::time::now_millis;
 use std::time::{Duration, Instant};
 
 use std::sync::Arc;
@@ -2074,10 +2075,7 @@ fn live_a_start_changed_to_a_time_rereads_from_there_once() {
         ],
     );
     std::thread::sleep(CLOCK_MOVES);
-    let at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64;
+    let at = now_millis();
     std::thread::sleep(CLOCK_MOVES);
     hand(&mut dest, &[OutgoingRecord::new(b"d"), OutgoingRecord::new(b"e")]);
 
@@ -2206,11 +2204,9 @@ fn live_an_event_hubs_start_moved_to_a_time_skips_what_came_before() {
     let before = format!("{run}-before");
     hand(&mut dest, &[OutgoingRecord::new(before.as_bytes())]);
     std::thread::sleep(CLOCK_MOVES);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap();
-    config.start = StartPosition::Timestamp(now.as_millis() as i64);
-    config.deployed_at = now.as_secs() as i64;
+    let now = now_millis();
+    config.start = StartPosition::Timestamp(now);
+    config.deployed_at = now / 1000;
 
     let mut asker = rdkafka::ClientConfig::new();
     asker
@@ -2235,7 +2231,7 @@ fn live_an_event_hubs_start_moved_to_a_time_skips_what_came_before() {
 
     let mut source = KafkaSource::new(&config, None, &secrets).unwrap();
     // Every partition is placed at the time, which the move commits at once, before anything more is sent.
-    let tag = format!("smeltr-start=ts:{};at={}", now.as_millis(), now.as_secs());
+    let tag = format!("smeltr-start=ts:{now};at={}", now / 1000);
     let placed = |asker: &rdkafka::ClientConfig| {
         use rdkafka::consumer::{BaseConsumer, Consumer};
         let consumer: BaseConsumer = asker.clone().set("group.id", "smeltr-reset").create().unwrap();

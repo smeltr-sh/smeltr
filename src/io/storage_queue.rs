@@ -301,7 +301,7 @@ pub fn blob_services(access: &AzureAccess) -> Vec<String> {
 /// Azure's SDKs write a queue message. Any other event announces none, as does Data Lake's `CreateFile`, which makes
 /// an empty file that a `FlushWithClose` event announces again once it is written.
 pub fn notification(text: &str, blobs: &[String]) -> Result<Vec<ObjectRef>, String> {
-    let start: String = text.chars().take(200).collect();
+    let start = crate::io::http::said(text.as_bytes());
     let stranger = || format!("the message is no Event Grid event: {start}");
     let trimmed = text.trim();
     let event: Value = match serde_json::from_str(trimmed) {

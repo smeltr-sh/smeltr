@@ -182,10 +182,9 @@ impl Held {
         self.applied.fetch_max(seq, Ordering::Relaxed);
     }
 
-    /// What commits have yielded, oldest first, up to `entries` ledger entries and about `bytes` of JSON. See
-    /// [`take_ledger`].
-    pub(crate) fn take_progress(&self, entries: usize, bytes: usize) -> Vec<SourceProgress> {
-        take_ledger(&mut self.outbox.pending.lock(), entries, bytes)
+    /// What commits have yielded, oldest first, while its JSON fits in `bytes`. See [`take_ledger`].
+    pub(crate) fn take_progress(&self, bytes: usize) -> Vec<SourceProgress> {
+        take_ledger(&mut self.outbox.pending.lock(), bytes)
     }
 
     /// Progress a report could not carry, ahead of whatever commits have yielded since.
@@ -212,22 +211,36 @@ impl Held {
     }
 }
 
-/// How much progress, in [`backlog`]'s weight, may wait for the leader before held sources stop reading: eight
-/// beats' worth. A leader briefly away, or a burst past one beat, costs nothing, and a long outage holds the
-/// worker to about 90 MB of ledger at its longest entries, here and in the supervisor each, rather than all it
-/// can read.
-pub(crate) const BACKLOG_FULL: usize = 8 * crate::heartbeat::LEDGER_PER_HEARTBEAT;
+/// How much progress, as [`backlog`] weighs it, may wait for the leader before held sources stop reading: four
+/// times the bytes a beat carries. A leader briefly away, or a burst past one beat, costs nothing, and a long outage
+/// holds the worker to this much memory of progress, here and in the supervisor each, rather than all it can read.
+pub(crate) const BACKLOG_FULL: usize = 4 * super::report::PROGRESS_BYTES_PER_HEARTBEAT;
 
 /// Where a full backlog has drained far enough for reading to resume: half the bound, so a backlog hovering at the
 /// bound does not stop and start the read on every report.
 pub(crate) const BACKLOG_EASED: usize = BACKLOG_FULL / 2;
 
-/// How much `pending` weighs against [`BACKLOG_FULL`]: its ledger entries, and one for each progress, so a source
-/// that yields only cursors is bounded too.
+/// How much `pending` weighs against [`BACKLOG_FULL`]: an estimate of the bytes it holds in memory, so a source that
+/// yields only cursors is bounded too.
 pub(crate) fn backlog(pending: &[SourceProgress]) -> usize {
+    use std::mem::size_of;
     pending
         .iter()
-        .map(|p| 1 + p.progress.added.len() + p.progress.removed.len())
+        .map(|p| {
+            let added: usize = p
+                .progress
+                .added
+                .iter()
+                .map(|a| size_of::<LedgerEntry>() + a.item.len() + a.entry.len())
+                .sum();
+            let removed: usize = p.progress.removed.iter().map(|r| size_of::<String>() + r.len()).sum();
+            size_of::<SourceProgress>()
+                + p.key.source.len()
+                + p.key.place.len()
+                + p.progress.cursor.as_ref().map_or(0, String::len)
+                + added
+                + removed
+        })
         .sum()
 }
 
@@ -311,27 +324,25 @@ fn read_ledger(file: &std::path::Path, into: &mut Vec<LedgerEntry>) -> std::io::
     }
 }
 
-/// Takes from the front of `pending` up to `entries` ledger entries, added and removed, and about `bytes` of their
-/// JSON. A progress that does not fit whole is split, and its cursor rides the remainder, since a cursor says
-/// everything before it was delivered. A cursor counts toward the bytes and not the entries. The first entry is
-/// always taken, whatever it weighs, so nothing in `pending` can hold back what is behind it.
-pub(crate) fn take_ledger(pending: &mut Vec<SourceProgress>, entries: usize, bytes: usize) -> Vec<SourceProgress> {
-    let mut entries_left = entries;
+/// Takes from the front of `pending` while its JSON fits in `bytes`, counting a fixed allowance for each progress's
+/// field names and punctuation. A progress that does not fit whole is split, and its cursor rides the remainder,
+/// since a cursor says everything before it was delivered. The first entry is always taken, whatever it weighs, so
+/// nothing in `pending` can hold back what is behind it.
+pub(crate) fn take_ledger(pending: &mut Vec<SourceProgress>, bytes: usize) -> Vec<SourceProgress> {
     let mut bytes_left = bytes;
     let mut whole = 0;
     let mut part = None;
     for p in pending.iter() {
         let taken_any = whole > 0;
-        let head = json_len(&p.key) + p.progress.cursor.as_ref().map_or(0, json_len) + PROGRESS_FRAMING;
+        let head = head_len(p);
         if head > bytes_left && taken_any {
             break;
         }
         bytes_left = bytes_left.saturating_sub(head);
         let mut fits = |weight: usize, first: bool| {
-            if entries_left == 0 || (weight > bytes_left && !first) {
+            if weight > bytes_left && !first {
                 return false;
             }
-            entries_left -= 1;
             bytes_left = bytes_left.saturating_sub(weight);
             true
         };
@@ -377,6 +388,11 @@ pub(crate) fn take_ledger(pending: &mut Vec<SourceProgress>, entries: usize, byt
 
 /// What one progress costs on the wire beyond its key, its cursor and its entries: field names and punctuation.
 const PROGRESS_FRAMING: usize = 64;
+
+/// Returns the bytes `p` takes on the wire before its entries: its key, its cursor and [`PROGRESS_FRAMING`].
+fn head_len(p: &SourceProgress) -> usize {
+    json_len(&p.key) + p.progress.cursor.as_ref().map_or(0, json_len) + PROGRESS_FRAMING
+}
 
 fn json_len(value: &impl serde::Serialize) -> usize {
     serde_json::to_vec(value).map_or(0, |v| v.len())
@@ -590,6 +606,7 @@ impl Source for HeldSource {
 mod tests {
     use super::*;
     use crate::fake::FakeSource;
+    use crate::worker::tests::progress_weighing;
 
     /// A fake that yields progress on commit and records where it was resumed from. Each open is a new one, as a
     /// real source would be, sharing what it was resumed from with the test.
@@ -732,7 +749,7 @@ mod tests {
         held.apply(1, vec![hold(None)]);
 
         assert!(poll(&mut source).is_empty());
-        let sent = held.take_progress(usize::MAX, usize::MAX);
+        let sent = held.take_progress(usize::MAX);
         assert_eq!(
             sent.iter().map(|p| p.progress.cursor.as_deref()).collect::<Vec<_>>(),
             [Some("listed")],
@@ -814,14 +831,11 @@ mod tests {
         assert_eq!(poll(&mut source), vec![1]);
 
         source.commit(&[BATCH]).expect("a commit");
-        let sent = held.take_progress(usize::MAX, usize::MAX);
+        let sent = held.take_progress(usize::MAX);
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(sent[0].key, key());
         assert_eq!(sent[0].progress.cursor.as_deref(), Some("1"));
-        assert!(
-            held.take_progress(usize::MAX, usize::MAX).is_empty(),
-            "progress was offered twice"
-        );
+        assert!(held.take_progress(usize::MAX).is_empty(), "progress was offered twice");
     }
 
     /// A revoke drops the source with a batch in flight. That batch never commits: whoever holds the source now reads
@@ -845,7 +859,7 @@ mod tests {
         );
         fake.records.requeue([record(3)]);
         assert!(poll(&mut source).is_empty(), "a revoked source was still read");
-        assert!(held.take_progress(usize::MAX, usize::MAX).is_empty());
+        assert!(held.take_progress(usize::MAX).is_empty());
     }
 
     /// Held again, the source is opened afresh from the new grant.
@@ -912,7 +926,11 @@ mod tests {
             progress(3, 2, Some("c2")),
             progress(1, 0, None),
         ];
-        let taken = take_ledger(&mut pending, 5, usize::MAX);
+        // Bytes for the first progress whole and three entries of the second.
+        let added = json_len(&pending[0].progress.added[0]) + 1;
+        let removed = json_len(&pending[1].progress.removed[0]) + 1;
+        let bytes = head_len(&pending[0]) + 2 * added + head_len(&pending[1]) + 2 * removed + added;
+        let taken = take_ledger(&mut pending, bytes);
         assert_eq!(taken.len(), 2, "{taken:?}");
         assert_eq!(taken[0], progress(2, 0, Some("c1")));
         assert_eq!(taken[1].progress.removed, ["r0", "r1"]);
@@ -924,13 +942,12 @@ mod tests {
         assert!(pending[0].progress.removed.is_empty());
         assert_eq!(pending[0].progress.cursor.as_deref(), Some("c2"));
 
-        // A cursor alone counts no entries, so a full beat still carries one.
+        // However small the cap, a cursor alone still goes.
         let mut cursors = vec![progress(0, 0, Some("c3"))];
-        assert_eq!(take_ledger(&mut cursors, 0, usize::MAX).len(), 1);
+        assert_eq!(take_ledger(&mut cursors, 0).len(), 1);
     }
 
-    /// Bytes bind as entries do. However small the cap, the first entry goes, so nothing in the queue can hold back
-    /// what is behind it.
+    /// However small the cap, the first entry goes, so nothing in the queue can hold back what is behind it.
     #[test]
     fn taking_the_ledger_stops_at_its_bytes_and_always_takes_one_entry() {
         let big = |n: usize| SourceProgress {
@@ -947,15 +964,24 @@ mod tests {
             },
         };
         let mut pending = vec![big(10)];
-        let taken = take_ledger(&mut pending, usize::MAX, 5_000);
+        let taken = take_ledger(&mut pending, 5_000);
         let carried: usize = taken.iter().map(|p| p.progress.added.len()).sum();
         assert!((1..10).contains(&carried), "{carried} entries of about 1.2 KB fit 5 KB");
         assert!(json_len(&taken) <= 5_000 + 1_300, "{} bytes", json_len(&taken));
         assert_eq!(pending[0].progress.added.len(), 10 - carried);
 
         let mut pending = vec![big(2)];
-        let taken = take_ledger(&mut pending, usize::MAX, 1);
+        let taken = take_ledger(&mut pending, 1);
         assert_eq!(taken.iter().map(|p| p.progress.added.len()).sum::<usize>(), 1);
+    }
+
+    /// Only bytes bind: short keys go as many at once as their bytes allow.
+    #[test]
+    fn taking_the_ledger_takes_as_many_short_entries_as_fit_its_bytes() {
+        let mut pending = vec![progress(20_000, 0, Some("c"))];
+        let taken = take_ledger(&mut pending, 4 * 1024 * 1024);
+        assert_eq!(taken, vec![progress(20_000, 0, Some("c"))]);
+        assert!(pending.is_empty());
     }
 
     /// What is over the leader's limits never leaves this runtime: a report stays inside its frame, and the
@@ -1088,20 +1114,9 @@ mod tests {
         held.apply(1, vec![hold(None)]);
         assert_eq!(poll(&mut source), vec![1]);
 
-        let weighing = |entries: usize| SourceProgress {
-            key: key(),
-            progress: Progress {
-                cursor: None,
-                added: (0..entries)
-                    .map(|i| LedgerEntry {
-                        item: i.to_string(),
-                        entry: String::new(),
-                    })
-                    .collect(),
-                removed: vec![],
-            },
-        };
-        held.untake_progress(vec![weighing(BACKLOG_FULL)]);
+        // Two progresses, one entry each: the first below the lower mark, the rest above it.
+        let first = progress_weighing("a", BACKLOG_FULL - BACKLOG_EASED - 10);
+        held.untake_progress(vec![first, progress_weighing("a", BACKLOG_EASED + 10)]);
         fake.records.requeue([record(2)]);
         assert!(poll(&mut source).is_empty(), "a full backlog still read");
         assert!(held.paused());
@@ -1109,9 +1124,9 @@ mod tests {
         assert_eq!(fake.records.committed().len(), 1, "a full backlog stopped a commit");
 
         // Taken down to between the marks: still paused, so a backlog at the bound does not flap.
-        let _ = held.take_progress(BACKLOG_FULL - BACKLOG_EASED - 10, usize::MAX);
+        assert_eq!(held.take_progress(1).len(), 1);
         assert!(poll(&mut source).is_empty(), "the read resumed above the lower mark");
-        let _ = held.take_progress(usize::MAX, usize::MAX);
+        let _ = held.take_progress(usize::MAX);
         assert_eq!(poll(&mut source), vec![2], "an eased backlog did not resume the read");
 
         held.set_upstream_backlogged(true);
@@ -1137,6 +1152,10 @@ mod tests {
             };
             3
         ];
-        assert_eq!(backlog(&cursors), 3, "progress that is only a cursor weighed nothing");
+        assert!(
+            backlog(&cursors[..1]) > 0,
+            "progress that is only a cursor weighed nothing"
+        );
+        assert_eq!(backlog(&cursors), 3 * backlog(&cursors[..1]));
     }
 }

@@ -252,7 +252,7 @@
   {@const sender = opened}
   <section>
     <p class="crumb small">
-      <button type="button" class="link-button" onclick={() => (opened = null)}>Senders</button>
+      <button type="button" class="link" onclick={() => (opened = null)}>Senders</button>
       <span class="dim">/</span>
       <span class="mono">{sender.field} {sender.value}</span>
     </p>
@@ -379,7 +379,7 @@
                         >{#if s.below}<StateMark state="warning" label="below normal" />{/if}
                         <button
                           type="button"
-                          class="link-button mono"
+                          class="link mono"
                           onclick={() => (opened = { field: f.field, value: s.value })}
                           >{s.value}</button
                         ></td

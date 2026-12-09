@@ -26,8 +26,9 @@ use parquet::basic::LogicalType;
 
 use super::metadata::{ListType, NestedField, Primitive, Schema, StructTag, StructType, Type, VARIANT_VERSION};
 use crate::core::column::DataType;
+use crate::format::bytes_text::BytesForm;
 use crate::io::parquet::{WriteDefault, at, columns, narrows, variant_group, written_type};
-use crate::io::table::{Kind, parse_date, parse_timestamp, unhex};
+use crate::io::table::{Kind, parse_date, parse_timestamp};
 use crate::plan::config::OtherKeys;
 
 /// The table's schema for a record, and whether it differs from the table's current one.
@@ -36,8 +37,8 @@ pub(crate) struct Evolution {
     pub(crate) schema: Schema,
     /// The highest column id the table has assigned, the schema's new columns' included.
     pub(crate) last_column_id: i32,
-    /// Whether `schema` is new to the table: the table is created, or a column added. A commit then sets it.
-    pub(crate) changed: bool,
+    /// The columns of the table that `schema` adds, by their paths. When any, a commit sets `schema`.
+    pub(crate) changed: Vec<String>,
 }
 
 /// The schema a table of format `version` must have for `record` to be written to it, its other keys as `other_keys`
@@ -66,7 +67,11 @@ pub(crate) fn table_schema(
     let columns = columns(fields);
     match current {
         None => {
-            let mut ids = Ids { last: 0, version };
+            let mut ids = Ids {
+                last: 0,
+                version,
+                added: Vec::new(),
+            };
             let fields = ids.fresh_fields(&columns);
             Ok(Evolution {
                 schema: Schema {
@@ -76,25 +81,25 @@ pub(crate) fn table_schema(
                     fields,
                 },
                 last_column_id: ids.last,
-                changed: true,
+                changed: Vec::new(),
             })
         }
         Some(current) => {
             let mut ids = Ids {
                 last: last_column_id,
                 version,
+                added: Vec::new(),
             };
             let fields = ids.evolve_fields(&current.fields, &columns, "")?;
-            let changed = ids.last != last_column_id;
             Ok(Evolution {
                 schema: Schema {
                     kind: StructTag,
-                    schema_id: current.schema_id + i32::from(changed),
+                    schema_id: current.schema_id + i32::from(!ids.added.is_empty()),
                     identifier_field_ids: current.identifier_field_ids.clone(),
                     fields,
                 },
                 last_column_id: ids.last,
-                changed,
+                changed: ids.added,
             })
         }
     }
@@ -267,7 +272,7 @@ fn primitive_default(p: &Primitive, default: &serde_json::Value, arrow: &Arrow) 
             Arc::new(TimestampMicrosecondArray::from(vec![micros]).with_data_type(arrow.clone()))
         }
         Primitive::String => Arc::new(StringArray::from(vec![text?])),
-        Primitive::Binary => Arc::new(BinaryArray::from_vec(vec![&unhex(text?)?])),
+        Primitive::Binary => Arc::new(BinaryArray::from_vec(vec![&BytesForm::Hex.bytes(text?.as_bytes())?])),
         Primitive::Other(name) => match (name.as_str(), arrow) {
             ("timestamp_ns", _) => Arc::new(TimestampNanosecondArray::from(vec![parse_timestamp_ns(text?)?])),
             ("timestamptz_ns", _) => {
@@ -281,10 +286,10 @@ fn primitive_default(p: &Primitive, default: &serde_json::Value, arrow: &Arrow) 
             ("uuid", _) => {
                 let hex: String = text?.split('-').collect();
                 (text?.len() == 36).then_some(())?;
-                Arc::new(FixedSizeBinaryArray::try_from_iter([unhex(&hex)?].into_iter()).ok()?)
+                Arc::new(FixedSizeBinaryArray::try_from_iter([BytesForm::Hex.bytes(hex.as_bytes())?].into_iter()).ok()?)
             }
             (_, Arrow::FixedSizeBinary(n)) => {
-                let bytes = unhex(text?)?;
+                let bytes = BytesForm::Hex.bytes(text?.as_bytes())?;
                 (bytes.len() == *n as usize).then_some(())?;
                 Arc::new(FixedSizeBinaryArray::try_from_iter([bytes].into_iter()).ok()?)
             }
@@ -482,6 +487,8 @@ fn primitive(t: &DataType) -> Primitive {
 struct Ids {
     last: i32,
     version: u8,
+    /// The paths of the columns `evolve_fields` added.
+    added: Vec<String>,
 }
 
 impl Ids {
@@ -561,6 +568,7 @@ impl Ids {
         }
         for (name, t) in columns {
             if !table.iter().any(|f| f.name == *name) {
+                self.added.push(at(path, name));
                 let id = self.next();
                 fields.push(NestedField {
                     id,
@@ -707,7 +715,6 @@ mod tests {
     #[test]
     fn a_new_table_takes_the_record_with_ids_a_level_at_a_time() {
         let e = table_schema(&record(), &OtherKeys::default(), None, 0, 2).unwrap();
-        assert!(e.changed);
         assert_eq!(e.schema.schema_id, 0);
         assert_eq!(e.last_column_id, 11);
         assert_eq!(
@@ -750,7 +757,7 @@ mod tests {
             2,
         )
         .unwrap();
-        assert!(!again.changed);
+        assert!(again.changed.is_empty());
         assert_eq!(again.last_column_id, first.last_column_id);
         assert_eq!(again.schema, first.schema);
     }
@@ -783,7 +790,7 @@ mod tests {
             false,
         );
         let e = table_schema(&grown, &OtherKeys::default(), Some(&table), 20, 2).unwrap();
-        assert!(e.changed);
+        assert!(!e.changed.is_empty());
         assert_eq!(e.schema.schema_id, 4);
         assert_eq!(e.last_column_id, 23);
         let Type::Struct(http) = &e.schema.fields[1].field_type else {
@@ -827,9 +834,10 @@ mod tests {
             [field(2, "v", prim(Primitive::String)), field(3, "w", variant())]
         );
         assert!(
-            !table_schema(&grown, &OtherKeys::default(), Some(&e.schema), 3, 3)
+            table_schema(&grown, &OtherKeys::default(), Some(&e.schema), 3, 3)
                 .unwrap()
                 .changed
+                .is_empty()
         );
 
         let text = st(&[("a", DataType::I64), ("v", DataType::Str)], false);
@@ -866,7 +874,7 @@ mod tests {
         let evolved = table_schema(&narrow, &OtherKeys::default(), Some(&table), 4, 2).unwrap();
         assert_eq!(
             (evolved.schema.fields.clone(), evolved.changed),
-            (table.fields.clone(), false)
+            (table.fields.clone(), Vec::<String>::new())
         );
         let file = crate::io::parquet::Schema::new(&narrow).unwrap();
         let types: Vec<_> = (with_field_ids(file.named(), &evolved.schema).unwrap().0.fields().iter())
@@ -1045,7 +1053,7 @@ mod tests {
             2,
         )
         .unwrap();
-        assert!(!e.changed);
+        assert!(e.changed.is_empty());
         assert_eq!(e.schema.fields[1].field_type, map);
     }
 

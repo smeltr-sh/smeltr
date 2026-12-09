@@ -55,6 +55,7 @@ pub fn receiver(listen: SocketAddr, signal: Signal) -> Box<dyn Source> {
         &subjects,
         &secrets,
         &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
     )
     .expect("opens")
 }

@@ -75,7 +75,7 @@ pub(crate) fn prune(repo: &Path, keep: usize, running: &HashSet<(String, String)
     }
     for held in by_name.into_values() {
         let pins: Vec<_> = held.iter().filter(|(_, oid)| pinned.contains(oid)).cloned().collect();
-        for (_, oid) in super::versions_to_forget(&held, keep, &pins) {
+        for (_, oid) in super::secrets::versions_to_forget(&held, keep, &pins) {
             if store::remove(repo, &oid).is_ok() {
                 forgotten += 1;
             }
@@ -92,10 +92,7 @@ fn pinned(repo: &Path, running: &HashSet<(String, String)>) -> Result<HashSet<St
     let shared = || crate::config_file::SHARED_DIR.to_string();
     let mut named = HashSet::new();
     // What the fleet runs, which a rollback can leave behind every branch.
-    let heads = git::list_branches(repo)
-        .map_err(|e| e.message)?
-        .into_iter()
-        .map(|branch| branch.head);
+    let heads = git::branch_tips(repo).map_err(|e| e.message)?.into_values();
     for head in heads.chain(git::deployed(repo)) {
         let mut prefixes = vec![shared()];
         for group in tree::groups_at(repo, &head).map_err(|e| e.message)? {

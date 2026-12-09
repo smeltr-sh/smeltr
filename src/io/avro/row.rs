@@ -20,6 +20,7 @@ pub(crate) struct RowSchema {
 /// One type of the record, as Avro writes it.
 #[derive(Debug)]
 enum Node {
+    /// A field that never holds a value: the schema's text leaves it out.
     Null,
     /// A bool, a long (an `i64`, a duration's microseconds or a datetime's microseconds since the epoch), a double, a
     /// string or bytes.
@@ -36,7 +37,8 @@ impl RowSchema {
     /// not allow, or a record Parquet's columns cannot hold.
     pub(crate) fn of(record: &DataType, other_keys: &OtherKeys) -> Result<RowSchema, String> {
         let written = crate::io::parquet::Schema::route(record)?.with_other_keys(other_keys)?;
-        // Under `each` the schema's text holds a struct no key has reached as null, so the row writes it as null too.
+        // Under `each` or `drop`, the schema's text leaves out a struct that writes nothing, so the row writes nothing
+        // for it either.
         let record = &crate::io::parquet::without_empty_structs(record, other_keys);
         Ok(RowSchema {
             text: super::schema_of(written.named())?,
@@ -64,7 +66,8 @@ impl RowSchema {
 /// `ty` as Avro writes it, each open struct writing its other keys when `other_keys` is true.
 fn node(ty: &DataType, other_keys: bool) -> Node {
     match ty {
-        DataType::Null => Node::Null,
+        // Parquet has no column for it (`parquet::columns`), so the schema's text has none.
+        ty if !crate::io::parquet::holds_values(ty) => Node::Null,
         DataType::Variant => Node::Json,
         DataType::Array(item) => Node::Array(Box::new(node(item, other_keys))),
         DataType::Struct(fields, open) => Node::Record(
@@ -342,14 +345,22 @@ mod tests {
                 ("o", some(record(vec![("k", some(Avro::Long(1)))]))),
             ])
         );
+        let o = of(
+            vec![("a", DataType::Str), ("o", of(vec![], true)), ("z", DataType::Str)],
+            false,
+        );
         assert_eq!(
-            RowSchema::of(&of(vec![("o", of(vec![], true))], false), &OtherKeys::Drop).unwrap_err(),
-            "o is an open struct with no fields, and with its other keys dropped it writes nothing"
+            written_with(&o, &OtherKeys::Drop, r#"{"a":"b","o":{"q":1},"z":"y"}"#).unwrap(),
+            record(vec![
+                ("a", some(Avro::String("b".into()))),
+                ("z", some(Avro::String("y".into()))),
+            ]),
+            "an open struct with no fields wrote something"
         );
     }
 
-    /// Under `each`, an open struct no key has reached yet is a field that is always null, as the schema's text
-    /// says, so it writes nothing and the fields after it read as written.
+    /// Under `each`, an open struct no key has reached yet, and a list of them, never hold a value: the schema's text
+    /// leaves them out, so they write nothing and the fields after them read back as written.
     #[test]
     fn under_each_a_struct_no_key_reached_writes_nothing() {
         let ty = of(
@@ -365,10 +376,29 @@ mod tests {
             written_with(&ty, &OtherKeys::Each, r#"{"a":"b","l":[{},null],"z":"y"}"#).unwrap(),
             record(vec![
                 ("a", some(Avro::String("b".into()))),
-                ("o", Avro::Null),
-                ("l", some(Avro::Array(vec![Avro::Null, Avro::Null]))),
                 ("z", some(Avro::String("y".into()))),
             ])
         );
+    }
+
+    /// Without its other keys, an open struct whose fields never hold a value writes nothing, so the fields after it
+    /// read back as written.
+    #[test]
+    fn without_its_other_keys_an_open_struct_of_fields_that_never_hold_a_value_writes_nothing() {
+        let o = of(
+            vec![("x", DataType::Null), ("p", of(vec![("y", DataType::Null)], true))],
+            true,
+        );
+        let ty = of(vec![("a", DataType::Str), ("o", o), ("z", DataType::Str)], false);
+        for other_keys in [OtherKeys::Drop, OtherKeys::Each] {
+            assert_eq!(
+                written_with(&ty, &other_keys, r#"{"a":"b","o":{"q":1},"z":"y"}"#).unwrap(),
+                record(vec![
+                    ("a", some(Avro::String("b".into()))),
+                    ("z", some(Avro::String("y".into()))),
+                ]),
+                "{other_keys:?}"
+            );
+        }
     }
 }

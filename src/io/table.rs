@@ -93,18 +93,28 @@ pub enum Literal {
     Binary(Vec<u8>),
 }
 
-/// The one record every route writing here writes. A table has one schema.
+/// Why a missing table is not written: its destination may not create it (`TableChanges::auto_create`).
+pub(crate) const NOT_CREATED: &str =
+    "the table does not exist, and `auto-create` is off. Create the table, or turn on `auto-create`";
+
+/// Why a table lacking the record's `columns` is not written: its destination may not change its schema
+/// (`TableChanges::evolve_schema`).
+pub(crate) fn not_evolved(columns: &[String]) -> String {
+    format!(
+        "the record has fields the table has no columns for: {}. `evolve schema` is off, so remove those fields from \
+         the pipeline, add the columns to the table, or turn on `evolve schema`",
+        columns.join(", ")
+    )
+}
+
+/// Why compile refuses a table destination whose routes write different records.
+pub(crate) const MIXED_RECORDS: &str = "the routes writing here write different records, and a table has one schema";
+
+/// The one record every route writing to this table writes, which compile guarantees by refusing a table whose routes
+/// write different records. Err when no route writes to it.
 pub(crate) fn one_record(records: Option<&Records>) -> Result<&DataType, String> {
-    let mut found: Option<&DataType> = None;
-    for record in records.into_iter().flatten().map(|(_, record)| record) {
-        match found {
-            Some(first) if first != record => {
-                return Err("the routes writing here write different records, and a table has one schema".into());
-            }
-            _ => found = Some(record),
-        }
-    }
-    found.ok_or_else(|| "no route writes here, so there is no record to write".into())
+    (records.and_then(|r| r.values().next()))
+        .ok_or_else(|| "no route writes here, so there is no record to write".into())
 }
 
 /// `names`, a path of the table's columns, as the chunk of `record` names it: where the table's column holds an open
@@ -223,19 +233,9 @@ pub(crate) fn parse_timestamp(s: &str) -> Option<i64> {
         .checked_add(((h * 60 + m) * 60 + sec) * 1_000_000 + micros)
 }
 
-/// The bytes of `s`, two hex digits for each.
-pub(crate) fn unhex(s: &str) -> Option<Vec<u8>> {
-    (s.len().is_multiple_of(2) && s.is_ascii()).then_some(())?;
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
-        .collect()
-}
-
 /// Row `at` of `column` as a value of the table's `kind`; None when null.
 pub(crate) fn read(column: &ArrayRef, at: usize, kind: &Kind, names: &[String]) -> Result<Option<Literal>, String> {
-    // A field that never holds a value is a null column, which keeps no null buffer.
-    if column.data_type() == &Arrow::Null || column.is_null(at) {
+    if column.is_null(at) {
         return Ok(None);
     }
     let value = match (kind, column.data_type()) {

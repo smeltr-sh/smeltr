@@ -37,10 +37,6 @@
   }
 </script>
 
-<button
-  type="button"
-  class={link ? 'link-button' : undefined}
-  {title}
-  aria-live="polite"
-  onclick={copy}>{copied ? 'Copied' : label}</button
+<button type="button" class={link ? 'link' : undefined} {title} aria-live="polite" onclick={copy}
+  >{copied ? 'Copied' : label}</button
 >

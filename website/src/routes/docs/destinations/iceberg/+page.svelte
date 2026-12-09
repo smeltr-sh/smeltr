@@ -66,8 +66,8 @@
       >. The table's files are in S3 or a store that speaks its API.
     </li>
     <li>
-      Create the namespace in the catalog. The destination creates a missing table in it, but not
-      the namespace.
+      Create the namespace in the catalog. The destination creates a missing table in it, unless
+      <code>autoCreate</code> is off, but never the namespace.
     </li>
     <li>
       A table that exists is of
@@ -76,7 +76,8 @@
     </li>
     <li>
       Give the principal the destination signs in to the catalog as permission to load and update
-      the table, and to create it when it is missing. <a href="#sign-in">Signing in</a> lists the ways.
+      the table, and, unless <code>autoCreate</code> is off, to create it when it is missing.
+      <a href="#sign-in">Signing in</a> lists the ways.
     </li>
     <li>
       Give whatever signs for storage permission to write and delete objects under the table's data
@@ -221,13 +222,21 @@
     field as another type, or has a required column the record may leave null, or does not write and
     that has no write default.
   </p>
+  <p>
+    With <code>autoCreate</code> off, the destination refuses to start until the table exists. With
+    <code>evolveSchema</code> off, it never changes the table's columns: it refuses to start while
+    the record has a field the table lacks, and under <code>otherKeys</code> <code>each</code> it refuses
+    a row whose key the table has no column for.
+  </p>
 
   <h2 id="how-it-works">How it works</h2>
   <p>
     When it starts, the destination loads the table from the catalog, or creates it, and adds the
-    record's new columns. It then writes each batch's records into Parquet files under the table's
-    data location, <code>write.data.path</code> when the table sets it, partitioned by the table's
-    own spec: identity, <code>year</code>, <code>month</code>, <code>day</code>, <code>hour</code>,
+    record's new columns, as <code>autoCreate</code> and <code>evolveSchema</code> let it. It then
+    writes each batch's records into Parquet files under the table's data location,
+    <code>write.data.path</code>
+    when the table sets it, partitioned by the table's own spec: identity, <code>year</code>,
+    <code>month</code>, <code>day</code>, <code>hour</code>,
     <code>bucket</code> and <code>truncate</code>. Each file carries the table's column ids. A file
     stays open across batches, one per partition, at most 64 at once; a 65th closes the one written
     least recently. A file also closes at <code>maxObjectBytes</code>.
@@ -290,6 +299,13 @@
     <dd>
       Two routes feeding the destination write records of different types. Make them write the same
       record, or give each table a destination of its own.
+    </dd>
+    <dt><strong>the table does not exist, and <code>auto-create</code> is off …</strong></dt>
+    <dd>Create the table, or turn on <code>auto-create</code>.</dd>
+    <dt><strong>the record has fields the table has no columns for: …</strong></dt>
+    <dd>
+      Remove those fields from the pipeline, add the columns to the table, or turn on
+      <code>evolve schema</code>.
     </dd>
     <dt><strong>… is … in the table, and the record writes … there as …</strong></dt>
     <dd>

@@ -105,7 +105,9 @@ holder reads; the others read nothing. Its progress is what every destination
 has acknowledged: a **cursor**, one position, where the source's own protocol
 orders what it holds, or a **ledger**, the items it has read, where nothing
 does. The holder reports progress on its next heartbeat, and the leader keeps
-it in its store, taking it only from the holder.
+it, taking it only from the holder: the cursor in `leader.db`, and the ledger in
+`ledgers.db`, a store of its own, so a heartbeat's ledger never makes anything
+in `leader.db` wait. A ledger is written before its cursor.
 
 ```mermaid
 flowchart LR
@@ -502,7 +504,7 @@ configuration and the messages between leader and workers cross builds too.
 
 ```mermaid
 flowchart TD
-    start[leader starts] --> stores[leader.db, registry.db, config.git: run the steps each has not had]
+    start[leader starts] --> stores[leader.db, ledgers.db, registry.db, config.git: run the steps each has not had]
     stores --> serve[serve]
     serve --> fetch{a worker fetches}
     fetch -->|one major release, or one commit| load{it loads the commit}
@@ -578,7 +580,11 @@ flowchart TD
     start[a leader starts] --> L{leader.db reads back whole}
     L -->|no| refuseL[refuse to start, naming the file and the copy to restore]
     L -->|yes| LS[keep a copy of leader.db, then its steps]
-    LS --> R{registry.db reads back whole}
+    LS --> D{ledgers.db reads back whole}
+    D -->|no| asideD[set it aside and start an empty one]
+    D -->|yes| DS[ledgers.db's steps]
+    asideD --> DS
+    DS --> R{registry.db reads back whole}
     R -->|no| aside[set it aside and start an empty one]
     R -->|yes| RS[registry.db's steps]
     aside --> RS
@@ -602,6 +608,11 @@ A worker removes a damaged clone or lookup file and fetches it again.
   build, so an earlier build may refuse it. Going back to an earlier build
   means restoring the copy kept before the steps, before any build starts
   again, because each start that finds `leader.db` sound replaces that copy.
+- **`ledgers.db` is set aside, not rebuilt.** A source whose ledger the file
+  held reads again what the source had read: duplicates, never lost records. The damaged file
+  stays beside it, named with the time it was set aside. The first `ledgers.db`
+  takes the ledgers `leader.db` kept before `ledgers.db` existed, and
+  `leader.db` keeps none after the copy.
 - **`registry.db` is set aside, not rebuilt.** The next heartbeats fill the
   empty one with what workers report now. These are not sent again, so they
   start over: the leader's own log lines, the security events among them; the

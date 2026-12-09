@@ -28,6 +28,7 @@
   their own.
 -->
 <script lang="ts">
+  import SearchBox from './SearchBox.svelte';
   import Ticked from './Ticked.svelte';
   import Button, { BUSY } from './Button.svelte';
   import WorkerGroupIcon from './WorkerGroupIcon.svelte';
@@ -628,14 +629,9 @@
     () => workerRows.find((w) => w.workerId === selectedWorkerId) ?? null,
   );
   let selectedMemory = $derived(selectedWorker ? workerMemory(selectedWorker.threads) : null);
-  let displayedGroups = $derived.by(() => {
-    const groups = new Map<string, typeof filteredWorkers>();
-    for (const worker of filteredWorkers) {
-      const key = worker.groupId ?? 'unassigned';
-      groups.set(key, [...(groups.get(key) ?? []), worker]);
-    }
-    return [...groups.entries()];
-  });
+  let displayedGroups = $derived([
+    ...Map.groupBy(filteredWorkers, (worker) => worker.groupId ?? 'unassigned'),
+  ]);
   let allGroupsOpen = $derived(
     displayedGroups.length > 0 && displayedGroups.every(([group]) => isExpanded(group)),
   );
@@ -829,14 +825,11 @@
             disabled={displayedGroups.length === 0 ? 'No worker groups are shown.' : ''}
             onclick={() => setAllGroups(!allGroupsOpen)}
           />
-          <label class="matrix-search"
-            ><span aria-hidden="true">⌕</span><input
-              type="search"
-              bind:value={workerQuery}
-              placeholder="Search workers, worker groups, commits…"
-              aria-label="Search workers"
-            /></label
-          >
+          <SearchBox
+            bind:query={workerQuery}
+            placeholder="Search workers, worker groups, commits…"
+            label="Search workers"
+          />
           <button title="Refresh now" aria-label="Refresh now" onclick={refreshNow}>↻</button>
         </div>
         <div class="matrix-columns">
@@ -1062,7 +1055,7 @@
                   <span>limit <b>{formatMemoryLimit(selectedWorker.resources)}</b></span>
                 </span>
               </summary>
-              <table class="part-table">
+              <table class="readings part-table">
                 <thead><tr><th>Part</th><th class="num">Now</th><th class="num">Max</th></tr></thead
                 >
                 <tbody>
@@ -1188,7 +1181,7 @@
       </div>
       {#if tableRows.length > 0}
         <div class="table-wrap">
-          <table>
+          <table class="readings">
             <thead
               ><tr
                 ><th aria-sort={totalsSort.aria('name')}
@@ -1224,21 +1217,26 @@
                       onclick={() => pick(isPicked(r) ? null : r)}>{nameOf(r)}</button
                     ></td
                   >
-                  <td>{r.group}</td>
-                  {#if kind === 'route'}<td class="mono">{r.source ?? ''}</td><td class="mono"
+                  <td data-label="Worker group">{r.group}</td>
+                  {#if kind === 'route'}<td class="mono" data-label="Source">{r.source ?? ''}</td
+                    ><td class="mono" data-label="Pipeline"
                       >{r.pipeline
                         ? names.of(MAIN_BRANCH, r.group, 'pipelines', r.pipeline)
                         : ''}</td
                     >{/if}
-                  <td class="num">{amount(r.in)}</td><td class="num">{amount(r.out)}</td>
+                  <td class="num" data-label="{unitWord} {WORDS[kind][0]}">{amount(r.in)}</td><td
+                    class="num"
+                    data-label="{unitWord} {WORDS[kind][1]}">{amount(r.out)}</td
+                  >
                 </tr>
               {/each}
             </tbody>
             {#if showsSum}
               <tfoot
                 ><tr
-                  ><td>Total</td><td></td><td class="num">{amount(sumIn)}</td><td class="num"
-                    >{amount(sumOut)}</td
+                  ><td>Total</td><td></td><td class="num" data-label="{unitWord} {WORDS[kind][0]}"
+                    >{amount(sumIn)}</td
+                  ><td class="num" data-label="{unitWord} {WORDS[kind][1]}">{amount(sumOut)}</td
                   ></tr
                 ></tfoot
               >
@@ -1274,7 +1272,7 @@
         <p class="empty">Not enough history yet to say what any of these usually do.</p>
       {:else}
         <div class="table-wrap">
-          <table>
+          <table class="readings">
             <thead
               ><tr
                 ><th aria-sort={rankedSort.aria('name')}
@@ -1296,11 +1294,16 @@
               {#each sortedRanked as r (JSON.stringify([r.group, r.subjectId]))}
                 {@const away = Math.abs(r.awayPercent)}
                 <tr>
-                  <td class="mono">{r.subjectId}</td><td>{r.group}</td>
-                  <td class="num">{Math.round(r.now)}</td><td class="num dim"
-                    >{Math.round(r.low)}–{Math.round(r.high)}</td
+                  <td class="mono">{r.subjectId}</td><td data-label="Worker group">{r.group}</td>
+                  <td class="num" data-label="Now, rows/s">{Math.round(r.now)}</td><td
+                    class="num dim"
+                    data-label="Normally">{Math.round(r.low)}–{Math.round(r.high)}</td
                   >
-                  <td class="num away" class:big={away >= 50} class:mid={away >= 20 && away < 50}
+                  <td
+                    class="num away"
+                    data-label="Away by"
+                    class:big={away >= 50}
+                    class:mid={away >= 20 && away < 50}
                     >{r.awayPercent > 0 ? '+' : ''}{Math.round(r.awayPercent)}%</td
                   >
                 </tr>
@@ -1340,7 +1343,7 @@
         {:else}<p class="empty">Loading…</p>{/if}
         {#if exceptionRows.length > 0}
           <div class="table-wrap">
-            <table>
+            <table class="readings">
               <thead
                 ><tr
                   ><th aria-sort={exceptionSort.aria('pipeline')}
@@ -1356,8 +1359,9 @@
               >
               <tbody
                 >{#each sortedExceptionRows as r (`${r.pipeline} ${r.function} ${r.kind}`)}<tr
-                    ><td>{r.pipeline}</td><td><code>{r.function}</code></td><td>{r.kind}</td><td
-                      class="num">{r.total.toLocaleString()}</td
+                    ><td>{r.pipeline}</td><td data-label="Function"><code>{r.function}</code></td
+                    ><td data-label="Kind">{r.kind}</td><td class="num" data-label="Exceptions"
+                      >{r.total.toLocaleString()}</td
                     ></tr
                   >{/each}</tbody
               >
@@ -1494,26 +1498,6 @@
     gap: 0.75rem;
     padding: 0.7rem;
     border-bottom: 1px solid var(--border);
-  }
-  .matrix-search {
-    display: flex;
-    align-items: center;
-    gap: 0.5rem;
-    flex: 1;
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 0 0.7rem;
-    color: var(--dim);
-  }
-  .matrix-search input {
-    width: 100%;
-    border: 0;
-    outline: 0;
-    background: transparent;
-    color: var(--ink);
-    font: inherit;
-    /* The browser's own, which set this box's height before the shared field padding. */
-    padding: 1px 2px;
   }
   .matrix-columns,
   .worker-row {
@@ -1741,7 +1725,6 @@
     font-weight: normal;
   }
   .part-table {
-    width: 100%;
     margin-top: 0.65rem;
     font-size: var(--text-note);
   }
@@ -1936,28 +1919,11 @@
   }
   .table-wrap {
     margin-top: 0.8rem;
-    overflow-x: auto;
     border: 1px solid var(--border);
     border-radius: var(--radius-card);
   }
-  table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: var(--text-body);
-  }
-  th,
   td {
-    padding: 0.55rem 0.7rem;
-    border-bottom: 1px solid var(--border);
-    text-align: left;
     white-space: nowrap;
-  }
-  th {
-    color: var(--dim);
-    font-size: var(--text-micro);
-    font-weight: 700;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
   }
   tbody tr:last-child td {
     border-bottom: 0;
@@ -2003,10 +1969,6 @@
     all: unset;
     cursor: pointer;
     padding: 0 0.3rem;
-  }
-  .num {
-    text-align: right;
-    font-variant-numeric: tabular-nums;
   }
   .away.mid {
     color: var(--warn);

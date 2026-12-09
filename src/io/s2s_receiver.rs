@@ -25,14 +25,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use aws_lc_rs::constant_time::verify_slices_are_equal;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 use super::hec::{self, Filed};
 use super::line_breaker::{self, BREAK_SLACK, LineBreaker, Searched};
-use super::receiver::{Closed, Connection, Cutter, Held, Inlet, STREAM_STEP};
+use super::receiver::{Admits, Closed, Connection, Cutter, Held, Inlet, STREAM_STEP, admitted};
 use super::s2s::{self, Decoder, Escapes, Event, Format, Inflate, Key, Message, Value};
 use crate::core::variant;
 use crate::io::settings::S2sReceiverConfig;
@@ -178,7 +177,7 @@ pub(super) struct Handler {
     /// Where an event ends, by sourcetype.
     sourcetypes: BTreeMap<String, LineBreaker>,
     /// The tokens a forwarder may present. Empty admits whoever TLS admitted.
-    tokens: Vec<Vec<u8>>,
+    tokens: Vec<Admits>,
     /// The largest frame, v3 message or record.
     max_request_bytes: usize,
 }
@@ -232,7 +231,7 @@ impl Answering {
 }
 
 impl Handler {
-    pub(super) fn new(config: &S2sReceiverConfig, tokens: Vec<Vec<u8>>, max_request_bytes: usize) -> Handler {
+    pub(super) fn new(config: &S2sReceiverConfig, tokens: Vec<Admits>, max_request_bytes: usize) -> Handler {
         Handler {
             sourcetypes: config.sourcetypes.clone(),
             tokens,
@@ -379,13 +378,9 @@ impl Handler {
         let Some(presented) = info.get(b"__s2s_token") else {
             return Err("it presented no token");
         };
-        // Every token is compared, so the time taken says nothing about which one nearly matched.
-        let found = (self.tokens.iter()).fold(false, |found, token| {
-            found | verify_slices_are_equal(presented.trim_ascii(), token).is_ok()
-        });
-        match found {
-            true => Ok(()),
-            false => Err("its token is not one this receiver takes"),
+        match admitted(&self.tokens, &[presented.trim_ascii()]) {
+            Some(_) => Ok(()),
+            None => Err("its token is not one this receiver takes"),
         }
     }
 

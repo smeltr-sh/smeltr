@@ -158,7 +158,7 @@ pub(crate) struct Window {
     /// How many of `logs` are this process's own, to drop from its buffer once the leader has them.
     pub(crate) own_logs: usize,
     pub(crate) streams: Option<heartbeat::StreamReport>,
-    /// The oldest [`heartbeat::LEDGER_PER_HEARTBEAT`] ledger entries' worth of the runtime's progress.
+    /// The oldest progress of the runtime that fits in [`PROGRESS_BYTES_PER_HEARTBEAT`] bytes of JSON.
     pub(crate) progress: Vec<heartbeat::SourceProgress>,
     /// The threads whose counters wait for a later window, past [`COUNTERS_BYTES_PER_HEARTBEAT`].
     pub(crate) counters_held: std::collections::BTreeSet<String>,
@@ -239,11 +239,7 @@ pub(crate) fn take_window(
         logs,
         own_logs,
         streams: gathered.streams.take(),
-        progress: held::take_ledger(
-            &mut gathered.progress,
-            heartbeat::LEDGER_PER_HEARTBEAT,
-            PROGRESS_BYTES_PER_HEARTBEAT,
-        ),
+        progress: held::take_ledger(&mut gathered.progress, PROGRESS_BYTES_PER_HEARTBEAT),
         counters_held,
     }
 }
